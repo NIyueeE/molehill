@@ -1355,6 +1355,20 @@ dead code and the sweep's log showed **zero** rebuilds for the state they exist 
 firing, the bulk **still** does not come back inside the stage (`~/tmp/p1500-pol.json`: `L1` failed, both clean stages carry nothing),
 so the throttle is **below the claim** — a fresh registration and a fresh lane set do not restore the rate.
 
+**Found it: the rebuild never deregistered (2026-11-27, `62f4066`).** The `Restart` arm took the service entry out of the session and
+*then* called `self.deregister`, which only writes the `Deregister` command when **its own** `remove` returns something — the entry was
+already gone, so the command was never sent. The server therefore kept the old registration, the `Register` that followed was a second
+registration of a service it still held, and the claim stayed dead. The evidence is a count: the release sweep of 2026-11-27 shows
+**seven client rebuilds and one registration on the server**, with the claim 100 % dead on the next clean stage and a 455 s silence.
+After the fix, on the cell that forces rebuilds: five rebuilds requested, five completed, **ten** registrations (five startup plus
+five), and `clean#2` reads 1.24 ms at 0 % error.
+
+That is the mechanism behind "the recovery is a coin flip", and it is worth stating plainly because it invalidates the shape of every
+earlier conclusion in this thread: **a rebuild that does nothing looks exactly like a rebuild that does not help**, so each fix that
+"did not work" — the carrier switch, the pacing, the ordering pause, the rate rule — was tuned against a repair that was never
+reaching the peer. The rules themselves (allotment, dial backoff, claim-wide fallback with the `carried` gate, stalled pacing) stand;
+the deterministic one was always going to be "the rebuild has to happen".
+
 **One run was thrown away, and why.** The first repeat sweep produced **nothing** for `l3` and `frp`: every one of their
 samples is `TimeoutExpired` on the *probe* (`ip netns exec … python3 … timed out after 8.0 seconds`), their client logs
 hold 25 lines and one carrier switch, and no rebuild fired. The other four arms were complete. That is the host, not the
