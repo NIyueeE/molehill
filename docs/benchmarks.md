@@ -748,6 +748,16 @@ first attempt's reason, so the gate still sees that the cell was lost once, and 
 second failure stands as a failure. Every other reason is reported as it happens,
 with no second attempt.
 
+**And the capacity ramp retries once when its first level ran out of the harness's
+clock.** `capacity` asks what a tool can carry, not how fast it recovers, so a first
+level that times out on the twenty-six-second harness bound is the instrument saying the
+tool was still recovering from whatever the run did before it — the ramp waits for the
+workload's own port before it starts, and that port answers before a bulk stream can be
+carried. The retry is a fresh ramp after a settle, it happens at most once, and the
+retried cells carry `retried_after`. Measured 2026-11-26: the same build and schedule
+read the first level green in one run and a 26 s timeout in the next, which is a coin
+flip the instrument must not pass to a reader as a capacity number.
+
 ## Running it
 
 ```bash

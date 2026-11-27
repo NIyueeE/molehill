@@ -2122,6 +2122,22 @@ def _thinned(points: list, every: int = 5) -> list:
     return points[::every]
 
 
+def _settle_for_retry(ctx: Ctx, params: dict) -> None:
+    """Wait out the recovery a first, timed-out ramp was measuring.
+
+    The port first (a rebuilt claim answers on it before it can carry a bulk stream),
+    then the ramp's own settle window, so the retry starts from the state the first
+    attempt reached rather than from the one that made it time out.
+    """
+    ready_by = time.monotonic() + CAPACITY_READY_BUDGET
+    while (
+        not wait_dial_port(ctx, topology.IPERF_PORT, 2.0)
+        and time.monotonic() < ready_by
+    ):
+        time.sleep(1.0)
+    time.sleep(float(params["settle_s"]))
+
+
 #: How long the ramp waits for the arm's workload port before it starts.
 #:
 #: Long enough for a claim that has to rebuild its data plane (its deregistration, the
@@ -2163,6 +2179,32 @@ def run_capacity(ctx: Ctx, params: dict) -> list:
         if not cell.ok or cell.metrics.get("slo_broken"):
             break
         sustainable = level
+    # **One retry when the first level ran out of the harness's clock.** The ramp asks
+    # for capacity, and a level that times out on the *harness bound* is the instrument
+    # saying the tool was still recovering from whatever the run did before it — the
+    # same rule the stages already follow ("one failure must not poison the next
+    # sample"). The retry is a fresh ramp after a settle, it happens at most once, and
+    # the first attempt's reason travels in the retried cells' evidence so a reader can
+    # see that this scenario cost two attempts (`HANDOFF.md` §4 I.1).
+    first_level = cells[0] if cells else None
+    if (
+        first_level is not None
+        and not first_level.ok
+        and "timed out" in (first_level.reason or "")
+        and sustainable == 0
+    ):
+        first = (first_level.reason or "")[:200]
+        _settle_for_retry(ctx, params)
+        again: list = []
+        sustainable = 0
+        for level in range(1, params["streams_max"] + 1):
+            cell = _capacity_level(ctx, level, settle, params)
+            cell.evidence["retried_after"] = first
+            again.append(cell)
+            if not cell.ok or cell.metrics.get("slo_broken"):
+                break
+            sustainable = level
+        cells = again
     cells.append(
         Cell(
             "ramp",
