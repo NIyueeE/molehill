@@ -4890,29 +4890,40 @@ impl ClientSession {
                     }
                     #[cfg(mh_l3_client)]
                     Some(SessionRequest::Restart(id)) => {
-                        // The slot is the service's own; `deregister` removes the
-                        // entry from the session, so it is taken first and put back
-                        // for the registration that follows.
-                        if let Some(entry) = self.services.remove(&id) {
-                            self.deregister(id, &mut wr).await?;
-                            // **Let the peer finish tearing the claim down.** A
-                            // deregistration is asynchronous on the server: its
-                            // claim's task ends when its channel set does, and a
-                            // registration that lands inside that window opens lanes
-                            // that join and carry nothing — measured 2026-11-24 as
-                            // the alternating outcome of the same cell, the same
-                            // build (`HANDOFF.md` §4 I). The pause is the same order
-                            // as the server's own replacement backoff.
-                            tokio::time::sleep(LANE_RESTART_PAUSE).await;
-                            self.services.insert(
-                                id,
-                                ServiceEntry {
-                                    slot: entry.slot,
-                                    state: ServiceState::Registering,
-                                },
-                            );
-                            self.register(id, &nonce, &mut rd, &mut wr).await?;
-                            self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
+                        // **The deregistration has to reach the wire.** Taking the entry
+                        // first and then calling `self.deregister` sent nothing: that
+                        // method only writes the command when its own `remove` returns
+                        // something, and the entry was already gone — so the server kept
+                        // the old registration, the `Register` that followed was a second
+                        // registration of a service it still held, and the claim stayed
+                        // dead. Measured 2026-11-27 on the release sweep: seven client
+                        // rebuilds, **one** registration on the server (`HANDOFF.md`
+                        // §4 I.1).
+                        if self.services.contains_key(&id) {
+                            #[cfg(mh_l3_client)]
+                            self.forget_claim(id);
+                            if let Some(entry) = self.services.remove(&id) {
+                                debug!("Deregistering service {id} for a rebuild");
+                                write_session_cmd(&mut wr, &SessionCmd::Deregister(id)).await?;
+                                // **Let the peer finish tearing the claim down.** A
+                                // deregistration is asynchronous on the server: its
+                                // claim's task ends when its channel set does, and a
+                                // registration that lands inside that window opens lanes
+                                // that join and carry nothing (`HANDOFF.md` §4 I). The
+                                // pause is the same order as the server's own
+                                // replacement backoff.
+                                tokio::time::sleep(LANE_RESTART_PAUSE).await;
+                                self.services.insert(
+                                    id,
+                                    ServiceEntry {
+                                        slot: entry.slot,
+                                        state: ServiceState::Registering,
+                                    },
+                                );
+                                self.register(id, &nonce, &mut rd, &mut wr).await?;
+                                self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
+                                info!("Service {id}: data plane rebuilt");
+                            }
                         }
                     }
                     #[cfg(mh_l3_client)]
