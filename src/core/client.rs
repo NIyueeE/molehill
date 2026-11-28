@@ -3260,6 +3260,9 @@ struct LanePool {
     /// Per claim: how many frames its lanes have refused for want of queue space, and
     /// since when that has been happening.
     backpressure: std::sync::Mutex<HashMap<Endpoint, (u64, std::time::Instant)>>,
+    /// When a lane last moved between claims, from a mutex-guarded cell: the
+    /// allocator's ticks are one thread, but the field is written from a `&self`.
+    last_lend: std::sync::Mutex<std::time::Instant>,
     /// When each claim was last rebuilt **for stalling** (backpressure or a rate
     /// collapse), on its own clock so the two triggers cannot spend the lane-less
     /// rebuild's permission.
@@ -3367,6 +3370,15 @@ const LANE_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(3
 /// which only exists in an `mhd` build.
 #[cfg(mh_l3_client)]
 const LANE_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The least time between two lanes moving between claims.
+///
+/// Lending is a *slow* policy — where a lane should live, not what to do about a packet
+/// — and moving one retires the donor's idle lane and dials for the receiver, so a donor
+/// is a lane short immediately afterwards. Without this window the two claims hand the
+/// same lane back and forth (`HANDOFF.md` §4 I.1).
+#[cfg(mh_l3_client)]
+const LEND_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long every lane of a claim may be fed and silent before the claim's own carrier
 /// is judged broken and the endpoint moved.
@@ -3499,6 +3511,7 @@ impl LanePool {
             backpressure: std::sync::Mutex::new(HashMap::new()),
             rate: std::sync::Mutex::new(HashMap::new()),
             restarted_stalled: std::sync::Mutex::new(HashMap::new()),
+            last_lend: std::sync::Mutex::new(std::time::Instant::now()),
             carried: std::sync::Mutex::new(std::collections::HashSet::new()),
             carrier_sample: std::sync::Mutex::new(HashMap::new()),
             carrier_streak: std::sync::Mutex::new(HashMap::new()),
@@ -3852,6 +3865,25 @@ impl LanePool {
                 from_slot,
                 to,
             } => {
+                // **A lend is expensive and it feeds on itself.** Moving a lane retires
+                // the donor's idle one and dials for the receiver; the donor is then a
+                // lane short, which makes it the next tick's `short`, and the two claims
+                // hand the same lane back and forth — measured 2026-11-28 on the release
+                // sweep: bursts of three lends inside three seconds, alternating between
+                // two claims, through the capacity ramp, and the level they landed in
+                // timed out (`HANDOFF.md` §4 I.1). One lend per this window is enough for
+                // a policy that is deciding where a *lane* should live.
+                let lent_recently = self
+                    .last_lend
+                    .lock()
+                    .is_ok_and(|at| at.elapsed() < LEND_COOLDOWN);
+                if lent_recently {
+                    debug!(
+                        "Lane {from_slot} of claim {from}: a lane moved less than \
+                         {LEND_COOLDOWN:?} ago; not lending another this tick"
+                    );
+                    return;
+                }
                 let Some(hub) = self.hub(&from) else {
                     return;
                 };
@@ -3869,6 +3901,9 @@ impl LanePool {
                     && let Some(entry) = claims.get_mut(&from)
                 {
                     entry.target = entry.target.saturating_sub(1).max(1);
+                }
+                if let Ok(mut at) = self.last_lend.lock() {
+                    *at = std::time::Instant::now();
                 }
                 info!("Lane allocator: lent lane {from_slot} of claim {from} to claim {to}");
                 // Only now, with the donor's lane on its way out: a swap, never
