@@ -832,6 +832,17 @@ def _prepare(args) -> Campaign:
     _log(f"bench: results {out}")
     _log("bench: host probes (the machine's own baseline)...")
     rev, clean, dirty = hostinfo.git_revision(exclude=out)
+    # **A run that cannot name its revision must not measure.** Five hours of samples
+    # whose provenance reads `unknown` are not evidence of anything (§10), and the
+    # failure is silent: the run completes, every cell is measured, and only the release
+    # review notices. Measured 2026-11-28 — the first probe after a host restart came
+    # back `unknown` and the sweep was wasted (`HANDOFF.md` §4 I.1).
+    if rev == "unknown":
+        raise PreflightError(
+            "cannot name the revision this run would measure: `git describe` failed "
+            "three times in the repository. A result nobody can check out is not a "
+            "measurement — fix the checkout and start again."
+        )
     provenance = {
         # `[revision, tree_clean]`, the shape `githooks/pre-tag` reads, plus the
         # paths themselves: a boolean nobody can check is a claim, and the list

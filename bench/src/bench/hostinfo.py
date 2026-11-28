@@ -467,6 +467,10 @@ def host_calibration(reps: int = CALIBRATION_REPS) -> dict:
     }
 
 
+#: How many times the revision probe tries before it admits it cannot name the commit.
+REVISION_ATTEMPTS = 3
+
+
 def git_revision(exclude: Path | None = None, here: Path | None = None) -> tuple:
     """The revision this run came from, whether the tree is clean, and what is not.
 
@@ -497,20 +501,28 @@ def git_revision(exclude: Path | None = None, here: Path | None = None) -> tuple
     """
     here = Path(__file__).parent if here is None else Path(here)
     rev = "unknown"
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        r = subprocess.run(
-            # No `--broken`: in git 2.47 it appends `-dirty` to the *name*,
-            # which is the conflation this function exists to undo (the verdict
-            # is the second return value, and it excludes the run's own output).
-            [_git(), "describe", "--always"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-            cwd=here,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            rev = r.stdout.strip()
+    # **Tried more than once, because a cold cache is not a tarball.** The first
+    # probe after a host restart once came back `unknown` while every later one named
+    # the commit — and that run then had no usable provenance at all, which is the one
+    # thing a five-hour measurement cannot be short of (`HANDOFF.md` §4 I.1).
+    for attempt in range(REVISION_ATTEMPTS):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            # No `--broken`: in git 2.47 it appends `-dirty` to the *name*, which is
+            # the conflation this function exists to undo (the verdict is the second
+            # return value, and it excludes the run's own output).
+            r = subprocess.run(
+                [_git(), "describe", "--always"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+                cwd=here,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                rev = r.stdout.strip()
+                break
+        if attempt < REVISION_ATTEMPTS - 1:
+            time.sleep(0.5)
     clean = None
     dirty: list = []
     with contextlib.suppress(OSError, subprocess.SubprocessError):
