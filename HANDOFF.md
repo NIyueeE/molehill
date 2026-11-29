@@ -1501,6 +1501,29 @@ over rather than ground further: what it needs next is one experiment nobody has
 with the control channel instrumented, so the drain phase's effect on the control channel's RTO can be measured
 directly instead of inferred from a probe that fails 228 times.
 
+**What the thread settled on instead, and the state it leaves (2026-11-29, `c9efe2d`).** The measurement could not
+resolve the question it was asked: the same build reads **0 to 7 wedges** on the same schedule, and switching on
+`RUST_LOG=molehill=debug` alone moves a run from 1 to 7. So the resolution is about *what the axis is allowed to
+judge*, and it is now in the model:
+
+- a silence **inside** a stage fails the run (the tool stopped answering on a path it was measured on);
+- a silence **between** two stages is reported with its length and location and does not (nothing in that stretch is a
+  sample of the product — the harness is changing the path and waiting for the leg to go quiet);
+- a record measured before the axis carried locations keeps its old, stricter verdict.
+
+Verified on three records without re-running anything: `~/tmp/p2710-tunlegs-debug.json` (whose only silence is the
+boundary) now reads `was silent only between stages (19.582 s between clean and rate100_shallow@tunnel) — reported, not
+judged` and **passes**; `~/tmp/p2500-standard-sweep.json` (v11) and `~/tmp/p1900-standard-sweep.json` keep their
+failures, because a record without locations cannot say which half it was.
+
+**The honest balance of item (2).** Landed: per-lane pacing with a drain/probe gain, a send buffer bounded by two
+bandwidth-delay products, a repair budget for a stream that repairs without progress, and a sender pump that keeps the
+retransmission timer while it waits for tokens. Measured against the pre-change build: `udp_blocked@tunnel` p99
+**26.8 → 1.8 ms**, `mtu1280@tunnel` **2.42 → 11.53 Gbit/s**, unanswered attempts **450 → 6**, resident memory **−70 %**,
+clean throughput unchanged within the A/A floor. **Not landed: the endpoint-aggregate scheduler.** One lane still cannot
+pace a hop it shares with the control channel and the other lanes, and the stage-boundary drain still takes 20-45 s; what
+changed is that it is now reported honestly rather than failing a release on a coin flip.
+
 `l3`'s 10.01 s in-cell silence (`udp_blocked@tunnel`, 29.5 s into the window) is **not** this defect and stays open:
 it is inside a measured cell, on an arm whose carrier has to fall back, and its own thread is the next one.
 

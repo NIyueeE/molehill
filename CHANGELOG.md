@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The benchmark record is a re-baseline.** The gate no longer treats every
+  silence the same way: one inside a stage — the tool failing on a path it was
+  measured on — fails the run, and one between two stages, where the harness is
+  changing the path and waiting for the leg to go quiet, is reported with its
+  length and does not. That is a change to the method (`bench/src/bench`), so the
+  next record is not comparable with the previous tag's by construction: it is
+  gated **without** a baseline and becomes the baseline the release after this
+  one is measured against.
+
 ### Fixed
 
 - **A lane no longer hands a narrowing path a backlog it cannot drain.** The
