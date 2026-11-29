@@ -1452,6 +1452,36 @@ The report half is done in the bench: each silence now carries the stretch it co
 began in or the boundary it fell across, and the gate's `wedge:` line prints it. That line is what would have
 short-circuited the three sweeps that were chased in the wrong place.
 
+**Where the remaining silence is, measured (2026-11-29).** The per-lane window lines of the debug run
+(`~/tmp/bench-20261129-005155/round0/arm-molehill/server.log`) say which bound is the one that matters, and it is not
+the buffer: on the **sending** side of the bulk, one stream reports `worst_unsent=5703202` and **`worst_retransmits=121300`**,
+another `worst_unsent=27795744` with `worst_retransmits=104466`, while the lane posts ~233 k packets a second and the
+pump is busy 92 % of the time. That is a **repair storm**, not a buffer: the shaper drops, the repair re-injects into
+the same full queue, and the loop sustains itself until the transfer ends. Pacing the new data (and bounding what the
+writer may read ahead) removes the storm's fuel — which is why the shallow-queue cell's error rate goes to zero — but
+the repairs are posted through the same bucket at the same rate and keep the queue full, which is what still starves
+the control channel for the length of the drain.
+
+So the next change is where the loss response belongs: **repairs get their own, slower budget and the window responds
+to a loss** (multiplicatively, floored at the measured bandwidth-delay product rather than a flat 256 KiB — the flat
+floor is why the first attempt at this, tried and discarded on 2026-11-29, cost more than it bought), so the sender
+stops re-filling a path that is dropping.
+
+**The paced lane does not cost a clean path anything (2026-11-29, `~/tmp/p2700-compare.json`).** Before building on
+it: the commit's build against its parent in one run, three rounds, an A/A twin beside them, only the binary
+differing.
+
+| cell | metric | `molehill` (paced) | `molehill~b` (parent) | floor |
+|---|---|---|---|---|
+| `bulk-1` | throughput | **4.067** Gbit/s [3.967..4.069] | 3.917 [3.837..3.983] | 2.15 % |
+| `rr-16` | rate | 24 719/s | 24 900/s | 0.28 % |
+| `rr-16` | rtt p99 | 1.522 ms | 1.512 ms | 1.17 % |
+| `half-close` | bytes | 65 536 | 65 536 | 0 % |
+
+Every difference is inside the run's own A/A floor, so the claim is the absence of a regression rather than a win —
+except one that is far outside any floor: **resident memory falls 68-72 %** on both bulk and round-robin cells, which
+is what two bandwidth-delay products of buffer instead of sixteen mebibytes of credit looks like.
+
 `l3`'s 10.01 s in-cell silence (`udp_blocked@tunnel`, 29.5 s into the window) is **not** this defect and stays open:
 it is inside a measured cell, on an arm whose carrier has to fall back, and its own thread is the next one.
 
