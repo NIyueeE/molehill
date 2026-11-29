@@ -1550,6 +1550,32 @@ The two rules work — the rebuild really re-registers now — and the ramp's `L
 carrier that stopped carrying*, not a slow one. This is the third shape of the same question §4 I.1 opened (a claim
 that loses its data plane under a schedule that worked its lanes), and it is the next thread.
 
+**`l3`'s ramp failure reproduces in nine minutes, and the reason is a rule with no evidence to run on
+(2026-11-29, `~/tmp/p2900-tunlegs-l3.json`).** `just bench run --profile tunlegs --arms l3` is the same failure the
+sweep shows, without the five hours: the timeline is clean (`clean` 1.694 ms, `rate100_shallow@tunnel` 84.5 ms), and then
+
+```
+[l3] capacity 180.57s  L1: FAILED (client timed out after 26s (harness bound …)); ramp: 0 count
+```
+
+The raw sample is the diagnosis: `iperf3 -J -c 10.99.0.1 -p 2402 -t 6.0 -P 1`, `timed_out: true`, `wall_s: 26.03`, and
+**`stdout.json` is empty** — the visitor's connection to the claim never completed, so nothing was measured, nothing was
+slow, and the tool logged nothing at all in those four minutes. The arm's own log shows the two rules that exist firing
+for *other* claims minutes earlier (`no lane after several attempts` on 2403-2405, and the mhd→tcp carrier switch at
+20:39:09), and **nothing for 2402**, the claim the ramp dials.
+
+That is the gap, in `src/core/client.rs`: both stall rules need evidence that a *dead registration* never produces.
+`rate_collapsed` returns `false` unless a flow is already placed (`members.iter().map(|m| m.flows).sum() == 0`), and a
+claim that cannot carry a new flow places none — the visitor's SYN never reaches it, so the client sees an *idle* claim,
+which is indistinguishable from one nobody is calling. `hopeless` is the lane-less claim's gate and needs failed dials,
+which a claim holding lanes never has. So a claim whose registration is alive and whose lanes are fed, but which cannot
+carry a single new flow, has no rule at all, and it sat there for the whole ramp.
+
+The evidence that a visitor wanted in exists only on the **server** (`pair_striped_group` giving up is `PAIRINGS_UNFED`),
+which is why this is a protocol question rather than a threshold: either the server drives the rebuild for a claim it
+cannot pair, or it tells the client that demand arrived and was not served — 1.0.0 is unreleased, so its commands may
+still be extended in place.
+
 **The honest balance of item (2).** Landed: per-lane pacing with a drain/probe gain, a send buffer bounded by two
 bandwidth-delay products, a repair budget for a stream that repairs without progress, and a sender pump that keeps the
 retransmission timer while it waits for tokens. Measured against the pre-change build: `udp_blocked@tunnel` p99
