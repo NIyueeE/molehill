@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A lane no longer hands a narrowing path a backlog it cannot drain.** The
+  carrier posted its egress as fast as the socket accepted it, and its send
+  buffer was bounded in *bytes* — a sixteen-mebibyte credit window, which is four
+  milliseconds of a thirty-gigabit path and one and a quarter seconds of a
+  hundred-megabit one. A path that narrowed under a bulk stream therefore left
+  tens of seconds of queued data in the lane, and every interactive stream
+  sharing that hop waited behind it: measured as a resident silence of 15–45 s
+  in the bench's tunnel-leg schedule, on a path whose own condition was one the
+  product is expected to survive. A lane now **paces** its egress at the larger
+  of its flight's rate and the rate the path is delivering, and bounds its send
+  buffer by *time* (a hundred milliseconds of that rate). A path that shows no
+  queue is left unspaced, so a clean lane keeps the throughput it had.
 ## [1.0.0] - 2026-11-23
 
 ### Known gaps

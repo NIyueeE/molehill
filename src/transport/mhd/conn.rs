@@ -192,6 +192,61 @@ fn small_flight(state: &StreamState) -> bool {
     state.send.unacked() <= SMALL_STREAM_RESERVE
 }
 
+/// The floor under a lane's pacing rate, in bytes per second.
+///
+/// A rate derived from the window is zero whenever the window has been cut to a
+/// path whose acknowledgements have not arrived yet, and a pacer without a floor
+/// would then stop the retransmissions that produce the acknowledgement it is
+/// waiting for. Sixty-four kilobytes a second is four packets per round trip at a
+/// hundred-millisecond path: enough for a keepalive and a repair to make progress,
+/// far too little to be mistaken for a bulk lane.
+const PACING_FLOOR: u64 = 64 * 1024;
+
+/// How much of its own rate a lane may post at once, in microseconds of wire
+/// time, and the ceiling on that burst.
+///
+/// A pacer that remembers nothing between passes has no burst and posts one
+/// packet per wake-up; one that remembers everything posts a whole window in a
+/// single pass, which is the flood this exists to prevent. One millisecond of its
+/// own rate is the compromise: a lane that was idle may start with a burst the
+/// path drains in a millisecond, and a lane that is behind spends exactly its
+/// rate.
+const PACING_BURST_US: u64 = 1_000;
+const PACING_BURST_MAX: u64 = 2 * 1024 * 1024;
+
+/// The smallest queue, in round-trip time, that makes a lane pace its egress.
+///
+/// A path's own minimum round trip moves with distance and with the shaping a
+/// deployment imposes; two milliseconds is below the granularity of the conditions
+/// this carrier is measured under and above the noise of two adjacent samples.
+const QUEUE_SLACK: Duration = Duration::from_millis(2);
+
+/// How often the delivery rate is sampled, and how fast a sample decays.
+///
+/// Ten milliseconds is far below the round trip of any path this carrier is shaped
+/// against, so a narrowing path shows up in the rate within a sample or two; the
+/// eighth per sample is a half-life of about five samples, which is what keeps a
+/// single quiet interval from collapsing a rate that is fine.
+const DELIVERY_SAMPLE: Duration = Duration::from_millis(10);
+const DELIVERY_DECAY: u64 = 8;
+
+/// How many bandwidth-delay products a lane may hold in its send buffer.
+///
+/// The credit window bounds what the *peer* will take and `MAX_BUFFERED` bounds what
+/// this end keeps for the re-send, and both are counted in bytes chosen for a fast
+/// path: sixteen mebibytes of credit is four milliseconds of a thirty-gigabit path
+/// and **one and a quarter seconds** of a hundred-megabit one. A stage that narrows
+/// while a bulk stream is running therefore inherits whatever the fast path let it
+/// read ahead, and every interactive stream sharing the hop waits behind that drain —
+/// measured as a 15-45 s silence in the `rate100_shallow@tunnel` transition
+/// (`HANDOFF.md` §4 I.2).
+///
+/// Two products is the bound: enough to keep a pipe full across one round trip of
+/// jitter, small enough that a path which narrows finds a fraction of a second in
+/// the buffer rather than a minute. It scales with the *measured* path, which is why
+/// it is a product count and not a byte count.
+const BUFFER_BDP: u64 = 2;
+
 /// The congestion window a connection starts with: ten full packets.
 ///
 /// The peer's credit bounds what it can *hold*; this bounds what the path has in
@@ -1160,11 +1215,11 @@ pub(crate) struct Conn {
     /// it.
     /// The congestion window: the most this end may have in flight.
     ///
-    /// Grown additively as acknowledgements arrive and never cut on loss — a
-    /// loss is repaired by retransmission, not paid for by halving the pipe for a
-    /// round trip. The rate itself is the pacer's business (see the I/O layer);
-    /// this is the bound that keeps the flight, and therefore the recovery
-    /// table, proportional to the path's bandwidth-delay product.
+    /// Grown additively as acknowledgements arrive and never cut on loss — a loss is
+    /// repaired by retransmission, not paid for by halving the pipe for a round trip.
+    /// The rate it implies is spent by the pacer (see [`Conn::pacing_rate`] and the
+    /// pump), which is what keeps the flight smooth; this is the bound that keeps it
+    /// proportional to the path's bandwidth-delay product.
     cwnd: u64,
     /// When the periodic stats line last read the window.
     window_reported_at: Instant,
@@ -1177,6 +1232,13 @@ pub(crate) struct Conn {
     slow_start: bool,
     /// Bytes acknowledged since the window last grew additively.
     acked_since_growth: u64,
+    /// What the path is actually delivering, in bytes per second (see
+    /// [`Conn::note_delivery`]).
+    delivery: u64,
+    /// The instant the delivery sample window opened, and the bytes acknowledged
+    /// since it did.
+    delivery_at: Instant,
+    delivery_bytes: u64,
     /// Set when the connection ended.
     closed: Option<ResetCode>,
     /// A close that waits for what is already queued to leave first.
@@ -1326,6 +1388,9 @@ impl Conn {
             window_reported_at: Instant::now(),
             slow_start: true,
             acked_since_growth: 0,
+            delivery: 0,
+            delivery_at: now,
+            delivery_bytes: 0,
             closed: None,
             close_after: None,
             keepalive_at: now + KEEPALIVE,
@@ -1462,6 +1527,10 @@ impl Conn {
         // acknowledgement moves its stream's frontier past it, and a frontier
         // that stalls must cost the writer a wait rather than unbounded memory.
         let held = MAX_BUFFERED.saturating_sub(self.buffered);
+        // The same ceiling as a product count (see [`BUFFER_BDP`]): taken here, beside
+        // `held`, because it reads the connection and the stream below is borrowed
+        // mutably.
+        let in_time = self.buffer_budget().saturating_sub(self.buffered);
         let room = credit.min(window).min(held);
         // The fourth bound, and the one this cycle needed: **the flight may not
         // outlive the retransmission timer.** A carrier that lets a flight grow
@@ -1507,6 +1576,9 @@ impl Conn {
         // budget an opening can spend, not a share of whatever is left, or it
         // reserves nothing exactly when it is needed.
         let room = if opening(state) || small_flight(state) {
+            // An opening or small stream is never held back by the buffer's *time*
+            // budget: the reserve exists so a handshake cannot wait behind a bulk
+            // stream's backlog (`HANDOFF.md` §4 I.2).
             // **All three bounds, not two.** The opening reserve was added to the
             // congestion window and (in §4.310) to the peer's credit, but the buffer
             // ceiling kept refusing: `held` is `MAX_BUFFERED - buffered`, and a bulk
@@ -1521,7 +1593,11 @@ impl Conn {
                 .min(window.saturating_add(OPEN_RESERVE))
                 .min(held.saturating_add(SMALL_STREAM_RESERVE))
         } else {
+            // **The buffer in time.** A bulk writer stops when the lane already holds
+            // as much as [`BUFFER_BDP`] products allow, so a path that
+            // narrows under it cannot leave tens of seconds of backlog to work off.
             room.saturating_sub(OPEN_RESERVE + SMALL_STREAM_RESERVE)
+                .min(in_time)
         };
         // Was this connection idle before this call? A write that queues bytes on
         // an idle connection is the moment an opening can begin waiting for the
@@ -2993,6 +3069,88 @@ impl Conn {
         WINDOW_FLOOR.saturating_mul(hops).min(MAX_CWND)
     }
 
+    /// The rate this lane may post at, in bytes per second.
+    ///
+    /// The window says how much may be in flight across one round trip, so
+    /// dividing it by the round trip is the rate that keeps exactly that flight
+    /// standing. **The smoothed round trip, not the minimum**: a lane that has
+    /// filled a shallow queue delays its own acknowledgements, so the same number
+    /// that let it grow is the one that makes it back off, and the queue it built
+    /// drains instead of staying full. `window_ceiling` deliberately reads the
+    /// minimum instead (a ceiling derived from a queued estimate raises itself);
+    /// a *rate* has the opposite requirement.
+    ///
+    /// The pacer in the pump is the only caller. Without it the window bounded the
+    /// flight and nothing bounded the burst: `flush` posted forty-four datagrams a
+    /// pass for as long as bytes were queued, so one 45 KiB run per syscall still
+    /// arrived at the socket's own pace — measured as a lane that put a window's
+    /// worth into a hop whose queue was a fraction of it (`HANDOFF.md` §4 I.2).
+    pub(crate) fn pacing_rate(&self) -> u64 {
+        let srtt = self
+            .recovery
+            .smoothed_rtt()
+            .map_or(WINDOW_REFERENCE, |rtt| {
+                u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX)
+            })
+            .max(1);
+        let window_rate = self.cwnd.saturating_mul(1_000_000) / srtt;
+        window_rate.max(self.delivery).max(PACING_FLOOR)
+    }
+
+    /// Whether this lane's egress needs spacing at all.
+    ///
+    /// A pacer costs a pass per token interval, and a clean path has nothing to
+    /// smooth: its round trip is its minimum, its queue is empty, and the congestion
+    /// window already bounds what it sends. Measured on the tunnel-leg schedule, a
+    /// pacer that ran on every path cost **30 %** of a clean lane's throughput
+    /// (`HANDOFF.md` §4 I.2) for no latency it could buy back.
+    ///
+    /// So the bucket only steps in when the path is showing a queue — the smoothed
+    /// round trip above the minimum the lane has seen, by a slack that is a small
+    /// number of milliseconds — which is the state the flood is possible in.
+    pub(crate) fn pacing_needed(&self) -> bool {
+        let Some(min) = self.recovery.min_rtt() else {
+            // No round-trip sample at all: the lane has not sent anything yet.
+            return false;
+        };
+        let Some(smoothed) = self.recovery.smoothed_rtt() else {
+            return false;
+        };
+        let slack = (min / 2).max(QUEUE_SLACK);
+        smoothed > min.saturating_add(slack)
+    }
+
+    /// The most this lane may post in one pass, in bytes: [`PACING_BURST_US`] of
+    /// its own rate, never below two packets and never above
+    /// [`PACING_BURST_MAX`].
+    pub(crate) fn pacing_burst(&self) -> u64 {
+        let one_ms = self.pacing_rate().saturating_mul(PACING_BURST_US) / 1_000_000;
+        let floor = 2 * wire::MAX_DATAGRAM as u64;
+        one_ms.clamp(floor, PACING_BURST_MAX)
+    }
+
+    /// How many bytes this lane may hold for the re-send: [`BUFFER_BDP`] products.
+    ///
+    /// `delivery` is what the path has demonstrated, so this follows a narrowing path
+    /// within a sample or two; the initial window is the floor, so a lane that has
+    /// acknowledged nothing yet can still open.
+    pub(crate) fn buffer_budget(&self) -> u64 {
+        let rtt = self
+            .recovery
+            .min_rtt()
+            .map_or(WINDOW_REFERENCE, |rtt| {
+                u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX)
+            })
+            .max(1);
+        self.delivery
+            .max(PACING_FLOOR)
+            .saturating_mul(rtt)
+            .saturating_mul(BUFFER_BDP)
+            .checked_div(1_000_000)
+            .unwrap_or(u64::MAX)
+            .max(INITIAL_CWND)
+    }
+
     /// Move the cursor past the stream that was just served, wrapping to the
     /// smallest id so the walk starts again where it began.
     fn advance_cursor(&mut self) {
@@ -3996,7 +4154,8 @@ impl Conn {
     ///
     /// Its own function because two acknowledgement paths feed it now: a retirement by packet number
     /// (`Acked::bytes`) and a byte-prefix advance when the number path paid nothing.
-    fn grow_window(&mut self, bytes: u64) {
+    fn grow_window(&mut self, now: Instant, bytes: u64) {
+        self.note_delivery(now, bytes);
         if self.slow_start {
             // Doubling stops at the ceiling and the additive rule takes over, because an unspaced burst
             // that outruns the peer's buffer costs the connection its liveness (see [`WINDOW_FLOOR`]).
@@ -4011,6 +4170,38 @@ impl Conn {
                     .min(self.window_ceiling());
             }
         }
+    }
+
+    /// Track what the path is actually delivering, in bytes per second.
+    ///
+    /// The window over the round trip is the rate the *flight* implies, and it is
+    /// wrong in both directions: a path that can no longer carry the flight inflates
+    /// the round trip it is divided by, and the lane then crawls — measured as a
+    /// **40 s silence inside** the `rate100_shallow@tunnel` cell of the run that
+    /// paced on the window alone (`HANDOFF.md` §4 I.2). This is the other half: what
+    /// the acknowledgements say arrived, which is the rate the path has demonstrated.
+    /// A lane paces at the larger of the two, so it can never crawl below what it is
+    /// delivering, and a path that narrows pulls the larger term down within a
+    /// sample or two.
+    fn note_delivery(&mut self, now: Instant, bytes: u64) {
+        self.delivery_bytes = self.delivery_bytes.saturating_add(bytes);
+        let elapsed = now.saturating_duration_since(self.delivery_at);
+        if elapsed < DELIVERY_SAMPLE {
+            return;
+        }
+        let micros = u64::try_from(elapsed.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let rate = self.delivery_bytes.saturating_mul(1_000_000) / micros;
+        self.delivery = if rate > self.delivery {
+            rate
+        } else {
+            self.delivery
+                .saturating_sub(self.delivery / DELIVERY_DECAY)
+                .max(rate)
+        };
+        self.delivery_at = now;
+        self.delivery_bytes = 0;
     }
 
     /// Apply the peer's acknowledgement: retire what it covers, rewind what
@@ -4110,7 +4301,7 @@ impl Conn {
             // byte could grow the window twice, once as a record and once as a
             // prefix advance.
             if acked.bytes == 0 && (freed > 0 || late > 0) {
-                self.grow_window(freed.saturating_add(late));
+                self.grow_window(now, freed.saturating_add(late));
             }
         }
         // A loss only rewinds the send point: the bytes are still in the
@@ -4172,7 +4363,7 @@ impl Conn {
         // halving the pipe for a round trip.
         let before = self.cwnd;
         if acked.progress {
-            self.grow_window(u64::try_from(acked.bytes).unwrap_or(u64::MAX));
+            self.grow_window(now, u64::try_from(acked.bytes).unwrap_or(u64::MAX));
         }
         // What the window actually gained, beside how many bytes were confirmed:
         // the two together say whether growth is one packet per window (as the
@@ -4282,7 +4473,8 @@ impl Conn {
         self.note_retransmits(lost.len());
         if !lost.is_empty() {
             // A timer that re-sent the flight is a path that could not carry it:
-            // the capacity phase is over.
+            // the capacity phase is over, and so is the flight that filled its
+            // queue (see [`WINDOW_CUT`]).
             self.slow_start = false;
         }
         for sent in &lost {
@@ -7050,8 +7242,15 @@ mod tests {
     #[test]
     fn an_opening_stream_finds_room_a_bulk_stream_holds() {
         let mut conn = Conn::new(9, true);
-        // A window wide enough for the credit to be the binding bound.
+        // A window wide enough for the credit to be the binding bound, and a
+        // delivery rate high enough that the *time* budget is not the one that
+        // stops the writer (see `buffer_budget`): this test is about the
+        // credit's reserve, and the newest bound is exercised by its own test.
         conn.cwnd = WINDOW;
+        // Ten milliseconds at a gigabyte a second is twenty mebibytes of budget, so
+        // the credit is again the binding bound.
+        conn.seed_rtt(Duration::from_millis(10));
+        conn.delivery = 1_000_000_000;
 
         let bulk = conn.open();
         let chunk = payload(usize::try_from(OPEN_RESERVE).unwrap() + 100);
@@ -7338,6 +7537,152 @@ mod tests {
         assert!(
             waited <= Duration::from_millis(30),
             "a lost opening waits the cheap timer, took {waited:?}"
+        );
+    }
+
+    /// A timer loss repairs and leaves the window alone.
+    ///
+    /// The file's long-standing rule, and the run that made me doubt it is recorded
+    /// beside the rule rather than replacing it: cutting the window on a timer was
+    /// measured on the same tunnel-leg schedule, and the silence it produced was
+    /// worse on every interactive count (`HANDOFF.md` §4 I.2). What paces the lane
+    /// down instead is [`Conn::pacing_rate`] — a path that cannot carry the flight
+    /// inflates the round trip that rate is divided by.
+    #[test]
+    fn a_timer_loss_repairs_without_cutting_the_window() {
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(8 * 1024);
+        assert_eq!(
+            link.a.write(stream.id, &bytes),
+            bytes.len(),
+            "the opening window takes the whole write"
+        );
+        // On the wire and never delivered: a timer can only find a flight.
+        let mut buf = Vec::new();
+        let mut clock = now;
+        for _ in 0..400 {
+            clock += Duration::from_millis(1);
+            if link.next_a(clock, &mut buf).is_none() {
+                break;
+            }
+        }
+        link.a.cwnd = 4 * WINDOW_FLOOR;
+        let (_, lost) = link.a.on_timeout(clock + Duration::from_secs(2));
+        assert!(lost > 0, "the timer found the flight stale");
+        assert_eq!(
+            link.a.window_state().0,
+            4 * WINDOW_FLOOR,
+            "the window is what the acknowledgements opened, not what a loss closed"
+        );
+    }
+
+    /// The pacing rate is the larger of the flight's rate and the path's own.
+    ///
+    /// Both halves were measured: pacing on the window alone crawled when a filled
+    /// queue inflated the round trip (40 s of silence inside the shallow-queue cell),
+    /// and pacing on delivery alone would open a lane with no sample at all at zero
+    /// (`HANDOFF.md` §4 I.2).
+    #[test]
+    fn the_pacing_rate_takes_the_larger_of_the_flight_and_delivery() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(20));
+        conn.cwnd = 1_000_000;
+        // A megabyte over twenty milliseconds is fifty megabytes a second.
+        assert_eq!(
+            conn.pacing_rate(),
+            50_000_000,
+            "the window over the round trip, with nothing delivered yet"
+        );
+        conn.delivery = 200_000_000;
+        assert_eq!(
+            conn.pacing_rate(),
+            200_000_000,
+            "a path that is delivering more than the window implies is the rate"
+        );
+        // The burst is never empty and never a whole window.
+        assert!(conn.pacing_burst() >= 2 * super::wire::MAX_DATAGRAM as u64);
+        assert!(conn.pacing_burst() <= PACING_BURST_MAX);
+    }
+
+    /// The send buffer is bounded in products of the path it is on.
+    ///
+    /// Sixteen mebibytes of credit is four milliseconds of a thirty-gigabit path and
+    /// one and a quarter seconds of a hundred-megabit one; a stage that narrows under
+    /// a bulk stream then hands the lane a backlog that takes tens of seconds to
+    /// drain, and every interactive stream on the hop waits behind it
+    /// (`HANDOFF.md` §4 I.2).
+    #[test]
+    fn the_send_buffer_is_bounded_in_products_of_the_path() {
+        let mut conn = Conn::new(7, true);
+        assert_eq!(
+            conn.buffer_budget(),
+            INITIAL_CWND,
+            "a lane that has delivered nothing keeps its opening window"
+        );
+        conn.seed_rtt(Duration::from_millis(10));
+        conn.delivery = 1_000_000; // one mebibyte a second over ten milliseconds
+        assert_eq!(
+            conn.buffer_budget(),
+            2 * 10_000,
+            "two products of a mebibyte a second and ten milliseconds"
+        );
+        // A longer path buys a proportionally larger buffer, which is the point.
+        // The minimum is what it reads (a path's own length never rises), so the
+        // longer path is a fresh lane.
+        let mut longer = Conn::new(7, true);
+        longer.seed_rtt(Duration::from_millis(100));
+        longer.delivery = 1_000_000;
+        assert_eq!(longer.buffer_budget(), 2 * 100_000);
+    }
+
+    /// A threshold loss repairs and does not cut the pipe.
+    ///
+    /// The other half of the same rule: three packets behind the largest is what
+    /// reordering looks like, and paying for it with a halved window would throttle
+    /// a lane that lost nothing.
+    #[test]
+    fn a_threshold_loss_repairs_without_cutting_the_window() {
+        let mut link = Link::new();
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(256 * 1024);
+        let mut written = 0usize;
+        let mut clock = now;
+        let mut peer: Option<u32> = None;
+        for _ in 0..30 {
+            clock += Duration::from_millis(5);
+            link.pump(clock);
+            if peer.is_none() {
+                peer = link.b.accept().map(|handle| handle.id);
+            }
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+        }
+        let (before, _, _, _) = link.a.window_state();
+        // One datagram of the flight is dropped and the ones behind it arrive, which
+        // is exactly what makes the peer declare it lost rather than wait for a timer.
+        link.pump_dropping_one(clock);
+        for _ in 0..6 {
+            clock += Duration::from_millis(5);
+            link.pump(clock);
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+        }
+        let (after, _, _, _) = link.a.window_state();
+        assert!(
+            after >= before,
+            "a threshold loss does not cut the window: {before} -> {after}"
         );
     }
 }

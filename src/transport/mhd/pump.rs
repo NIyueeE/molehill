@@ -21,7 +21,14 @@ use tokio::net::UdpSocket;
 use super::conn::Conn;
 use super::lane::{Shared, StreamIo};
 use super::recovery::Expiry;
-use super::wire::ResetCode;
+use super::wire::{MAX_DATAGRAM, ResetCode};
+
+/// The receive batch a dialing pump owns: Linux batches `recvmsg`, everywhere else
+/// one datagram per call.
+#[cfg(target_os = "linux")]
+type Batch = crate::transport::udp_batch::RecvBatch;
+#[cfg(not(target_os = "linux"))]
+type Batch = ();
 
 /// Bind the local socket of a connection.
 pub(crate) async fn bind() -> std::io::Result<Arc<UdpSocket>> {
@@ -544,16 +551,80 @@ fn log_stall(shared: &Arc<Shared>) {
     );
 }
 
+/// The token bucket that turns the connection's window into a rate.
+///
+/// The window bounds what may be *in flight*; nothing bounded the burst, so a
+/// pass posted forty-four datagrams and the next pass followed immediately for as
+/// long as bytes were queued. On a hop whose queue is a fraction of the window
+/// that is a flood: the queue is over capacity, and every packet that is not the
+/// flood — the control channel's on the same device, above all — is dropped
+/// behind it (`HANDOFF.md` §4 I.2).
+///
+/// One bucket per lane, refilled with [`crate::transport::mhd::conn::Conn::pacing_rate`]
+/// and spent by the bytes actually posted. Its capacity is a millisecond of that
+/// rate (see `pacing_burst`), so an idle lane may still start with a burst and a
+/// saturated one posts exactly its rate.
+#[derive(Default)]
+struct Pacer {
+    /// What may be posted now, in bytes.
+    tokens: u64,
+    /// When the tokens were last topped up; `None` until the first take, which is
+    /// what lets the first pass of a lane run without waiting a token interval.
+    at: Option<Instant>,
+}
+
+impl Pacer {
+    /// Top up and answer what may be posted now.
+    fn take(&mut self, now: Instant, rate: u64, burst: u64) -> u64 {
+        let Some(at) = self.at else {
+            self.at = Some(now);
+            self.tokens = burst;
+            return self.tokens;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if !elapsed.is_zero() {
+            let added = rate.saturating_mul(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX))
+                / 1_000_000;
+            self.tokens = self.tokens.saturating_add(added).min(burst);
+            self.at = Some(now);
+        }
+        self.tokens
+    }
+
+    /// Empty the bucket to `budget`: a lane that does not need spacing spends as it
+    /// always did.
+    fn reset(&mut self, budget: u64) {
+        self.tokens = budget;
+        self.at = Some(Instant::now());
+    }
+
+    /// Account for what a pass actually posted.
+    fn spend(&mut self, bytes: u64) {
+        self.tokens = self.tokens.saturating_sub(bytes);
+    }
+
+    /// How long until `needed` more bytes may be posted, at `rate`.
+    ///
+    /// Never zero: a caller that asked is short of at least one packet, and a zero
+    /// sleep would spin the pump on a socket it cannot use yet.
+    fn wait_for(&self, needed: u64, rate: u64) -> std::time::Duration {
+        let missing = needed.saturating_sub(self.tokens);
+        let us = missing.saturating_mul(1_000_000) / rate.max(1);
+        std::time::Duration::from_micros(us.max(50))
+    }
+}
+
 async fn flush(
     socket: &UdpSocket,
     peer: SocketAddr,
     shared: &Arc<Shared>,
     staging: &mut Staging,
-) -> std::io::Result<usize> {
+    limit: usize,
+) -> std::io::Result<(usize, u64)> {
     let Staging { run, spans } = staging;
     let pass = std::time::Instant::now();
     let build = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
-    while spans.len() < SEND_RUN {
+    while spans.len() < limit {
         let now = Instant::now();
         let off = run.len();
         let sampled =
@@ -611,7 +682,7 @@ async fn flush(
             }
         }
         shared.with(|conn| conn.note_pass(0, pass.elapsed()));
-        return Ok(0);
+        return Ok((0, 0));
     }
     let sent = spans.len();
     let posting = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
@@ -659,7 +730,7 @@ async fn flush(
     // ceiling until it refuses a visitor. `wake_readers` on an empty list is a
     // `mem::take` of nothing, so a pass that has nothing to wake costs a branch.
     shared.wake_readers();
-    Ok(sent)
+    Ok((sent, u64::try_from(run.len()).unwrap_or(u64::MAX)))
 }
 
 /// Read whatever the socket has right now, without waiting for readiness.
@@ -799,6 +870,7 @@ async fn receive(
 }
 
 /// Why the pump's wait ended.
+#[derive(Clone, Copy)]
 enum Wake {
     /// Something new is queued: go round and flush it.
     Signal,
@@ -876,29 +948,56 @@ pub(crate) fn spawn(
         // Once a second the pump asks the question a reader cannot answer about
         // itself: are there streams with bytes waiting and nobody polling them?
         let mut starve_check = std::time::Instant::now();
+        let mut pacer = Pacer::default();
         loop {
             staging.clear();
-            if starve_check.elapsed() >= std::time::Duration::from_secs(1) {
-                starve_check = std::time::Instant::now();
-                let now = std::time::Instant::now();
-                let n = shared
-                    .with(|conn| conn.starved_streams(now, std::time::Duration::from_secs(1)));
-                // A stream both directions have finished has nothing left to wait for, and
-                // no event will come back for it (§4.439).
-                shared.with(|conn| {
-                    conn.retire_finished();
-                });
-                crate::transport::stats::note_starved_streams(n);
+            maintain(&shared, &mut starve_check);
+            // How fast this lane may post, and how much it may post at once: the
+            // window over the round trip, spent from a token bucket. A lane with
+            // nothing queued never reaches these numbers — `flush` builds nothing
+            // and the pass costs one call — so the pace only shapes a lane that has
+            // bytes to send.
+            let (rate, burst, spaced) = shared.with(|conn| {
+                (
+                    conn.pacing_rate(),
+                    conn.pacing_burst(),
+                    conn.pacing_needed(),
+                )
+            });
+            let budget = if spaced {
+                pacer.take(std::time::Instant::now(), rate, burst)
+            } else {
+                // A path with no queue: post whatever the window allows, exactly as
+                // the lane did before the pacer existed.
+                pacer.reset(MAX_DATAGRAM as u64 * SEND_RUN as u64);
+                MAX_DATAGRAM as u64 * SEND_RUN as u64
+            };
+            if budget < MAX_DATAGRAM as u64 {
+                // Short of a packet: the path has had all this lane may put on it
+                // for now. Wait for the next token **while still reading the
+                // socket** — the acknowledgements that refill the bucket arrive
+                // there — and **while still running the connection's own clock**, so
+                // a pacing wait can never be why a repair is late.
+                wait_for_token(&socket, &mut batch, &shared, peer, &pacer, rate).await;
+                if shared.is_closed() {
+                    shared.finish_close();
+                    return;
+                }
+                continue;
             }
+            let limit = usize::try_from(budget / MAX_DATAGRAM as u64)
+                .unwrap_or(SEND_RUN)
+                .clamp(1, SEND_RUN);
             let flushing = std::time::Instant::now();
-            let sent = match flush(&socket, peer, &shared, &mut staging).await {
-                Ok(sent) => sent,
+            let (sent, bytes) = match flush(&socket, peer, &shared, &mut staging, limit).await {
+                Ok(posted) => posted,
                 Err(e) => {
                     tracing::debug!("mhd pump stopped: {e}");
                     shared.close(ResetCode::Aborted);
                     return;
                 }
             };
+            pacer.spend(bytes);
             crate::transport::stats::note_pump_flush(flushing.elapsed());
             if sent > 0 {
                 drain_ready(&socket, &mut batch, &shared, peer);
@@ -907,7 +1006,7 @@ pub(crate) fn spawn(
                 shared.finish_close();
                 return;
             }
-            if sent == SEND_RUN {
+            if sent == limit {
                 // More is queued: send it, but only after the drain above had
                 // its chance to apply the peer's acknowledgements, and after a
                 // yield so a peer task (the server's dispatcher) can run.
@@ -945,7 +1044,7 @@ pub(crate) fn spawn(
                             // before the socket does; a failed send ends the
                             // lane anyway.
                             staging.clear();
-                            let _ = flush(&socket, peer, &shared, &mut staging).await;
+                            let _ = flush(&socket, peer, &shared, &mut staging, SEND_RUN).await;
                             shared.finish_close();
                             return;
                         }
@@ -965,6 +1064,90 @@ pub(crate) fn spawn(
     })
 }
 
+/// Once a second, the two questions a reader cannot answer about itself.
+///
+/// A stream with bytes waiting and nobody polling it, and a stream both directions
+/// have finished whose event will never come: neither has an owner left to notice
+/// (§4.439).
+fn maintain(shared: &Arc<Shared>, last: &mut Instant) {
+    if last.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    *last = Instant::now();
+    let now = Instant::now();
+    let starved = shared.with(|conn| conn.starved_streams(now, Duration::from_secs(1)));
+    shared.with(|conn| {
+        conn.retire_finished();
+    });
+    crate::transport::stats::note_starved_streams(starved);
+}
+
+/// Wait for the pacer's next token while keeping the socket and the clock alive.
+///
+/// A lane short of a token has bytes it may not post yet. Sleeping on a timer alone
+/// would stop the acknowledgements that refill the bucket (they arrive on the socket)
+/// and the retransmission timer that must still fire, so this waits on all three.
+async fn wait_for_token(
+    socket: &UdpSocket,
+    batch: &mut Batch,
+    shared: &Arc<Shared>,
+    peer: SocketAddr,
+    pacer: &Pacer,
+    rate: u64,
+) {
+    let arriving = Arc::clone(shared);
+    let sleep = tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate));
+    tokio::pin!(sleep);
+    tokio::select! {
+        result = receive(socket, batch, &PUMP_READ, |from, data| {
+            if from != peer {
+                return;
+            }
+            let now = Instant::now();
+            arriving.with(|conn| {
+                let _ = conn.on_datagram(now, data);
+            });
+        }) => {
+            if result.is_err() {
+                shared.close(ResetCode::Aborted);
+                return;
+            }
+            wake_touched(shared);
+            shared.wake_writers();
+            shared.wake_streams();
+        }
+        keep = wait(shared) => {
+            on_wake(shared, keep);
+        }
+        () = &mut sleep => {}
+    }
+}
+
+/// Service whatever [`wait`] woke a pump for.
+///
+/// Answers whether the pump should carry on: a closed lane is the only reason to
+/// stop. Shared by the pass's own wait and by the pacer's, because a lane waiting
+/// for a token is still a lane whose retransmission timer must fire.
+fn on_wake(shared: &Arc<Shared>, keep: Wake) -> bool {
+    match keep {
+        Wake::Signal => true,
+        Wake::Closed => {
+            shared.finish_close();
+            false
+        }
+        Wake::Timer => {
+            let now = Instant::now();
+            let (expiry, _) = shared.with(|conn| conn.on_timeout(now));
+            if expiry == Expiry::Dead {
+                shared.close(ResetCode::Aborted);
+            }
+            shared.wake_readers();
+            shared.wake_writers();
+            true
+        }
+    }
+}
+
 /// A pump that only sends: the listener owns the socket's receive side and
 /// routes each datagram to the connection it names, so an accepted lane must not
 /// read from it as well.
@@ -982,6 +1165,7 @@ fn spawn_sender(
         // pass starting is the `yield_now` plus the time the runtime took to poll
         // this task again, and nothing else (see `stats::note_pass_gap`).
         let mut posted_full: Option<std::time::Instant> = None;
+        let mut pacer = Pacer::default();
         loop {
             if let Some(started) = pass_started.take() {
                 crate::transport::stats::note_pump_pass(started.elapsed());
@@ -992,17 +1176,43 @@ fn spawn_sender(
                 shared.with(|conn| conn.note_gap(gap));
             }
             staging.clear();
+            // The same bucket as the dialing pump: the listener's dispatcher keeps
+            // the acknowledgements flowing, so a paced sender still learns its rate.
+            let (rate, burst, spaced) = shared.with(|conn| {
+                (
+                    conn.pacing_rate(),
+                    conn.pacing_burst(),
+                    conn.pacing_needed(),
+                )
+            });
+            let budget = if spaced {
+                pacer.take(std::time::Instant::now(), rate, burst)
+            } else {
+                pacer.reset(MAX_DATAGRAM as u64 * SEND_RUN as u64);
+                MAX_DATAGRAM as u64 * SEND_RUN as u64
+            };
+            if budget < MAX_DATAGRAM as u64 {
+                // Nothing to spend: sleep a token's worth. The dispatcher owns the
+                // receive side here, so there is no socket to read while waiting.
+                tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate)).await;
+                pass_started = Some(std::time::Instant::now());
+                continue;
+            }
+            let limit = usize::try_from(budget / MAX_DATAGRAM as u64)
+                .unwrap_or(SEND_RUN)
+                .clamp(1, SEND_RUN);
             let flushing = std::time::Instant::now();
-            let sent = match flush(&socket, peer, &shared, &mut staging).await {
-                Ok(sent) => sent,
+            let (sent, bytes) = match flush(&socket, peer, &shared, &mut staging, limit).await {
+                Ok(posted) => posted,
                 Err(e) => {
                     tracing::debug!("mhd sender stopped: {e}");
                     shared.close(ResetCode::Aborted);
                     return;
                 }
             };
+            pacer.spend(bytes);
             crate::transport::stats::note_pump_flush(flushing.elapsed());
-            if sent == SEND_RUN {
+            if sent == limit {
                 // More is queued; the listener's dispatcher keeps the
                 // acknowledgements flowing while this pass sends, but give the
                 // runtime a chance to run it.
@@ -1031,7 +1241,7 @@ fn spawn_sender(
                 Wake::Signal => {}
                 Wake::Closed => {
                     staging.clear();
-                    let _ = flush(&socket, peer, &shared, &mut staging).await;
+                    let _ = flush(&socket, peer, &shared, &mut staging, SEND_RUN).await;
                     shared.finish_close();
                     return;
                 }
@@ -2677,6 +2887,54 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The bucket spends a rate and starts with a burst.
+    ///
+    /// Both halves are the point and both were measured as missing: a bucket that
+    /// started empty made every lane's first packet wait a token interval, and one
+    /// that refilled without a ceiling would let an idle lane post a whole window
+    /// the instant it woke (`HANDOFF.md` §4 I.2).
+    #[test]
+    fn the_pacer_spends_its_rate_and_starts_with_a_burst() {
+        let mut pacer = Pacer::default();
+        let now = Instant::now();
+        let rate = 1_000_000; // one mebibyte a second
+        let burst = 12_000;
+        assert_eq!(
+            pacer.take(now, rate, burst),
+            burst,
+            "a lane's first pass may use its burst"
+        );
+        pacer.spend(burst);
+        assert_eq!(
+            pacer.take(now, rate, burst),
+            0,
+            "nothing is refilled in the same instant"
+        );
+        let a_millisecond = now + Duration::from_millis(1);
+        assert_eq!(
+            pacer.take(a_millisecond, rate, burst),
+            1_000,
+            "a millisecond of a mebibyte a second is a thousand bytes"
+        );
+        let much_later = a_millisecond + Duration::from_secs(10);
+        assert_eq!(
+            pacer.take(much_later, rate, burst),
+            burst,
+            "an idle lane may never hold more than one burst"
+        );
+        pacer.spend(burst);
+        assert_eq!(
+            pacer.wait_for(1_400, rate),
+            Duration::from_micros(1_400),
+            "one packet of a mebibyte a second takes 1.4 ms"
+        );
+        assert_eq!(
+            pacer.wait_for(1_400, u64::MAX),
+            Duration::from_micros(50),
+            "a wait is never zero, or the pump spins on a socket it cannot use"
+        );
+    }
 
     /// Closing a lane lets its pump go, and with it the socket.
     ///
