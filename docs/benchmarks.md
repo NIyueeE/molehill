@@ -866,7 +866,12 @@ must act on:
   <other>`). Those point at different code — inside a stage is the tool failing
   on a path it was measured on, between two is the tool adapting to a path the
   harness had just imposed — and reading them as one number sends an
-  investigation to the wrong stage;
+  investigation to the wrong stage. **The verdict follows the location**: a
+  silence inside a stage fails the run, and one between two stages is reported
+  with its length and does not, because nothing in that stretch is a sample of
+  the product — the harness is changing the path and waiting for the leg to go
+  quiet. A record measured before the axis carried locations keeps its old
+  verdict, which is the stricter one;
 - **the capacity ramp** — the level *where* a tool breaks the SLO is the
   measurement, so a ramp level is not judged by the stage SLO above. The
   ceiling is judged instead: a subject arm that stopped **short of the declared

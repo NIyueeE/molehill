@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repairs with no byte confirmed is no longer picked ahead of the lane's other
   streams: a peer that retired a stream acks nothing, and one such stream was
   measured re-sending **829 048** times while its lane carried a hundred megabits.
+- **`just bench gate` judges a silence where it happened.** A silence inside a
+  stage — the tool failing on a path it was measured on — fails the run; the same
+  silence between two stages, where the harness is changing the path and waiting
+  for the leg to go quiet, is reported with its length and does not. Judging both
+  the same way made the axis a coin flip on one build (0 to 7 wedges on the same
+  schedule) and failed two release sweeps whose every measured cell was clean.
 - **`just bench gate` reports where a silence was, not only how long.** A wedge
   used to be one number per arm, which named no location: a silence inside a
   measured stage and one in the stretch between two stages — where the harness is

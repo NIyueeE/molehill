@@ -1692,6 +1692,65 @@ def _check_wedges(c: Checker) -> None:
         bool(between) and between[0]["where"] == "between the start and loss5",
         f"placed {between}",
     )
+    # **The verdict follows the location.** A silence inside a stage is the tool on a
+    # path it was measured on and fails the run; the same silence between two stages is
+    # the harness changing the path and is reported only, because judging it made the
+    # axis a coin flip (`HANDOFF.md` §4 I.2).
+    placed_record = {
+        "samples": [
+            {
+                "arm": "molehill",
+                "cell": "run",
+                "scenario": "timeline",
+                "evidence": {"wedge_spans": placed},
+            }
+        ]
+    }
+    summary = {
+        "scenario": "timeline",
+        "arms": {
+            "molehill": {
+                "metrics": {
+                    "wedge_count": {"median": 1},
+                    "wedge_max_s": {"median": 15.0},
+                }
+            }
+        },
+    }
+    said: list = []
+    inside_failures = analysis._judge_wedges(placed_record, summary, "molehill", said)
+    c.check(
+        "a silence inside a stage fails the run",
+        len(inside_failures) == 1 and "inside a stage" in inside_failures[0],
+        f"failures {inside_failures}",
+    )
+    beside_record = {
+        "samples": [
+            {
+                "arm": "molehill",
+                "cell": "run",
+                "scenario": "timeline",
+                "evidence": {"wedge_spans": between},
+            }
+        ]
+    }
+    said = []
+    beside_failures = analysis._judge_wedges(beside_record, summary, "molehill", said)
+    c.check(
+        "a silence between two stages is reported, not judged",
+        beside_failures == [] and any("between stages" in line for line in said),
+        f"failures {beside_failures}, said {said}",
+    )
+    legacy = {
+        "samples": [
+            {"arm": "molehill", "cell": "run", "scenario": "timeline", "evidence": {}}
+        ]
+    }
+    c.check(
+        "a record without locations keeps the verdict it always had",
+        len(analysis._judge_wedges(legacy, summary, "molehill", [])) == 1,
+        "an unknown location is not an excuse",
+    )
 
 
 def _check_provenance(c: Checker) -> None:

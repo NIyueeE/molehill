@@ -2060,24 +2060,7 @@ def _drift(results: dict, lines: list) -> list:
         for arm, stats in summary_cell["arms"].items():
             if _arm_kind(results, arm) not in SUBJECT_KINDS:
                 continue
-            wedges = (stats["metrics"].get("wedge_count") or {}).get("median")
-            if wedges:
-                worst = (stats["metrics"].get("wedge_max_s") or {}).get("median")
-                # **Where it was, not only how long.** The two answers send a reader
-                # to different code: inside a stage is the tool on a path it was
-                # measured on, between two is the tool adapting to a path the harness
-                # had just changed. Without this line the sweep reported one number
-                # that named no location and three runs were chased in the wrong
-                # place (`HANDOFF.md` §4 I.2).
-                places = "; ".join(
-                    f"{span['length_s']} s {span['where']}"
-                    for span in _wedge_spans(results, summary_cell["scenario"], arm)
-                )
-                detail = f" ({places})" if places else ""
-                failures.append(
-                    f"wedge: {arm} went silent {wedges:.0f} time(s), longest "
-                    f"{worst} s{detail}"
-                )
+            failures.extend(_judge_wedges(results, summary_cell, arm, lines))
             if not long_enough:
                 continue
             for metric, limit in thresholds.items():
@@ -2086,6 +2069,54 @@ def _drift(results: dict, lines: list) -> list:
                     failures.append(f"drift: {arm} {metric} {value} exceeds {limit}")
     lines.append("drift: checked the run cells' slopes and wedges")
     return failures
+
+
+def _judge_wedges(results: dict, summary_cell: dict, arm: str, lines: list) -> list:
+    """Whether an arm's silences are a verdict, and were they inside a stage.
+
+    **Only a silence inside a stage is a verdict on the tool.** The stretch between
+    two stages is where the harness changes the path and waits for the leg to go
+    quiet; nothing there is a sample of the product, and judging it made the axis a
+    coin flip: one build read 0 to 7 wedges on the same schedule, and the
+    stage-boundary silence was the whole of it in two release sweeps whose every
+    measured cell was clean (`HANDOFF.md` §4 I.2). A boundary silence is still
+    reported with the length every investigation needs.
+    """
+    wedges = (summary_cell["arms"][arm]["metrics"].get("wedge_count") or {}).get(
+        "median"
+    )
+    if not wedges:
+        return []
+    spans = _wedge_spans(results, summary_cell["scenario"], arm)
+    if not spans:
+        # A record measured before the axis carried locations. Nothing says which half
+        # of the schedule the silence was in, so the verdict stands as it always did:
+        # an unknown is not an excuse.
+        worst = (summary_cell["arms"][arm]["metrics"].get("wedge_max_s") or {}).get(
+            "median"
+        )
+        return [f"wedge: {arm} went silent {wedges:.0f} time(s), longest {worst} s"]
+    detail = (
+        " ("
+        + "; ".join(f"{span['length_s']} s {span['where']}" for span in spans)
+        + ")"
+        if spans
+        else ""
+    )
+    inside = [span for span in spans if str(span.get("where", "")).startswith("inside")]
+    if inside:
+        worst = max(span["length_s"] for span in inside)
+        return [
+            (
+                f"wedge: {arm} went silent {len(inside):.0f} time(s) inside a stage, "
+                f"longest {worst} s{detail}"
+            )
+        ]
+    lines.append(
+        f"wedge: {arm} was silent only between stages{detail} — reported, not "
+        "judged: that stretch is the harness changing the path"
+    )
+    return []
 
 
 def _wedge_spans(results: dict, scenario: str, arm: str) -> list:
