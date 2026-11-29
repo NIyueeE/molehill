@@ -1380,6 +1380,81 @@ imposed on this architecture before (a network that refuses UDP) found a permane
 publish it. The record is not the artifact to fix: the **product** is. The release path (merge, tables, tag) waits for the fix and
 for a re-run of the six-arm sweep.
 
+### §4 I.2 **The wandering wedge is one defect: a lane's backlog outlives the path it was measured on** (2026-11-29)
+
+Three sweeps in a row failed the wedge axis once or twice, in a place that moved between runs —
+`rate100_shallow@tunnel`, `udp_throttled@tunnel`, `loss5@tunnel` — while isolated single-arm runs of the same
+schedule read zero. The 2026-11-28 release sweep (`~/tmp/p2500-standard-sweep.json`) is the clearest case:
+**174 triples, six arms at 8 of 8 streams, and every one of `molehill`'s eighteen cells clean**, with the arm's only
+silence (7 unanswered attempts, 35.0 s) in the **309 s the schedule spends between `loss5@tunnel` and
+`rate100_shallow@tunnel`** — time the run does not measure at all. Re-deriving the axis per cell from the same
+artefacts separates the two populations (`~/tmp/wedge_by_cell.py`):
+
+| run | arm-wide | inside the measured cells | in the transition before `rate100_shallow@tunnel` |
+|---|---|---|---|
+| `p2200` (2026-11-28 05:13) | 1 × 20.0 s | **0** | 20.0 s |
+| `p2500` (2026-11-28 15:19) | 1 × 35.0 s | **0** | 35.0 s |
+| `p1900` (2026-11-27 10:53) | 3 × 134.8 s | 127.1 s + 15.0 s | 69.0 s |
+
+So the axis was reporting two different things as one. The transition half is not host noise: **it reproduces in
+four minutes.** `sudo -n just bench run --profile tunlegs --arms molehill --scenarios timeline` (six stages of 20 s,
+no bulk spine in the second half of the schedule) gives a **30.0 s silence** into `rate100_shallow@tunnel`, with the
+stage boundary's own echo probe answering **`no-answer`** and all six measured cells clean
+(`~/tmp/p2600-tunlegs.json`). The same run with `MOLEHILL_MHD_STATS=1 MOLEHILL_POOL_STATS=1 RUST_LOG=molehill=debug`
+reproduces it at 28.3 s (`~/tmp/p2610-tunlegs-debug.json`) and the debug logs name the mechanism.
+
+**The mechanism.** A stage's bulk transfer leaves a lane with megabytes of send backlog — the last `clean` stage of
+`tunlegs` ends with `mhd stalled … backlog_bytes=12154613` for `backlog_streams=2`, worst stream 7.8 MB. The stage
+after it narrows the path to 100 Mbit/s with a ~11 ms queue, and that backlog is then a self-inflicted flood: it
+fills the shallow queue, the queue drops the **control channel's** packets, and because the control channel is its
+own TCP session it climbs an RTO ladder while the bulk data keeps filling the queue behind it. Pairing a visitor is
+the thing that pays, and it is visible end to end in the debug run: the server sends the channel request at
+`00:52:23.337`, the client reads it at `00:52:24.941` (**1.62 s later**), opens the channel in **61 µs**, and the
+visitor's `wait_us` records the whole 1 624 240 µs. Across the stall that number grows 0.29 → 0.65 → 1.62 → 4.4 s
+and then no visitor is accepted for 23 s; the client's own channel-opens stay at 53-89 µs throughout, which is what
+rules out the open path and the visitor's kernel.
+
+Two constants make the flood possible and neither is bounded in *time*: `WINDOW` (`src/transport/mhd/conn.rs`) is
+**16 MiB** of peer credit and `MAX_BUFFERED` is 32 MiB, while `send_run` posts up to 44 datagrams per pass as fast as
+the socket accepts them — there is no pacer, and the only rate the carrier knows is its own congestion window. On a
+clean veth a 16 MiB window is 2.7 ms of wire and costs nothing; on a 100 Mbit/s hop it is 12.8 s, and the shallow
+queue turns it into a control-plane outage.
+
+**What was done, and what it bought.** Two levers, both in the carrier and both written against the numbers above:
+
+1. **Pacing.** A lane's egress is spent from a token bucket at the larger of two rates — its window over the smoothed
+   round trip (`cwnd/srtt`, the rate its own flight implies) and the rate the path has demonstrated, sampled from the
+   acknowledgements every 10 ms with a fast decay — floored at 64 KiB/s and burst-capped at a millisecond of itself.
+   The pacer only runs when the path shows a queue (`srtt > min_rtt + max(min_rtt/2, 2 ms)`): a clean lane is left
+   exactly as it was, which matters because an unconditional pacer cost **30 %** of a clean lane's throughput
+   (`~/tmp/p2650-tunlegs-nocut.json` 5.75 Gbit/s against the baseline's 8.29).
+2. **The buffer in products.** A writer stops when the lane already holds `2 × delivery × min_rtt` — two
+   bandwidth-delay products of the path it is *actually* on, floored at the opening window. The credit window and
+   `MAX_BUFFERED` are byte counts chosen for a fast path, and they are what turned a narrowing into a minute of
+   backlog.
+
+Measured on the same four-minute profile, one round each, against the same host (`~/tmp/p26*`):
+
+| build | `mtu1280@tunnel` | `rate100_shallow@tunnel` | `clean` | arm wedge |
+|---|---|---|---|---|
+| `p2600` before | 2.42 Gbit/s, 3.6 ms | **13.0 %** errors, p99 3 322 ms | 8.29 Gbit/s | 30.0 s |
+| `p2670` paced, conditional | 11.22 Gbit/s, 1.9 ms | **0.0 %**, p99 2 348 ms | 8.32 Gbit/s | 32.2 s |
+| `p2680` + buffer in products | 12.08 Gbit/s, 2.3 ms | **0.0 %**, p99 2 591 ms | 7.74 Gbit/s | 22.9 s |
+
+So the shallow-queue cell's error rate goes to zero and its tail drops by a quarter to a third, the MTU cell's
+throughput multiplies by five, and a clean lane keeps its rate. **The transition silence is not fixed.** Across six
+variants it reads 20-50 s in single rounds, which is the spread of the measurement, not a difference between builds:
+what remains is that the previous stage's bulk still has to cross the newly narrowed hop, and while it does, the
+control channel and every interactive stream behind it pay. Pacing one lane cannot fix a hop shared by several; that
+is a scheduler over the *endpoint's* egress, and it is the next thread rather than this one.
+
+The report half is done in the bench: each silence now carries the stretch it covered and either the stage window it
+began in or the boundary it fell across, and the gate's `wedge:` line prints it. That line is what would have
+short-circuited the three sweeps that were chased in the wrong place.
+
+`l3`'s 10.01 s in-cell silence (`udp_blocked@tunnel`, 29.5 s into the window) is **not** this defect and stays open:
+it is inside a measured cell, on an arm whose carrier has to fall back, and its own thread is the next one.
+
 ## 5. Active architecture decisions
 
 > **The governing plan is `MHD-FINALIZATION-PLAN.md`** (checkout root, untracked
