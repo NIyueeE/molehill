@@ -1516,6 +1516,40 @@ boundary) now reads `was silent only between stages (19.582 s between clean and 
 judged` and **passes**; `~/tmp/p2500-standard-sweep.json` (v11) and `~/tmp/p1900-standard-sweep.json` keep their
 failures, because a record without locations cannot say which half it was.
 
+**The v12 sweep ran and the gate is red, in two places (2026-11-29, `~/tmp/p2810-standard-sweep.json`).** Six arms,
+167 samples, 17 008 s, revision `3a6e364`, tree clean, fingerprint `9299db88…`. The new verdict rule did its job and the
+result is now legible — the boundary silences are gone from the failure list and the one that remains is placed:
+
+```
+gate: 10 FAILURE(S)
+  - coverage: l3 / capacity / L1..L8 produced no measured round (capacity)   [9 of them]
+  - wedge: molehill went silent 1 time(s) inside a stage, longest 10.01 s (inside loss1@tunnel)
+  - capacity: l3 carried no level that met the SLO
+```
+
+`molehill` itself is green on every axis it is judged on, with the best clean-stage tail this project has recorded
+(`clean` p99 **1.885 ms**, `clean#2` 2.942, `capacity` 8 of 8), and the tunnel-leg cells moved the right way:
+`loss5@tunnel` p99 **1007 → 426 ms**, `udp_blocked@tunnel` 46 → 30 ms, `mtu1280@tunnel` 2.88 → 2.12 ms. The two cells
+that got *worse* are both rate-shaped — `rate100_shallow@tunnel` 273 → 675 ms and `rate100_shallow` 3929 → 4419 — which
+is the drain gain's 0.75 spending tail to keep the queue from being full; that trade needs a decision of its own, not a
+silent commit.
+
+**What `l3` did, from its own log (`bench-20261129-154957/round0/arm-l3/client.log`).** The carrier moved, then the
+rebuild fired twice, and the ramp ran into the first of them:
+
+```
+17:30:18 INFO  Data carrier for 10.10.0.254:2400 switched from mhd to tcp
+               (every lane of this claim is fed and none of them hears back)
+17:43:50 WARN  Claim 10.99.0.1:2402: its lanes deliver far below their own recent peak; rebuilding its data plane
+17:43:50 INFO  Registered, exposed at 10.99.0.1:2402 service=s2402 / Service 1: data plane rebuilt
+18:08:05 WARN  (the same, again)
+```
+
+The two rules work — the rebuild really re-registers now — and the ramp's `L1` still hung: the client's own timeout is
+26 s and both attempts hit it ("harness bound, test may still have been transferring"), which is a *claim on the TCP
+carrier that stopped carrying*, not a slow one. This is the third shape of the same question §4 I.1 opened (a claim
+that loses its data plane under a schedule that worked its lanes), and it is the next thread.
+
 **The honest balance of item (2).** Landed: per-lane pacing with a drain/probe gain, a send buffer bounded by two
 bandwidth-delay products, a repair budget for a stream that repairs without progress, and a sender pump that keeps the
 retransmission timer while it waits for tokens. Measured against the pre-change build: `udp_blocked@tunnel` p99
