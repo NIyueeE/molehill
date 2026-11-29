@@ -1482,6 +1482,25 @@ Every difference is inside the run's own A/A floor, so the claim is the absence 
 except one that is far outside any floor: **resident memory falls 68-72 %** on both bulk and round-robin cells, which
 is what two bandwidth-delay products of buffer instead of sixteen mebibytes of credit looks like.
 
+**Two more changes, and what they did not close (2026-11-29, `52fd379`).** The window lines named two mechanisms the
+buffer bound could not reach, and both are now in:
+
+- **A lane that sees a queue paces below its rate** (3/4 while `srtt > min_rtt`, 5/4 while the path is empty), and the
+  delivered rate is a *windowed maximum* over two round trips so the drain phase cannot ratchet it down — pacing at
+  exactly the delivered rate holds a drop-tail hop full for ever, and the control channel is its own socket on that hop.
+- **A stream that posts 64 repairs with no byte confirmed is no longer picked.** A peer that retired a stream acks
+  nothing, so every repair is re-queued for ever, and repairs are offered ahead of new data: one stream reached
+  **829 048** retransmissions while its lane posted **1.3 Gbit/s** into a hundred-megabit path.
+
+Against `p2680` on the same profile: every cell's tail improves (`udp_blocked@tunnel` p99 **26.8 → 1.8 ms** against the
+`p2600` baseline, `clean` 7.0 → 1.7 ms), unanswered attempts fall **231 → 6**, and clean throughput rises 7.74 → 8.89
+Gbit/s. **The stage-boundary silence is still there at 20.0 s**, and the shallow-queue cell's error rate is not stable
+across runs (0 %, 28 %, and one run at 100 % in which the sender pump's pacing wait had stopped servicing the
+retransmission timer — fixed, but that failure mode is worth remembering). Per AGENTS §9 this thread is now handed
+over rather than ground further: what it needs next is one experiment nobody has run — a *single* lane on a shaped hop
+with the control channel instrumented, so the drain phase's effect on the control channel's RTO can be measured
+directly instead of inferred from a probe that fails 228 times.
+
 `l3`'s 10.01 s in-cell silence (`udp_blocked@tunnel`, 29.5 s into the window) is **not** this defect and stays open:
 it is inside a measured cell, on an arm whose carrier has to fall back, and its own thread is the next one.
 
