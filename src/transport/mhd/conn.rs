@@ -4318,6 +4318,14 @@ impl Conn {
         {
             let moved = state.send.advance_to(ack.prefix);
             state.acknowledged = true;
+            // **The budget restarts on the stream's own progress**, not on the records
+            // the same acknowledgement happened to retire: a prefix that frees bytes
+            // already retired by number retires nothing and would leave the count
+            // standing, and a healthy stream would then stop repairing after its
+            // sixty-four repairs *ever* (see [`REPAIR_LIMIT`]).
+            if moved > 0 {
+                state.repairs_at_base = state.repairs_sent;
+            }
             // The prefix moved, so the stream is not stalled: this is what keeps
             // `repair_stalled_prefixes` from duplicating a healthy stream, and
             // the attempt count starts over because the hole it was aimed at is
@@ -4339,14 +4347,6 @@ impl Conn {
         // bytes from the stream's buffer, and the flight is a separate total.
         if ack.prefix > 0 {
             let (freed, late) = self.recovery.confirm_prefix(ack.stream, ack.prefix);
-            // The peer's prefix moved, so this stream is making progress and its
-            // repairs are reaching somebody: the budget starts again (see
-            // [`REPAIR_LIMIT`]).
-            if freed + late > 0
-                && let Some(state) = self.streams.get_mut(&ack.stream)
-            {
-                state.repairs_at_base = state.repairs_sent;
-            }
             // The second confirmation path, kept apart on purpose: these bytes are
             // **not** in `Acked::bytes`, so they free the flight without growing
             // the window. Whether that omission matters is a measurement, not a
@@ -7770,6 +7770,50 @@ mod tests {
         assert!(
             repaired > 0,
             "and it does repair before the budget is spent"
+        );
+    }
+
+    /// A stream that keeps making progress keeps repairing.
+    ///
+    /// The other half of [`REPAIR_LIMIT`], and the one that is easy to get wrong: the
+    /// budget must restart on the stream's **own** frontier moving, not on the records
+    /// one acknowledgement happened to retire. A prefix that frees bytes already
+    /// retired by number retires nothing, so a budget keyed on that count would stop a
+    /// perfectly healthy stream repairing for ever after its sixty-fourth repair.
+    #[test]
+    fn a_stream_that_makes_progress_keeps_its_repair_budget() {
+        let mut link = Link::new();
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(4_000);
+        assert_eq!(link.a.write(stream.id, &bytes), bytes.len());
+        let mut buf = Vec::new();
+        while link.next_a(now, &mut buf).is_some() {}
+        // The timer declares the flight lost, so there is something to repair; then the
+        // budget is spent, because nothing is acknowledged.
+        let _ = link.a.on_timeout(now + Duration::from_secs(2));
+        for _ in 0..80 {
+            let _ = link.a.poll_transmit(now, &mut buf);
+        }
+        let spent = link.a.streams[&stream.id].repairs_sent;
+        assert!(spent > 0, "repairs were posted");
+        // The peer confirms a prefix, which is how a stream's frontier moves.
+        let moved = u64::try_from(bytes.len()).unwrap();
+        link.a.apply_ack(
+            now,
+            super::wire::Ack {
+                largest: 1_000,
+                below: 0,
+                bits: 0,
+                stream: stream.id,
+                prefix: moved,
+                ..super::wire::Ack::default()
+            },
+            false,
+        );
+        assert_eq!(
+            link.a.streams[&stream.id].repairs_at_base, link.a.streams[&stream.id].repairs_sent,
+            "the budget restarts where the frontier moved to"
         );
     }
 
