@@ -465,7 +465,9 @@ def wedges(points: list, silence_s: float = WEDGE_SILENCE_S) -> dict:
         key=lambda p: p["started_at"],
     )
     if len(attempts) < MIN_WEDGE_POINTS:
-        return {"count": None, "max_s": None}
+        # Every key the measured shape carries: a caller that reads `timeouts`
+        # or `spans` beside the count is reading one shape, not two.
+        return {"count": None, "max_s": None, "timeouts": None, "spans": []}
     spans: list = []
     run_start = None
     last_end = 0.0
@@ -478,22 +480,36 @@ def wedges(points: list, silence_s: float = WEDGE_SILENCE_S) -> dict:
             run_start = point["started_at"] if run_start is None else run_start
             last_end = point["t"]
         elif run_start is not None:
-            spans.append((last_end - run_start, run_failures))
+            spans.append((run_start, last_end, run_failures))
             run_start = None
             run_failures = 0
     if run_start is not None:
-        spans.append((last_end - run_start, run_failures))
+        spans.append((run_start, last_end, run_failures))
     # **A single failed attempt is a slow request, not a silence.** The probe is
     # serial and gives up after its own timeout, so one timed-out request spans
     # exactly that timeout — measured at 10.01 s in three separate soaks, a length
     # that cannot vary with the path (`HANDOFF.md` §4.316). A wedge is a stretch in
     # which the tool answered *nothing*, which takes at least two consecutive
     # failures; `rtt_timeout_count` carries the ones this no longer calls wedges.
-    silent = [(span, tries) for span, tries in spans if tries > 1 and span > silence_s]
+    silent = [
+        (start, end, tries)
+        for start, end, tries in spans
+        if tries > 1 and end - start > silence_s
+    ]
     return {
         "count": len(silent),
-        "max_s": round(max((span for span, _ in silent), default=0.0), 3),
+        "max_s": round(max((end - start for start, end, _ in silent), default=0.0), 3),
         "timeouts": failures,
+        # **Where each silence was.** A count and a length say a tool stopped
+        # answering; they cannot say *when*, and on a staged run the answer is the
+        # whole finding: a silence between two stages is the tool adapting to a path
+        # the harness had just changed, and one inside a stage is the tool failing on
+        # a path it was being measured on. Reading the two as one number sent an
+        # investigation to the wrong stage three sweeps in a row (`HANDOFF.md` §4 I.2).
+        "spans": [
+            {"start": round(start, 3), "end": round(end, 3), "tries": tries}
+            for start, end, tries in silent
+        ],
     }
 
 

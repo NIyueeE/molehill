@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of its flight's rate and the rate the path is delivering, and bounds its send
   buffer by *time* (a hundred milliseconds of that rate). A path that shows no
   queue is left unspaced, so a clean lane keeps the throughput it had.
+- **`just bench gate` reports where a silence was, not only how long.** A wedge
+  used to be one number per arm, which named no location: a silence inside a
+  measured stage and one in the stretch between two stages — where the harness is
+  changing the path under the tool — read identically, and the two point at
+  different code. Each silence now carries the stretch it covered and either the
+  stage it began in or the boundary it fell across.
+
 ## [1.0.0] - 2026-11-23
 
 ### Known gaps

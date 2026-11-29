@@ -1666,7 +1666,7 @@ def run_staged(ctx: Ctx, params: dict) -> list:
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
         _settle_legs(ctx)
-    cells.append(_run_cell(drift_points, logs, series))
+    cells.append(_run_cell(drift_points, logs, series, cells))
     return cells
 
 
@@ -2080,8 +2080,16 @@ def _breaks_slo(metrics: dict) -> int | None:
     return int(broken)
 
 
-def _run_cell(drift_points: list, logs: dict, series: tuple) -> Cell:
-    """The whole run: the drift axis and the wedge axis, from its own series."""
+def _run_cell(drift_points: list, logs: dict, series: tuple, stages: list) -> Cell:
+    """The whole run: the drift axis and the wedge axis, from its own series.
+
+    The wedge axis is one number for the arm and its silences are placed: each one
+    is attributed to the stage window it began in, or to the boundary between two
+    stages when it began in the stretch the run does not measure. That distinction
+    is the difference between a tool that failed on a path it was measured on and a
+    tool that took a long time to adapt to one the harness had just imposed
+    (`HANDOFF.md` §4 I.2).
+    """
     interaction = _series_points(logs, "interactive", 0.0, time.time() + 1)
     wedged = inst.wedges(interaction)
     metrics = {
@@ -2108,8 +2116,47 @@ def _run_cell(drift_points: list, logs: dict, series: tuple) -> Cell:
             "series_enabled": list(series),
             "series_logs": [str(p) for p in logs.values()],
             "wedge_silence_s": inst.WEDGE_SILENCE_S,
+            "wedge_spans": _place_silences(wedged.get("spans") or [], stages),
         },
     )
+
+
+def _place_silences(spans: list, stages: list) -> list:
+    """Name the window each silence began in.
+
+    A stage window is `[window_start, window_end)`; anything else is the stretch
+    between two stages, where the harness is changing the path and no sample of the
+    run describes the tool. Both are worth recording, and only one of them is the
+    tool's verdict on a stage.
+    """
+    windows = [
+        (cell.cell, cell.evidence.get("window_start"), cell.evidence.get("window_end"))
+        for cell in stages
+        if cell.evidence.get("window_start") is not None
+    ]
+    placed = []
+    for span in spans:
+        start = span["start"]
+        where = None
+        for name, since, until in windows:
+            if since is not None and until is not None and since <= start <= until:
+                where = f"inside {name}"
+                break
+        if where is None:
+            before = None
+            after = None
+            for name, since, _ in sorted(
+                (w for w in windows if w[1] is not None), key=lambda w: w[1]
+            ):
+                if since is not None and since > start:
+                    after = name
+                    break
+                before = name
+            where = f"between {before or 'the start'} and {after or 'the end'}"
+        placed.append(
+            {**span, "where": where, "length_s": round(span["end"] - start, 3)}
+        )
+    return placed
 
 
 def _per_min(slope):

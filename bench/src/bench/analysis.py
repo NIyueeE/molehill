@@ -2063,8 +2063,20 @@ def _drift(results: dict, lines: list) -> list:
             wedges = (stats["metrics"].get("wedge_count") or {}).get("median")
             if wedges:
                 worst = (stats["metrics"].get("wedge_max_s") or {}).get("median")
+                # **Where it was, not only how long.** The two answers send a reader
+                # to different code: inside a stage is the tool on a path it was
+                # measured on, between two is the tool adapting to a path the harness
+                # had just changed. Without this line the sweep reported one number
+                # that named no location and three runs were chased in the wrong
+                # place (`HANDOFF.md` §4 I.2).
+                places = "; ".join(
+                    f"{span['length_s']} s {span['where']}"
+                    for span in _wedge_spans(results, summary_cell["scenario"], arm)
+                )
+                detail = f" ({places})" if places else ""
                 failures.append(
-                    f"wedge: {arm} went silent {wedges:.0f} time(s), longest {worst} s"
+                    f"wedge: {arm} went silent {wedges:.0f} time(s), longest "
+                    f"{worst} s{detail}"
                 )
             if not long_enough:
                 continue
@@ -2074,3 +2086,14 @@ def _drift(results: dict, lines: list) -> list:
                     failures.append(f"drift: {arm} {metric} {value} exceeds {limit}")
     lines.append("drift: checked the run cells' slopes and wedges")
     return failures
+
+
+def _wedge_spans(results: dict, scenario: str, arm: str) -> list:
+    """The run cell's silence locations, from the samples that produced them."""
+    for sample in results.get("samples", []):
+        if sample.get("cell") != "run" or sample.get("arm") != arm:
+            continue
+        if sample.get("scenario") != scenario:
+            continue
+        return (sample.get("evidence") or {}).get("wedge_spans") or []
+    return []

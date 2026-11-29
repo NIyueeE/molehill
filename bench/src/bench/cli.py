@@ -1662,6 +1662,36 @@ def _check_wedges(c: Checker) -> None:
         inst.wedges(silent[1:])["count"] == 1,
         "the run starts at the first failure, not at the first attempt",
     )
+    # **Where it was.** The count and the length cannot say whether the tool failed
+    # on a stage it was measured on or spent the stretch between two stages adapting,
+    # and reading the two as one number sent an investigation to the wrong stage
+    # three sweeps in a row (`HANDOFF.md` §4 I.2).
+    span = (wedged.get("spans") or [{}])[0]
+    # The run's own edges: the first failure's start and the last one's end.
+    first, last = silent[2]["started_at"], silent[3]["t"]
+    c.check(
+        "a silence carries the stretch of the series it covered",
+        span.get("start") == first and span.get("end") == last,
+        f"span {span} (want {first} -> {last})",
+    )
+    inside = workloads.Cell(
+        "clean", ok=True, evidence={"window_start": 104.0, "window_end": 120.0}
+    )
+    later = workloads.Cell(
+        "loss5", ok=True, evidence={"window_start": 130.0, "window_end": 140.0}
+    )
+    placed = workloads._place_silences(wedged["spans"], [inside, later])
+    c.check(
+        "a silence inside a stage is attributed to that stage",
+        bool(placed) and placed[0]["where"] == "inside clean",
+        f"placed {placed}",
+    )
+    between = workloads._place_silences(wedged["spans"], [later])
+    c.check(
+        "a silence before every stage is attributed to the boundary, not to a stage",
+        bool(between) and between[0]["where"] == "between the start and loss5",
+        f"placed {between}",
+    )
 
 
 def _check_provenance(c: Checker) -> None:

@@ -294,7 +294,7 @@ the definitions are what the report and the verdict render.
 | `drift_threads_per_min` | count/min | lower is better | least-squares slope of the arm's thread count | one minute of run time |
 | `wedge_count` | count | lower is better | stretches longer than 10 s in which the interactive probe asked and heard nothing: a tool that stops answering under degradation, which an average cannot show | one silent stretch |
 | `rtt_timeout_count` | count | lower is better | interactive requests the probe gave up on: each one spans its own timeout, so it is reported here rather than as a silence | one interactive request |
-| `wedge_max_s` | s | lower is better | the longest such stretch in the run | one silent stretch |
+| `wedge_max_s` | s | lower is better | the longest such stretch in the run, reported with its location (which stage window, or which boundary) | one silent stretch |
 | `capacity_streams` | count | higher is better | the highest bulk-stream level whose interactive stream still met the SLO, from the capacity ramp | one bulk stream |
 | `capacity_headroom_pct` | % | higher is better | 1 - max sustainable streams / the ramp's ceiling | the ramp's ceiling |
 | `startup_s` | s | lower is better | median time from process start to the service answering a fresh connection: what a visitor pays after a restart | one cold start |
@@ -860,7 +860,13 @@ must act on:
   and every tool pays those, because a fresh TCP connection's SYN ladder on a
   lossy path is 1 s and then 3 s. The threshold is **two attempt budgets**
   (2 × 5 s) for the same reason: at one budget, a single unanswered attempt is
-  a silence by construction, and the axis becomes a coin flip;
+  a silence by construction, and the axis becomes a coin flip. **Every silence
+  carries its location**: the stretch it covered, and either the stage window it
+  began in (`inside <stage>`) or the boundary between two (`between <one> and
+  <other>`). Those point at different code — inside a stage is the tool failing
+  on a path it was measured on, between two is the tool adapting to a path the
+  harness had just imposed — and reading them as one number sends an
+  investigation to the wrong stage;
 - **the capacity ramp** — the level *where* a tool breaks the SLO is the
   measurement, so a ramp level is not judged by the stage SLO above. The
   ceiling is judged instead: a subject arm that stopped **short of the declared
