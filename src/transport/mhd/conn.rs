@@ -221,14 +221,49 @@ const PACING_BURST_MAX: u64 = 2 * 1024 * 1024;
 /// this carrier is measured under and above the noise of two adjacent samples.
 const QUEUE_SLACK: Duration = Duration::from_millis(2);
 
-/// How often the delivery rate is sampled, and how fast a sample decays.
+/// How often the delivery rate is sampled, and how long its window keeps its maximum.
 ///
 /// Ten milliseconds is far below the round trip of any path this carrier is shaped
-/// against, so a narrowing path shows up in the rate within a sample or two; the
-/// eighth per sample is a half-life of about five samples, which is what keeps a
-/// single quiet interval from collapsing a rate that is fine.
+/// against, so a narrowing path shows up within a sample or two. The rate itself is a
+/// **windowed maximum** rather than a decayed one, because the pacer multiplies it by
+/// a gain (see [`PROBE_GAIN`]): a decayed estimate would ratchet itself down every
+/// time the drain phase spent less than the measured rate, which is a lane that
+/// quietly walks its own throughput to the floor. A maximum over two round trips
+/// cannot do that, and still lets a narrowing pull the rate down inside a few.
 const DELIVERY_SAMPLE: Duration = Duration::from_millis(10);
-const DELIVERY_DECAY: u64 = 8;
+const DELIVERY_WINDOW_FLOOR: Duration = Duration::from_millis(50);
+
+/// The fractions the pacer multiplies its anchor by, depending on whether the path is
+/// showing a queue.
+///
+/// Pacing at exactly the delivered rate keeps a drop-tail queue **permanently full**,
+/// which is invisible to the carrier and fatal to everything else on the hop: the
+/// control channel is its own TCP socket and shares the same queue, so every packet it
+/// loses costs it an RTO ladder, and a visitor's pairing then waits for a channel open
+/// (measured at 1.62 s, and then 19.6 s of refused visitors, `HANDOFF.md` §4 I.2). So a
+/// lane that sees a queue paces **below** its rate until the queue is gone, and one
+/// that sees none probes above it.
+const PROBE_GAIN: u64 = 5;
+const DRAIN_GAIN: u64 = 3;
+const GAIN_DEN: u64 = 4;
+
+/// How many repair packets a stream may post **without a byte of progress** before
+/// the scheduler stops picking it.
+///
+/// Repairs are offered ahead of new data, which is right: a range the peer is missing
+/// unblocks its reader, and a rewind would be worse. It is also how one stream can own
+/// a lane: a peer that has retired a stream drops everything sent on it and acks
+/// nothing, so every repair the sender posts is re-queued for ever. Measured on the
+/// release schedule's stage boundary — the bulk stream's own application exits, its
+/// peer retires the stream, and the sender then reports **829 048 retransmissions** on
+/// one stream while posting **1.3 Gbit/s** into a path that carries a hundred
+/// megabits. Every other stream on that lane, and every visitor trying to be paired,
+/// waits behind it for the length of the drain (`HANDOFF.md` §4 I.2).
+///
+/// Sixty-four packets without a single byte confirmed is not a lossy path, it is a
+/// path with nothing on the other end of it. The abandoned-stream reaper is what
+/// finally retires the stream; this is what keeps the lane serving while it waits.
+const REPAIR_LIMIT: u32 = 64;
 
 /// How many bandwidth-delay products a lane may hold in its send buffer.
 ///
@@ -398,6 +433,12 @@ struct StreamState {
     /// repairs are supposed to make grow. A lane whose repairs are posted and
     /// whose inserts stand still is a lane whose packets are not arriving.
     inserted: u64,
+    /// [`StreamState::repairs_sent`] when the peer's byte prefix last moved.
+    ///
+    /// The difference between the two is how many repair packets this stream has
+    /// posted **without a single byte of progress**, and it is what keeps one dead
+    /// stream from owning the lane (see [`REPAIR_LIMIT`]).
+    repairs_at_base: u32,
     /// Repair packets actually posted by the scheduler for this stream.
     ///
     /// `retransmits` counts a range being *declared* lost, which is a decision; this
@@ -2943,7 +2984,13 @@ impl Conn {
             }
             // A declared loss first: it is the range that unblocks the peer's
             // reader, and it is one range — not a rewind of everything after it.
-            if let Some((offset, len)) = state.send.next_repair(MAX_STREAM_PAYLOAD) {
+            //
+            // **Unless this stream has repaired without a byte of progress.** A peer
+            // that retired the stream drops what arrives and acks nothing, so the
+            // repairs would be re-queued for ever and every other stream on the lane
+            // would wait behind them (see [`REPAIR_LIMIT`]).
+            let stuck = state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
+            if !stuck && let Some((offset, len)) = state.send.next_repair(MAX_STREAM_PAYLOAD) {
                 return Some(Pick {
                     id: *id,
                     offset,
@@ -3094,7 +3141,22 @@ impl Conn {
             })
             .max(1);
         let window_rate = self.cwnd.saturating_mul(1_000_000) / srtt;
-        window_rate.max(self.delivery).max(PACING_FLOOR)
+        let delivered = self.delivery.saturating_mul(self.pacing_gain()) / GAIN_DEN;
+        window_rate.max(delivered).max(PACING_FLOOR)
+    }
+
+    /// The fraction of the delivered rate this lane may spend right now.
+    ///
+    /// Below the rate while the path is showing a queue, above it while the path is
+    /// empty (see [`PROBE_GAIN`]): the drain phase is what keeps room in a drop-tail
+    /// hop, which is what the control channel and every other lane on it need in order
+    /// to be served at all.
+    fn pacing_gain(&self) -> u64 {
+        if self.pacing_needed() {
+            DRAIN_GAIN
+        } else {
+            PROBE_GAIN
+        }
     }
 
     /// Whether this lane's egress needs spacing at all.
@@ -4193,13 +4255,18 @@ impl Conn {
             .unwrap_or(u64::MAX)
             .max(1);
         let rate = self.delivery_bytes.saturating_mul(1_000_000) / micros;
-        self.delivery = if rate > self.delivery {
-            rate
-        } else {
-            self.delivery
-                .saturating_sub(self.delivery / DELIVERY_DECAY)
-                .max(rate)
-        };
+        let window = self
+            .recovery
+            .smoothed_rtt()
+            .map_or(DELIVERY_WINDOW_FLOOR, |rtt| rtt.saturating_mul(2))
+            .max(DELIVERY_WINDOW_FLOOR);
+        // A maximum that expires: a rate at least as large as the one held refreshes
+        // it, and a smaller one replaces it only once the window has passed. That is
+        // BBR's bandwidth filter with one slot instead of a ring — enough for a filter
+        // whose only job is to not fall for the pacer's own drain phase.
+        if rate >= self.delivery || now.saturating_duration_since(self.delivery_at) > window {
+            self.delivery = rate;
+        }
         self.delivery_at = now;
         self.delivery_bytes = 0;
     }
@@ -4272,6 +4339,14 @@ impl Conn {
         // bytes from the stream's buffer, and the flight is a separate total.
         if ack.prefix > 0 {
             let (freed, late) = self.recovery.confirm_prefix(ack.stream, ack.prefix);
+            // The peer's prefix moved, so this stream is making progress and its
+            // repairs are reaching somebody: the budget starts again (see
+            // [`REPAIR_LIMIT`]).
+            if freed + late > 0
+                && let Some(state) = self.streams.get_mut(&ack.stream)
+            {
+                state.repairs_at_base = state.repairs_sent;
+            }
             // The second confirmation path, kept apart on purpose: these bytes are
             // **not** in `Acked::bytes`, so they free the flight without growing
             // the window. Whether that omission matters is a measurement, not a
@@ -7579,30 +7654,41 @@ mod tests {
         );
     }
 
-    /// The pacing rate is the larger of the flight's rate and the path's own.
+    /// The pacing rate is the larger of the flight's rate and a gain on delivery.
     ///
     /// Both halves were measured: pacing on the window alone crawled when a filled
     /// queue inflated the round trip (40 s of silence inside the shallow-queue cell),
-    /// and pacing on delivery alone would open a lane with no sample at all at zero
+    /// and the gain is what keeps a drop-tail hop from being held full — which is what
+    /// starved the control channel of the very stream the pairing needs
     /// (`HANDOFF.md` §4 I.2).
     #[test]
-    fn the_pacing_rate_takes_the_larger_of_the_flight_and_delivery() {
+    fn the_pacing_rate_follows_the_window_and_gains_the_delivered_rate() {
         let mut conn = Conn::new(7, true);
-        conn.seed_rtt(Duration::from_millis(20));
-        conn.cwnd = 1_000_000;
-        // A megabyte over twenty milliseconds is fifty megabytes a second.
+        conn.seed_rtt(Duration::from_millis(10));
+        // A small window, so the delivered rate is the larger term.
+        conn.cwnd = 1_024;
+        conn.delivery = 10_000_000; // ten mebibytes a second
+        assert!(
+            !conn.pacing_needed(),
+            "a lane whose smoothed round trip is its minimum has no queue to drain"
+        );
         assert_eq!(
             conn.pacing_rate(),
-            50_000_000,
-            "the window over the round trip, with nothing delivered yet"
+            10_000_000 * PROBE_GAIN / GAIN_DEN,
+            "an empty path is probed above the rate it has demonstrated"
         );
-        conn.delivery = 200_000_000;
+        // Two samples of a longer path leave the minimum where it was, so the lane now
+        // sees a queue: it drains by spending less than its rate.
+        conn.seed_rtt(Duration::from_millis(100));
+        assert!(
+            conn.pacing_needed(),
+            "a smoothed round trip above the minimum"
+        );
         assert_eq!(
             conn.pacing_rate(),
-            200_000_000,
-            "a path that is delivering more than the window implies is the rate"
+            10_000_000 * DRAIN_GAIN / GAIN_DEN,
+            "a queued path is paced below the rate, so the queue can empty"
         );
-        // The burst is never empty and never a whole window.
         assert!(conn.pacing_burst() >= 2 * super::wire::MAX_DATAGRAM as u64);
         assert!(conn.pacing_burst() <= PACING_BURST_MAX);
     }
@@ -7636,6 +7722,55 @@ mod tests {
         longer.seed_rtt(Duration::from_millis(100));
         longer.delivery = 1_000_000;
         assert_eq!(longer.buffer_budget(), 2 * 100_000);
+    }
+
+    /// A stream that repairs without progress stops owning the lane.
+    ///
+    /// The peer in this test never acknowledges: every repair the sender posts is
+    /// re-queued, which is what a retired stream's peer does. The budget is what keeps
+    /// the *other* stream on the lane served while the stuck one waits for the
+    /// abandonment reaper (`HANDOFF.md` §4 I.2).
+    #[test]
+    fn a_stream_that_repairs_without_progress_stops_being_picked() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(1));
+        conn.cwnd = 1024 * 1024;
+        let stuck = conn.open();
+        let live = conn.open();
+        let payload_bytes = payload(8 * 1024);
+        assert_eq!(conn.write(stuck.id, &payload_bytes), payload_bytes.len());
+        assert_eq!(conn.write(live.id, &payload_bytes), payload_bytes.len());
+        let now = Instant::now();
+        // Everything is on the wire and nothing comes back, so the timer declares the
+        // flight lost: both streams now have repairs to post.
+        let mut buf = Vec::new();
+        for _ in 0..64 {
+            let _ = conn.poll_transmit(now, &mut buf);
+        }
+        let _ = conn.on_timeout(now + Duration::from_millis(500));
+        // Thousands of repair opportunities with no acknowledgement at all.
+        let mut repaired = 0usize;
+        for _ in 0..4_000 {
+            let before = conn.streams[&stuck.id].repairs_sent;
+            if conn
+                .poll_transmit(now + Duration::from_millis(600), &mut buf)
+                .is_none()
+            {
+                let _ = conn.on_timeout(now + Duration::from_millis(600));
+                continue;
+            }
+            if conn.streams[&stuck.id].repairs_sent > before {
+                repaired += 1;
+            }
+        }
+        assert!(
+            repaired <= usize::try_from(REPAIR_LIMIT).unwrap() + 1,
+            "a stuck stream posts at most its repair budget, posted {repaired}"
+        );
+        assert!(
+            repaired > 0,
+            "and it does repair before the budget is spent"
+        );
     }
 
     /// A threshold loss repairs and does not cut the pipe.

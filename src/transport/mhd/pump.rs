@@ -1192,9 +1192,20 @@ fn spawn_sender(
                 MAX_DATAGRAM as u64 * SEND_RUN as u64
             };
             if budget < MAX_DATAGRAM as u64 {
-                // Nothing to spend: sleep a token's worth. The dispatcher owns the
-                // receive side here, so there is no socket to read while waiting.
-                tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate)).await;
+                // Nothing to spend: wait a token's worth, **and keep the connection's
+                // own clock**, because the retransmission timer is the only thing that
+                // produces the acknowledgement a stalled lane is waiting for. The
+                // dispatcher owns the receive side here, so there is no socket to read.
+                let sleep = tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    () = &mut sleep => {}
+                    keep = wait(&shared) => {
+                        if !on_wake(&shared, keep) {
+                            return;
+                        }
+                    }
+                }
                 pass_started = Some(std::time::Instant::now());
                 continue;
             }

@@ -21,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of its flight's rate and the rate the path is delivering, and bounds its send
   buffer by *time* (a hundred milliseconds of that rate). A path that shows no
   queue is left unspaced, so a clean lane keeps the throughput it had.
+- **A lane that is seeing a queue now paces below its rate, and a stream that
+  repairs without progress gives the lane back.** Pacing at exactly the delivered
+  rate holds a drop-tail queue permanently full, which is invisible to the carrier
+  and fatal to the control channel — its own socket on the same hop — so a visitor's
+  pairing waited out an RTO ladder while a bulk transfer ran. The pacer drains to
+  three quarters of the delivered rate while a queue is present and probes at five
+  quarters while the path is empty, and the delivered rate is a windowed maximum so
+  the drain phase cannot ratchet it down. A stream that has posted sixty-four
+  repairs with no byte confirmed is no longer picked ahead of the lane's other
+  streams: a peer that retired a stream acks nothing, and one such stream was
+  measured re-sending **829 048** times while its lane carried a hundred megabits.
 - **`just bench gate` reports where a silence was, not only how long.** A wedge
   used to be one number per arm, which named no location: a silence inside a
   measured stage and one in the stretch between two stages — where the harness is
