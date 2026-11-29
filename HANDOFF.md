@@ -1603,6 +1603,37 @@ changed is that it is now reported honestly rather than failing a release on a c
 `l3`'s 10.01 s in-cell silence (`udp_blocked@tunnel`, 29.5 s into the window) is **not** this defect and stays open:
 it is inside a measured cell, on an arm whose carrier has to fall back, and its own thread is the next one.
 
+### §4 I.3 **A new advisory blocks the release gate, and it is not this thread's** (2026-11-29)
+
+`just check` on `feat/v1.0.0` now fails at its first gate, and therefore so does `git push`:
+
+```
+Crate:     curve25519-dalek
+Version:   4.1.3
+Title:     Scalar Multiplication Arithmetic Bug in AVX-512 Backend
+ID:        RUSTSEC-2026-0620
+Solution:  Upgrade to >=5.1.0
+```
+
+It arrived between the two full-chain runs of this session — the same chain passed thirty minutes earlier — so it is a
+**freshly published advisory**, not a change of ours. Nothing in this session's commits touches the noise handshake or
+its dependencies.
+
+What it means and what it does not:
+
+- `curve25519-dalek` reaches this crate through the noise handshake (`x25519-dalek`), and the defect is in the
+  **AVX-512** backend. A target that does not execute that backend is not exposed in practice, but `cargo audit` does
+  not grade exploitability and the release ritual does not allow a waiver for it.
+- Fixing it is a **major** version bump of a cryptography dependency (5.1.0), which is exactly the kind of change
+  AGENTS §9 sends to Dependabot or to a dedicated commit — never bundled into a feature branch's push, and never used
+  as a reason to bypass a gate. `--no-verify` is not an option the repository has.
+- So `feat/v1.0.0` holds **17 unpushed commits** until this is resolved, which is a deliberate, recorded state rather
+  than the session ritual's clean end. The work is durable in the repository; the branch just cannot leave it yet.
+
+The next session should: take the upgrade as its own change (`cargo add curve25519-dalek@5` — or whatever pulls it — then
+`just check`, then the interop and L3 suites, because the handshake is on the wire), and only then push and return to
+§4 I.2's last thread.
+
 ## 5. Active architecture decisions
 
 > **The governing plan is `MHD-FINALIZATION-PLAN.md`** (checkout root, untracked
