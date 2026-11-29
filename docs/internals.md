@@ -522,6 +522,46 @@ oversized datagram does on any path whose MTU cannot be read; and the size is
 never *grown*, so there is no configurable MTU: the engine's 1400-byte default
 is the ceiling.
 
+### What a mhd lane does with its own rate
+
+Three bounds decide how fast one lane puts bytes on its wire, and they are
+products of the path rather than constants chosen for the fastest one.
+
+**The window** (`cwnd`) is grown by acknowledgements and never cut on a *threshold*
+loss: three packets behind the largest is what reordering looks like, and halving
+for it would throttle a lane that lost nothing. Its ceiling scales with the path
+(`WINDOW_FLOOR` × measured minimum round trip, capped at `MAX_CWND`), so a short
+path cannot be given a deep standing queue, and it is the *minimum* round trip that
+sets it — a ceiling derived from a queued estimate raises itself.
+
+**The rate** is spent by a pacer in the pump. A lane posts from a token bucket at
+the larger of `cwnd / srtt` and the rate its acknowledgements demonstrate, and the
+demonstrated rate is a **windowed maximum** over two round trips: a decayed
+estimate would ratchet itself down whenever the drain phase spent less than the
+measured rate. The bucket multiplies that anchor by 3/4 while the path shows a
+queue and by 5/4 while it is empty. Pacing at exactly the delivered rate keeps a
+drop-tail hop **permanently full**, which the carrier cannot see and which starves
+everything else on that hop — the control channel is its own socket there, so each
+packet it loses costs it a retransmission ladder and a visitor's pairing waits
+seconds for a channel open. A path with no queue is left unspaced, because an
+unconditional pacer measured 30 % of a clean lane's throughput.
+
+**The buffer** is bounded by *time*, not by bytes: a writer stops when the lane
+already holds two bandwidth-delay products of the path it is actually on. The
+credit window and `MAX_BUFFERED` are byte counts chosen for a fast path — sixteen
+mebibytes of credit is four milliseconds of a thirty-gigabit path and one and a
+quarter seconds of a hundred-megabit one — so a stage that narrows the path under
+a bulk stream would otherwise hand the lane a backlog that takes tens of seconds
+to drain.
+
+Two rules keep one stream from owning a lane. A stream that has posted
+`REPAIR_LIMIT` repairs with **no byte of its own frontier confirmed** stops being
+picked, because a peer that retired a stream acknowledges nothing and the repairs
+would otherwise be re-queued for ever while every other stream waits behind them;
+the budget restarts the moment the frontier moves. And repairs are offered ahead of
+new data only while that budget holds, which is the same rule seen from the other
+side.
+
 ## Heartbeat
 
 The server **declares** its cadence: `Ack::SessionOk` carries the configured `[server.control].heartbeat_interval` seconds, or the adaptive tier when it is unset (30 s up to 8 sessions, 60 s up to 32, 120 s above), and it sends one `HeartBeat` command per session on that cadence (`0` means it sends none).
