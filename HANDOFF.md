@@ -1630,9 +1630,19 @@ What it means and what it does not:
 - So `feat/v1.0.0` holds **17 unpushed commits** until this is resolved, which is a deliberate, recorded state rather
   than the session ritual's clean end. The work is durable in the repository; the branch just cannot leave it yet.
 
-The next session should: take the upgrade as its own change (`cargo add curve25519-dalek@5` — or whatever pulls it — then
-`just check`, then the interop and L3 suites, because the handshake is on the wire), and only then push and return to
-§4 I.2's last thread.
+**There is no upstream release to upgrade to.** The path is `molehill-rathole → snow 0.10.0 → curve25519-dalek 4.1.3`,
+and `snow 0.10.0` is the newest published version of it (`cargo search snow`), so nothing on crates.io carries the fix
+yet. That leaves three deliberate options and no fourth:
+
+1. **patch it locally** — `[patch.crates-io]` on `curve25519-dalek` to 5.x and see whether `snow 0.10` still compiles
+   against it (5.0 changed APIs, so this is a real port, not a pin);
+2. **fork `snow`** (the repository already read its `snowstorm` for the ring adapter, so a fork is not unprecedented);
+3. **a scoped waiver** — which this repository forbids to an agent and reserves to a human, with the reason stated:
+   the defect is in the AVX-512 backend and the release image does not enable it.
+
+Until a human chooses, `feat/v1.0.0` cannot be pushed, and neither the record nor the tag can follow. The next session
+should take whichever is chosen as its own change — `just check`, then the interop and L3 suites, because the handshake
+is on the wire — and only then return to §4 I.2's last thread.
 
 ## 5. Active architecture decisions
 
