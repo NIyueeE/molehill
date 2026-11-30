@@ -1611,6 +1611,30 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Found the loop, in the pool's own carrier choice** (`src/transport/multiplex.rs:1415`):
+
+```rust
+fn wanted_carrier(&self, entries: &[PoolEntry], total: usize) -> Carrier {
+    let preferred = (self.preferred)();
+    let Some((mhd_target, tcp_target)) = self.target_mix(total) else { return preferred };
+    let mhd = entries.iter().filter(|e| e.carrier == Carrier::Mhd).count();
+    let tcp = entries.len().saturating_sub(mhd);
+    if mhd < mhd_target { Carrier::Mhd }           // ← never asks whether mhd can be had
+    else if tcp < tcp_target { Carrier::Tcp }
+    else { preferred }
+}
+```
+
+`mhd < mhd_target` is **true exactly when the mhd tunnels have died**, so the pool asks for mhd — and `mhd` is inside
+the 60 s retry window that `try_mhd()` enforces after a switch, so the dial fails with the message this project already
+logs in the sweep: `growth refused, holding off: the mhd lane refused its opening stream: the lane is gone`. Growth is
+held off for `GROW_FAILURE_COOLDOWN`, the tick retries, `wanted_carrier` says mhd again, and the claim never gets a lane.
+Nothing in this function ever consults `try_mhd()`; the fix is that a *want* about mhd must yield to mhd's own
+availability — `if mhd < mhd_target && <mhd usable> { Mhd } else if tcp < tcp_target { Tcp }` — which needs the pool's
+per-endpoint carrier choice (the `CarrierChoice` the `preferred` closure already comes from) exposed beside it as one
+more callback. That is small, testable, and it explains every observation in this thread: the claim ends on `carrier=tcp`
+with no lanes, the pool reports zero growth attempts once nothing dials, and the dials that happen refuse on mhd.
+
 **Fourth refutation, and it ends the client-side search (2026-11-30, `~/tmp/p2990-l3-dial.json`).** The zero-member
 branch was given the dial it was missing — `self.dial(&endpoint, true)`, the function `lanes::plan`'s `Add` performs, with
 its own `next_dial_at`/`lane_dial_backoff` pacing — and the ramp read `L1: FAILED, ramp: 0 count` again, after 180 s
