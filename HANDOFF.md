@@ -1595,6 +1595,19 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**And the first guard in the fallback step is a candidate for the self-lock.** `claim_fallback_step`
+(`src/core/client.rs:4322`) begins:
+
+```rust
+if !usable || crate::transport::carrier::forced_carrier().is_some() { continue; }
+```
+
+It reads `CarrierChoice::usable()` for every claim and **skips the ones that are not**. The dead claim's member line reads
+`carrier=tcp` — it had switched to the kernel carrier earlier in the run — so if `usable()` answers "no" for a carrier
+with no established lane yet, the claim is skipped by the only rule that would dial one: no lanes → carrier not usable →
+fallback skipped → no lanes. That is a self-lock of exactly the shape this thread has been looking for, and it is one
+`debug!` away from being settled: print `usable` and `chosen` beside the skip.
+
 **The ramp's own claim has no lane at all by the end, and none was replaced.** The client's per-member line for the
 claim the ramp dials, at the end of the same run:
 
