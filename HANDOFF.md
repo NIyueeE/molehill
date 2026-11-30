@@ -1611,6 +1611,24 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**The next place to look is the pool's own hold-off, and it has a shape worth checking first** (`src/transport/multiplex.rs`):
+
+```rust
+fn growth_held_off(&self) -> bool {
+    self.lock_grow_failure().is_some_and(|at| at.elapsed() < GROW_FAILURE_COOLDOWN)   // 5 s
+}
+fn release_growth_hold(&self) { *self.lock_grow_failure() = None; }   // "a tunnel died, a retry is meaningful again"
+```
+
+The hold is five seconds, so it cannot by itself explain a 26 s ramp — but it is *released only when a tunnel dies*, and the
+sequence a stale claim produces is: its lanes die (release), the pool grows, the grow fails (mhd is inside its 60 s retry
+window, so the dial falls back to TCP and — per the sweep's own log — either succeeds or hits `growth refused, holding
+off`), and the stamp is re-armed **with nothing left that can die**. A pool with no tunnels never sees another death, so
+the only release it can get is the 5 s timeout, and the dial that follows tries mhd again. `grow_locked`'s comment —
+"the configured count is a promise: ordinary repair stops there, and only a mix that is owed a second carrier raises the
+ceiling" — is the second half to check: a pool sitting at its count while every one of its tunnels is dead would refuse
+growth on the promise.
+
 **Refuted too, and this one is informative (2026-11-30, `~/tmp/p2970-l3-owner.json`).** Option (2) was implemented —
 zero live members, past the grace and the cooldown, call `stalled_rebuild` and `restart` — and the run says:
 
