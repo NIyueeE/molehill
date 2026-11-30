@@ -1609,9 +1609,13 @@ already written, already tested. The work reduces to making the server *send* it
    in flight (`ServiceState::Registering`), so a burst of reports cannot thrash a claim that is being rebuilt.
 
 **Two implementation facts found while scoping it, so the next attempt does not rediscover them.** The claim marker on
-the server is `service.transparent_tun.is_some()`, not a field on the service's mode — and `pair_striped_group` already
-carries as many arguments as `clippy::too_many_arguments` allows, so the flag should ride on `StripePlan` (which is
-`Arc`-shared and already passed to every pairing) rather than as a new parameter. And the cooldown can be dropped
+the server is `service.transparent_tun.is_some()`, not a field on the service's mode. And the obvious carrier for that
+flag is wrong: `StripePlan` is built **once per server** (`ServerShared.stripes`, `src/core/server.rs:647`) and shared by
+every service, so it cannot carry a per-service bit — the pairing would report a claim for an L4 service. The flag
+belongs on the **per-service control handle** instead (`ControlChannelHandle`, which is built from that one `service` and
+owns the request consumer), and the give-up site can send `ServiceUnserved` unconditionally: the consumer drops it for a
+service that is not a claim, which keeps the decision where the service is known and leaves `data_channel_cmd`'s "only
+the group request carries a group" property untouched. And the cooldown can be dropped
 entirely: the client-side `ServiceState::Registering` guard bounds the loop on its own, because each report that arrives
 during a rebuild is ignored and a completed rebuild is a working claim — the nine-minute reproduction is what proves the
 loop settles, which is cheaper than inventing a second pacing rule.
