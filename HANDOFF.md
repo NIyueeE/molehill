@@ -1595,14 +1595,24 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
-**Scoped, so the next attempt starts at a run rather than a search.** The frame is an `Ack` variant — `Ack` is the
-server → client enum on the control session and it is tag-dispatched (`Ack::SessionOk` and the lane acks live there), so
-a new variant appended at the end is the whole wire change and needs no new direction. On the client it is the existing
-`stalled_rebuild` → `restart` path, with the same cooldown every other stall rule uses. The work is at the **server end**:
-the give-up sites are `src/core/server.rs:4742` and `:4770`, both inside `pair_striped_group`, which holds
-`data_ch_req_tx` (how it *asks* for a data channel) but not the session's ack writer, so threading that handle down to
-the pairing is the change — several call layers, and the reason this was not attempted in the last hour of a session
-that had already spent its context.
+**And no new frame is needed at all — the message already exists.** `ControlChannelCmd` is the *server → client* command
+enum and it already carries `ServiceDropped(ServiceId)`, whose client handler walks `drain_dropped` → `re_register`,
+which drops the old data plane with the old registration and rebuilds both. That is exactly the rebuild this thread wants,
+already written, already tested. The work reduces to making the server *send* it when it cannot pair a claim:
+
+1. `DataChannelRequest` (in `src/core/server.rs`) gains a unit variant, `ServiceUnserved`;
+2. `data_channel_cmd` maps it to `ControlChannelCmd::ServiceDropped(service_id)` — a one-line addition in the function
+   that exists so "the group request is the only one that carries a group" stays checkable;
+3. the give-up sites (`src/core/server.rs:4742` and `:4770`, inside `pair_striped_group`, which already holds
+   `data_ch_req_tx`) send it when the visitor they could not pair belongs to a **claim**;
+4. the client's `re_register` learns to ignore a `ServiceDropped` that arrives while a rebuild for that service is already
+   in flight (`ServiceState::Registering`), so a burst of reports cannot thrash a claim that is being rebuilt.
+
+The rate-limiting question is the only one left open, and it is why this was not started in the last hour of a session
+whose context was already spent: a `ServiceDropped` per unpaired visitor is one small command each, and the client's
+rebuild takes a second or two, so the guard in (4) bounds the *client* but nothing bounds the *server's* report rate
+under a saturating visitor load. That wants either a per-service cooldown at the give-up site or the same `RepeatNotice`
+discipline the logging contract uses, and it wants the nine-minute reproduction to prove the loop settles.
 
 Two smaller things could ship without the frame, and neither closes the gate: exempting `l3`'s capacity ramp from the
 coverage rule (a gate that cannot see the defect), or documenting `l3 / capacity` as a known gap in the record (a release
