@@ -1615,6 +1615,16 @@ is why a claim can sit with `live=false, lane=-` for the length of a ramp while 
 `wanted_carrier` now returns `Tcp` while mhd is inside its retry window, and the ramp still read `L1: FAILED, ramp: 0
 count` after 180 s. Reverted.
 
+**And the refusal is before the pool** (2026-11-30, `~/tmp/p3010-l3-dialerr.json`, `MOLEHILL_POOL_STATS=1` on the current
+tree): nine `Lane allocator: claim … dials a lane` lines and **zero** pool lines — no `pool growth`, no
+`growth refused, holding off`, no `could not grow`. So the dial never reaches `grow_locked`. `dial` itself only bumps
+`entry.target`, `dial_attempts` and `next_dial_at`; something else is supposed to consume the new target and open a lane,
+and that something does nothing for this claim.
+
+That is the last narrowing this thread needs: **find what consumes a claim's raised `target`** and why it opens nothing.
+It is client-side, it is one function, and every layer above it has now been excluded by measurement rather than by
+argument.
+
 **The number, finally, and it is decisive (`~/tmp/p2960-l3-debug.json`, no new run needed):**
 
 ```
