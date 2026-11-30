@@ -1595,6 +1595,27 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**Read further, and the guard that matters is the next one — and the dialler is somewhere else.** `claim_fallback_step`
+has two guards in sequence, both of which skip exactly the state the dead claim is in:
+
+```rust
+if !usable || forced_carrier().is_some() { continue; }      // usable() is false for 60 s after a switch to TCP
+…
+let members = hub.member_stats().into_iter()
+    .filter(|m| m.endpoint == endpoint && m.live).collect();
+if members.is_empty() { continue; }                          // and false forever for a claim with no live member
+```
+
+`usable()` is `try_mhd()`, which is `chosen == mhd || now >= retry_at_ms` — so after the mhd→tcp switch this project logs
+as `…retrying mhd in 60s`, **every claim of that endpoint is skipped by this step for a minute**, and the second guard
+makes that permanent for a claim that has already lost its members.
+
+But neither guard *dials*: this step switches carriers and rebuilds on silence. The dialler is `lanes::plan`, which is
+the step a claim with **zero** members depends on. So the next read is `lanes::plan` and its `Add` arm, with one
+question: for a claim whose members are all gone and whose `CarrierChoice` is in its 60 s mhd-retry window, does it plan
+a dial at all? If it consults `try_mhd()` for the carrier it would dial on, the same 60 s window silently suppresses it,
+and the fix is that the *retry window belongs to a preference, never to liveness*.
+
 **And the first guard in the fallback step is a candidate for the self-lock.** `claim_fallback_step`
 (`src/core/client.rs:4322`) begins:
 
