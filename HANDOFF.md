@@ -1611,6 +1611,21 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Fourth refutation, and it ends the client-side search (2026-11-30, `~/tmp/p2990-l3-dial.json`).** The zero-member
+branch was given the dial it was missing — `self.dial(&endpoint, true)`, the function `lanes::plan`'s `Add` performs, with
+its own `next_dial_at`/`lane_dial_backoff` pacing — and the ramp read `L1: FAILED, ramp: 0 count` again, after 180 s
+(a retry inside it). Four rules at four layers have now been tried against the same nine minutes: a pairing report
+(refuted by absence), allocator ownership (refuted by design comment), rebuild-on-zero-member (fired twelve times, did
+nothing), and now the dial itself (refuted). The change is reverted again.
+
+**What that says.** The client-side question "who should act" is answered and it does not help: the claim **does** ask, or
+can be made to ask, and still gets no lane. So the defect is in the acquisition — the pool's refusal path and the carrier
+that a post-switch dial selects — and it must be investigated there, with the pool's own counters rather than with
+another rule above it. `MOLEHILL_POOL_STATS=1` is the instrument: the nine minutes contain **zero** growth attempts when
+nothing dials, so the first thing to capture is what the pool says in a run where the dial *is* called — refused, slow,
+or silently placed on a carrier that is gone. Per AGENTS §9 this is where the agent stops and writes it down: four
+refutations is three more than the rule allows.
+
 **And the replacement path has a name** (`src/transparent/hub.rs`): a lane enters the routing table through
 `TunHub::join` (`hub.rs:310`) → `Routes::join` (`hub.rs:755`), which is the *last* step. The step before it is a dial: the
 claim asks the pool for a lane, the dial returns a handle, and the handle joins. Nothing in the client does that for a
