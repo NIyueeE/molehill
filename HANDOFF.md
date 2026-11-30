@@ -1595,6 +1595,15 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**Scoped, so the next attempt starts at a run rather than a search.** The frame is an `Ack` variant — `Ack` is the
+server → client enum on the control session and it is tag-dispatched (`Ack::SessionOk` and the lane acks live there), so
+a new variant appended at the end is the whole wire change and needs no new direction. On the client it is the existing
+`stalled_rebuild` → `restart` path, with the same cooldown every other stall rule uses. The work is at the **server end**:
+the give-up sites are `src/core/server.rs:4742` and `:4770`, both inside `pair_striped_group`, which holds
+`data_ch_req_tx` (how it *asks* for a data channel) but not the session's ack writer, so threading that handle down to
+the pairing is the change — several call layers, and the reason this was not attempted in the last hour of a session
+that had already spent its context.
+
 Two smaller things could ship without the frame, and neither closes the gate: exempting `l3`'s capacity ramp from the
 coverage rule (a gate that cannot see the defect), or documenting `l3 / capacity` as a known gap in the record (a release
 note that admits its own worst cell). Both are the paper-over this repository's §5 and §10 forbid, so they are named here
