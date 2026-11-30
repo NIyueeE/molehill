@@ -1611,6 +1611,18 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Fifth refutation: letting mhd's want yield to its availability changed nothing (2026-11-30, `~/tmp/p3000-l3-usable.json`).**
+`wanted_carrier` now returns `Tcp` while mhd is inside its retry window, and the ramp still read `L1: FAILED, ramp: 0
+count` after 180 s. Reverted.
+
+**What five refutations leave standing.** Four client-side rules and one pool-side rule have now been tried, each with a
+mechanism that predicted the observation, and none moved the nine minutes. The one measurement that has not yet been made
+is the simplest: **is a dial attempted at all** for the dead claim, and if not, which of the guards above the pool stops
+it. The earlier run with `MOLEHILL_POOL_STATS=1` read zero growth attempts while nothing dialled — so the next run must
+carry pool stats *and* the claim's dial counters (`dial_attempts`, `next_dial_at`, the `LANE_DIAL_WARN_AFTER` warning)
+together, and the answer will be a count, not a theory. Until that number exists, this thread should not be patched
+again: five wrong fixes cost more review than one more measurement.
+
 **Found the loop, in the pool's own carrier choice** (`src/transport/multiplex.rs:1415`):
 
 ```rust
