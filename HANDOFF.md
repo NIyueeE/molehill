@@ -1595,6 +1595,22 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**Refuted by running it (2026-11-30, `~/tmp/p2950-tunlegs-l3-fixed.json`).** The `ServiceUnserved` → `ServiceDropped` route
+was implemented, compiled clean, passed all 435 library tests — and the nine-minute reproduction came back exactly as
+before (`L1: FAILED`, `ramp: 0 count`). The diagnostic that killed it is a count, not an argument:
+
+```
+grep -c "dropping the visitor"                       server.log  →  0
+grep -cE "re-registering|data plane rebuilt|stalled" client.log  →  3
+```
+
+**The pairing never gives up, because it never starts.** A claim that cannot carry a new flow produces no pairing attempt to
+report on, so a message driven by *pairing failure* cannot fire. The three rebuild lines in the client are the rules that
+already exist, firing for other claims. So the fault is one layer up from the one this thread has been aimed at all
+along: the claim's **frame forwarding** stops, not its channel pairing — the layer §4 I.1 called the wall. The change was
+reverted rather than left in the tree: an unverified behaviour change on a release branch is worse than the defect it
+aimed at.
+
 **And no new frame is needed at all — the message already exists.** `ControlChannelCmd` is the *server → client* command
 enum and it already carries `ServiceDropped(ServiceId)`, whose client handler walks `drain_dropped` → `re_register`,
 which drops the old data plane with the old registration and rebuilds both. That is exactly the rebuild this thread wants,
