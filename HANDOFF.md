@@ -1630,7 +1630,15 @@ What it means and what it does not:
 - So `feat/v1.0.0` holds **17 unpushed commits** until this is resolved, which is a deliberate, recorded state rather
   than the session ritual's clean end. The work is durable in the repository; the branch just cannot leave it yet.
 
-**There is no upstream release to upgrade to.** The path is `molehill-rathole → snow 0.10.0 → curve25519-dalek 4.1.3`,
+**Resolved by a local patch, 2026-11-30.** `snow 0.10.0` is vendored under `vendor/snow` with its
+`curve25519-dalek` requirement raised to `5.1`, and the root manifest carries `[patch.crates-io] snow = { path =
+"vendor/snow" }`. **No source change was needed**: the crate's entire use of that dependency is `MontgomeryPoint` and
+its two clamped-multiplication helpers in `src/resolvers/default.rs`, and 5.1.0 still provides both. Evidence, all run
+on the patched tree: `cargo tree -i curve25519-dalek` resolves **5.1.0** only, `cargo audit` exits **0**,
+`just check` passes end to end, `just interop` against the previous release passes, and the L3 acceptance suite reads
+**16 PASS / 0 FAIL**. `vendor/snow/PATCH.md` records what differs and how to drop it when upstream ships the fix.
+
+**What the decision looked like when it was open.** The path is `molehill-rathole → snow 0.10.0 → curve25519-dalek 4.1.3`,
 and `snow 0.10.0` is the newest published version of it (`cargo search snow`), so nothing on crates.io carries the fix
 yet. That leaves three deliberate options and no fourth:
 
