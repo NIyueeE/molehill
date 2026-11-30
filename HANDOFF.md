@@ -1595,6 +1595,22 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**And it is the *return* direction, not the outbound one (same run, the server's own `l3-stats` line).** At the moment
+the ramp was failing, the server still reported frames going out:
+
+```
+04:48:07  l3-stats: role=server forwarded=21076533 dropped(not_ip=0 malformed=0 unclaimed=40
+                    no_channel=308) channel_errors=15
+04:48:12  l3-stats: role=server forwarded=21077133 dropped(…) no_channel=308) channel_errors=15
+```
+
+`forwarded` is still climbing at ~120 frames a second and `no_channel` has stopped moving, so the claim was carrying
+*outbound* frames while the visitor's connection froze: the server enqueued them and the visitor never saw an answer. That
+puts the defect in the client → server direction of the claim — the client's read from its TUN, or its frames on the way
+back — and `channel_errors=15` is the one counter that moved for a reason nobody has read yet. The 57 `no_channel` drops
+earlier in the run are a *different* episode (a slot without a queue), and both are visible in the same nine minutes,
+which is why the reproduction is worth keeping as the acceptance test for whatever comes next.
+
 **The layer is now identified (2026-11-30, `~/tmp/p2960-l3-debug.json`, debug + `MOLEHILL_L3_STATS`).** The same nine
 minutes, with the counters on:
 
