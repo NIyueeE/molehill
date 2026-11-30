@@ -1615,6 +1615,23 @@ is why a claim can sit with `live=false, lane=-` for the length of a ramp while 
 `wanted_carrier` now returns `Tcp` while mhd is inside its retry window, and the ramp still read `L1: FAILED, ramp: 0
 count` after 180 s. Reverted.
 
+**The number, finally, and it is decisive (`~/tmp/p2960-l3-debug.json`, no new run needed):**
+
+```
+WARN Lane allocator: claim 10.99.0.1:2403 has dialled for a lane 5 times without getting one;
+                       retrying at most every 16 s        (also 2404 and 2405)
+```
+
+So the claim **does** dial — five times — and every dial returns nothing, with `lane_dial_backoff` walking 1, 2, 4, 8, 16 s.
+That is the ramp's 26 s in one line: the five attempts span about 31 s, so a 26 s visitor timeout can fall entirely inside
+the backoff and see no lane at all. The client-side question is therefore closed for real this time — the ask is made and
+the answer is empty — and the defect is **what a dial returns**, not who makes it.
+
+The instrument for the next run is therefore `MOLEHILL_POOL_STATS=1` on the current tree (the allocator dials on its own;
+no patch needed to provoke it), and the thing to capture is the dial's own error: `growth refused, holding off: …` with
+its message, or silence with no pool line at all — which would mean the dial never reaches `grow_locked` and the refusal
+is inside the claim's own lane path.
+
 **What five refutations leave standing.** Four client-side rules and one pool-side rule have now been tried, each with a
 mechanism that predicted the observation, and none moved the nine minutes. The one measurement that has not yet been made
 is the simplest: **is a dial attempted at all** for the dead claim, and if not, which of the guards above the pool stops
