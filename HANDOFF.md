@@ -1611,6 +1611,17 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Refuted by absence, and that moves the target again (2026-11-30, `~/tmp/p2980-l3-pool.json`, `MOLEHILL_POOL_STATS=1`).**
+The pool never even tried: zero `mhd pool growth` lines and zero `already at the configured tunnel count` in the client's
+log for the whole nine minutes. So the count refusal is not the defect either — **nothing asks the pool for a lane.**
+
+That closes the circle back on the two planners and makes the mistake in my own last patch visible: `lanes::plan` refuses
+the zero-lane claim by design, and the branch I added to `claim_fallback_step` spent the state's one action on a
+**rebuild** (`restart`) instead of on a **dial**. A rebuild tears down and re-registers the data plane, which produces no
+lane request by itself; a fresh registration waits for the pool to grow, and nothing grows it. The correct action for a
+claim with zero live members is to ask the hub's own **replacement path** for a lane — the thing `lanes.rs`'s comment says
+"the hub's replacement path" already is — not to restart the claim.
+
 **One question settles it, and it is about `entries`, not about the count** (`grow_locked`, `src/transport/multiplex.rs:3129`):
 
 ```rust
