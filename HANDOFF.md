@@ -1611,6 +1611,13 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Neither option is free, and the read that settled it is `ClaimLoad`.** It carries `endpoint` and `lanes` and nothing
+else (`src/transparent/lanes.rs:67`), so option (1) is not "consult an in-flight marker" — it is *adding* one
+(`joining: bool`) and threading it from the client's per-claim dial state, in the allocator and its tests. Option (2) is
+one branch: in `claim_fallback_step`, where `if members.is_empty() { continue; }` stands, give the state an owner —
+`stalled_rebuild(&endpoint)` already carries `LANE_REBUILD_GRACE` and `restart` is the action — and pace it, because the
+step runs every tick and a rebuild that produces no lane must not repeat for ever.
+
 Two ways to give it one owner, and the choice is the next round's first decision:
 
 1. **`lanes::plan` drops the emptiness filter** and plans an `Add` for a claim with no lane, consulting whatever
