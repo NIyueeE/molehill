@@ -1608,8 +1608,16 @@ already written, already tested. The work reduces to making the server *send* it
 4. the client's `re_register` learns to ignore a `ServiceDropped` that arrives while a rebuild for that service is already
    in flight (`ServiceState::Registering`), so a burst of reports cannot thrash a claim that is being rebuilt.
 
-The rate-limiting question is the only one left open, and it is why this was not started in the last hour of a session
-whose context was already spent: a `ServiceDropped` per unpaired visitor is one small command each, and the client's
+**Two implementation facts found while scoping it, so the next attempt does not rediscover them.** The claim marker on
+the server is `service.transparent_tun.is_some()`, not a field on the service's mode — and `pair_striped_group` already
+carries as many arguments as `clippy::too_many_arguments` allows, so the flag should ride on `StripePlan` (which is
+`Arc`-shared and already passed to every pairing) rather than as a new parameter. And the cooldown can be dropped
+entirely: the client-side `ServiceState::Registering` guard bounds the loop on its own, because each report that arrives
+during a rebuild is ignored and a completed rebuild is a working claim — the nine-minute reproduction is what proves the
+loop settles, which is cheaper than inventing a second pacing rule.
+
+The rate-limiting question is the one that decides whether a cooldown is needed at all, and it is why this was not
+started in the last hour of a session whose context was already spent: a `ServiceDropped` per unpaired visitor is one small command each, and the client's
 rebuild takes a second or two, so the guard in (4) bounds the *client* but nothing bounds the *server's* report rate
 under a saturating visitor load. That wants either a per-service cooldown at the give-up site or the same `RepeatNotice`
 discipline the logging contract uses, and it wants the nine-minute reproduction to prove the loop settles.
