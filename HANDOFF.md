@@ -1595,6 +1595,21 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**The ramp's own claim has no lane at all by the end, and none was replaced.** The client's per-member line for the
+claim the ramp dials, at the end of the same run:
+
+```
+l3-stats: role=client retired claim=10.99.0.1:2402 lane=3 offered=0 enqueued=0 … injected=0
+l3-stats: role=client retired claim=10.99.0.1:2402 lane=4 offered=0 enqueued=0 … injected=0
+l3-stats: role=client claim=10.99.0.1:2402 member=3 live=false lane=- carrier=tcp flows=0 forwarded=0
+```
+
+`live=false`, `lane=-`, every counter zero, and the two `retired` lines just before it: the claim's lanes were retired
+and **never replaced**. So the question is no longer about forwarding at all — it is `lanes::plan`/`claim_fallback_step`:
+why a claim with **zero** live members and a pending visitor dials nothing, or dials with a backoff that outlasts the
+ramp. `lane_dial_backoff` (1 s doubling to 30 s) and `LANE_DIAL_WARN_AFTER` are the knobs to read first, and the
+`dial_attempts`/`next_dial_at` fields are already on the per-claim state this line is printed from.
+
 **And it is the *return* direction, not the outbound one (same run, the server's own `l3-stats` line).** At the moment
 the ramp was failing, the server still reported frames going out:
 
