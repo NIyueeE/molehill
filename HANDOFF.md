@@ -1611,6 +1611,25 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**One question settles it, and it is about `entries`, not about the count** (`grow_locked`, `src/transport/multiplex.rs:3129`):
+
+```rust
+let (size, count, spare) = { let state = self.inner.state.lock(); (state.entries.len(), state.count, spare) };
+let limit = if spare.is_some() { count.saturating_add(SPARE_MAX) } else { count };
+if size >= limit { return Err(format!("already at the configured tunnel count ({count})")); }
+```
+
+`size` is `entries.len()`, so the refusal is only a self-lock **if a dead tunnel stays in `entries`**: then a pool whose
+tunnels have all died reports `size == count`, refuses every growth with "already at the configured tunnel count", and the
+claim never gets a lane back. If a dead tunnel leaves `entries` promptly, `size` falls and growth is allowed, and the lead
+is somewhere else.
+
+So the next hour's work is one observation, not one change: in the nine-minute reproduction, compare `state.entries.len()`
+with the number of live tunnels at the moment the claim reads `live=false, lane=-`. `member_stats` already answers the
+live half; `pool.size()` the other. If they disagree, the fix is that a dead tunnel must leave `entries` when it dies
+(or that `size` counts live entries), and that is a small, testable change in the pool rather than a fourth rule in the
+client.
+
 **The next place to look is the pool's own hold-off, and it has a shape worth checking first** (`src/transport/multiplex.rs`):
 
 ```rust
