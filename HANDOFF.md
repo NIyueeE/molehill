@@ -1595,6 +1595,34 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**Found: a claim with no lane is nobody's job.** Both sides delegate to each other, and both say so in their own
+comments. `lanes::plan` (`src/transparent/lanes.rs:315`) writes:
+
+```rust
+// A claim with no live lane at all is not short of anything *yet*: its lanes
+// are still joining (or all of them just died, which is the hub's replacement
+// path to fix, not this one).
+let short = loads.iter()
+    .filter(|claim| !claim.lanes.is_empty() && claim.shortfall() > 0)
+```
+
+— so the allocator refuses exactly the state that needs a lane, on the grounds that the hub will replace it. And the hub's
+replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for the 60 s after an mhd→tcp switch, and
+even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
+is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
+
+Two ways to give it one owner, and the choice is the next round's first decision:
+
+1. **`lanes::plan` drops the emptiness filter** and plans an `Add` for a claim with no lane, consulting whatever
+   in-flight-dial marker `ClaimLoad` already carries (`dial_attempts`/`next_dial_at`) so the "dial beside the share
+   already opening" the comment fears cannot happen;
+2. **`claim_fallback_step` owns it**: a branch before the emptiness guard that rebuilds a claim which has had no live
+   member for longer than a lane takes to join — which is what `LANE_JOIN_GRACE` already measures.
+
+(1) is the smaller change and puts the rule where the dialling is; (2) is the one that also covers a carrier that is
+stuck in its retry window, because it can rebuild rather than dial. The nine-minute reproduction decides it: either
+change has to read `capacity 8 of 8`.
+
 **Read further, and the guard that matters is the next one — and the dialler is somewhere else.** `claim_fallback_step`
 has two guards in sequence, both of which skip exactly the state the dead claim is in:
 
