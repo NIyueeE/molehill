@@ -1615,6 +1615,17 @@ is why a claim can sit with `live=false, lane=-` for the length of a ramp while 
 `wanted_carrier` now returns `Tcp` while mhd is inside its retry window, and the ramp still read `L1: FAILED, ramp: 0
 count` after 180 s. Reverted.
 
+**The plumbing it needs, exactly** (`src/transparent/hub.rs:1025`): the drop lives in `Routes::flush(&self, endpoint,
+slot, batch)`, which has the evidence and no way to speak. The speaker is the service's `ControlChannelHandle`
+(`data_ch_req_tx`), built elsewhere and per service, while the hub is per TUN device (`TunHub::get_or_spawn(&tun,
+Direction::Sink)`). So the fix is a setter on the hub — `set_lane_demand(Option<Sender<DataChannelRequest>>)` — called
+where both are in hand, and in `flush`, on a `lane_absent` drop past a per-claim interval, one
+`DataChannelRequest::Plain`. The client answers it with `wants_another_lane`, whose target the allocator has already
+raised, and `join` follows when the lane arrives.
+
+Three pieces, one seam: the setter, the throttle, the send. The acceptance test is the nine minutes reading `capacity 8 of
+8`; nothing else in this thread should be touched until that passes.
+
 **Found the missing supplier: a claim's lanes are opened when the *server* asks, and nothing re-asks**
 (`src/core/client.rs:3557`, `wants_another_lane`):
 
