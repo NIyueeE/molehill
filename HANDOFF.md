@@ -1582,11 +1582,23 @@ and it already counts it: `src/transparent/hub.rs`'s forwarding path increments 
 found no lane and logs `l3 frame dropped with no lane claim=… lane_absent=…` at debug. `lane_absent` is the precise
 predicate — a full queue is this end's backpressure, an absent lane is a claim nobody carries.
 
-So: **count consecutive `lane_absent` drops per claim, and when a claim has dropped demand for a budget (say 1 s or 64
-frames) while its members still look live, tear that claim's members down** (`Routes::forget_claim` plus a reset on the
-lanes it held). Everything after that is the path that already works: the client's pool sees no lanes for the claim, its
-`dial_attempts` climb, `hopeless` opens, `restart` re-registers — the sequence `62f4066` made deterministic and `3a6e364`
-pinned. No new command, no new direction, and the rule lives where the evidence is.
+The plan was "count consecutive `lane_absent` drops per claim and, past a budget, tear that claim's members down" — and
+**that does not work, which is worth writing down before someone builds it**: tearing down the server's side of a claim
+(`forget_claim`, dropping a slot's queue) leaves the *client's* lanes open and idle, so the client's pool sees nothing
+wrong. `retire_lane` is `#[cfg(mh_l3_client)]` — the client's own TUN-side lever, useless from the server. A claim's
+frames are whole IP packets, so a reset cannot be smuggled through them either.
+
+So the detection is cheap and the *delivery of the conclusion* is the work: the server must tell the client that demand
+arrived at a claim it could not serve. That is a **server → client** message, and the control session today carries
+commands in one direction only (`SessionCmd` is client → server: `Register`, `Deregister`, `DrainLane`, `CancelDrain`,
+`ChannelRefused`), so it is a new frame on an unreleased dialect (1.0.0 has no tag; its commands may still be extended in
+place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
+cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
+
+Two smaller things could ship without the frame, and neither closes the gate: exempting `l3`'s capacity ramp from the
+coverage rule (a gate that cannot see the defect), or documenting `l3 / capacity` as a known gap in the record (a release
+note that admits its own worst cell). Both are the paper-over this repository's §5 and §10 forbid, so they are named here
+only to be refused.
 
 Acceptance is the nine-minute reproduction: `just bench run --profile tunlegs --arms l3` must read `capacity 8 of 8`, and
 the sweep's `l3 / capacity` must stop failing. Until it does, the v12 record is not installable and `v1.0.0` is not
