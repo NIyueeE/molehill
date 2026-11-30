@@ -1611,6 +1611,14 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**And the replacement path has a name** (`src/transparent/hub.rs`): a lane enters the routing table through
+`TunHub::join` (`hub.rs:310`) → `Routes::join` (`hub.rs:755`), which is the *last* step. The step before it is a dial: the
+claim asks the pool for a lane, the dial returns a handle, and the handle joins. Nothing in the client does that for a
+claim whose members are all gone — `lanes::plan` refuses it, and the branch I tried in `claim_fallback_step` called
+`restart`, which re-registers and waits for a lane that nobody asks for. So the action that belongs in that branch is the
+claim's own **dial** (the function `lanes::plan`'s `Add` ultimately performs), not `restart`; `join` then follows on its
+own when the lane arrives.
+
 **Refuted by absence, and that moves the target again (2026-11-30, `~/tmp/p2980-l3-pool.json`, `MOLEHILL_POOL_STATS=1`).**
 The pool never even tried: zero `mhd pool growth` lines and zero `already at the configured tunnel count` in the client's
 log for the whole nine minutes. So the count refusal is not the defect either — **nothing asks the pool for a lane.**
