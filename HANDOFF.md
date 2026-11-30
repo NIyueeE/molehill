@@ -1611,6 +1611,23 @@ replacement path, `claim_fallback_step`, refuses it too: `usable()` is false for
 even past that, `if members.is_empty() { continue; }`. **Zero live members is the one state neither rule acts on**, which
 is why a claim can sit with `live=false, lane=-` for the length of a ramp while a visitor hammers its address.
 
+**Refuted too, and this one is informative (2026-11-30, `~/tmp/p2970-l3-owner.json`).** Option (2) was implemented —
+zero live members, past the grace and the cooldown, call `stalled_rebuild` and `restart` — and the run says:
+
+```
+grep -c "no live lane; rebuilding"  client.log → 12
+grep -c "data plane rebuilt"        client.log → 15
+```
+
+The rule **fired twelve times** and the ramp still read `L1: FAILED, ramp: 0 count`. So the missing owner was not the
+defect: a claim that rebuilds its data plane does not come back. That is §4 I.1's wall in its third form, and it makes
+the shape of this thread plain — three rules have now been tried at three layers (pairing report, allocator ownership,
+rebuild-on-zero-member), each fired or was refuted on its own terms, and **the one thing they have in common is that a
+fresh registration and a fresh lane set do not restore the claim**. The defect is therefore in what happens *between*
+the registration and the lanes — the carrier pool the claim draws from after a switch — and not in any rule that watches
+the result. The change was reverted: twelve rebuilds a ramp is worse than a quiet stall, and an unverified behaviour
+change does not belong on a release branch.
+
 **Neither option is free, and the read that settled it is `ClaimLoad`.** It carries `endpoint` and `lanes` and nothing
 else (`src/transparent/lanes.rs:67`), so option (1) is not "consult an in-flight marker" — it is *adding* one
 (`joining: bool`) and threading it from the client's per-claim dial state, in the allocator and its tests. Option (2) is
