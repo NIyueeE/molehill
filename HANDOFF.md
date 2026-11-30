@@ -1595,6 +1595,23 @@ commands in one direction only (`SessionCmd` is client → server: `Register`, `
 place) with a client handler that treats it exactly like a stalled claim — the same `stalled_rebuild` path, the same
 cooldown, and the sequence `62f4066` made deterministic and `3a6e364` pinned.
 
+**The layer is now identified (2026-11-30, `~/tmp/p2960-l3-debug.json`, debug + `MOLEHILL_L3_STATS`).** The same nine
+minutes, with the counters on:
+
+```
+grep -c "l3 frame dropped with no lane"  server.log  →  57
+grep -c "New visitor"                    server.log  →  0
+grep -c "mhd pairing request"            server.log  →  0
+```
+
+Zero visitors and zero pairings are **correct** for a claim — the server never accepts a connection for one; it forwards
+whole IP frames — and that is exactly why the pairing-driven fix could not have worked. The 57 is the finding: the server
+**did** have claim traffic to forward and dropped it because no lane held the slot (`entry.queue.is_none()`, the
+`lane_absent` case). So the two ends disagree — the client believes its claim's lanes are alive (it rebuilt them earlier
+in the run and its own rules stayed quiet), while the server's routing table has no queue for that claim's slots. The
+next question is therefore not "what should the client do" but "how did the server's slot outlive the lane that filled
+it", and the answer is in `Routes`' slot lifecycle under a claim rebuild.
+
 **Refuted by running it (2026-11-30, `~/tmp/p2950-tunlegs-l3-fixed.json`).** The `ServiceUnserved` → `ServiceDropped` route
 was implemented, compiled clean, passed all 435 library tests — and the nine-minute reproduction came back exactly as
 before (`L1: FAILED`, `ramp: 0 count`). The diagnostic that killed it is a count, not an argument:
