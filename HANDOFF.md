@@ -1615,6 +1615,24 @@ is why a claim can sit with `live=false, lane=-` for the length of a ramp while 
 `wanted_carrier` now returns `Tcp` while mhd is inside its retry window, and the ramp still read `L1: FAILED, ramp: 0
 count` after 180 s. Reverted.
 
+**Found the missing supplier: a claim's lanes are opened when the *server* asks, and nothing re-asks**
+(`src/core/client.rs:3557`, `wants_another_lane`):
+
+> A lane that failed leaves the claim short of its target, and the hub keeps the dead lane's slot for exactly that
+> replacement.
+
+So `dial` only raises the claim's `target`; the lane itself arrives when the server sends `CreateDataChannelFor` and this
+function says the claim wants it. For an L4 service the server asks on every visitor, which is why L4 never shows this.
+**For a claim the server asks at registration and never again** — a claim that loses its lanes afterwards waits for a
+request that no one makes, which is exactly the nine minutes: nine dials, a raised target, no pool activity, no lane.
+
+That makes the fix small and puts it where the evidence already is — the 57 `l3 frame dropped with no lane` lines. The
+server drops claim frames because no lane holds the slot, and the answer is **to ask for a data channel on that same
+path**: `DataChannelRequest::Plain`, which already maps to `CreateDataChannelFor`, already reaches the client, and is
+already answered by `wants_another_lane` — whose target the allocator has just raised. No new frame, no new direction, and
+no client rule: the supplier is told there is demand. It needs a rate limit (a per-claim interval, so a visitor's retrying
+SYN does not produce a request per packet), and the nine minutes are the acceptance test.
+
 **And the refusal is before the pool** (2026-11-30, `~/tmp/p3010-l3-dialerr.json`, `MOLEHILL_POOL_STATS=1` on the current
 tree): nine `Lane allocator: claim … dials a lane` lines and **zero** pool lines — no `pool growth`, no
 `growth refused, holding off`, no `could not grow`. So the dial never reaches `grow_locked`. `dial` itself only bumps
