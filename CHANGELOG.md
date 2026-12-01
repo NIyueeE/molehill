@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A transparent claim keeps its negotiated frame format when its last lane is
+  replaced.** Losing the last member removed the claim's routing entry, including
+  the `Ip`/`Vnet` format its lanes carry. The replacement joined as a live member
+  but recreated the entry without that format, so every device frame was dropped
+  before the lane lookup: the capacity ramp saw a live lane, zero forwarded
+  frames and a rising `no_channel` counter. A joining lane now restores the
+  format carried by its start command, and a lane that disagrees with an existing
+  claim entry is still refused before it takes a slot.
 - **A lane no longer hands a narrowing path a backlog it cannot drain.** The
   carrier posted its egress as fast as the socket accepted it, and its send
   buffer was bounded in *bytes* — a sixteen-mebibyte credit window, which is four

@@ -333,9 +333,13 @@ How a claim's lane set is opened, held and repaired:
 - The server supervises the set, and it is not told the set's width: the
   channels the client opens *are* the set, and the hub discovers the width from
   the lanes that actually join, widening by one whenever a join finds every
-  slot taken. A lane that ends keeps its slot — a replacement inherits it, so
-  the packets placed in it resume there while the surviving lanes are
-  untouched — and every lane that ends is replaced (the same
+  slot taken. While a claim still has another member, a lane that ends keeps its
+  slot — a replacement inherits it, so the packets placed in it resume there
+  while the surviving lanes are untouched. Losing the **last** member removes
+  the claim's routing entry; the replacement then starts a fresh entry and
+  restores the `Ip`/`Vnet` format from its start command before routing resumes.
+  A format that disagrees with an existing entry is refused before the lane
+  takes a slot. Every lane that ends is replaced (the same
   `DataChannelRequest` path a UDP worker's replacement takes), the claim staying
   held while it waits. A channel that arrives after a lane ended is paced:
   250 ms (`TRANSPARENT_REPLACE_BACKOFF`) before the start command is written, so
