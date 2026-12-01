@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A lossy mhd lane no longer floods a drop-tail hop until the control channel
+  times out.** The congestion window deliberately stays open on loss, but the
+  pacer only engaged when RTT inflation revealed a queue; a shaper can drop
+  heavily without raising RTT, and the window's rate could override the drain
+  gain anyway. The pacer now compares posted bytes with confirmed bytes over the
+  same window, engages when posting runs ahead of delivery, and caps a paced
+  lane at a fraction of confirmed delivery. The full timeline's heartbeat
+  timeout and in-cell wedges are gone, and its gate passes.
 - **A transparent claim recovers on TCP after the server drops its data plane.**
   After a UDP block, the first mhd stream could open and report reachability, then
   die before its start command; re-registering on mhd repeated that failure across

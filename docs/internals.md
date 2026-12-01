@@ -542,17 +542,22 @@ for it would throttle a lane that lost nothing. Its ceiling scales with the path
 path cannot be given a deep standing queue, and it is the *minimum* round trip that
 sets it — a ceiling derived from a queued estimate raises itself.
 
-**The rate** is spent by a pacer in the pump. A lane posts from a token bucket at
-the larger of `cwnd / srtt` and the rate its acknowledgements demonstrate, and the
-demonstrated rate is a **windowed maximum** over two round trips: a decayed
-estimate would ratchet itself down whenever the drain phase spent less than the
-measured rate. The bucket multiplies that anchor by 3/4 while the path shows a
-queue and by 5/4 while it is empty. Pacing at exactly the delivered rate keeps a
-drop-tail hop **permanently full**, which the carrier cannot see and which starves
-everything else on that hop — the control channel is its own socket there, so each
-packet it loses costs it a retransmission ladder and a visitor's pairing waits
-seconds for a channel open. A path with no queue is left unspaced, because an
-unconditional pacer measured 30 % of a clean lane's throughput.
+**The rate** is spent by a pacer in the pump. On a path with no queue it posts
+from a token bucket at the larger of `cwnd / srtt` and 5/4 of the rate its
+acknowledgements demonstrate. The demonstrated rate is a **windowed maximum**
+over two round trips: a decayed estimate would ratchet itself down whenever the
+drain phase spent less than the measured rate. The bucket engages when the
+smoothed round trip rises above the minimum, **or when the socket posts more
+than twice the rate the peer confirms** — a drop-tail shaper can lower delivery
+without raising RTT, and an RTT-only gate let a lane flood the hop until the
+control channel's heartbeats timed out. While engaged, the rate is 3/4 of
+confirmed delivery, not the window's larger allowance: that allowance is what
+filled the queue. Pacing at exactly the delivered rate keeps a drop-tail hop
+**permanently full**, which the carrier cannot see and which starves everything
+else on that hop — the control channel is its own socket there, so each packet it
+loses costs it a retransmission ladder and a visitor's pairing waits seconds for
+a channel open. A path with no queue is left unspaced, because an unconditional
+pacer measured 30 % of a clean lane's throughput.
 
 **The buffer** is bounded by *time*, not by bytes: a writer stops when the lane
 already holds two bandwidth-delay products of the path it is actually on. The

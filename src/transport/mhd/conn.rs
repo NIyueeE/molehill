@@ -1276,10 +1276,17 @@ pub(crate) struct Conn {
     /// What the path is actually delivering, in bytes per second (see
     /// [`Conn::note_delivery`]).
     delivery: u64,
+    /// What this end handed to the socket over the same sample, in bytes per
+    /// second. A drop-tail path can lose heavily without inflating the round
+    /// trip, so delivery alone cannot tell the pacer that its egress is running
+    /// ahead of the path.
+    posted_rate: u64,
     /// The instant the delivery sample window opened, and the bytes acknowledged
     /// since it did.
     delivery_at: Instant,
     delivery_bytes: u64,
+    /// `posted` when the delivery sample opened, so the two rates share a window.
+    delivery_posted: u64,
     /// Set when the connection ended.
     closed: Option<ResetCode>,
     /// A close that waits for what is already queued to leave first.
@@ -1430,8 +1437,10 @@ impl Conn {
             slow_start: true,
             acked_since_growth: 0,
             delivery: 0,
+            posted_rate: 0,
             delivery_at: now,
             delivery_bytes: 0,
+            delivery_posted: 0,
             closed: None,
             close_after: None,
             keepalive_at: now + KEEPALIVE,
@@ -3142,7 +3151,15 @@ impl Conn {
             .max(1);
         let window_rate = self.cwnd.saturating_mul(1_000_000) / srtt;
         let delivered = self.delivery.saturating_mul(self.pacing_gain()) / GAIN_DEN;
-        window_rate.max(delivered).max(PACING_FLOOR)
+        if self.pacing_needed() {
+            // A queued or lossy path is not allowed to spend the window's rate:
+            // that rate is what filled the queue in the first place. Drain at a
+            // fraction of what the peer has actually confirmed, leaving the rest
+            // of the hop for the control channel and the other lanes.
+            delivered.max(PACING_FLOOR)
+        } else {
+            window_rate.max(delivered).max(PACING_FLOOR)
+        }
     }
 
     /// The fraction of the delivered rate this lane may spend right now.
@@ -3167,10 +3184,18 @@ impl Conn {
     /// pacer that ran on every path cost **30 %** of a clean lane's throughput
     /// (`HANDOFF.md` §4 I.2) for no latency it could buy back.
     ///
-    /// So the bucket only steps in when the path is showing a queue — the smoothed
+    /// So the bucket steps in when the path is showing a queue — the smoothed
     /// round trip above the minimum the lane has seen, by a slack that is a small
-    /// number of milliseconds — which is the state the flood is possible in.
+    /// number of milliseconds — or when the socket is posting substantially more
+    /// than the peer confirms. The second signal matters on a drop-tail hop: loss
+    /// lowers delivery without necessarily raising the round trip, so an RTT-only
+    /// gate let a lane flood the queue until the control channel timed out.
     pub(crate) fn pacing_needed(&self) -> bool {
+        let loss = self.delivery != 0
+            && self.posted_rate > self.delivery.saturating_mul(2).max(PACING_FLOOR);
+        if loss {
+            return true;
+        }
         let Some(min) = self.recovery.min_rtt() else {
             // No round-trip sample at all: the lane has not sent anything yet.
             return false;
@@ -4236,15 +4261,11 @@ impl Conn {
 
     /// Track what the path is actually delivering, in bytes per second.
     ///
-    /// The window over the round trip is the rate the *flight* implies, and it is
-    /// wrong in both directions: a path that can no longer carry the flight inflates
-    /// the round trip it is divided by, and the lane then crawls — measured as a
-    /// **40 s silence inside** the `rate100_shallow@tunnel` cell of the run that
-    /// paced on the window alone (`HANDOFF.md` §4 I.2). This is the other half: what
-    /// the acknowledgements say arrived, which is the rate the path has demonstrated.
-    /// A lane paces at the larger of the two, so it can never crawl below what it is
-    /// delivering, and a path that narrows pulls the larger term down within a
-    /// sample or two.
+    /// The acknowledgements' rate is what the path has demonstrated. The posted
+    /// rate is what this end tried to put on it; a large gap between them is loss
+    /// even when the round trip never inflated, and it is the signal a drop-tail
+    /// hop gives before it starts dropping the control channel's heartbeats.
+    /// Both rates share one sample window.
     fn note_delivery(&mut self, now: Instant, bytes: u64) {
         self.delivery_bytes = self.delivery_bytes.saturating_add(bytes);
         let elapsed = now.saturating_duration_since(self.delivery_at);
@@ -4255,6 +4276,8 @@ impl Conn {
             .unwrap_or(u64::MAX)
             .max(1);
         let rate = self.delivery_bytes.saturating_mul(1_000_000) / micros;
+        let posted = self.posted.saturating_sub(self.delivery_posted);
+        let posted_rate = posted.saturating_mul(1_000_000) / micros;
         let window = self
             .recovery
             .smoothed_rtt()
@@ -4267,8 +4290,14 @@ impl Conn {
         if rate >= self.delivery || now.saturating_duration_since(self.delivery_at) > window {
             self.delivery = rate;
         }
+        if posted_rate >= self.posted_rate
+            || now.saturating_duration_since(self.delivery_at) > window
+        {
+            self.posted_rate = posted_rate;
+        }
         self.delivery_at = now;
         self.delivery_bytes = 0;
+        self.delivery_posted = self.posted;
     }
 
     /// Apply the peer's acknowledgement: retire what it covers, rewind what
@@ -7691,6 +7720,33 @@ mod tests {
         );
         assert!(conn.pacing_burst() >= 2 * super::wire::MAX_DATAGRAM as u64);
         assert!(conn.pacing_burst() <= PACING_BURST_MAX);
+    }
+
+    /// A drop-tail path can lose almost everything without raising the round
+    /// trip. The pacer has to see the gap between what it posted and what the
+    /// peer confirmed, and while that gap exists the window's rate is not an
+    /// allowance: it is the flood that caused the loss.
+    #[test]
+    fn loss_paces_below_the_window_rate() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(10));
+        let now = Instant::now();
+        conn.delivery_at = now.checked_sub(DELIVERY_SAMPLE).unwrap();
+        conn.delivery_bytes = 1_000_000;
+        conn.posted = 8_000_000;
+        conn.note_delivery(now, 0);
+
+        assert_eq!(conn.delivery, 100_000_000);
+        assert_eq!(conn.posted_rate, 800_000_000);
+        assert!(conn.pacing_needed(), "posting eight times delivery is loss");
+        assert_eq!(
+            conn.pacing_rate(),
+            100_000_000 * DRAIN_GAIN / GAIN_DEN,
+            "the window cannot override the drain rate"
+        );
+
+        conn.posted_rate = conn.delivery.saturating_mul(2);
+        assert!(!conn.pacing_needed(), "a clean flight is not loss");
     }
 
     /// The send buffer is bounded in products of the path it is on.
