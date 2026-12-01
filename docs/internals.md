@@ -341,9 +341,13 @@ How a claim's lane set is opened, held and repaired:
   A format that disagrees with an existing entry is refused before the lane
   takes a slot. Every lane that ends is replaced (the same
   `DataChannelRequest` path a UDP worker's replacement takes), the claim staying
-  held while it waits. A channel that arrives after a lane ended is paced:
-  250 ms (`TRANSPARENT_REPLACE_BACKOFF`) before the start command is written, so
-  a peer that cannot serve it is not polled in a tight loop.
+  held while it waits. If the server reports that the whole transparent task
+  stopped while its registration was still alive, re-registration first prefers
+  TCP: the server has directly observed that this claim's data plane is unusable,
+  and repeating the same mhd dial starts a rebuild storm. The normal mhd re-probe
+  remains available after the switch hold. A channel that arrives after a lane
+  ended is paced: 250 ms (`TRANSPARENT_REPLACE_BACKOFF`) before the start command
+  is written, so a peer that cannot serve it is not polled in a tight loop.
 - Which lane a packet rides is decided **per flow**, and the decision is kept:
   a flow is placed once, on its first packet, into the least-loaded live slot,
   and the hub's placement table (`ClaimSlots::route`) is what routes every

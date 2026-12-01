@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A transparent claim recovers on TCP after the server drops its data plane.**
+  After a UDP block, the first mhd stream could open and report reachability, then
+  die before its start command; re-registering on mhd repeated that failure across
+  claims and turned recovery into a rebuild storm. A server `ServiceDropped` now
+  moves that claim's endpoint to TCP before re-registration, with the normal mhd
+  re-probe after the switch hold. The full-duration `l3` sweep's capacity ramp went
+  from **4 of 8** to **8 of 8**, and its gate passes.
 - **A transparent claim keeps its negotiated frame format when its last lane is
   replaced.** Losing the last member removed the claim's routing entry, including
   the `Ip`/`Vnet` format its lanes carry. The replacement joined as a live member
