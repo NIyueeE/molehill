@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stage boundary no longer makes the tunnel pool swap carriers around an
+  interactive pairing.** The traffic-class reading can flip twice in fifty
+  milliseconds while the harness changes paths; the pool acted on each reading,
+  gave an idle mhd tunnel back and immediately dialed its TCP replacement. Two
+  interactive connections then timed out inside the next measured stage. After
+  the first mix, a changed target must now persist for 500 ms before the pool
+  resizes; the first mix still applies immediately.
 - **A lossy mhd lane no longer floods a drop-tail hop until the control channel
   times out.** The congestion window deliberately stays open on loss, but the
   pacer only engaged when RTT inflation revealed a queue; a shaper can drop

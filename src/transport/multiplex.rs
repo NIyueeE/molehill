@@ -983,9 +983,64 @@ struct ProbeState {
     backoff_until: Option<std::time::Instant>,
 }
 
+/// How long a changed carrier mix must persist before the pool resizes for it.
+///
+/// Stage boundaries can flip the observed traffic class twice in fifty
+/// milliseconds. Resizing on each sample made the pool give a tunnel back and
+/// immediately dial its replacement, which stalled new interactive pairings on
+/// the very path being measured. The first mix still applies at once; only
+/// changes after it are debounced.
+const MIX_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The last stable carrier mix and the candidate currently being measured.
+struct MixSample {
+    stable: Option<(usize, usize)>,
+    candidate: Option<(usize, usize)>,
+    since: std::time::Instant,
+    sampled: bool,
+    seen_mix: bool,
+}
+
+impl MixSample {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            stable: None,
+            candidate: None,
+            since: now,
+            sampled: false,
+            seen_mix: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        raw: Option<(usize, usize)>,
+        now: std::time::Instant,
+    ) -> Option<(usize, usize)> {
+        if !self.sampled || !self.seen_mix {
+            self.stable = raw;
+            self.candidate = raw;
+            self.since = now;
+            self.sampled = true;
+            self.seen_mix |= raw.is_some();
+            return raw;
+        }
+        if self.candidate != raw {
+            self.candidate = raw;
+            self.since = now;
+        }
+        if now.saturating_duration_since(self.since) >= MIX_SETTLE {
+            self.stable = raw;
+        }
+        self.stable
+    }
+}
+
 struct PoolShared {
     carrier: Carrier,
     started: std::time::Instant,
+    /// The debounced carrier mix (see [`MIX_SETTLE`]).
+    mix_sample: std::sync::Mutex<MixSample>,
     diagnostic_handover_fired: std::sync::atomic::AtomicBool,
     /// When this pool's diagnostic handover fires, read from the environment
     /// **at pool creation**: the switch is documented as "that many seconds
@@ -1285,7 +1340,7 @@ impl TunnelPoolInner {
         if entries.len() >= count.saturating_add(crate::transport::pool::SPARE_MAX) {
             return None;
         }
-        let (mhd_target, tcp_target) = self.target_mix(count)?;
+        let (mhd_target, tcp_target) = self.stable_target_mix(count)?;
         let mhd = entries
             .iter()
             .filter(|entry| entry.carrier == Carrier::Mhd)
@@ -1406,6 +1461,26 @@ impl TunnelPoolInner {
         Some((total - tcp, tcp))
     }
 
+    /// The carrier mix the pool may act on, with stage-boundary hysteresis.
+    ///
+    /// The first mix applies immediately, so a cold session still grows on its
+    /// first bulk observation. After that, a changed target must persist for
+    /// [`MIX_SETTLE`] before resizing follows it. Without this, a stage boundary
+    /// could trim one carrier and dial the other fifty milliseconds later,
+    /// stalling the interactive pairings the stage was about to measure.
+    fn stable_target_mix(&self, total: usize) -> Option<(usize, usize)> {
+        if total < 2 || crate::transport::carrier::forced_carrier().is_some() {
+            return None;
+        }
+        let raw = self.target_mix(total);
+        let now = std::time::Instant::now();
+        self.shared
+            .mix_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(raw, now)
+    }
+
     /// The carrier the next dial should establish.
     ///
     /// Three answers in order: the endpoint's own preference (which is what the
@@ -1414,7 +1489,7 @@ impl TunnelPoolInner {
     /// short of one carrier is the handover's business, not a dial's.
     fn wanted_carrier(&self, entries: &[PoolEntry], total: usize) -> Carrier {
         let preferred = (self.preferred)();
-        let Some((mhd_target, tcp_target)) = self.target_mix(total) else {
+        let Some((mhd_target, tcp_target)) = self.stable_target_mix(total) else {
             return preferred;
         };
         let mhd = entries
@@ -1526,9 +1601,11 @@ impl TunnelPool {
         carrier_choice: Option<std::sync::Arc<crate::transport::carrier::CarrierChoice>>,
     ) -> TunnelPool {
         let rule_enabled = carrier_rule_enabled();
+        let now = std::time::Instant::now();
         let shared = std::sync::Arc::new(PoolShared {
             carrier,
-            started: std::time::Instant::now(),
+            started: now,
+            mix_sample: std::sync::Mutex::new(MixSample::new(now)),
             diagnostic_handover_fired: std::sync::atomic::AtomicBool::new(false),
             hatch_at: diagnostic_handover_at(),
             key,
@@ -3319,7 +3396,7 @@ impl TunnelPool {
         if state.entries.len() <= count {
             return false;
         }
-        let Some((mhd_target, tcp_target)) = self.inner.target_mix(count) else {
+        let Some((mhd_target, tcp_target)) = self.inner.stable_target_mix(count) else {
             return false;
         };
         let mhd = state
@@ -4345,6 +4422,48 @@ mod tests {
     )]
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A stage boundary may flip the observed mix twice in fifty milliseconds.
+    /// The pool keeps the last stable target until the new one has persisted,
+    /// instead of trimming one carrier and dialing the other around the same
+    /// interactive pairing.
+    #[test]
+    fn a_changing_carrier_mix_waits_for_a_stable_window() {
+        let now = std::time::Instant::now();
+        let mut mix = MixSample::new(now);
+        assert_eq!(mix.update(None, now), None);
+        assert_eq!(mix.update(Some((2, 2)), now), Some((2, 2)));
+        assert_eq!(
+            mix.update(Some((1, 3)), now),
+            Some((2, 2)),
+            "the first change is only a candidate"
+        );
+        assert_eq!(
+            mix.update(Some((1, 3)), now + MIX_SETTLE),
+            Some((1, 3)),
+            "a persistent change becomes the target"
+        );
+        assert_eq!(
+            mix.update(Some((3, 1)), now + 2 * MIX_SETTLE),
+            Some((1, 3)),
+            "the next transient change does not resize the pool"
+        );
+        assert_eq!(
+            mix.update(Some((3, 1)), now + 3 * MIX_SETTLE),
+            Some((3, 1)),
+            "and applies once it persists"
+        );
+        assert_eq!(
+            mix.update(None, now + 4 * MIX_SETTLE),
+            Some((3, 1)),
+            "a quiet stage does not stand the mix down immediately"
+        );
+        assert_eq!(
+            mix.update(None, now + 5 * MIX_SETTLE),
+            None,
+            "but a sustained one-class period does"
+        );
+    }
 
     /// The carrier rule's verdict: a tunnel that delivered a fraction of what
     /// the peer handed it is named; a merely lossy-but-delivering window is not
