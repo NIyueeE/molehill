@@ -405,6 +405,10 @@ impl TunHub {
                     tracing::debug!(tun = %self.name, "TUN read ended: {e}");
                     return;
                 }
+                // A bounded drain can return while the device is still ready.
+                // Yield between batches so a bulk reader cannot monopolize the
+                // worker that serves interactive flows and rebuilds.
+                tokio::task::yield_now().await;
             }
         });
     }

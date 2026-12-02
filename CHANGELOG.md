@@ -39,13 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same window, engages when posting runs ahead of delivery, and caps a paced
   lane at a fraction of confirmed delivery. The full timeline's heartbeat
   timeout and in-cell wedges are gone, and its gate passes.
-- **A transparent claim recovers on TCP after the server drops its data plane.**
-  After a UDP block, the first mhd stream could open and report reachability, then
-  die before its start command; re-registering on mhd repeated that failure across
-  claims and turned recovery into a rebuild storm. A server `ServiceDropped` now
-  moves that claim's endpoint to TCP before re-registration, with the normal mhd
-  re-probe after the switch hold. The full-duration `l3` sweep's capacity ramp went
-  from **4 of 8** to **8 of 8**, and its gate passes.
+- **A transparent lane opened immediately after registration finds its queue.**
+  The server acknowledged a transparent registration before publishing its new
+  data-channel handle. A client opens lanes on that acknowledgement, so a lane
+  could arrive while the service was still absent from the registry and was
+  closed as unknown — the post-block `early eof` storm. A transparent claim has
+  no public listener and requests no lane before the acknowledgement, so its
+  handle is now published first; the TCP and UDP ordering is unchanged.
+- **A busy transparent device no longer starves interactive flows.** The TUN
+  reader drained until `WouldBlock`, with no bound and no yield; under continuous
+  bulk it could hold a worker indefinitely. It now returns after 32 frames and
+  yields between batches. In the full-duration `l3` sweep the capacity ramp went
+  from **6 of 8** to **8 of 8**, its gate passes, and `clean#2` reads 2.99 ms.
 - **A transparent claim keeps its negotiated frame format when its last lane is
   replaced.** Losing the last member removed the claim's routing entry, including
   the `Ip`/`Vnet` format its lanes carry. The replacement joined as a live member

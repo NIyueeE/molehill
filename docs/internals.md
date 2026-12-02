@@ -289,12 +289,14 @@ stealing the first one's visitors.
 A claimed endpoint is carried by a **lane set** — one or more data channels, each
 a *lane* of the claim, and each a carrier connection of its own (a claim never
 multiplexes) — and it moves **batches**, not packets: the device
-is drained until it runs dry, every packet is framed where it is read into its
-lane's buffer, and the run of frames is handed over and written as one unit.
-That is the same lever as a WireGuard super-packet, one layer up: the far side
-still reads one frame at a time, while the carrier pays one header, one
-acknowledgement and one syscall per *batch* instead of per packet. Because the
-flush happens the moment the device is drained, the first packet of a burst
+is drained until it runs dry or has yielded 32 frames, every packet is framed
+where it is read into its lane's buffer, and the run of frames is handed over and
+written as one unit. The reader then yields before the next batch, so a
+continuously busy device cannot monopolize the worker that serves interactive
+flows and rebuilds. That is the same lever as a WireGuard super-packet, one layer
+up: the far side still reads one frame at a time, while the carrier pays one
+header, one acknowledgement and one syscall per *batch* instead of per packet.
+Because the flush happens the moment the batch ends, the first packet of a burst
 waits for nothing — the batching only collects what was already queued. A claim
 with one lane pays that batching and nothing else: it has nothing for a
 multiplexer to multiplex, so a frame on every packet would buy nothing (see
@@ -341,13 +343,13 @@ How a claim's lane set is opened, held and repaired:
   A format that disagrees with an existing entry is refused before the lane
   takes a slot. Every lane that ends is replaced (the same
   `DataChannelRequest` path a UDP worker's replacement takes), the claim staying
-  held while it waits. If the server reports that the whole transparent task
-  stopped while its registration was still alive, re-registration first prefers
-  TCP: the server has directly observed that this claim's data plane is unusable,
-  and repeating the same mhd dial starts a rebuild storm. The normal mhd re-probe
-  remains available after the switch hold. A channel that arrives after a lane
-  ended is paced: 250 ms (`TRANSPARENT_REPLACE_BACKOFF`) before the start command
-  is written, so a peer that cannot serve it is not polled in a tight loop.
+  held while it waits. The server publishes a transparent claim's new channel
+  queue before acknowledging its registration; the claim has no public listener
+  and requests no lane before that acknowledgement, so this closes the window in
+  which an immediately opened lane was closed as an unknown service. A channel
+  that arrives after a lane ended is paced: 250 ms
+  (`TRANSPARENT_REPLACE_BACKOFF`) before the start command is written, so a peer
+  that cannot serve it is not polled in a tight loop.
 - Which lane a packet rides is decided **per flow**, and the decision is kept:
   a flow is placed once, on its first packet, into the least-loaded live slot,
   and the hub's placement table (`ClaimSlots::route`) is what routes every

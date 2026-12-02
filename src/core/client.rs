@@ -5852,27 +5852,6 @@ impl ClientSession {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        // A transparent task that stopped while its registration was still
-        // alive is the server's report that this claim's whole data plane is
-        // unusable. Re-registering it on the same mhd path repeats the failure:
-        // after a UDP block the first mhd stream can open, report reachability,
-        // and then die before its start command, which sends every sibling down
-        // the same path and starts a rebuild storm. Recover this claim on TCP
-        // first; the normal re-probe may offer mhd again after its hold.
-        #[cfg(feature = "multiplex")]
-        let recovery_addr = self.services.get(&id).and_then(|entry| {
-            (entry.slot.service.service_type == ServiceType::Transparent)
-                .then(|| entry.slot.data.addr.clone())
-        });
-        #[cfg(feature = "multiplex")]
-        if let Some(addr) = recovery_addr {
-            let choice = self.carrier_for(&AddrMaybeCached::new(&addr));
-            choice.prefer_for_lane(
-                Carrier::Tcp,
-                "the server dropped this transparent claim's data plane",
-            );
-        }
-
         let Some(entry) = self.services.get_mut(&id) else {
             debug!("The server dropped unknown service {id}");
             return Ok(());

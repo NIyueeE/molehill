@@ -1539,7 +1539,17 @@ impl SessionCtx {
         // The verdict precedes any command for this service: everything the
         // per-service task queues goes through the same writer, so answering
         // first keeps `Ok` ahead of the first `CreateDataChannelFor`.
-        self.send_ack(&Ack::Ok).await?;
+        //
+        // A transparent claim is the exception in *where its handle is
+        // published*, not in command order: it has no public listener and sends
+        // no request until a client-opened lane arrives, and that lane is opened
+        // only after this verdict. Publish the handle first so a lane that races
+        // the acknowledgement finds a live queue instead of being closed as an
+        // unknown service (the post-block `early eof` storm).
+        let transparent = matches!(&bound, BoundEndpoint::Transparent);
+        if !transparent {
+            self.send_ack(&Ack::Ok).await?;
+        }
 
         // A claim's lanes are charged to the session's valve as they arrive
         // (see `LaneValve`). The counter is cloned here, so the transparent
@@ -1583,6 +1593,9 @@ impl SessionCtx {
         }
         session.services.insert(service_id, handle);
         drop(guard);
+        if transparent {
+            self.send_ack(&Ack::Ok).await?;
+        }
         info!(service = %service.name, "Control channel established");
         Ok(())
     }
