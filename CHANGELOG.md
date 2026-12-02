@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stale drop report can no longer replace a freshly rebuilt transparent
+  claim.** A local rebuild deregisters the old claim, whose transparent task
+  then reports `ServiceDropped`; that report can arrive after the replacement
+  registration is already active. Re-registering on it replaced the fresh
+  handle and left the claim dialling into `early eof` for ever. A service now
+  ignores drop reports for two seconds after a rebuild, long enough for the old
+  data plane's teardown to arrive.
 - **A stage boundary no longer makes the tunnel pool swap carriers around an
   interactive pairing.** The traffic-class reading can flip twice in fifty
   milliseconds while the harness changes paths; the pool acted on each reading,

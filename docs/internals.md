@@ -346,8 +346,11 @@ How a claim's lane set is opened, held and repaired:
   held while it waits. The server publishes a transparent claim's new channel
   queue before acknowledging its registration; the claim has no public listener
   and requests no lane before that acknowledgement, so this closes the window in
-  which an immediately opened lane was closed as an unknown service. A channel
-  that arrives after a lane ended is paced: 250 ms
+  which an immediately opened lane was closed as an unknown service. A service
+  ignores drop reports for two seconds after a rebuild: the old transparent task
+  reports its own teardown as `ServiceDropped`, and that stale report must not
+  replace the handle the rebuild just registered. A channel that arrives after a
+  lane ended is paced: 250 ms
   (`TRANSPARENT_REPLACE_BACKOFF`) before the start command is written, so a peer
   that cannot serve it is not polled in a tight loop.
 - Which lane a packet rides is decided **per flow**, and the decision is kept:

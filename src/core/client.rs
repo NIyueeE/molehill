@@ -912,6 +912,7 @@ impl Client {
             shutdown_rx,
             services: HashMap::new(),
             pending_drops: Vec::new(),
+            rebuilt_at: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "multiplex")]
             refuse_tx: refuse_tx.clone(),
             refuse_rx,
@@ -3371,6 +3372,25 @@ const LANE_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(3
 #[cfg(mh_l3_client)]
 const LANE_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// How long a rebuilt service ignores the server's drop report for the data
+/// plane that just ended.
+///
+/// A local rebuild deregisters the old claim, which makes its transparent task
+/// return and report `ServiceDropped`. That report describes the old handle and
+/// can arrive after the new registration's verdict. Re-registering on it
+/// replaces the fresh handle with another one and strands the claim; the
+/// nine-minute reproduction logged that second register and then `early eof`
+/// for ever. The grace covers the asynchronous teardown without hiding a
+/// failure of the new data plane for more than a moment.
+const REBUILD_DROP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a drop report at `now` still belongs to the data plane rebuilt at
+/// `at`. A future timestamp is treated as just rebuilt too: the safe answer is
+/// to ignore the report.
+fn within_rebuild_grace(at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(at) < REBUILD_DROP_GRACE
+}
+
 /// The least time between two lanes moving between claims.
 ///
 /// Lending is a *slow* policy — where a lane should live, not what to do about a packet
@@ -4663,6 +4683,9 @@ struct ClientSession {
     /// flight*. They are re-registered once that registration is done rather
     /// than from inside it, which would nest one verdict wait in another.
     pending_drops: Vec<ServiceId>,
+    /// When each service last finished a rebuild. A drop report inside
+    /// [`REBUILD_DROP_GRACE`] belongs to the data plane that rebuild replaced.
+    rebuilt_at: std::sync::Mutex<HashMap<ServiceId, std::time::Instant>>,
     /// Where a failed channel open reports its group, and the session loop's end
     /// of it: the loop is the only place that can write a session command
     /// (§4.465).
@@ -4956,6 +4979,7 @@ impl ClientSession {
                                     },
                                 );
                                 self.register(id, &nonce, &mut rd, &mut wr).await?;
+                                self.note_rebuilt(id);
                                 self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
                                 info!("Service {id}: data plane rebuilt");
                             }
@@ -5005,6 +5029,9 @@ impl ClientSession {
     /// rejected as a stale nonce. Each service builds a fresh pool when it
     /// re-activates.
     fn services_to_reregister(&mut self) -> Vec<ServiceId> {
+        if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+            rebuilt.clear();
+        }
         #[cfg(feature = "multiplex")]
         self.pools.clear();
         for entry in self.services.values_mut() {
@@ -5532,6 +5559,24 @@ impl ClientSession {
     )]
     fn note_lane_drain(&self, _id: ServiceId, _lane: [u8; 4], _state: u8) {}
 
+    /// Remember that a service's fresh data plane is ready for teardown reports
+    /// from its predecessor to arrive.
+    fn note_rebuilt(&self, id: ServiceId) {
+        if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+            rebuilt.insert(id, std::time::Instant::now());
+        }
+    }
+
+    /// Whether a drop report describes the data plane a rebuild just replaced.
+    #[must_use]
+    fn recently_rebuilt(&self, id: ServiceId) -> bool {
+        self.rebuilt_at.lock().is_ok_and(|rebuilt| {
+            rebuilt
+                .get(&id)
+                .is_some_and(|at| within_rebuild_grace(*at, std::time::Instant::now()))
+        })
+    }
+
     /// Re-register every service the server reported dropped while this
     /// session was busy answering a registration.
     async fn drain_dropped<R, W>(&mut self, nonce: &Nonce, rd: &mut R, wr: &mut W) -> Result<()>
@@ -5540,6 +5585,10 @@ impl ClientSession {
         W: AsyncWrite + Unpin,
     {
         while let Some(id) = self.pending_drops.pop() {
+            if self.recently_rebuilt(id) {
+                debug!(service = %id, "ignoring a drop report for the data plane a rebuild just replaced");
+                continue;
+            }
             self.re_register(id, nonce, rd, wr).await?;
         }
         Ok(())
@@ -5864,7 +5913,9 @@ impl ClientSession {
         // rebuilds both.
         debug!(service = %entry.slot.service.name, "Service dropped by the server, re-registering");
         entry.state = ServiceState::Registering;
-        self.register(id, nonce, rd, wr).await
+        self.register(id, nonce, rd, wr).await?;
+        self.note_rebuilt(id);
+        Ok(())
     }
 
     /// Tell the lane allocator a service is gone, so its claim stops counting
@@ -5898,6 +5949,9 @@ impl ClientSession {
         #[cfg(mh_l3_client)]
         self.forget_claim(id);
         if self.services.remove(&id).is_some() {
+            if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+                rebuilt.remove(&id);
+            }
             debug!("Deregistering service {id}");
             write_session_cmd(wr, &SessionCmd::Deregister(id)).await?;
         }
@@ -5915,6 +5969,27 @@ mod tests {
         reason = "tests unwrap and expect on values they just constructed"
     )]
     use super::*;
+
+    /// A transparent task reports the old data plane's death after a local
+    /// rebuild has already registered its replacement. That report is stale;
+    /// one for a data plane that failed later is not.
+    #[test]
+    fn a_drop_report_inside_the_rebuild_grace_is_stale() {
+        let now = std::time::Instant::now();
+        assert!(within_rebuild_grace(
+            now.checked_sub(std::time::Duration::from_millis(300))
+                .unwrap(),
+            now,
+        ));
+        assert!(!within_rebuild_grace(
+            now.checked_sub(REBUILD_DROP_GRACE).unwrap(),
+            now,
+        ));
+        assert!(within_rebuild_grace(
+            now.checked_add(std::time::Duration::from_secs(1)).unwrap(),
+            now,
+        ));
+    }
 
     /// The wait a claim pays between lane dials: a second, doubling, capped —
     /// so a claim that lost its lane to a network condition is back within a
