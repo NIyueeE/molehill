@@ -278,22 +278,19 @@ The supported combinations are:
 The Linux recipes below are the reference shape; the macOS and Windows server
 sections follow them.
 
-Both Linux recipes start from the same two facts:
+Both Linux recipes start from the same three facts:
 
 - **The claimed address is not a listener.** Nothing may bind it on the server;
   the server needs a route that hands its packets to the TUN device.
 - **The client owns the address.** Its TUN device carries the claimed address,
   and a source rule sends the replies the local application emits back into the
   tunnel.
-- **The TUN MTU is the packet-size lever — and, since v0.11.0, the smaller
-  half of it.** A userspace data path pays per packet, so the MTU decides how
-  many packets a given byte rate costs. Measured on one host, the same bulk
-  flow through an L3 claim moved **1.84×** the throughput at an 8000-byte TUN
-  MTU (with a link MTU to match) than at 1400, at **a third** of the CPU per
-  byte — and at that packet size one L3 flow matches the forwarding path on
-  the same host
-  ([Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model)).
-  v0.11.0 narrows the gap at 1400 too: the daemon now attaches the device with
+- **The TUN MTU is the packet-size lever — and the smaller half of it.** A
+  userspace data path pays per packet, so the MTU decides how many packets a
+  given byte rate costs. The dated measurement at 1400 and 8000 bytes, with its
+  post-offload caveat, is in
+  [Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
+  The daemon also narrows the gap at 1400: it attaches the device with
   `IFF_VNET_HDR` and declares its segmentation offloads, so the kernel hands
   the reader GSO super-frames (up-to-64 KiB units) instead of one 1400-byte
   packet per read — the packing that lever bought, taken by the binary. The
@@ -867,20 +864,14 @@ A molehill process runs its I/O on a Tokio runtime sized to `min(8, available
 cores)` worker threads; `TOKIO_WORKER_THREADS` overrides that count.
 
 The trade is between latency and CPU, and the default takes latency. Fewer
-threads costs less CPU: a worker with nothing to run still looks for work, so each
-extra one spends time on bytes another thread is already moving — on the
-benchmark host, one thread per core cost roughly a third more CPU per carried Gbit
-than four. But fewer threads also means a **new connection's handshake queues
-behind whatever is already running**: with four bulk streams, the per-connection
-handshake measured 26.5 ms in the first stage of a run against 13.0 ms with eight
-workers, and 11.6 against 1.2 in a second run in the opposite order — while an idle
-stage read about 1 ms either way.
-
-**Treat that as a direction, not a figure.** A stage's first minute ranges from
-1.2 to 26.5 ms across runs on this host at either setting, which is wider than the
-difference between them; both paired comparisons favoured eight, and a default is a
-judgement rather than a published number. If a deployment's arrivals matter, set
-the value and measure its own path.
+threads can reduce CPU usage: an idle worker still looks for work, so extra
+threads may spend time on bytes another thread is already moving. But fewer
+threads also means a **new connection's handshake queues behind whatever is
+already running**. First-stage handshake readings varied more between runs
+than between thread settings on the benchmark host, so treat the thread count
+as a setting to measure on your own deployment rather than a published speed
+figure. If a deployment's arrivals matter, set `TOKIO_WORKER_THREADS` and
+measure its own path.
 
 Lower it when CPU is the scarce resource: `TOKIO_WORKER_THREADS=4` is the setting
 to measure on a small box serving many long-lived streams, and raise it further
@@ -899,6 +890,6 @@ are the limit.
 - The shared token is mandatory. Use long random values.
 - `allow_ports` is your authorization boundary: only list what clients genuinely need. Without it, the server exposes nothing regardless of what clients request.
 - The config file contains tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Tokens are masked (`MASKED`) in logs.
-- Use the `noise` transport when traffic traverses untrusted networks; `plain` forwards unencrypted.
+- Use `data_enable = true` when traffic traverses untrusted networks; `false` leaves data channels plain. The control channel is always Noise.
 - Noise private keys are secrets too.
 

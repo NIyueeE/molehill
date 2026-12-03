@@ -3,7 +3,8 @@
 One model produces every performance number in this repository, and this page
 owns its method: what is measured, how a metric is defined, how to read a
 chart, what the numbers may be compared with, and how to reproduce a run. The
-published numbers themselves are in the [README](../README.md#benchmarks).
+published release tables are in the [README](../README.md#benchmarks) and the
+[peer comparison](#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
 Chinese mirror: [benchmarks.zh.md](benchmarks.zh.md).
 
@@ -1079,13 +1080,12 @@ TUN boundary; the shipped one declares its segmentation offloads and receives
 GSO super-frames — see the retraction-turned-correction below. The paired
 evidence for the fix is a single-flow smoke A/B: 2.0 → 3.4 Gbit/s. The staged
 L3 clean cell cannot carry an absolute comparison against this section's 4.335:
-it has moved by more than a third between this release's sweeps on this host
-(the published one reads 5.859 Gbit/s) while one run's own two clean readings
-agree to under 1 % — the cell is the row's least stable, and the pair inside a
-run is what it supports. "Does not scale with flows" and "packet size is the
-lever" both survive — but the packet size inside the device is no longer the
-operator's alone to set, and the serialized per-packet reader is no longer the
-whole of the ceiling.
+the published 2026-12-03 sweep reads 5.220 Gbit/s at `clean` and 14.735 at
+`clean#2`, so the staged cell's absolute throughput is not stable enough to price
+the old packet-size result. "Does not scale with flows" and "packet size is the
+lever" remain the conclusions of the paired measurement above, but the packet
+size inside the device is no longer the operator's alone to set, and the
+serialized per-packet reader is no longer the whole of the ceiling.
 
 **What the ceiling then is.** The same topology, with the TUN MTU at 8000 and
 the link MTU at 9000, against the forwarding path with its pool capped — the
@@ -1332,20 +1332,25 @@ The lowest `nps` tunnel-leg reading is 16.4 ms (`udp_blocked@tunnel`); its
 
 ### Warm and cold
 
-The staged schedule's first stage and its last carry the **same condition**, and they
-disagree by a factor of six at the median. Both numbers are real and they answer
-different questions:
+A 2026-11-02 scaled diagnostic (`--scale 0.2`) measured the cold/warm split: the
+staged schedule's first stage and its last carry the **same condition**, and in
+that run they disagreed by a factor of six at the median. Both numbers are real
+and they answer different questions:
 
 | | p50 | p90 | p99 |
 |---|---|---|---|
 | first `clean` stage, minutes after start | 12.13 ms | 51.65 ms | 103.70 ms |
 | last `clean#2` stage, the same run | **1.87** | **2.27** | **15.07** |
 
-Read against TCP on the same cell — p50 2.24 ms, p99 2.58 — **the warm carrier is faster
+The 2026-12-03 release sweep does not reproduce the old median gap in its p99
+readings: L4 reads 1.881 ms at `clean` and 1.703 at `clean#2`. The distributions
+below remain the diagnostic that named the mechanism, not the release record.
+
+Read against TCP on the same cell — p50 2.24 ms, p99 2.58 — **the warm carrier was faster
 at the median and at the ninetieth percentile and slower at the ninety-ninth**, while the
-first stage after a restart is six times worse at the median than the carrier will be.
-So a deployment is choosing between a carrier that beats TCP once it has been running and
-one that is slower for the first stage of a run.
+first stage after a restart was six times worse at the median than the carrier would be.
+In that diagnostic, a deployment was choosing between a carrier that beat TCP once it had
+been running and one that was slower for the first stage of a run.
 
 **And that stage's cost is not a start-up cost.** Within it the latency *rises*: the stage's
 first twenty arrivals sit at 2.14 ms — the speed the carrier keeps — and its remaining few

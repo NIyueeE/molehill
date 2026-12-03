@@ -118,7 +118,7 @@ A typical setup:
 > connection it happens on, in both directions. Upgrade both ends together;
 > there is no mixed-version deployment.
 >
-> **Upgrading to 0.11.2 (protocol v5.2)**: the wire is v5.2. `StartForwardTcp` is gone — every TCP data channel is a stripe group, starting at one data channel and growing under backpressure — and the registration carries `max_udp_workers`. A 0.11.1 (v5.1) peer is refused on the connection it happens on; upgrade both ends together.
+> **Upgrading to 0.11.2 (protocol v5.2)**: the wire is v5.2. `StartForwardTcp` is gone — every TCP data channel is a stripe group — and the registration carries `max_udp_workers`. A 0.11.1 (v5.1) peer is refused on the connection it happens on; upgrade both ends together.
 > **Upgrading to 0.11.2 (flat Noise tables)**: the handshake is fixed KK and
 > the wire tables are flat. Replace `[client.transport]` / `[client.transport.noise]`
 > with `[client.noise]`, `[server.transport.noise]` with `[server.noise]`, and
@@ -126,15 +126,16 @@ A typical setup:
 > `local_private_key` to `private_key` and `remote_public_key` to
 > `public_key`. KK needs both sides' keys, so the server adds the client's
 > public key and the client adds its own private key (one `molehill --genkey`
-> per host). `type = "noise"` becomes the absent `data_enable` (default true),
-> and `type = "plain"` becomes `data_enable = false`. `pattern`, `psk`,
+> per host). `type = "noise"` becomes `data_enable = true` (or an absent key on a
+> forwarding client, where the default is true), and `type = "plain"` becomes
+> `data_enable = false`. `pattern`, `psk`,
 > `psk_location`, `resume` and `proxy` have no replacement. See
 > [Transport](./transport.md#migrating).
 
 ### Migrating to 0.10: removed keys
 
-The tunnel pool is one per-carrier pool per session, pinned at the count its
-configuration names — so the keys that described a pool's *initial* size, a
+The tunnel pool is one per session, pinned at the count its configuration
+names — so the keys that described a pool's *initial* size, a
 per-service pool, or a late-0.8 health check are gone. A config that still carries one does not
 start: the refusal names every key it found and what to write instead (a bare
 "unknown field" tells you *that* something is wrong without telling you what to
@@ -165,11 +166,9 @@ service type now:
 | `[client.services.<name>].mode` | Nothing: the shape follows the protocol — a forwarding service multiplexes, a transparent claim never does |
 
 A claim's channels *are* its carrier connections — a claim's throughput is the
-sum of connections rather than of streams — so multiplexing one is framing for
-nothing: on the same host and workload the same claim on its own connection
-moved 6 % fewer wire bytes, took 33 % less CPU per packet and carried 65 % more
-round trips per second
-([Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness)).
+sum of connections rather than of streams — so multiplexing one adds framing
+without adding aggregation. The measured trade is in
+[Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
 ### Migrating to 0.11: the carrier and the pool's clock
 
@@ -263,17 +262,19 @@ flowchart TD
 
 | Decision | Option | What you give up / gain |
 |---|---|---|
-| `tunnels` | `1` | one tunnel for everything: no aggregation across flows, and one loss event stalls every stream sharing the retransmit domain. Measured as the worst configuration on every path |
-| `tunnels` | `4` (default) | aggregates beyond a single flow and isolates head-of-line blocking between tunnels; `4 × 64` concurrent connections |
-| `tunnels` | `8+` | more parallel tunnels (more NAT mappings) and a proportionally higher connection ceiling; measured worth +77 % throughput from one tunnel to eight on a clean fast path |
-| carrier | (no key) | the data plane dials mhd and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement. The fallback is a statement about *establishment*, not about *which is faster*: measured on the leg the carrier crosses, mhd is the carrier for an impaired path — its interactive tail is 11× tighter at 1 % loss and 3.8× at 5 % — and TCP is the carrier for a clean path and for bulk, where it carries 1.2–2.8× more — and a session whose services are all bulk ends up on it entirely, one datagram tunnel kept warm for whatever appears later ([Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19), which states each row's leg) |
+| `tunnels` | `1` | one tunnel for everything: no aggregation across flows, and every stream shares the tunnel's loss and backpressure |
+| `tunnels` | `4` (default) | aggregates beyond a single flow and isolates head-of-line blocking between tunnels |
+| `tunnels` | `8+` | more parallel tunnels (more NAT mappings) and a proportionally higher connection ceiling |
+| carrier | (no key) | the data plane dials mhd and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement. The fallback is a statement about *establishment*, not about *which is faster*: on the carrier's own leg, mhd lowers the interactive tail under loss, while TCP wins the clean-path and bulk comparisons. A session whose services are all bulk ends up on TCP entirely, with one datagram tunnel kept warm for whatever appears later ([Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19), which states each row's leg) |
 | `data_enable` | `false` | data channels are plain; lowest per-byte cost. The control channel stays KK |
-| `data_enable` | `true` (default) | every data and lane channel is protected: a TCP tunnel by a KK handshake of its own, an `mhd` stream by a key derived from its lane's handshake, so only a lane's first stream pays that handshake. The CPU cost is the AEAD per byte, with no extra round trip |
-| pool establishment | (no key) | the pool's `tunnels` connections are dialed at service start, not on the first visitor: nothing is paid at request time, and the cost is `tunnels` idle connections (measured at 0.5–0.8 MiB RSS and 2.6 FDs each, no threads) |
+| `data_enable` | `true` (forwarding default) | every data and lane channel is protected: a TCP tunnel by a KK handshake of its own, an `mhd` stream by a key derived from its lane's handshake, so only a lane's first stream pays that handshake. The CPU cost is the AEAD per byte; after the lane's first stream, a new stream adds no extra round trip |
+| pool establishment | (no key) | the pool's `tunnels` connections are dialed at service start, not on the first visitor: pool establishment is not paid at request time, and the cost is `tunnels` idle connections |
 | `max_udp_workers` | 2 (default) | UDP only: the ceiling on the service's worker set. It starts one data channel and grows only when the server asks (queue pressure), then retires an idle worker; distinct visitors shard across the live workers and one visitor is never split across channels. It does not raise the datagram ceiling, whose measurement is in [Benchmarks](benchmarks.md#the-udp-queue-question-a-molehill-only-diagnostic) |
 
 The measured cost of each option — including the figures these trade-offs come
 from, and their provenance — is in [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
+The v1.0.0 release sweep and its per-leg tables are in
+[Benchmarks](benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
 **Validate the choice** with the exposure you care about: `ping` / in-game
 feel for latency, `iperf3` on the exposed port for raw throughput, and the
@@ -386,26 +387,26 @@ service always multiplexes (there is no `mode` to write), and a
 - The decision belongs to the client alone; the server adapts per connection
   automatically.
 - Per-tunnel buffering is bounded by internal defaults (32 MiB yamux receive
-  window, 64 streams) — bounded loss backlog without throughput loss; the
-  values are fixed because yamux couples them (see internals.md).
+  window, 64 streams) — bounded loss backlog; the values are fixed because
+  yamux couples them (see internals.md).
 - **The pool is established at service start and pinned.** All `tunnels`
-  connections are dialed when the service activates, so the first visitor pays
-  nothing (the setup cost is paid before it arrives) and the capacity a
-  deployment offers does not depend on what it happened to be doing a minute
-  ago. The pool is never resized for load, and idle tunnels are never reaped.
+  connections are dialed when the service activates, so the first visitor does
+  not pay the pool-establishment cost (it is paid before the visitor arrives),
+  and the capacity a deployment offers does not depend on what it happened to be
+  doing a minute ago. The pool is never resized for load, and idle tunnels are never reaped.
 - **Repair is the one exception**, and it is not growth: a tunnel that dies is
   replaced until the count is met again, so a single failure cannot shrink a
   deployment permanently. What is *not* repaired is the count itself — a pool
   that needs to be wider needs `tunnels` raised and the client restarted, which
   is the point: capacity is a configuration decision, not a runtime one.
-- `tunnels = N` is how many carrier connections that carrier's pool holds.
+- `tunnels = N` is how many carrier connections the session's pool holds.
   Independent TCP flows isolate head-of-line blocking (a lost segment stalls
   only its own tunnel) and aggregate beyond a single flow's congestion window.
   If a tunnel dies, opens transparently fall through to the survivors and the
-  repair tick dials a replacement. Default: 4
-  count when that is larger); `1` reproduces single-tunnel behavior at a
-  measured cost — one tunnel was the worst configuration on every path in the
-  model's cells, because every stream then shares one congestion window.
+  repair tick dials a replacement. Default: 4. `1` removes cross-tunnel
+  aggregation, so every stream shares one tunnel's loss and backpressure. The
+  measurements behind the sizing are in
+  [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 - **What happens when the load exceeds the pool** is sharing, not growth: the
   streams spread over the tunnels that exist, up to 56 per tunnel, and a
   visitor that arrives when every tunnel is at that ceiling waits briefly for a
@@ -422,9 +423,10 @@ service always multiplexes (there is no `mode` to write), and a
   `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one and disables the fallback; the
   comparison itself is in
   [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
-  The crypto stack is unchanged — with
-  data encryption on, the same Noise handshake wraps each mhd session — and
-  yamux still carries the data channels, so `tunnels` applies as usual. The
+  With data encryption on, an mhd lane's first stream runs the Noise KK
+  handshake and later streams derive their keys from the lane root. A TCP lane
+  still carries its data channels as yamux streams; an mhd lane carries its own
+  native streams, so `tunnels` applies to both as the pool width. The
   server opens its UDP listener lazily — the first registration that
   declares the `mhd` carrier triggers the bind, and a bind failure is a
   precise registration rejection; servers whose clients never use mhd never
@@ -434,24 +436,7 @@ service always multiplexes (there is no `mode` to write), and a
   tunnel. If neither side sets a data
   address, **TCP control and UDP mhd share one port number**: TCP and UDP
   are distinct protocols, so both sockets bind the same port without
-  conflict (remember to open both protocols in the firewall/NAT). Fixed mhd
-  parameters (recorded
-  for comparability): stream mode, nodelay 10 ms interval, fast-resend 2,
-  congestion control off, snd window 8192 / rcv window 4096 segments
-  (the send window is the throughput ceiling on a lossy path: 2048 carried
-  533 Mbit/s at the ~44 ms round trip such a path settles at, and 8192 with
-  the peer's 4096-segment window as the cap both removes that ceiling and
-  leaves a clean path's numbers where they were),
-  **datagram size follows the path** (1400 bytes — what any path carries —
-  up to 8 KiB where the path's own MTU allows it; the kernel's path-MTU
-  answer is re-read once a second, so a session on a 1500-byte path never
-  sends a datagram that would have to be fragmented), 32 MiB socket
-  buffers. Keepalive: a 2 s adapter-level PING/PONG
-  keeps idle tunnels warm (NAT mappings) and probes the path RTT; a
-  vanished peer is only confirmed on the next write: a session ends when a
-  segment has been retransmitted ~20 times **and** the send window has stood
-  still for five seconds, so a peer that is merely slow — acknowledgements
-  queued behind a shaper, say — is not mistaken for one that is gone.
+  conflict (remember to open both protocols in the firewall/NAT).
 - Building without the feature removes the option entirely, and such a
   build must not see the corresponding tables at all: a config that
   contains `[client.data]` or `[server.data]` is rejected there (unknown
@@ -506,21 +491,14 @@ the mhd UDP socket there on the first mhd registration; open **both** TCP and
 UDP on that port. A service with its own `remote_addr` follows that server for
 both planes, so the client-wide `default_data_addr` does not apply to it.
 
-**Per-service overrides.** `[client.data]` holds the defaults; each service can
-override `tunnels` individually on its own `[client.services.<name>]` block, and
-nothing else about the data plane: the carrier follows the path and the shape
-follows the protocol. So one client can give a busy service a wider pool than the
-rest, or share one pool between two services, without any server configuration
-change: the server adapts per connection and opens its mhd listener on the first
-registration that declares it (there
-is no per-carrier server configuration). The same overlay pattern covers the
-control defaults: `token` and `remote_addr` override `[client].default_token` and
-`[client.control].default_remote_addr`, and `retry_backoff_max` overrides
-`the control-wide cap`. A service's heartbeat is not a per-service knob: one
-session carries one timer, derived from the cadence the server declares (see
-`[client.control].default_heartbeat_timeout`). `default_data_addr` itself
-cannot be overridden per service — the data-plane endpoint follows the
-service's own server when it has one (see below).
+**Per-service overrides.** `[client.data]` holds the session-wide defaults.
+A service may override `token`, `remote_addr`, `retry_backoff_max` and its
+`noise` block; it cannot override `tunnels`, because every service of the
+session draws on the same pool. `default_data_addr` cannot be overridden per
+service either — the data-plane endpoint follows the service's own server
+when it has one (see below). A service's heartbeat is not a per-service knob:
+one session carries one timer, derived from the cadence the server declares
+(see `[client.control].default_heartbeat_timeout`).
 
 **Multiple servers.** A service can also override the server itself:
 `[client.services.<name>].remote_addr` replaces
@@ -596,11 +574,12 @@ address-only. A packet whose version is neither 4 nor 6 is dropped and counted.
 registration is refused by policy, before any device is looked at, so a client
 can never be what makes the server open a device or ask the kernel for the
 capability. A server that only forwards `tcp`/`udp` services therefore
-needs no capability for this feature at all. Enabling L3 does have a
-consequence worth stating plainly: such a client is never encrypted, so a
-server that serves one accepts plaintext connections from it, whatever
-`[server.noise]` says — the Noise keys keep applying to the clients
-that do negotiate them.
+needs no capability for this feature at all. Enabling L3 does not change the
+control channel: it remains KK. L3 lanes follow
+`[transparent.noise].data_enable`, which defaults to `false`, and a claim may
+override it under `[transparent.claims.<name>.noise]`. The server accepts the
+mode each client declares; `[server.noise]` does not force a claim's lanes to
+plaintext.
 
 **The daemon creates only the device and, on the client, the claimed
 addresses.** It installs no route, no policy rule and no firewall rule on any
@@ -634,31 +613,16 @@ client each have their own value, and they need not match.
 **The lane budget's default is two lanes per claim, and that is a trade, not
 a preference.** A claim's data path is serialized per lane — one device reader
 and one injector — so a busy claim's throughput follows its lanes, and so does
-the pressure it puts on the reader every claim shares. Both axes are measured
-(one host, one binary, five claims, eight inner flows):
-
-| lanes per claim | bulk alone | with an interactive stream beside it |
-|---|---|---|
-| 1 | 2.351 Gbit/s | 8 streams sustained, 2.35 Gbit/s plateau |
-| **2** | **3.283 (+40 %)** | **8 streams — the ramp's ceiling — 3.32 Gbit/s, p99 2 ms** |
-| 4 | 5.191 (+121 %) | **3 streams**, p99 271 ms from four, 560 ms at five |
-| 8 | 5.255 | — |
-
-Four lanes buys another 58 % of *bulk* throughput and spends the interactive
-stream's headroom doing it, which is why the default is two: the bulk ceiling is
-reachable by writing `tunnels`, and the SLO is not something a default may
-quietly break. (Measured on the pre-v0.11.0 binary; the segmentation offload
-that release takes raises the bulk column's absolute values, but the *shape* —
-the knee at two, the SLO cost past it — is the trade this table prices, and the
-SLO column is probe-bound rather than throughput-bound, so it does not move.) It is paid for in connections — `lanes x claims` of them, each a
-socket, **≈2.6 file descriptors and 0.5–0.8 MiB RSS on both ends**, plus a slot
-in the server's `[server.data].max_tunnels` global valve (unset =
-default). A claim carrying a *single* flow gains nothing from any of them
-(1.966 / 1.962 / 2.050 / 2.087 Gbit/s from one lane to eight), so a client that
-serves many claims — or whose claims each carry one connection — should write
-`tunnels` and pay for fewer. **Upgrading:** this default was one lane per claim;
-writing `tunnels` equal to the claim count is how a deployment that wants that
-behaviour back keeps it.
+the pressure it puts on the reader every claim shares. More lanes raise the
+bulk ceiling but can consume the interactive stream's SLO headroom; the dated
+measurements and their pre-v0.11.0 caveat are in
+[Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
+The cost is paid in connections: `lanes × claims` sockets, plus a slot per lane
+in the server's `[server.data].max_tunnels` global valve (unset = unlimited).
+A claim carrying a *single* flow gains nothing from additional lanes, so a
+client that serves many claims — or whose claims each carry one connection —
+should write `tunnels` and pay for fewer. **Upgrading:** this default was one
+lane per claim; writing `tunnels` equal to the claim count keeps that behaviour.
 
 Per-claim keys mirror a forwarding service's: `token`, `remote_addr`,
 `retry_backoff_max`, and `noise`. `[transparent.noise]` carries the KK key
@@ -684,10 +648,8 @@ whatever the data plane dials (mhd, falling back to TCP), and the carrier's
 session *is* the data channel, with no multiplexer above it. What a claim does
 choose is how many lanes it gets (`[transparent.data].tunnels`). A claim never
 multiplexes: its lanes are its carrier connections, and its throughput is the
-sum of them. On one host and workload the same claim on its own connection
-moved 6 % fewer wire bytes, took 33 % less CPU per packet and carried 65 % more
-round trips per second than the same claim as one stream of a pool
-([Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness)).
+sum of them. The measured comparison with a pooled stream is in
+[Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
 `[transparent.data]` takes the same keys as `[client.data]` —
 `default_data_addr` and `tunnels` — plus `lend`
@@ -834,7 +796,7 @@ anything:
 | Switch | Emitted | Carries |
 |---|---|---|
 | `MOLEHILL_MUX_STATS=1` | one line per second per tunnel | cumulative yamux framing counters (`written`, `read`, `bytes`) — frames per second, and with a CPU sample, CPU per frame |
-| `MOLEHILL_MHD_STATS=1` | one line per second per process; the arrival and channel windows are one line per second per forwarding service while it carries traffic | the carrier's cumulative counters and phase timings: runs, datagrams and payload bytes in each direction (`rx_runs`/`rx_datagrams`/`rx_bytes` and `tx_*`), and the microseconds spent in `tx_build` (the state machine filling a run), `tx_send` (the syscall that posts it), `rx_total` (one received datagram, entry to return) and its three parts — `decode`, `ack`, and `append`, the payload copy into the stream's buffer. `tx_build` and `tx_send` are timed on every pass; the receive phases are sampled one datagram in sixteen, so a reader divides by their `_n`. **`lane_seal` is the lane cipher's own seal** — once per datagram — and it is printed beside the record layer's `seal` and `open`, because the two layers were once read as one (§4.516): a sealed lane costs **0.78 s per carried Gbit** and the record layer's 32 KiB records cost 0.51, which is the whole of the bulk gap to the kernel carrier. The per-second **visitor arrival** line is the split — one line a second, because a five-second cell printed nothing against a ten-second window. `paired_*` is accept to channel pairing and `first_*` is pairing to the visitor's first byte, each as p50, p99 and max over the window — the numbers that say whether a slow arrival is a pool with no channel or a forwarding loop that did not answer. Its client-side counterpart, **`client data channel, open to prologue`**, reports the same window from the other end — `open_*` for the pool's placement plus the lane's open, `ready_*` through the tunnel prologue — because a pairing wait read on one end alone cannot say which end spent it. Six slow-wait lines are printed beside it, at `info` while this switch is on: four at the same **five-millisecond** scale, so that one wait can be read as a whole and split between the two ends: a slow mhd stream **opening** with its own split (`sel_us` selector, `hs_us` handshake, `hello_us` hello and acknowledgement), a slow **pairing** (`wait_us` until a channel exists, `write_us` for the command written on it, `paired_us` for the two), a slow **client-side open** (`us` with `hs_us` and `ack_us`), and a slow **client-side data channel** (`started_us` from spawn to first poll, `open_us` for the pool's placement plus that open, `ready_us` through the prologue) — and two at **one millisecond** on the sealed opening's own path, `mhd opening write waited for room` (`wait_us`: the selector byte waiting for the connection's admission) and `mhd tunnel open_stream took a millisecond or more` (`open_us`: the lane open that contains it, which carried a whole round trip until `DERIVED_REGISTERED_SELECTOR`). Both lines name the group the request asked for, but that is a label of intent and not an identity: a channel is handed to the pairing that takes it from a queue, so the two ends' windows are compared as distributions rather than matched event for event. One scale is the point — an instrument set four times coarser than the wait it is looking for reports a healthy system. **Collected only while this switch is set**, so a default run does not read the clock for them |
+| `MOLEHILL_MHD_STATS=1` | one line per second per process; the arrival and channel windows are one line per second per forwarding service while it carries traffic | the carrier's cumulative counters and phase timings: runs, datagrams and payload bytes in each direction (`rx_runs`/`rx_datagrams`/`rx_bytes` and `tx_*`), and the microseconds spent in `tx_build` (the state machine filling a run), `tx_send` (the syscall that posts it), `rx_total` (one received datagram, entry to return) and its three parts — `decode`, `ack`, and `append`, the payload copy into the stream's buffer. `tx_build` and `tx_send` are timed on every pass; the receive phases are sampled one datagram in sixteen, so a reader divides by their `_n`. **`lane_seal` is the lane cipher's own seal** — once per datagram — and it is printed beside the record layer's `seal` and `open`, so the lane cipher's per-datagram cost can be read separately from the record layer's per-record cost. [Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19) owns the measured carrier comparison. The per-second **visitor arrival** line is the split — one line a second, because a five-second cell printed nothing against a ten-second window. `paired_*` is accept to channel pairing and `first_*` is pairing to the visitor's first byte, each as p50, p99 and max over the window — the numbers that say whether a slow arrival is a pool with no channel or a forwarding loop that did not answer. Its client-side counterpart, **`client data channel, open to prologue`**, reports the same window from the other end — `open_*` for the pool's placement plus the lane's open, `ready_*` through the tunnel prologue — because a pairing wait read on one end alone cannot say which end spent it. Six slow-wait lines are printed beside it, at `info` while this switch is on: four at the same **five-millisecond** scale, so that one wait can be read as a whole and split between the two ends: a slow mhd stream **opening** with its own split (`sel_us` selector, `hs_us` handshake, `hello_us` hello and acknowledgement), a slow **pairing** (`wait_us` until a channel exists, `write_us` for the command written on it, `paired_us` for the two), a slow **client-side open** (`us` with `hs_us` and `ack_us`), and a slow **client-side data channel** (`started_us` from spawn to first poll, `open_us` for the pool's placement plus that open, `ready_us` through the prologue) — and two at **one millisecond** on the sealed opening's own path, `mhd opening write waited for room` (`wait_us`: the selector byte waiting for the connection's admission) and `mhd tunnel open_stream took a millisecond or more` (`open_us`: the lane open that contains it, which carried a whole round trip until `DERIVED_REGISTERED_SELECTOR`). Both lines name the group the request asked for, but that is a label of intent and not an identity: a channel is handed to the pairing that takes it from a queue, so the two ends' windows are compared as distributions rather than matched event for event. One scale is the point — an instrument set four times coarser than the wait it is looking for reports a healthy system. **Collected only while this switch is set**, so a default run does not read the clock for them |
 | `MOLEHILL_TUNNEL_STATS=1` | one line per second per process | the bytes each multiplexed tunnel has carried, as `index:delivered/written` in the pool's tunnel order (the pool-stats line beside it names the tunnels) — the L4 analogue of the lane counters, and the reading that says whether tunnels on different carriers carry materially different rates. The counters themselves are two relaxed per-poll adds on each tunnel; this switch only starts the reporter |
 | `MOLEHILL_MHD_SEAL=0` | nothing (it changes behaviour) | turns **lane-root sealing off** for one process. Sealing is on by default and is where an `mhd` lane's confidentiality comes from: a stream's key is derived from its lane's handshake, so a later stream starts without a handshake of its own. The hatch exists so the sealing cost can be A/B'd in one variable, and it is **not a deployment knob**: with it set, every `mhd` lane payload crosses the network readable, and only the control channel and any TCP tunnel stay sealed. `MOLEHILL_MHD_SEAL=1` (or unset) is the shipping behaviour |
 | `MOLEHILL_POOL_STATS=1` | one line per second per live pool | the pool's key, carrier, size, configured count, UDP floor, live streams, pinned peers, the per-tunnel `streams/pending/pinned/carrier/phase` entry, any handover in flight (`id/target:phase`), the per-tunnel cumulative mhd `datagrams_out/retransmits` pair the carrier rule judges (`-` where the tunnel does not ride mhd), and the timeline of size changes with the reason for each (`+repair:1->2`, `-dead:2->1`, `-handover:2->1`) — in a healthy run there are none, and a pool whose `size` sits below its `count` is a pool whose repair is being refused |
@@ -862,7 +824,7 @@ your workload is the [decision tree](#choosing-your-configuration-decision-tree)
 above (with the trade-offs and how to validate them). This section covers
 the per-connection knobs.
 
-From v0.4.7, molehill enables TCP_NODELAY by default on every TCP connection: the control channel, the data-plane tunnels, both ends of each data channel, the visitor-facing sockets, and the client's connection towards the local service. This benefits latency and interactive applications like SSH, rdp, Minecraft servers. However, it slightly decreases the bandwidth.
+From v0.4.7, molehill enables TCP_NODELAY by default on every TCP connection: the control channel, the data-plane tunnels, both ends of each data channel, the visitor-facing sockets, and the client's connection towards the local service. This benefits latency and interactive applications like SSH, RDP and Minecraft servers.
 
 
 TCP keepalive is also enabled by default on these sockets (20s idle time, 8s probe interval), so pooled data channels that were silently dropped by NATs or middleboxes are detected instead of being handed out to visitors.

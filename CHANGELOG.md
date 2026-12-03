@@ -25,84 +25,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Benchmarks](docs/benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19)
   prices them; a deployment that knows its traffic is bulk should pin
   `MOLEHILL_DATA_CARRIER=tcp` rather than wait to be taught.
-- **A wedge was sighted once under a soak and cannot be reproduced on demand,
-  so this release does not claim to have fixed it.** A wedge is a visitor
-  stream that stops moving while the path and the process both stay up, and the
-  soak's `wedge_count` axis exists to catch it. Since the sighting, five runs —
-  two product arms, a quarter of the host's cores, the build and the shape the
-  sighting came from, about eleven thousand samples an arm — read **0**. A run
-  that wedges reports it; a run that does not cannot prove the state
-  unreachable, and this is why the axis stays in the gate rather than being
-  declared closed.
 
-- **A fresh connection still costs more than TCP's, and the remainder is one
-  channel's own work.** `churn-16` — sixteen concurrent workers, each opening a
-  fresh connection per request, 6 400 arrivals in a round at about four thousand a
-  second — reads **p50 3.71 ms and p99 10.27 against TCP's 2.24 and 2.58**, at
-  3 545 arrivals a second against 6 728. Both numbers are worse than TCP's; the
-  tail used to be far worse and is now 4× rather than 8.5×.
+- **Historical soak wedges have not been reproduced on demand, so this release
+  does not claim to have fixed them.** A wedge is a visitor stream that stops
+  moving while the path and the process both stay up, and the soak's
+  `wedge_count` axis exists to catch it. Five focused runs since the sightings,
+  about eleven thousand samples an arm, read **0**, and the final release
+  sweep has no in-cell wedge. A run that wedges reports it; a run that does not
+  does not prove the state unreachable, so the axis stays in the gate. A
+  silence between stages is reported with its location and is not judged as an
+  in-cell wedge
+  ([Benchmarks](docs/benchmarks.md#the-standard-what-this-bench-is-for-and-what-it-may-claim)).
 
-  **What the tail was.** A visitor's channel is opened by the client and handed to
-  a queue that serves every pairing. That queue notifies *every* waiting pairing on
-  *every* arrival, and exactly one of them wins, so a visitor's wait was the number
-  of times it lost that draw: ten wakes per arrival meant the median lost about
-  five and the unlucky hundredth about a hundred. That is why the wait reached
-  nineteen milliseconds while every segment inside the path measured
-  microseconds — accepting the visitor 15 µs, the command 2 µs, the channel's own
-  open 1.73 ms at the median and 4.66 at p99, the visitor's first byte after
-  pairing 13 µs, and a woken pairing polled 14 µs later.
-
-  The channel now names the request that asked for it: both prologues carry four
-  bytes for the stripe group, and the server delivers a channel to that pairing
-  alone, keeping the shared queue for a plain visitor and for a channel whose
-  pairing has gone. Interleaved A/B, four rounds with its own twin: p99
-  **21.95 → 10.27 ms, −53 %**, outside both the materiality floor and the run's own
-  scatter, with the twin at 10.78.
-
-  **What it cost and what is left.** The median rose from 2.93 to 3.71 ms, because
-  the old median was borrowed: a visitor often took a channel that had been opened
-  for somebody else, so its own wait was short and that visitor's was long. With
-  the borrowing gone the median is the true cost of one channel — 2.1 ms of
-  client-side work (the per-stream Noise handshake and the prologue) plus transit
-  — and that is the number a later change has to move. A deployment whose traffic
-  is mostly short-lived connections should expect a p50 a little above TCP's and a
-  p99 several times it.
-
-  Where a connection is *reused* the carriers are indistinguishable: `rr-16`
-  agrees to within 1 % on the tail and 5 % on the rate.
-
-  **The handshake still sets what one open costs, and that is what a queue
-  multiplies.** A channel open measured 2 648 µs, of which 1 818 was the Noise
-  handshake, where a TCP tunnel runs one handshake and multiplexes every stream
-  inside it. Removing it by deriving each stream's keys from the lane's own was
-  built and measured three times: it takes the tail to 3.79 ms and doubles the
-  arrival rate at half the CPU per bit, and **every version cost the bulk cell**,
-  in failed samples rather than in percentages. So the route to arrival parity
-  exists and a version that keeps the bulk cell does not, yet. A deployment whose
-  traffic is mostly short-lived connections should measure its own path before
-  choosing this carrier; one whose connections are reused has nothing to trade.
-
-  **The warm carrier beats TCP and the cold one does not, and the difference is the
-  same queue under bulk.** On a clean path a run's *last* stage reads p50 **1.87 ms**,
-  p90 2.27 and p99 15.07 against TCP's 2.24 and 2.58 on the same cell — faster at the
-  median and at the ninetieth percentile, slower at the ninety-ninth — while the *first*
-  stage of the same run reads p50 **12.13**: six times the median the carrier reaches
-  minutes later, and *within* that first stage the latency **rises** — its first twenty
-  arrivals sit at 2.14 ms and the rest of it at 72.78 — so "cold start" is the wrong name
-  for it. **What is cold is localised rather than explained**: the first stage's visitors
-  wait for their data channels where the last stage's do not — 471 of that stage's ~480
-  pairings took more than five milliseconds, against **1** of the last stage's — and the
-  difference between that stage and a cell with no bulk in it is the queue, not the open:
-  without bulk the pairing runs a median of 0.95 ms. So bulk is what puts a queue in
-  front of an arrival, and the queue's depth is how long a channel open takes. The
-  congestion window is *not* the answer and is recorded as
-  a **rejected** explanation: it reaches its 2 MiB slow-start ceiling within the first
-  second of traffic and therefore cannot explain a median that is six
-  times worse across a whole stage. A deployment is therefore choosing between a carrier that is quicker than TCP
-  once it has been running and one that is slower for the first minutes of its life.
-  Two further numbers: the capacity ramp climbs **all eight levels**, and on a run whose
-  first stage happened to land well the first stage read **46.2 ms** at the 99th
-  percentile, inside the 50 ms bar.
+- **A fresh connection still pays a stream open that TCP multiplexing avoids.**
+  The current per-decision `churn-16` measurement reads p99 **7.03 ms on mhd
+  against 6.64 on TCP**, with **2 481 against 2 617** completed connections per
+  second; reused `rr-16` connections are within 21 % on p99. These are
+  cross-run readings with an A/A twin in each run, so they are directional at
+  the percent level rather than a release-sweep ranking
+  ([Benchmarks](docs/benchmarks.md#what-a-fresh-connection-costs-per-carrier-2026-11-12)).
 
 - **A visitor waiting for a data channel is shed after ten seconds, not
   twenty-five.** Five pairing waits of five seconds each was a patience nobody
@@ -114,37 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bulk-n` and `rr-16` against each run's own A/A twin: no regression, and
   `churn-16`'s tail moved from 20.4 to 19.4 ms inside its own scatter.
 
-- **The carrier no longer lets a flight outlive its own retransmission timeout.**
-  This is the defect behind every stalled arrival this release had: a packet could
-  sit unacknowledged for longer than `MIN_RTO` — a 16 MiB window on a busy lane
-  holds more than a fifth of a second of data — while the timer that should notice
-  it was armed from the *newest* packet, so a busy lane pushed it forward with every
-  send and an old hole never expired at all. The symptom was one connection in a
-  hundred arriving **0.85-4.1 s** late, with the carrier's own counters reporting,
-  correctly, that it had nothing to do. The write path now stops admitting bytes
-  once the oldest packet carrying data has been outstanding for the connection's own
-  **retransmission timeout**, which keeps the flight young enough that a timer firing
-  on it means a hole and not a deep queue, and the timer is armed from that packet
-  rather than from the newest one. Measured: the capacity cell's worst arrival over
-  sixteen level-series falls from **3 000-5 000 ms to at most 166 ms**, and the ramp
-  climbs to level five where it had not passed level one. The bound is the connection's
-  own timeout rather than a constant *because* the obvious constant costs: a flat
-  100 ms bounds a 400 ms path to a quarter of its bandwidth, and that was measured
-  (`rtt100` fell from 3.40 to 0.85 Gbit/s) before the bound was derived from the RTT.
-  With the connection's own timeout, `bulk-n` is unchanged at **11.49 Gbit/s** against
-  an A/A twin's 11.53 over nine rounds, `bulk-n` through a 400 ms path reads **5.65**
-  against a twin's 5.29, and `churn-16` (2.49 ms p50, 20.31 p99) and `rr-16` (0.46,
-  1.34) are unchanged against their own twins.
-
-- **An opening stream is exempt from the flight's age bound.** The bound that keeps a
-  flight from outliving its retransmission timer had one exception it needed and did
-  not have: a new stream's handshake is not part of that flight. Without the exception
-  a lane behind on acknowledgements — which is every lane on a lossy path — refused to
-  start a stream at all, and the visitor waited for its data channel while the tool sat
-  on the handshake. Measured as an interleaved A/B under a 100 ms, 1 % path: p50
-  identical at 202.05 against 202.06 ms, and the tail **861.7 ms against 1 426.9**, with
-  the A/A twin at 861.5 confirming the difference. Throughput unchanged: 1.68 against
-  1.71 Gbit/s, twin 1.45.
+### Added
 
 - **A forwarding group that lived for a minute and then ended says so at `INFO`.**
   Which side ends a long-lived visitor's connection is otherwise invisible: a release
@@ -159,62 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was absent from the record that reports the failure. It is `INFO` now, matching the
   server's own slow-open line, and it costs nothing on a healthy path — a healthy
   pairing waits about 2.6 ms, so the line never fires.
-
-- **A datagram that is not opening a stream no longer creates a connection.** The
-  listener's rule was "a decodable packet whose id it has never seen starts a
-  connection", and the wire format carries no binding before the handshake — so any
-  datagram that happened to decode got a `Shared`, a `Conn`, a sender task and a
-  congestion window, unauthenticated, bounded only by `MAX_CONNECTIONS`. Measured: 29
-  such lanes in one seven-minute run, their ids scattered across the whole `u32` range
-  where the client's own minter is sequential. A real client's first datagram is a
-  stream at offset zero carrying its selector byte, so a lane is now created only by
-  one of those, and the strays are dropped for free.
-
-- **A forwarding loop wakes itself when it has nothing to do, and a parked
-  reorder buffer now has a deadline.** The stripe layer's receive loop wrote only
-  when the next sequence number arrived and waited on its channel with no deadline,
-  so one frame that never came stopped the destination for as long as the transfer
-  lasted. Everything behind it piled into the reorder buffer, the bounded channel to
-  the readers filled, the readers stopped draining their carrier streams, and the
-  carrier reported — correctly — that it had nothing to do. The loop now wakes every
-  40 ms regardless, and a reorder buffer parked behind a missing sequence for two
-  seconds fails the group with a named reason instead of hanging it. Measured on the
-  capacity cell: three runs in six read p99 7.7, 9.5 and 49.2 ms where none did
-  before, and one climbs the capacity ramp to level five — and four runs in six still
-  show one multi-second stall, so this is a liveness bound and not the fix. No
-  regression on `churn-16`, `rr-16` or `bulk-n` against each run's own A/A twin.
-
-- **One stalled arrival decides the capacity measurement.** The ramp carries one
-  bulk stream and opens a fresh connection every 50 ms against an SLO of 50 ms at
-  the 99th percentile; measured on this host, 63 of 64 arrivals were fine with a
-  median of **2.11 ms** and one took **3.68 s**, so the cell reports zero carried
-  streams where the median says the SLO is met with room to spare. 3.68 s is the
-  retransmission ladder (200 ms doubling to 3.0 s by the fourth attempt) reached by
-  an opening that lost its first packet and had nothing behind it to trigger a fast
-  retransmit, and the wire legs record no drops at all. Until that is fixed, read
-  the capacity number as "did any single arrival stall" rather than as a rate, and
-  a deployment on a lossy path will see the ladder — one lost opening packet costs
-  about four seconds.
-
-- **The carrier loses throughput across a shaping schedule and does not recover
-  from it.** It is the one arm in the published record that does: from the staged
-  schedule's first `clean` stage to its repeat, `molehill` (L4) falls **8.64 →
-  7.07 Gbit/s** while `l3`, `frp`, `rathole` and `nps` are flat to within 0.4 %.
-  On the current tree the same stages read **9.21 → 4.08** and, in a second run at
-  a shorter scale, **10.66 → 4.08** — the repeat lands on the same number twice,
-  which reads as a ceiling rather than as a gradual loss, and the loss is uniform
-  across the whole stage rather than a slow start. The tunnel pool is at its full
-  width of four lanes in both stages and reports no repair or reap, so the deficit
-  is per stream, not a lost lane. What is not yet established is *which* per-stream
-  state persists: the sender's congestion window and recovery table are the
-  candidates, and the measurement that would separate them — the carrier's own
-  window across the schedule — is not in this build. Treat the `clean (repeat)`
-  column of any run against this carrier as measuring recovery rather than a
-  repeated control, and do not compare it with the first `clean` column.
-
-### Added
-
-
 
 - **A cell asks the one question a rate cannot: does a half-closed visitor still
   get its answer?** `half-close` sends a request, shuts its own send direction
@@ -375,6 +230,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the patch once upstream ships it.
 
 ### Fixed
+
+- **The carrier no longer lets a flight outlive its own retransmission timeout.**
+  This is the defect behind every stalled arrival this release had: a packet could
+  sit unacknowledged for longer than `MIN_RTO` — a 16 MiB window on a busy lane
+  holds more than a fifth of a second of data — while the timer that should notice
+  it was armed from the *newest* packet, so a busy lane pushed it forward with every
+  send and an old hole never expired at all. The symptom was one connection in a
+  hundred arriving **0.85-4.1 s** late, with the carrier's own counters reporting,
+  correctly, that it had nothing to do. The write path now stops admitting bytes
+  once the oldest packet carrying data has been outstanding for the connection's own
+  **retransmission timeout**, which keeps the flight young enough that a timer firing
+  on it means a hole and not a deep queue, and the timer is armed from that packet
+  rather than from the newest one. Measured: the capacity cell's worst arrival over
+  sixteen level-series falls from **3 000-5 000 ms to at most 166 ms**, and the ramp
+  climbs to level five where it had not passed level one. The bound is the connection's
+  own timeout rather than a constant *because* the obvious constant costs: a flat
+  100 ms bounds a 400 ms path to a quarter of its bandwidth, and that was measured
+  (`rtt100` fell from 3.40 to 0.85 Gbit/s) before the bound was derived from the RTT.
+  With the connection's own timeout, `bulk-n` is unchanged at **11.49 Gbit/s** against
+  an A/A twin's 11.53 over nine rounds, `bulk-n` through a 400 ms path reads **5.65**
+  against a twin's 5.29, and `churn-16` (2.49 ms p50, 20.31 p99) and `rr-16` (0.46,
+  1.34) are unchanged against their own twins.
+
+- **An opening stream is exempt from the flight's age bound.** The bound that keeps a
+  flight from outliving its retransmission timer had one exception it needed and did
+  not have: a new stream's handshake is not part of that flight. Without the exception
+  a lane behind on acknowledgements — which is every lane on a lossy path — refused to
+  start a stream at all, and the visitor waited for its data channel while the tool sat
+  on the handshake. Measured as an interleaved A/B under a 100 ms, 1 % path: p50
+  identical at 202.05 against 202.06 ms, and the tail **861.7 ms against 1 426.9**, with
+  the A/A twin at 861.5 confirming the difference. Throughput unchanged: 1.68 against
+  1.71 Gbit/s, twin 1.45.
+
+- **A datagram that is not opening a stream no longer creates a connection.** The
+  listener's rule was "a decodable packet whose id it has never seen starts a
+  connection", and the wire format carries no binding before the handshake — so any
+  datagram that happened to decode got a `Shared`, a `Conn`, a sender task and a
+  congestion window, unauthenticated, bounded only by `MAX_CONNECTIONS`. Measured: 29
+  such lanes in one seven-minute run, their ids scattered across the whole `u32` range
+  where the client's own minter is sequential. A real client's first datagram is a
+  stream at offset zero carrying its selector byte, so a lane is now created only by
+  one of those, and the strays are dropped for free.
+
+- **A forwarding loop wakes itself when it has nothing to do, and a parked
+  reorder buffer now has a deadline.** The stripe layer's receive loop wrote only
+  when the next sequence number arrived and waited on its channel with no deadline,
+  so one frame that never came stopped the destination for as long as the transfer
+  lasted. Everything behind it piled into the reorder buffer, the bounded channel to
+  the readers filled, the readers stopped draining their carrier streams, and the
+  carrier reported — correctly — that it had nothing to do. The loop now wakes every
+  40 ms regardless, and a reorder buffer parked behind a missing sequence for two
+  seconds fails the group with a named reason instead of hanging it. Measured on the
+  capacity cell: three runs in six read p99 7.7, 9.5 and 49.2 ms where none did
+  before, and one climbs the capacity ramp to level five — and four runs in six still
+  show one multi-second stall, so this is a liveness bound and not the fix. No
+  regression on `churn-16`, `rr-16` or `bulk-n` against each run's own A/A twin.
 
 - **A stale drop report can no longer replace a freshly rebuilt transparent
   claim.** A local rebuild deregisters the old claim, whose transparent task

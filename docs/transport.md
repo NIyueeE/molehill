@@ -57,8 +57,8 @@ There is no `pattern` key, no `psk` / `psk_location`, no
 `resume` and no dialing proxy. The handshake is KK with
 ChaCha20-Poly1305 and BLAKE2s in every build; a config that still writes any of
 those keys is refused with the replacement (or the note that there is none).
-The BLAKE2s hash runs only during the one-time handshake; the ChaCha20-Poly1305
-data path is ring-accelerated and is the same for every session.
+The BLAKE2s hash and ChaCha20-Poly1305 cipher run during the one-time
+handshake; session records use AES-256-GCM.
 
 ### Control and data channels
 
@@ -144,7 +144,8 @@ The old `[client.transport]`, `[server.transport]` and
 `local_private_key` becomes `private_key` and
 `remote_public_key` becomes `public_key`. The handshake now needs both
 sides' keys, so add the client's public key to `[server.noise]` and the
-client's private key to `[client.noise]`. `type = "noise"` becomes the
-absence of `data_enable` (default true); `type = "plain"` becomes
-`data_enable = false`; and `[client.services.<name>.transport]` becomes
+client's private key to `[client.noise]`. `type = "noise"` becomes
+`data_enable = true` (or an absent key on a forwarding client, where the default
+is true); `type = "plain"` becomes `data_enable = false`; and
+`[client.services.<name>.transport]` becomes
 `[client.services.<name>.noise]`.

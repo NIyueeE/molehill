@@ -13,6 +13,18 @@ Read `AGENTS.md` first for the rules; read this for the state.
 
 ## 0. Where to start right now (read this first)
 
+> **Current release state (2026-12-03).** `feat/v1.0.0` is clean and pushed at
+> `a7c8f8f`, a docs-only commit after measured revision `b7a8f59`; no `v1.0.0`
+> tag exists. The final record is `benches/records/results-bench-v1.0.0.json`
+> (`p3330`): 173 measured triples, `just bench gate` **PASS** without a baseline,
+> no drowned cells and no in-cell wedge. Capacity is 8/8 for control, `molehill`,
+> `l3`, rathole and nps, and 6/8 for frp. Half-close is 65 536 bytes for control,
+> both product architectures and rathole, and zero for frp and nps. The six
+> charts and four published pages are refreshed. `just check` and `just tag-check`
+> pass on the clean release commit. The investigation blockquotes and dated
+> incident records below are historical; where they describe an in-flight run or
+> an older record, this p3330 state supersedes them.
+
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
 > shaped cell tied and a release run could compare arms only on a clean path. The product's own feedback channel therefore could
@@ -627,20 +639,21 @@ commit history (`ba303aa`, `6a584d0`), and the decision they argued for — a
 generic serve path, not one trait object for both carriers — is now the shape of
 the code.
 
-### 1.0.0: the KCP carrier becomes `mhd` (branch `feat/v1.0.0`, from tag v0.11.2)
+### 1.0.0: the release state (branch `feat/v1.0.0`, from tag v0.11.2)
 
-The carrier is being rebuilt on its own code rather than another project's
-name, in six gated phases. Landed so far, each green through the fast gates
-and the full serial suite:
+The carrier was rebuilt on its own code in six gated phases. The release
+candidate is ready for a human-created tag: the final measured revision is
+`b7a8f59`, HEAD `a7c8f8f` is docs-only after it, the branch is clean and pushed,
+and no `v1.0.0` tag exists.
 
 | Commit | What |
-
 |---|---|
-| branch | `feat/v1.0.0` (never tagged; no release has been cut) |
+| branch | `feat/v1.0.0` (clean and pushed; no release tag exists) |
 | version | `Cargo.toml` `1.0.0` |
 | wire dialect | **6.0**, unreleased; `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier default | `mhd`, with `Carrier::{Tcp, Mhd}` and the `"mhd"` wire tag unchanged |
-| gates | `just check`, `just bench gate`, `just interop`, `just l3-accept` (§7 has the evidence and dates) |
+| release record | `p3330`, installed as `benches/records/results-bench-v1.0.0.json`; 173 measured triples, gate **PASS** without a baseline |
+| gates | `just check`, `just bench gate`, `just tag-check`; `just interop` and `just l3-accept` evidence remains below |
 
 The 1.0.0 line exists to make **mhd the carrier a user should want by default**,
 not merely one that passes a gate. Priorities are fixed:
@@ -727,15 +740,22 @@ Binding constraints, all still in force:
 
 ## 3. Measured baseline
 
-All numbers below are one run of the `sweep` profile on a freshly built binary at
-revision `c8b8e6f` (clean tree), one round per arm, five arms, 87 measured
-arm/scenario/cell triples. The record is
-`benches/records/results-bench-v1.0.0.json` — the release artifact, and by
-`docs/release.md` the next baseline — and `just bench gate` **PASSes** it without a
-baseline (§7). Treat them as the baseline for any structural change, not as a
-promise about a different host.
+The current release baseline is the final `p3330` sweep in
+`benches/records/results-bench-v1.0.0.json`: six arms, one round, **173 measured
+arm/scenario/cell triples**, measured on the clean committed revision `b7a8f59`.
+`just bench gate` **PASSes** it without a baseline, with no drowned cells and no
+in-cell wedge. Capacity is 8/8 for control, `molehill`, `l3`, rathole and nps,
+and 6/8 for frp; half-close is 65 536 bytes for control, both product
+architectures and rathole, and zero for frp and nps. The published tables and
+charts own the readings; see `docs/benchmarks.md`, "Where the product stands
+against the peers". Treat the record as the baseline for any structural change,
+not as a promise about a different host.
 
-### 3.1 The clean stages, against the peers (p99, lower is better)
+The three subsections below preserve the superseded `c8b8e6f` record as
+historical evidence. Their 87-triple schedule and readings do not describe
+`p3330`.
+
+### 3.1 Historical: the superseded `c8b8e6f` clean stages, against the peers (p99, lower is better)
 
 | arm | `timeline[clean]` | `timeline[clean#2]` | what it is |
 |---|---|---|---|
@@ -763,7 +783,7 @@ forwards in user space — frp draws the slow mode on the *other* stage (7.362 a
 2.234) — so a single round cannot say which arm is ahead, and this record cannot say
 whether a fresh process stays at 7.7 ms or settles in its first minutes.
 
-### 3.2 The shaped stages (molehill, p99)
+### 3.2 Historical: the superseded `c8b8e6f` shaped stages (molehill, p99)
 
 | stage | molehill p99 | what the other four read |
 |---|---|---|
@@ -780,14 +800,14 @@ and the reason to distrust its ordering is in the record: a 120-second stage at
 5 % loss completes about **215** interactive requests, so that cell's p99 is its
 third-worst sample and the arm order moves between runs (§4 F).
 
-### 3.3 Capacity
+### 3.3 Historical: the superseded `c8b8e6f` capacity reading
 
 `molehill sustained 8 of 8 streams`; l3, frp and rathole also reach eight, and
 **nps 4 of 8** — the peer fails its own capacity, which is worth knowing before
 quoting it as a comparison. (This run's per-level cells report no reading; only the
 ramp carries a count, and the gate judges the ramp.)
 
-### 3.4 What has *not* been measured on this tree
+### 3.4 What the `p3330` release record does not measure
 
 - **bulk-n against a baseline.** The gate judges the regression half only when it
   is given `--baseline`, and this is a method-changing release, so it ran without
@@ -811,9 +831,12 @@ engine's development, the L3 cycle, the mux and carrier work — is in
 numbers unchanged so an older citation still names the same round. This session's rounds (§4.512–§4.528)
 are the blockquotes above, in §0.
 
-Three questions are open on the current tree.
+Current product questions and decisions are A–F. G–I preserve the release
+investigation that produced `p3330`; they are not current blockers. The numeric
+readings in A are the historical seal-floor investigation (§4.522–§4.530);
+current per-decision numbers live in `docs/benchmarks.md`.
 
-### A. The lane cipher costs 0.78 s per carried Gbit, and the unit cannot shrink
+### A. Historical seal-floor question: the lane cipher costs 0.78 s per carried Gbit, and the unit cannot shrink
 
 **Symptom**: mhd carries **79 %** of the kernel carrier's bulk on a clean path (78.9 / 79 / 79, §4.522),
 and the whole gap is the unit of authentication — a lane must let its receiver verify each 1 399-byte
@@ -971,7 +994,11 @@ kernel carrier, and it holds. "Throughput" must never be quoted on a clean path 
 What would turn either into a claim: the same run at six rounds with the endpoints pre-registered (`--primary`), and the tunnel-leg
 staged schedule (which no published table is yet; `docs/benchmarks.md`, "What the model cannot answer").
 
-### H. The first record under the standard — what it replaces, and the merge checklist
+### H. Historical: the first record under the standard, and its merge checklist
+
+The run described here completed and was superseded. `p3330` is the final
+release record; this section keeps the method change and the publishing
+incident, not the current release state.
 
 The run in flight (`~/tmp/p380-standard-sweep.json`, five arms, `sweep` profile at revision `a1d941e` and later, ~4 h) is the
 **first record under the 定型 bench**. It replaces `benches/records/results-bench-v1.0.0.json` — measured under the eight-stage
@@ -1008,7 +1035,7 @@ the measurement:**
 - `just bench plot`'s default `--out-dir` is the results file's own directory, so forgetting `--out-dir` writes charts into
   `benches/records/` beside the evidence (twice, this session). The default should be `assets/`, or the flag should be required.
 
-### I. **The transparent path does not survive a UDP block, and never comes back** (found by the first 定型 record)
+### I. Historical: the transparent-path recovery thread, closed by `p3330`
 
 The six-arm release run (`~/tmp/p400-standard-sweep.json`, revision `27cd633`, fingerprint `3ccdbad726ff1a85`, 17 301 s, 167
 samples) is **red on the gate with 13 failures, all of them `l3`**. The l4 arms, the three peers and the control arm completed
@@ -1985,9 +2012,9 @@ The candidate was verified and kept (2026-12-01, `~/tmp/p3180-molehill-loss-pace
 
 **The release sweep is complete and green on the dependency-updated commit (2026-12-03, `~/tmp/p3330-release-sweep.json`).** The six-arm run on `b7a8f59` exited 0 after 17 256.2 s: 173 measured triples, four clean-stage SLO cells, no drowned cells and no in-cell wedge. Capacity is control 8/8, molehill 8/8, l3 8/8, frp 6/8, rathole 8/8 and nps 8/8; half-close is 65 536 bytes for control, both product architectures and rathole, zero for frp and nps. `just bench gate` **PASS** without a baseline. The record is installed as `benches/records/results-bench-v1.0.0.json`, and the six charts and four published pages are refreshed from it. Two earlier records are not release evidence: `p3310` died mid-nps and is only a partial checkpoint; `p3320` passed on `5f1a09b` but was superseded when `cargo deny` rejected the newly yanked `pin-project-lite 0.2.17`. `b7a8f59` updates that transitive dependency to the compatible `0.2.19`, so the published record names a commit containing the lockfile the release will build.
 
-### §4 I.3 **A new advisory blocks the release gate, and it is not this thread's** (2026-11-29)
+### §4 I.3 Historical: the advisory that blocked the release gate (resolved 2026-11-30)
 
-`just check` on `feat/v1.0.0` now fails at its first gate, and therefore so does `git push`:
+`just check` on `feat/v1.0.0` failed at its first gate, and therefore so did `git push`:
 
 ```
 Crate:     curve25519-dalek
@@ -2009,7 +2036,7 @@ What it means and what it does not:
 - Fixing it is a **major** version bump of a cryptography dependency (5.1.0), which is exactly the kind of change
   AGENTS §9 sends to Dependabot or to a dedicated commit — never bundled into a feature branch's push, and never used
   as a reason to bypass a gate. `--no-verify` is not an option the repository has.
-- So `feat/v1.0.0` holds **17 unpushed commits** until this is resolved, which is a deliberate, recorded state rather
+- So `feat/v1.0.0` held **17 unpushed commits** until this was resolved, which was a deliberate, recorded state rather
   than the session ritual's clean end. The work is durable in the repository; the branch just cannot leave it yet.
 
 **Resolved by a local patch, 2026-11-30.** `snow 0.10.0` is vendored under `vendor/snow` with its
@@ -2030,11 +2057,17 @@ yet. That leaves three deliberate options and no fourth:
 3. **a scoped waiver** — which this repository forbids to an agent and reserves to a human, with the reason stated:
    the defect is in the AVX-512 backend and the release image does not enable it.
 
-Until a human chooses, `feat/v1.0.0` cannot be pushed, and neither the record nor the tag can follow. The next session
-should take whichever is chosen as its own change — `just check`, then the interop and L3 suites, because the handshake
-is on the wire — and only then return to §4 I.2's last thread.
+At the time, `feat/v1.0.0` could not be pushed until a human chose a path, and
+neither the record nor the tag could follow. The next session was to take
+whichever was chosen as its own change — `just check`, then the interop and L3
+suites, because the handshake is on the wire — and only then return to §4 I.2's
+last thread.
 
-## 5. Active architecture decisions
+## 5. Architecture decisions and historical plan
+
+This section preserves the approved development plan and its dated stage
+tables. It is not the current release checklist; §0 and §1.0.0 carry the
+`p3330` release state.
 
 > **The governing plan is `MHD-FINALIZATION-PLAN.md`** (checkout root, untracked
 > on purpose — see §1, "Where the plan lives"). Its phase order supersedes the
@@ -2342,11 +2375,19 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   build silently measures the previous tree: one `cargo build --release` turned a
   91.98 ms "failure" into a 22.50 ms pass.
 - `sudo -n env MOLEHILL_MHD_STATS=1 just bench run --profile sweep --out ~/tmp/<name>.json --force`
-  — the full sweep, five arms, roughly two hours at scale 1. `just bench gate
+  — the full sweep, six arms, about five hours at scale 1. `just bench gate
   <file>` judges it; add `--baseline <record>` for the regression half.
 - `just interop`, `just l3-accept` — dialect refusal and the L3 acceptance run.
 
-**Gate evidence on this tree**
+**Current gate evidence (clean release commit)**
+
+| gate | result |
+|---|---|
+| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline; 173 measured triples, four clean-stage SLO cells, no drowned cells, no in-cell wedge; capacity 8/8 except frp 6/8. Measured at `b7a8f59`; `a7c8f8f` changes only docs/assets/records |
+| `just check` | **PASS** at `a7c8f8f` |
+| `just tag-check` | **PASS** at `a7c8f8f`; no `v1.0.0` tag exists, and the record's measured revision differs from HEAD only outside code |
+
+**Historical gate evidence (pre-1.0.0)**
 
 | gate | result |
 |---|---|
@@ -2355,7 +2396,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 | `just interop` | **3 of 3** at `83eb22e` — new server refuses an old client and keeps serving, old server refuses a new client and says so, old server rejects an unknown dialect and survives |
 | `just l3-accept` | **16 PASS, 0 FAIL** at `83eb22e` (run as root: the recipe skips with exit 77 without namespaces; `sudo -n bash bench/src/bench/utils/l3/run.sh`) |
 
-All three were re-run on this tree rather than carried over from an ancestor: this cycle changed
+Those three historical results were re-run on that tree rather than carried over from an ancestor: this cycle changed
 the stripe layer, the stats instruments and the server's stream setup, and a gate result from
 before those changes would have described a different binary.
 

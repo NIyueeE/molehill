@@ -51,7 +51,7 @@ data_enable = true
 没有 `pattern` 键,没有 `psk` / `psk_location`,没有
 `resume`,也没有拨号代理。所有构建都用 KK + ChaCha20-Poly1305 +
 BLAKE2s;仍写这些键的配置会被拒绝,并给出替代写法(或说明没有替代)。BLAKE2s
-只在一次性握手中运行;ChaCha20-Poly1305 数据路径由 ring 加速,每个会话相同。
+与 ChaCha20-Poly1305 只在一次性握手中运行;会话记录使用 AES-256-GCM。
 
 ### 控制通道与数据通道
 
@@ -129,7 +129,7 @@ claim 也可以覆盖密钥对去连第二台服务器;未设置的字段继承
 `local_private_key` 变成 `private_key`,
 `remote_public_key` 变成 `public_key`。现在的握手需要两端的密钥,
 所以要在 `[server.noise]` 里补上客户端的公钥,在 `[client.noise]` 里
-补上客户端的私钥。`type = "noise"` 变成不写 `data_enable`(默认
-true);`type = "plain"` 变成 `data_enable = false`;
+补上客户端的私钥。`type = "noise"` 变成 `data_enable = true`(转发客户端
+也可以不写,因为其默认值为 true);`type = "plain"` 变成 `data_enable = false`;
 `[client.services.<name>.transport]` 变成
 `[client.services.<name>.noise]`。
