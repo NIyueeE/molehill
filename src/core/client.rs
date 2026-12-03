@@ -33,7 +33,7 @@ use crate::transparent::lanes::{self, ClaimLoad, LaneLoad};
 #[cfg(any(feature = "multiplex", mh_l3_client))]
 use crate::transport::carrier::{Carrier, CarrierChoice};
 #[cfg(feature = "multiplex")]
-use crate::transport::carrier::{KCP_ATTEMPT_BUDGET, first_carrier};
+use crate::transport::carrier::{MHD_ATTEMPT_BUDGET, first_carrier};
 use crate::transport::{AddrMaybeCached, SocketOpts, TcpTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use backon::BackoffBuilder;
@@ -57,7 +57,9 @@ use tokio::time::{self, Duration, Instant};
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
 #[cfg(feature = "multiplex")]
-use crate::transport::multiplex::{ClientTunnel, Dialer, StreamLease, TunnelPool};
+use crate::transport::multiplex::{
+    ClientTunnel, Dialer, PoolLane, StreamLease, TunnelPool, as_lane,
+};
 
 use crate::common::constants::{
     DEFAULT_MAX_UDP_WORKERS, DEFAULT_UDP_BUFFER_SIZE, UDP_CODEL_TARGET, UDP_QUEUE_SIZE,
@@ -101,9 +103,9 @@ struct DataOpts {
     /// service of the session draws on this one pool.
     #[cfg(feature = "multiplex")]
     tunnels: usize,
-    /// Noise key config, `Some` iff the control transport is `noise`; KCP
+    /// Noise key config, `Some` iff the control transport is `noise`; mhd
     /// tunnels wrap it on top (the crypto stack is kept).
-    #[cfg(all(feature = "multiplex", feature = "kcp", feature = "noise"))]
+    #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
     noise: Option<NoiseConfig>,
 }
 
@@ -132,15 +134,70 @@ type Pins = ();
 /// byte: plain TCP, or TCP wrapped in the Noise record stream. The
 /// transport is a per-service decision (see `ClientTransport`).
 ///
-/// A `Kcp` variant is the carrier's own byte stream. A KCP *tunnel* is a yamux
-/// session whose channels are `TunnelStream`s, so this variant exists for the
-/// **direct** data channels, where the carrier's session is the channel.
+/// A `Mhd` variant is the carrier's own stream. A mhd *tunnel* is a lane whose
+/// streams are handed straight to the pool, so this variant exists for the
+/// **direct** data channels, where one stream of a lane is the channel.
 enum ClientStream {
     Plain(TcpStream),
     #[cfg(feature = "noise")]
     Noise(Box<crate::transport::NoiseStream<TcpStream>>),
-    #[cfg(feature = "kcp")]
-    Kcp(crate::transport::kcp::KcpTunnelStream),
+    #[cfg(feature = "mhd")]
+    Mhd(MhdChannel),
+}
+
+/// One direct data channel over the carrier: its lane, kept alive by the
+/// channel, and the stream the lane produced.
+///
+/// The lane must outlive the stream: its pump owns the UDP socket, and a
+/// channel that dropped its lane would lose the socket in the middle of a
+/// visitor's request.
+#[cfg(feature = "mhd")]
+struct MhdChannel {
+    _lane: std::sync::Arc<crate::transport::mhd::MhdLane>,
+    stream: crate::transport::multiplex::CarrierStream,
+}
+
+#[cfg(feature = "mhd")]
+impl std::fmt::Debug for MhdChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MhdChannel").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mhd")]
+impl tokio::io::AsyncRead for MhdChannel {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "mhd")]
+impl tokio::io::AsyncWrite for MhdChannel {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 impl std::fmt::Debug for ClientStream {
@@ -149,8 +206,8 @@ impl std::fmt::Debug for ClientStream {
             ClientStream::Plain(s) => f.debug_tuple("Plain").field(s).finish(),
             #[cfg(feature = "noise")]
             ClientStream::Noise(_) => f.debug_tuple("Noise").finish(),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(s) => f.debug_tuple("Kcp").field(s).finish(),
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(s) => f.debug_tuple("Mhd").field(s).finish(),
         }
     }
 }
@@ -158,16 +215,16 @@ impl std::fmt::Debug for ClientStream {
 impl ClientStream {
     /// Apply socket options to the underlying TCP socket.
     ///
-    /// A KCP stream has no socket of its own: its session's UDP socket is tuned
-    /// where it is created (`transport::kcp::tune_socket_buffers`), and the
-    /// per-connection TCP options have nothing to land on.
+    /// A mhd stream has no socket of its own: its lane's UDP socket is tuned
+    /// where it is created (`transport::mhd::pump`), and the per-connection
+    /// TCP options have nothing to land on.
     fn hint(&self, opts: SocketOpts) {
         match self {
             ClientStream::Plain(s) => opts.apply(s),
             #[cfg(feature = "noise")]
             ClientStream::Noise(s) => opts.apply(s.get_inner()),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(_) => {}
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(_) => {}
         }
     }
 }
@@ -182,8 +239,8 @@ impl tokio::io::AsyncRead for ClientStream {
             ClientStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             #[cfg(feature = "noise")]
             ClientStream::Noise(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -198,8 +255,8 @@ impl tokio::io::AsyncWrite for ClientStream {
             ClientStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             #[cfg(feature = "noise")]
             ClientStream::Noise(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(
@@ -210,8 +267,8 @@ impl tokio::io::AsyncWrite for ClientStream {
             ClientStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
             #[cfg(feature = "noise")]
             ClientStream::Noise(s) => std::pin::Pin::new(s).poll_flush(cx),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(
@@ -222,8 +279,8 @@ impl tokio::io::AsyncWrite for ClientStream {
             ClientStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             #[cfg(feature = "noise")]
             ClientStream::Noise(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            #[cfg(feature = "kcp")]
-            ClientStream::Kcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "mhd")]
+            ClientStream::Mhd(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -320,7 +377,7 @@ impl DataOpts {
             addr: s.endpoint_with(c.data_addr()).to_owned(),
             #[cfg(feature = "multiplex")]
             tunnels: c.tunnels(),
-            #[cfg(all(feature = "multiplex", feature = "kcp", feature = "noise"))]
+            #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
             noise: s
                 .data_enabled_with(c.noise.data_enable.unwrap_or(true))
                 .then(|| ClientTransport::noise_keys(c, s)),
@@ -379,7 +436,7 @@ impl ServiceSlot {
                 name: self.service.name.clone(),
                 service_type: self.service.service_type,
                 bind_addr,
-                // The carrier the client will **try first** (KCP where the
+                // The carrier the client will **try first** (mhd where the
                 // feature is built in, TCP otherwise). The server opens the
                 // listener that needs opening and validates nothing further: a
                 // channel that arrives on the other carrier is served exactly
@@ -419,6 +476,18 @@ enum SessionRequest {
     /// Drop a service: the server releases its public endpoint while the
     /// session keeps serving its siblings.
     Deregister(ServiceId),
+    /// Rebuild one service's data plane: deregister it and register it again.
+    ///
+    /// The claim's own replacement path cannot always recover it — a carrier that
+    /// was blocked for a while leaves lanes that join and carry nothing, which
+    /// eleven fixes on the lane path each moved rather than ended (`HANDOFF.md`
+    /// §4 I). A **rebuild** puts the claim through the path that is healthy in
+    /// every run's first seconds: deregister (which forgets the claim, its lanes
+    /// and its hub members on both ends) and register again (which opens the
+    /// member set the client just asked for). One visible reconnect per claim per
+    /// block, which is what every peer in the record already does.
+    #[cfg(mh_l3_client)]
+    Restart(ServiceId),
     /// Ask the peer to stop using one of a claim's lanes, or to take it back.
     ///
     /// The allocator decides (it is the only thing that reads the evidence) but
@@ -830,6 +899,10 @@ impl Client {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (ask_tx, ask_rx) = mpsc::unbounded_channel::<crate::status::SessionAsk>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        #[cfg(feature = "multiplex")]
+        let (refuse_tx, refuse_rx) = mpsc::unbounded_channel();
+        #[cfg(not(feature = "multiplex"))]
+        let (_refuse_tx, refuse_rx) = mpsc::unbounded_channel();
         let session = ClientSession {
             remote_addr: key.addr.clone(),
             transport,
@@ -840,6 +913,10 @@ impl Client {
             shutdown_rx,
             services: HashMap::new(),
             pending_drops: Vec::new(),
+            rebuilt_at: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "multiplex")]
+            refuse_tx: refuse_tx.clone(),
+            refuse_rx,
             #[cfg(feature = "multiplex")]
             pools: HashMap::new(),
             #[cfg(feature = "multiplex")]
@@ -912,6 +989,13 @@ struct RunDataChannelArgs {
     /// The nonce the server issued for the control session: a v4 data channel
     /// authenticates with it, not with the session's auth digest.
     session_nonce: Nonce,
+    /// Where a failed open reports its group, so the server's gather can fail the
+    /// attempt at once instead of waiting out its budget (§4.460).
+    ///
+    /// Only the multiplexed path opens channels, so a build without it has no
+    /// reader for this sender.
+    #[cfg(feature = "multiplex")]
+    refuse_tx: mpsc::UnboundedSender<(ServiceId, [u8; 4])>,
     /// The service this channel is for. Every v4 channel announces it with the
     /// four-byte prologue before the server's forwarding command arrives.
     service_id: ServiceId,
@@ -931,10 +1015,10 @@ struct RunDataChannelArgs {
     channels: std::sync::atomic::AtomicU64,
     /// Shared UDP hub for the service; `Some` iff this is a UDP service.
     udp: Option<Arc<UdpHub>>,
-    /// The service's Noise keys, when its control transport is `noise`: a KCP
+    /// The service's Noise keys, when its control transport is `noise`: a mhd
     /// data channel carries the same record stream a TCP one does, so it is
     /// wrapped under exactly the same rule.
-    #[cfg(all(feature = "multiplex", feature = "kcp", feature = "noise"))]
+    #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
     noise: Option<NoiseConfig>,
     /// Stripe-group registry of the service session: stripes of one
     /// visitor connection arrive as independent data channels and park
@@ -1135,18 +1219,27 @@ impl RunDataChannelArgs {
 /// TCP goes through the service's transport (`ClientTransport`, so Noise is
 /// applied where the control channel's wire stack says it should be) with the
 /// usual retry: a visitor may arrive while the server is briefly unreachable.
-/// KCP opens a session on the data endpoint directly — the carrier owns its own
+/// mhd opens a session on the data endpoint directly — the carrier owns its own
 /// socket stack — and its reliability makes the retry loop meaningless: a lost
-/// datagram is KCP's business, and there is no connect error to retry on.
+/// datagram is mhd's business, and there is no connect error to retry on.
 async fn connect_direct_channel(args: &RunDataChannelArgs) -> Result<ClientStream> {
-    // KCP first, where the endpoint's choice still allows it: an attempt is
+    // mhd first, where the endpoint's choice still allows it: an attempt is
     // bounded, and a path that cannot bring a session up in that budget is one
     // where UDP is going nowhere — the fallback turns that into a delay on this
     // channel rather than a data plane that never comes up.
-    #[cfg(all(feature = "multiplex", feature = "kcp"))]
-    if args.carrier.try_kcp() {
+    #[cfg(all(feature = "multiplex", feature = "mhd"))]
+    if args.carrier.try_mhd() {
         let remote_addr = {
             let mut probe = args.remote_addr.clone();
+            // The address a claim's lane actually dials. The acceptance's claim
+            // lane completes its handshake in a millisecond without the server
+            // ever accepting a connection, so *where* it dials is the fact that
+            // decides whether this is a routing bug or a resolution one.
+            debug!(
+                service = %args.service_id,
+                addr = %probe.addr,
+                "data channel: resolving the dial address"
+            );
             probe
                 .resolve()
                 .await
@@ -1159,27 +1252,41 @@ async fn connect_direct_channel(args: &RunDataChannelArgs) -> Result<ClientStrea
         let noise = args.noise.as_ref();
         #[cfg(not(feature = "noise"))]
         let noise = None;
-        match tokio::time::timeout(
-            KCP_ATTEMPT_BUDGET,
-            crate::transport::kcp::connect_stream(remote_addr, noise),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => {
-                args.carrier.reached_kcp();
-                return Ok(ClientStream::Kcp(stream));
+        let lane_id = crate::transport::multiplex::next_tunnel_id();
+        let attempt = tokio::time::timeout(MHD_ATTEMPT_BUDGET, async {
+            let lane = crate::transport::mhd::MhdLane::dial(
+                remote_addr,
+                lane_id,
+                noise.cloned(),
+                args.session_nonce,
+            )
+            .await?;
+            let stream = lane
+                .open_channel()
+                .await
+                .map_err(|e| anyhow!("the mhd lane refused a stream: {e}"))?;
+            Ok::<_, anyhow::Error>(MhdChannel {
+                _lane: lane,
+                stream,
+            })
+        })
+        .await;
+        match attempt {
+            Ok(Ok(channel)) => {
+                args.carrier.reached_mhd();
+                return Ok(ClientStream::Mhd(channel));
             }
             Ok(Err(e)) => {
-                if !args.carrier.on_kcp_failure(&format!("{e:#}")) {
-                    return Err(e).context("the KCP session failed and the carrier is forced");
+                if !args.carrier.on_mhd_failure(&format!("{e:#}")) {
+                    return Err(e).context("the mhd session failed and the carrier is forced");
                 }
             }
             Err(_) => {
                 if !args
                     .carrier
-                    .on_kcp_failure("the KCP session did not come up in time")
+                    .on_mhd_failure("the mhd session did not come up in time")
                 {
-                    bail!("the KCP session did not come up in time, and the carrier is forced");
+                    bail!("the mhd session did not come up in time, and the carrier is forced");
                 }
             }
         }
@@ -1208,6 +1315,7 @@ async fn connect_direct_channel(args: &RunDataChannelArgs) -> Result<ClientStrea
 
 async fn do_data_channel_handshake(
     args: Arc<RunDataChannelArgs>,
+    group: u32,
 ) -> Result<(ClientStream, Option<LaneId>)> {
     let mut conn = connect_direct_channel(&args).await?;
 
@@ -1232,14 +1340,28 @@ async fn do_data_channel_handshake(
         write_lane_prologue(&mut conn, args.service_id, lane).await?;
         return Ok((conn, Some(lane)));
     }
-    write_stream_prologue(&mut conn, args.service_id).await?;
+    write_stream_prologue(&mut conn, args.service_id, group).await?;
 
     Ok((conn, None))
 }
 
-async fn run_data_channel(args: Arc<RunDataChannelArgs>) -> Result<()> {
+async fn run_data_channel(args: Arc<RunDataChannelArgs>, group: u32) -> Result<()> {
+    // The dial, in two steps and two lines: a channel that never reaches the
+    // server leaves no trace today, and the L3 acceptance's claim dial is exactly
+    // that shape — the client logs the intent, the server logs nothing, and the
+    // dial itself says neither "connected" nor "failed". One line before the
+    // handshake and one after it name the step that stops.
+    debug!(service = %args.service_id, "data channel: handshake starting");
+    // **The open's own span** (§4.87): from the dial to a finished handshake. The pairing wait
+    // measured on the server is ~12 ms under bulk and flat in in-flight bytes, which is not what a
+    // queue looks like; this says whether that time is inside the open.
+    let opening = crate::transport::stats::enabled().then(std::time::Instant::now);
     // Do the handshake
-    let (conn, lane) = do_data_channel_handshake(args.clone()).await?;
+    let (conn, lane) = do_data_channel_handshake(args.clone(), group).await?;
+    if let Some(at) = opening {
+        crate::transport::stats::note_open_span(at.elapsed());
+    }
+    debug!(service = %args.service_id, "data channel: handshake done");
 
     // Forward
     forward_data_channel(
@@ -1253,7 +1375,7 @@ async fn run_data_channel(args: Arc<RunDataChannelArgs>) -> Result<()> {
 }
 
 /// The established tunnel(s) of one control session, per `[client].tunnel`:
-/// a yamux tunnel pool over TCP (arms 0/1) or KCP (arm 2).
+/// a yamux tunnel pool over TCP (arms 0/1) or mhd (arm 2).
 #[cfg(feature = "multiplex")]
 #[derive(Clone)]
 enum Tunnels {
@@ -1262,12 +1384,13 @@ enum Tunnels {
 
 #[cfg(feature = "multiplex")]
 impl Tunnels {
-    /// Open the next data channel: a stream from the tunnel pool, placed
-    /// least-loaded-first over the physical tunnels.
-    async fn open_stream(&self) -> Result<TunnelStream> {
+    /// The same open, for a channel that names the service it carries — which is
+    /// what lets the pool place it on the carrier that service's traffic earned
+    /// (see [`TunnelPool::open_stream_for`]).
+    async fn open_stream_for(&self, service: crate::protocol::ServiceId) -> Result<TunnelStream> {
         match self {
             Tunnels::Yamux(pool) => pool
-                .open_stream()
+                .open_stream_for(service)
                 .await
                 .map(TunnelStream::Yamux)
                 .map_err(|e| self.refused(&e)),
@@ -1279,12 +1402,13 @@ impl Tunnels {
     /// fewer (see [`TunnelPool::open_stream_on_distinct`]).
     async fn open_stream_on_distinct(
         &self,
+        service: crate::protocol::ServiceId,
         used: &[usize],
         stripes: usize,
     ) -> Result<TunnelStream> {
         match self {
             Tunnels::Yamux(pool) => pool
-                .open_stream_on_distinct(used, stripes)
+                .open_stream_on_distinct(service, used, stripes)
                 .await
                 .map(TunnelStream::Yamux)
                 .map_err(|e| self.refused(&e)),
@@ -1388,17 +1512,158 @@ impl tokio::io::AsyncWrite for TunnelStream {
     }
 }
 
+/// What one reporting window of channel openings looked like.
+///
+/// The per-event line only fires past five milliseconds, so it answers "how bad
+/// is the tail" and not "what does an ordinary channel cost". That gap mattered:
+/// a server-side pairing wait of eight milliseconds beside a client whose slow
+/// openings are four per cent of arrivals is consistent with a fast client *and*
+/// with a client that spends four milliseconds on every channel under a
+/// threshold that never reports it. The distribution is what tells the two
+/// apart, so it is reported as a window rather than as a line per event.
+#[cfg(feature = "multiplex")]
+#[derive(Default)]
+struct ChannelStats {
+    samples: std::sync::Mutex<Vec<(u32, u32, u32)>>,
+}
+
+/// The most channel openings one reporting window keeps.
+#[cfg(feature = "multiplex")]
+const CHANNEL_WINDOW_MAX: usize = 65_536;
+
+#[cfg(feature = "multiplex")]
+impl ChannelStats {
+    fn note(&self, open_us: u32, ready_us: u32, cmd_us: u32) {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if samples.len() < CHANNEL_WINDOW_MAX {
+            samples.push((open_us, ready_us, cmd_us));
+        }
+    }
+
+    fn drain(&self) -> Vec<(u32, u32, u32)> {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *samples)
+    }
+}
+
+/// The process's window, and the task that reports it.
+///
+/// One reporter for the process rather than one per service: the numbers are a
+/// property of the carrier and the machine, and a daemon carries a handful of
+/// services whose channels would otherwise be reported separately at a tenth of
+/// the sample count each.
+#[cfg(feature = "multiplex")]
+fn channel_stats() -> &'static std::sync::Arc<ChannelStats> {
+    static STATS: std::sync::OnceLock<std::sync::Arc<ChannelStats>> = std::sync::OnceLock::new();
+    STATS.get_or_init(|| {
+        let stats = std::sync::Arc::new(ChannelStats::default());
+        let reporter = std::sync::Arc::clone(&stats);
+        tokio::spawn(async move {
+            // One second, for the same reason as the server's arrival window: a
+            // `churn-16` cell is five seconds long, so a ten-second window
+            // never closes and reports nothing at all.
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !crate::transport::stats::enabled() {
+                    continue;
+                }
+                let samples = reporter.drain();
+                if samples.is_empty() {
+                    continue;
+                }
+                let mut open: Vec<u32> = samples.iter().map(|(o, _, _)| *o).collect();
+                let mut ready: Vec<u32> = samples.iter().map(|(_, r, _)| *r).collect();
+                let mut cmd: Vec<u32> = samples.iter().map(|(_, _, c)| *c).collect();
+                open.sort_unstable();
+                ready.sort_unstable();
+                cmd.sort_unstable();
+                info!(
+                    n = samples.len(),
+                    open_p50_us = crate::transport::stats::pct_us(&open, 50, 100),
+                    open_p99_us = crate::transport::stats::pct_us(&open, 99, 100),
+                    open_max_us = open.last().copied().unwrap_or(0),
+                    ready_p50_us = crate::transport::stats::pct_us(&ready, 50, 100),
+                    ready_p99_us = crate::transport::stats::pct_us(&ready, 99, 100),
+                    ready_max_us = ready.last().copied().unwrap_or(0),
+                    cmd_p50_us = crate::transport::stats::pct_us(&cmd, 50, 100),
+                    cmd_p99_us = crate::transport::stats::pct_us(&cmd, 99, 100),
+                    cmd_max_us = cmd.last().copied().unwrap_or(0),
+                    "client data channel, open to prologue"
+                );
+            }
+        });
+        stats
+    })
+}
+
 /// Run a data channel as one stream of the multiplexed tunnels.
 #[cfg(feature = "multiplex")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one channel's whole open: placement, prologue, the refusal report and the \
+              stamps the pairing joins against. Splitting it is a refactor for its own commit."
+)]
 async fn run_mux_data_channel(
     args: &Arc<RunDataChannelArgs>,
     tunnel: &Tunnels,
     stripe: Option<StripeOpen>,
+    started_us: u64,
+    queued_at: std::time::Instant,
 ) -> Result<()> {
-    let mut stream = match stripe {
-        Some(request) => open_stripe_stream(args, tunnel, request).await?,
-        None => tunnel.open_stream().await?,
+    // When the open itself began, so the wait can be split: the client's own open
+    // and its write of the prologue happen before the server can see the channel,
+    // and a visitor's wait that is spent here is a different fix from one spent
+    // after the prologue.
+    let opening = std::time::Instant::now();
+    // `open_us` covers what the lane's own line does not: the pool's placement
+    // (a lock over the group's record, then the tunnel order) *and* the lane's
+    // open. A visitor whose channel is slow in placement and one whose channel is
+    // slow in the handshake look identical from the server, and only these two
+    // numbers tell them apart.
+    let stream_opening = std::time::Instant::now();
+    // Each open call bounded and counted on its own (`HANDOFF.md` §0).
+    let stream = match stripe {
+        Some(request) => tokio::time::timeout(
+            crate::common::constants::PROLOGUE_BUDGET,
+            open_stripe_stream(args, tunnel, request),
+        )
+        .await
+        .map_err(|_| {
+            crate::transport::stats::note_open_stripe_stalled();
+            anyhow!("mhd striped placement waited out its budget")
+        })
+        .and_then(|r| r),
+        None => tokio::time::timeout(
+            crate::common::constants::PROLOGUE_BUDGET,
+            tunnel.open_stream_for(args.service_id),
+        )
+        .await
+        .map_err(|_| {
+            crate::transport::stats::note_open_plain_stalled();
+            anyhow!("mhd placement waited out its budget")
+        })
+        .and_then(|r| r),
     };
+    let group = stripe.map_or(0, |request| request.group);
+    let mut stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            // The group can never complete, and the server would otherwise wait
+            // out its whole budget to discover that (§4.460).
+            let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
+            return Err(error);
+        }
+    };
+    let open_us = u64::try_from(stream_opening.elapsed().as_micros()).unwrap_or(u64::MAX);
+    // Every open, into a histogram: the log line below is a slow-open sample and
+    // was mistaken for the median once already (see `stats::note_open_us`).
+    crate::transport::stats::note_open_us(open_us);
     trace!("Multiplexed data channel opened");
     // A v4 tunnel belongs to the session, so each of its streams names the
     // service it carries: the server reads these bytes before its forwarding
@@ -1408,7 +1673,83 @@ async fn run_mux_data_channel(
     // that connection (see `TunnelId`).
     let tunnel =
         crate::protocol::TunnelId::new(u32::try_from(stream.tunnel_id()).unwrap_or(u32::MAX));
-    write_tunnel_prologue(&mut stream, args.service_id, tunnel).await?;
+    // The group the server named in its request travels with the channel, so the
+    // server can deliver this channel to *that* pairing instead of to whichever
+    // visitor takes one from the shared queue first. Zero for a plain visitor.
+
+    // **A prologue that fails is a channel the server never hears about.** This was a
+    // bare `?`, so a failed write returned without the `channel open finished` line
+    // and without any error line — measured, a group whose pairing then expired twice
+    // logged `open started` and nothing else (`HANDOFF.md` §0).
+    let prologue = tokio::time::timeout(
+        crate::common::constants::PROLOGUE_BUDGET,
+        write_tunnel_prologue(&mut stream, args.service_id, tunnel, group),
+    )
+    .await;
+    if prologue.is_err() {
+        // **A first write that waits forever.** Sixty-six opens in a soak started and
+        // never finished with no failure and no panic: the await below is the only one
+        // between those two lines with neither a bound nor a guard (`HANDOFF.md` §0).
+        if crate::transport::stats::enabled() {
+            debug!(group, "mhd channel prologue write waited out its budget");
+        }
+        crate::transport::stats::note_prologue_stalled();
+    }
+    if let Err(error) = prologue
+        .map_err(|_| anyhow!("mhd channel prologue write timed out"))
+        .and_then(|written| written)
+    {
+        if crate::transport::stats::enabled() {
+            debug!(
+                group,
+                %error,
+                "mhd channel open failed while writing the prologue"
+            );
+        }
+        crate::transport::stats::note_prologue_failed();
+        // The open reached the wire but never completed, and the server's gather
+        // would wait out its budget for a group this channel can no longer
+        // complete (§4.460).
+        let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
+        return Err(error);
+    }
+    let ready_us = u64::try_from(opening.elapsed().as_micros()).unwrap_or(u64::MAX);
+    // From the command leaving the control loop to the prologue being written:
+    // the only interval in an arrival that no other instrument covers.
+    let cmd_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    // **The end of this end's work, in absolute epoch milliseconds.** Joined by
+    // group with the server's task start and delivery, this is the one number that
+    // can say whether the two ends' intervals are the same events: the four stamps
+    // must be monotone and their sum must equal the pairing's own `wait_us`.
+    if crate::transport::stats::enabled() {
+        let end_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        info!(
+            group,
+            end_ms, open_us, cmd_us, started_us, "mhd channel open finished"
+        );
+    }
+    // Five milliseconds, behind the stats switch, exactly like the server's
+    // pairing line — and with the group id, because that is the only way the two
+    // ends' numbers can be matched event for event instead of by magnitude. A
+    // hundred milliseconds here reported nothing on a cell whose whole tail is
+    // twenty, which is how the handshake kept the blame for a wait it did not
+    // own.
+    if crate::transport::stats::enabled() {
+        let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        channel_stats().note(clamp(open_us), clamp(ready_us), clamp(cmd_us));
+    }
+    if ready_us >= 5_000 && crate::transport::stats::enabled() {
+        info!(
+            group,
+            started_us,
+            open_us,
+            ready_us,
+            cmd_us,
+            "mhd client slow data channel: schedule, open, prologue, command"
+        );
+    }
     // The channel belongs to one tunnel now: the client's UDP pin accounting
     // keys on the channel, so a peer's route can move a tunnel's pinned count.
     let channel = args
@@ -1447,13 +1788,45 @@ async fn open_stripe_stream(
     tunnel: &Tunnels,
     stripe: StripeOpen,
 ) -> Result<TunnelStream> {
+    // **The four steps a stripe's placement is made of**, timed together so that
+    // whichever one holds the visitor's milliseconds names itself. Every other
+    // interval on this path has been measured and excluded: the control hop is a
+    // tenth to one millisecond, the lane's own open round trip is under one, and
+    // the pool's reservation is under one. What is left is here.
+    let started = std::time::Instant::now();
     let placement = args.stripe_placements.entry(stripe.group, stripe.count);
+    let entry = started.elapsed();
     let used = placement.used();
+    let used_at = started.elapsed();
     let stream = tunnel
-        .open_stream_on_distinct(&used, usize::from(stripe.count))
+        .open_stream_on_distinct(args.service_id, &used, usize::from(stripe.count))
         .await?;
+    let opened = started.elapsed();
     if placement.record(stream.tunnel_id()) {
         args.stripe_placements.finish(stripe.group, &placement);
+    }
+    let whole = started.elapsed();
+    {
+        // Every open, every step, into histograms: a threshold line at a
+        // millisecond cannot see where the p99 lives (see `stats::note_open_step`).
+        let micros = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        crate::transport::stats::note_open_step(0, micros(entry));
+        crate::transport::stats::note_open_step(1, micros(used_at.saturating_sub(entry)));
+        crate::transport::stats::note_open_step(2, micros(opened.saturating_sub(used_at)));
+        crate::transport::stats::note_open_step(3, micros(whole.saturating_sub(opened)));
+    }
+    if whole >= std::time::Duration::from_millis(1) && crate::transport::stats::enabled() {
+        let micros = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        info!(
+            group = stripe.group,
+            stripes = stripe.count,
+            entry_us = micros(entry),
+            used_us = micros(used_at.saturating_sub(entry)),
+            open_us = micros(opened.saturating_sub(used_at)),
+            record_us = micros(whole.saturating_sub(opened)),
+            whole_us = micros(whole),
+            "mhd stripe placement"
+        );
     }
     Ok(stream)
 }
@@ -1471,7 +1844,7 @@ impl ClientDataChannel {
     /// The carrier this channel rides, when the channel *is* the carrier.
     ///
     /// A direct channel is one carrier connection — a plain TCP socket, a Noise
-    /// stream over one, or a KCP session — so its own type is the answer, and
+    /// stream over one, or an mhd session — so its own type is the answer, and
     /// that is what a transparent lane needs: the hub records it per slot so the
     /// allocator's carrier policy compares lanes by what they actually ride
     /// rather than by the choice in force when they were dialed. A multiplexed
@@ -1487,11 +1860,11 @@ impl ClientDataChannel {
     )]
     fn carrier(&self) -> Option<Carrier> {
         match self {
-            // The KCP arm is the feature's: without `kcp` the variant does not
+            // The mhd arm is the feature's: without `mhd` the variant does not
             // exist and every raw channel is a TCP connection, which is the
             // only carrier this build has.
-            #[cfg(feature = "kcp")]
-            Self::Raw(ClientStream::Kcp(_)) => Some(Carrier::Kcp),
+            #[cfg(feature = "mhd")]
+            Self::Raw(ClientStream::Mhd(_)) => Some(Carrier::Mhd),
             Self::Raw(_) => Some(Carrier::Tcp),
             #[cfg(feature = "multiplex")]
             Self::Mux(_) => None,
@@ -1615,7 +1988,15 @@ async fn forward_data_channel(
                 let (read, write) = local.into_split();
                 // The client does not size groups: no plan, so a stall here
                 // reports to nobody.
-                crate::stripe::spawn_group(read, write, done.streams, None);
+                // The protocol's group id, not this end's own counter: the two
+                // ends' stamp lines can only be joined if they name the same group.
+                crate::stripe::spawn_group_tagged(
+                    read,
+                    write,
+                    done.streams,
+                    None,
+                    u64::from(group),
+                );
             }
         }
         DataChannelCmd::StartForwardTransparent(wire) => {
@@ -1752,7 +2133,7 @@ async fn establish_tunnel(
     remote_addr: &AddrMaybeCached,
     session_nonce: Nonce,
     service_name: &str,
-) -> Result<(ClientTunnel, watch::Sender<bool>)> {
+) -> Result<(std::sync::Arc<dyn PoolLane>, watch::Sender<bool>)> {
     let mut conn = transport
         .connect(remote_addr)
         .await
@@ -1771,11 +2152,11 @@ async fn establish_tunnel(
     let config = crate::transport::multiplex::mux_config();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let tunnel = ClientTunnel::start(conn, config, shutdown_rx);
-    // The per-tunnel byte counters start with the first tunnel, like the KCP
+    // The per-tunnel byte counters start with the first tunnel, like the mhd
     // adapter's own stats task: no entry point has to know about it, and a
     // run that never multiplexes pays nothing.
     spawn_tunnel_stats();
-    Ok((tunnel, shutdown_tx))
+    Ok((as_lane(tunnel), shutdown_tx))
 }
 
 /// Establish one service's tunnel pool: its configured count, plus the dialer
@@ -1787,8 +2168,8 @@ async fn establish_tunnel(
 /// operator's `[client.data].tunnels` (or the default, `4`): every service of
 /// the session draws on it, and no service raises it.
 ///
-/// The carrier is chosen at runtime, not written: KCP first (feature `kcp`),
-/// TCP when a KCP session cannot be established within the attempt's budget,
+/// The carrier is chosen at runtime, not written: mhd first (feature `mhd`),
+/// TCP when an mhd session cannot be established within the attempt's budget,
 /// with the decision remembered per data endpoint and re-probed after a
 /// cooldown (see [`crate::transport::carrier`]). The pool's identity is `key`:
 /// `session` for a shared pool, `service:<name>` otherwise.
@@ -1814,29 +2195,29 @@ async fn establish_tunnels(
     // endpoints's other channels: a pool that established on TCP keeps dialing
     // TCP (its repair included), because a pool whose tunnels rode two carriers
     // would be two pools wearing one name.
-    let (carrier, dialer, initial) = if choice.try_kcp() {
+    let (carrier, dialer, initial) = if choice.try_mhd() {
         match dial.dialer().await {
             Ok(dialer) => {
                 let attempt = tokio::time::timeout(
-                    KCP_ATTEMPT_BUDGET,
-                    establish_initial(&dialer, target, key, Carrier::Kcp),
+                    MHD_ATTEMPT_BUDGET,
+                    establish_initial(&dialer, target, key, Carrier::Mhd),
                 )
                 .await;
                 match attempt {
                     Ok(established) if !established.is_empty() => {
-                        choice.reached_kcp();
-                        (Carrier::Kcp, dialer, established)
+                        choice.reached_mhd();
+                        (Carrier::Mhd, dialer, established)
                     }
                     Ok(_) => {
-                        if !choice.on_kcp_failure("no KCP session came up") {
-                            bail!("no KCP session came up, and the carrier is forced");
+                        if !choice.on_mhd_failure("no mhd session came up") {
+                            bail!("no mhd session came up, and the carrier is forced");
                         }
                         let (dialer, initial) = tcp_pool_start(dial, target, key).await?;
                         (Carrier::Tcp, dialer, initial)
                     }
                     Err(_) => {
-                        if !choice.on_kcp_failure("KCP establishment timed out") {
-                            bail!("KCP establishment timed out, and the carrier is forced");
+                        if !choice.on_mhd_failure("mhd establishment timed out") {
+                            bail!("mhd establishment timed out, and the carrier is forced");
                         }
                         let (dialer, initial) = tcp_pool_start(dial, target, key).await?;
                         (Carrier::Tcp, dialer, initial)
@@ -1844,8 +2225,8 @@ async fn establish_tunnels(
                 }
             }
             Err(e) => {
-                if !choice.on_kcp_failure(&format!("{e:#}")) {
-                    return Err(e).context("the KCP dial failed and the carrier is forced");
+                if !choice.on_mhd_failure(&format!("{e:#}")) {
+                    return Err(e).context("the mhd dial failed and the carrier is forced");
                 }
                 let (dialer, initial) = tcp_pool_start(dial, target, key).await?;
                 (Carrier::Tcp, dialer, initial)
@@ -1894,7 +2275,10 @@ async fn establish_initial(
     target: usize,
     key: &str,
     carrier: Carrier,
-) -> Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)> {
+) -> Vec<(
+    std::sync::Arc<dyn PoolLane>,
+    tokio::sync::watch::Sender<bool>,
+)> {
     let mut dials = tokio::task::JoinSet::new();
     for _ in 0..target {
         let dial = Arc::clone(dialer);
@@ -1928,7 +2312,7 @@ async fn establish_initial(
 
 /// The closure a pool calls to add a tunnel.
 ///
-/// KCP tunnels are established by dialing the resolved endpoint directly (the
+/// mhd tunnels are established by dialing the resolved endpoint directly (the
 /// carrier owns its own socket stack), TCP tunnels by the service's transport
 /// — so a Noise-wrapped pool keeps its crypto, exactly as the initial
 /// establishment did.
@@ -1940,13 +2324,13 @@ async fn tunnel_dialer(
     opts: &DataOpts,
     choice: &Arc<CarrierChoice>,
 ) -> Result<Dialer> {
-    // The KCP arm is the only reader of these; a TCP-only build still keeps
+    // The mhd arm is the only reader of these; a TCP-only build still keeps
     // the same dialer signature.
-    #[cfg(not(feature = "kcp"))]
+    #[cfg(not(feature = "mhd"))]
     let _ = (opts, choice);
     // Both carriers are built, and the pool says which one to use **per call**:
     // a repair asks for the carrier the endpoint prefers *now*, which is what
-    // lets a pool that came up on KCP bring its replacement up on TCP after UDP
+    // lets a pool that came up on mhd bring its replacement up on TCP after UDP
     // stops working.
     /// One carrier's dial, before the choice of which to call: the composite
     /// below is what the pool holds.
@@ -1974,18 +2358,18 @@ async fn tunnel_dialer(
             })
         }
     };
-    #[cfg(feature = "kcp")]
-    let kcp: OneDialer = {
-        // Resolved once, at pool creation: a KCP growth must not block on
+    #[cfg(feature = "mhd")]
+    let mhd: OneDialer = {
+        // Resolved once, at pool creation: an mhd growth must not block on
         // DNS inside the placement path.
         let remote_addr = {
             let mut probe = AddrMaybeCached::new(&opts.addr);
             probe.resolve().await.with_context(|| {
-                format!("Failed to resolve the KCP data endpoint {}", opts.addr)
+                format!("Failed to resolve the mhd data endpoint {}", opts.addr)
             })?;
             probe
                 .socket_addr
-                .ok_or_else(|| anyhow!("The KCP data endpoint {} resolved to nothing", opts.addr))?
+                .ok_or_else(|| anyhow!("The mhd data endpoint {} resolved to nothing", opts.addr))?
         };
         let opts = opts.clone();
         let choice = Arc::clone(choice);
@@ -1994,15 +2378,15 @@ async fn tunnel_dialer(
             let choice = Arc::clone(&choice);
             Box::pin(async move {
                 let attempt = tokio::time::timeout(
-                    KCP_ESTABLISH_TIMEOUT,
-                    establish_one_kcp_tunnel(remote_addr, session_nonce, &opts, "pool"),
+                    MHD_ESTABLISH_TIMEOUT,
+                    establish_one_mhd_tunnel(remote_addr, session_nonce, &opts, "pool"),
                 )
                 .await;
                 let result = attempt
-                    .map_err(|_| "KCP tunnel establishment timed out".to_owned())?
+                    .map_err(|_| "mhd tunnel establishment timed out".to_owned())?
                     .map_err(|e| format!("{e:#}"));
                 if let Err(e) = &result {
-                    // A repair that cannot bring KCP up is the same news the
+                    // A repair that cannot bring mhd up is the same news the
                     // *initial* establishment reports, and it is the only
                     // news the endpoint's choice would otherwise never get:
                     // the pool's dialer is fixed to the carrier the pool was
@@ -2010,7 +2394,7 @@ async fn tunnel_dialer(
                     // path that has since stopped carrying UDP is fine —
                     // and every other pool, lane and future session that
                     // dials that endpoint keeps paying for the attempt.
-                    choice.on_kcp_failure(e);
+                    choice.on_mhd_failure(e);
                 }
                 result
             })
@@ -2018,13 +2402,13 @@ async fn tunnel_dialer(
     };
     Ok(Arc::new(move |wanted: Carrier| match wanted {
         Carrier::Tcp => tcp(),
-        // A build without the feature has no way to be asked for KCP
-        // (`CarrierChoice::try_kcp` answers false), and TCP is then the only
+        // A build without the feature has no way to be asked for mhd
+        // (`CarrierChoice::try_mhd` answers false), and TCP is then the only
         // carrier there is.
-        #[cfg(feature = "kcp")]
-        Carrier::Kcp => kcp(),
-        #[cfg(not(feature = "kcp"))]
-        Carrier::Kcp => tcp(),
+        #[cfg(feature = "mhd")]
+        Carrier::Mhd => mhd(),
+        #[cfg(not(feature = "mhd"))]
+        Carrier::Mhd => tcp(),
     }))
 }
 
@@ -2038,14 +2422,14 @@ struct PoolDial<'a> {
     session_nonce: Nonce,
     opts: &'a DataOpts,
     /// The endpoint's carrier decision, so a dialer's own failures are reported
-    /// to the one place that knows what the path is doing (see the KCP arm of
+    /// to the one place that knows what the path is doing (see the mhd arm of
     /// [`tunnel_dialer`]).
     choice: &'a Arc<CarrierChoice>,
 }
 
 /// A pool's start on TCP: its dialer (which repair keeps using) and the tunnels
 /// that came up. The fallback's own half, and the only half a build without the
-/// `kcp` feature ever runs.
+/// `mhd` feature ever runs.
 #[cfg(feature = "multiplex")]
 async fn tcp_pool_start(
     dial: PoolDial<'_>,
@@ -2053,7 +2437,10 @@ async fn tcp_pool_start(
     key: &str,
 ) -> Result<(
     Dialer,
-    Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)>,
+    Vec<(
+        std::sync::Arc<dyn PoolLane>,
+        tokio::sync::watch::Sender<bool>,
+    )>,
 )> {
     let dialer = dial.dialer().await?;
     let initial = establish_initial(&dialer, target, key, Carrier::Tcp).await;
@@ -2075,49 +2462,48 @@ impl PoolDial<'_> {
     }
 }
 
-/// Timeout for one KCP tunnel establishment (session dial + optional Noise
+/// Timeout for one mhd tunnel establishment (session dial + optional Noise
 /// handshake + hello/ack). UDP gives no connect error, so a blackholed
 /// endpoint must not hang the control channel forever; on timeout the usual
 /// control-channel retry loop rebuilds the pool.
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
-const KCP_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
+const MHD_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Open one KCP session, optionally wrap it in Noise, exchange the tunnel
-/// hello/ack and start the yamux driver.
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
-async fn establish_one_kcp_tunnel(
+/// Dial one mhd lane and hand it to the pool.
+///
+/// The lane is the pool's unit: one connection, its own UDP socket, its own
+/// packet-number space, and as many streams as visitors need. Establishment is
+/// proved by a throwaway stream — the server reserves the lane's tunnel slot on
+/// the first hello — so a pool never counts a lane the valve refused.
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
+async fn establish_one_mhd_tunnel(
     remote_addr: SocketAddr,
     session_nonce: Nonce,
     opts: &DataOpts,
     service_name: &str,
-) -> Result<(ClientTunnel, watch::Sender<bool>)> {
-    // Full Noise handshake + v3 selector byte (the wrapper owns the selector):
-    // KCP tunnels establish once per control session, so a resume attempt has
-    // nothing cached yet and would only add a round trip.
+) -> Result<(std::sync::Arc<dyn PoolLane>, watch::Sender<bool>)> {
     #[cfg(feature = "noise")]
-    let noise = opts.noise.as_ref();
+    let noise = opts.noise.clone();
     #[cfg(not(feature = "noise"))]
     let noise = None;
-    let mut io = crate::transport::kcp::connect_stream(remote_addr, noise).await?;
-    // The session's ARQ counters travel with the tunnel: the pool reads this
-    // tunnel's retransmit share for the carrier rule (the KCP-side signal; a
-    // TCP tunnel has none, which is why the rule is one-sided by construction).
-    let health = io.health();
+    let id = crate::transport::multiplex::next_tunnel_id();
+    let lane = tokio::time::timeout(
+        MHD_ESTABLISH_TIMEOUT,
+        crate::transport::mhd::MhdLane::connect(remote_addr, id, noise, session_nonce),
+    )
+    .await
+    .with_context(|| format!("Service {service_name}: mhd lane establishment timed out"))??;
 
-    let hello = Hello::DataChannelTunnelHello(CURRENT_PROTO_VERSION, session_nonce);
-    io.write_all(&postcard::to_stdvec(&hello)?).await?;
-    io.flush().await?;
-    match read_ack(&mut io).await? {
-        Ack::Ok => {}
-        v => bail!("Service {service_name}: the server refused the KCP data tunnel: {v}"),
-    }
-
-    let config = crate::transport::multiplex::mux_config();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    Ok((
-        ClientTunnel::start_with_health(io, Some(health), config, shutdown_rx),
-        shutdown_tx,
-    ))
+    // The pool removes a lane by dropping this sender: closing the connection
+    // is what releases the socket, the peer's state and the pump.
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let ending = std::sync::Arc::clone(&lane);
+    tokio::spawn(async move {
+        let _ = shutdown_rx.changed().await;
+        PoolLane::mark_dead(&*ending);
+    });
+    let lane: std::sync::Arc<dyn PoolLane> = lane;
+    Ok((lane, shutdown_tx))
 }
 
 // Runtime-resolved per-service UDP options. Validation fills the defaults;
@@ -2613,26 +2999,79 @@ fn spawn_data_channel(
         )
     )]
     stripe: Option<StripeOpen>,
+    #[cfg_attr(
+        not(feature = "multiplex"),
+        expect(
+            unused_variables,
+            reason = "without the multiplex feature the data plane is always direct"
+        )
+    )]
+    queued_at: std::time::Instant,
 ) {
     #[cfg(feature = "multiplex")]
     let tunnel = tunnel.cloned();
+    // How long the task waited before its first poll. A spawned task that is
+    // not scheduled for a second is a runtime that is saturated, and the wait is
+    // otherwise attributed to the carrier — which is why it is measured here,
+    // where the spawn happens, and not inside the open.
+    //
+    // It is handed to the open so that the three waits a visitor can pay are one
+    // line and not three: `started_us` is spawn to first poll, `open_us` is the
+    // pool's placement plus the lane-level open, and `ready_us` is the whole of
+    // it through the prologue. At a hundred milliseconds each of them reported
+    // nothing on a cell whose tail is twenty — the same four-times-too-coarse
+    // mistake the pairing and opening lines were corrected for — so all three
+    // are now read at five.
+    let spawned = std::time::Instant::now();
+    let is_claim = matches!(
+        args.service.service_type,
+        crate::config::ServiceType::Transparent
+    );
+    let claim_service = args.service_id;
     tokio::spawn(
         async move {
+            // Only the multiplexed path consumes this: a direct channel has no
+            // pool to place and no prologue to write, so the whole wait it can
+            // pay is the dial itself.
+            #[cfg(feature = "multiplex")]
+            let started_us = u64::try_from(spawned.elapsed().as_micros()).unwrap_or(u64::MAX);
+            #[cfg(not(feature = "multiplex"))]
+            let _ = spawned;
+            // Without the multiplex feature a direct channel still names the
+            // group, because the server's queue serves both carriers.
+            #[cfg(feature = "multiplex")]
+            let group = stripe.map_or(0, |request| request.group);
+            #[cfg(not(feature = "multiplex"))]
+            let group = 0;
             let res = {
                 #[cfg(feature = "multiplex")]
                 match tunnel {
-                    Some(t) => run_mux_data_channel(&args, &t, stripe).await,
-                    None => run_data_channel(args).await,
+                    Some(t) => run_mux_data_channel(&args, &t, stripe, started_us, queued_at).await,
+                    None => run_data_channel(args, group).await,
                 }
                 #[cfg(not(feature = "multiplex"))]
-                run_data_channel(args).await
+                run_data_channel(args, group).await
             };
             if let Err(e) = res.with_context(|| "Failed to run the data channel") {
                 // One visitor connection's life, and its end: the log line for
                 // a dead local service is this one, so the level has to be the
                 // per-connection one. A *failed request* is visible to the
                 // visitor; the operator needs the cause only when debugging.
-                debug!("{:#}", e);
+                //
+                // A **claim's lane is not a visitor connection**: when it fails,
+                // the claim has lost part of its whole data plane, and a silent
+                // failure is what let a claim sit with no lanes for twenty
+                // minutes in the first bench-standard record (`HANDOFF.md` §4 I).
+                // The reason is the one thing the operator cannot infer, so a
+                // lane's failure says so.
+                if is_claim {
+                    warn!(
+                        service = %claim_service,
+                        "a transparent claim's data channel failed: {e:#}"
+                    );
+                } else {
+                    debug!("{:#}", e);
+                }
             }
         }
         .instrument(Span::current()),
@@ -2807,6 +3246,39 @@ struct LanePool {
     /// Drains this pool has asked for, with when it asked: a lane whose drain
     /// never becomes ready is called off rather than left unusable.
     draining: std::sync::Mutex<HashMap<(ServiceId, LaneId), std::time::Instant>>,
+    /// When each claim's data plane was last rebuilt and how many times its endpoint
+    /// had moved carriers at that moment, **by endpoint** — not on the claim entry,
+    /// which is thrown away by the very rebuild it would have to pace.
+    ///
+    /// On the entry the cooldown was reset by re-registration, so a claim that could
+    /// not keep a lane rebuilt on every tick: measured 2026-11-23, forty-nine
+    /// rebuilds in six minutes, and a claim that is always registering never settles
+    /// long enough to carry. The switch count is what makes a rebuild *worth it*: a
+    /// carrier move is a new chance, and a claim with no lane only gets one rebuild
+    /// per chance (`HANDOFF.md` §4 I).
+    restarted: std::sync::Mutex<HashMap<Endpoint, (std::time::Instant, u32)>>,
+    /// Per lane slot: what its peer last reported and what this end last handed it.
+    silence: std::sync::Mutex<HashMap<(Endpoint, usize), LaneSilence>>,
+    /// Per claim: how many frames its lanes have refused for want of queue space, and
+    /// since when that has been happening.
+    backpressure: std::sync::Mutex<HashMap<Endpoint, (u64, std::time::Instant)>>,
+    /// When a lane last moved between claims, from a mutex-guarded cell: the
+    /// allocator's ticks are one thread, but the field is written from a `&self`.
+    last_lend: std::sync::Mutex<std::time::Instant>,
+    /// When each claim was last rebuilt **for stalling** (backpressure or a rate
+    /// collapse), on its own clock so the two triggers cannot spend the lane-less
+    /// rebuild's permission.
+    restarted_stalled: std::sync::Mutex<HashMap<Endpoint, std::time::Instant>>,
+    /// Per claim: its peak delivery rate, the last rate, and since when it has been far
+    /// below that peak.
+    rate: std::sync::Mutex<HashMap<Endpoint, Rate>>,
+    /// Claims that have carried traffic at least once since they were registered.
+    ///
+    /// The claim-wide fallback needs it: a claim that has **never** carried anything is
+    /// starting, not broken, and moving its endpoint then cost the first stage of every
+    /// run a second of p99 (measured 2026-11-24) — a repair that damages the healthy case
+    /// is not a repair.
+    carried: std::sync::Mutex<std::collections::HashSet<Endpoint>>,
     /// The previous tick's per-lane cumulative counters, so a tick is a window
     /// rather than a lifetime: `(peer offered, peer refused, this end injected)`.
     carrier_sample: std::sync::Mutex<HashMap<(Endpoint, LaneId), LaneSample>>,
@@ -2829,6 +3301,18 @@ struct LanePool {
 #[cfg(mh_l3_client)]
 const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The wait before a claim's next lane dial, after `attempts` without one.
+///
+/// One second, doubling, capped by [`LANE_DIAL_BACKOFF_MAX`]: a claim that lost
+/// its lane to a network condition recovers within a second of the condition
+/// ending, and a claim that cannot get one at all costs a line a second at most
+/// (and, after [`LANE_DIAL_WARN_AFTER`], not even that).
+#[cfg(mh_l3_client)]
+fn lane_dial_backoff(attempts: u32) -> std::time::Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    std::time::Duration::from_secs(1 << shift).min(LANE_DIAL_BACKOFF_MAX)
+}
+
 /// How many consecutive ticks a claim must be judged to be losing traffic on
 /// the carrier it rides before a lane is handed over.
 ///
@@ -2839,6 +3323,161 @@ const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 /// [`crate::transport::carrier::SWITCH_COOLDOWN`].
 #[cfg(mh_l3_client)]
 const CARRIER_CONFIRM_TICKS: u32 = 3;
+
+/// The longest a claim with no lane waits between dial attempts.
+///
+/// A claim that cannot get a lane used to ask on every tick — one `INFO` line a
+/// second for as long as the condition lasted, and (with the old `dial`, which
+/// raised the want on every attempt) an ever-growing want. The wait doubles from
+/// a second to this, and the attempt after [`LANE_DIAL_WARN_AFTER`] says so once.
+#[cfg(mh_l3_client)]
+const LANE_DIAL_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Failed lane dials after which a claim with no lane stops trying to patch
+/// itself and asks for its whole data plane to be rebuilt.
+///
+/// Four attempts span fifteen seconds of the backoff: long enough that a claim
+/// joining a cold carrier is not rebuilt for nothing, short enough that a blocked
+/// carrier's twenty dead minutes become one reconnect.
+#[cfg(mh_l3_client)]
+const LANE_RESTART_AFTER: u32 = 4;
+
+/// The least time between two rebuilds of the same claim.
+///
+/// Short, because the *evidence* is the carrier's own switch count: a rebuild is
+/// worth one attempt per chance, and a new chance is a carrier move, not thirty
+/// seconds of wall clock. The clock only keeps a claim that can never get a lane
+/// from rebuilding in a tight loop — measured 2026-11-23, without any pacing it did
+/// so forty-nine times in six minutes, and a claim that is always registering never
+/// settles long enough to carry (`HANDOFF.md` §4 I).
+#[cfg(mh_l3_client)]
+const LANE_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pool's own age before any claim may be rebuilt.
+///
+/// A session's first half minute is the coldest state there is: the carrier's pool is
+/// being built, the claims' first lanes are dialling, and a dial that fails in that
+/// window is the normal shape of a start. Rebuilding there cost the *first* stage
+/// three quarters of its samples (measured 2026-11-24) — a repair that damages the one
+/// stage every run begins with.
+#[cfg(mh_l3_client)]
+const LANE_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The pause between a rebuilt claim's deregistration and its registration.
+///
+/// A deregistration is asynchronous on the server: its claim's task ends when its
+/// channel set does, and a registration inside that window opens lanes that join on
+/// both ends and carry nothing (`HANDOFF.md` §4 I). The same order as the server's own
+/// replacement backoff, and a constant of its own rather than the prologue budget,
+/// which only exists in an `mhd` build.
+#[cfg(mh_l3_client)]
+const LANE_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How long a rebuilt service ignores the server's drop report for the data
+/// plane that just ended.
+///
+/// A local rebuild deregisters the old claim, which makes its transparent task
+/// return and report `ServiceDropped`. That report describes the old handle and
+/// can arrive after the new registration's verdict. Re-registering on it
+/// replaces the fresh handle with another one and strands the claim; the
+/// nine-minute reproduction logged that second register and then `early eof`
+/// for ever. The grace covers the asynchronous teardown without hiding a
+/// failure of the new data plane for more than a moment.
+const REBUILD_DROP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a drop report at `now` still belongs to the data plane rebuilt at
+/// `at`. A future timestamp is treated as just rebuilt too: the safe answer is
+/// to ignore the report.
+fn within_rebuild_grace(at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(at) < REBUILD_DROP_GRACE
+}
+
+/// The least time between two lanes moving between claims.
+///
+/// Lending is a *slow* policy — where a lane should live, not what to do about a packet
+/// — and moving one retires the donor's idle lane and dials for the receiver, so a donor
+/// is a lane short immediately afterwards. Without this window the two claims hand the
+/// same lane back and forth (`HANDOFF.md` §4 I.1).
+#[cfg(mh_l3_client)]
+const LEND_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long every lane of a claim may be fed and silent before the claim's own carrier
+/// is judged broken and the endpoint moved.
+///
+/// The carrier reports each lane's counters to the other end every second, so "fed and
+/// silent" is a lane written into a void. Per lane that is hopeless (retiring them
+/// during a block churns the claim); **per claim it is a statement about the carrier**,
+/// which is the granularity the choice is made at: all of this claim's lanes are up,
+/// all of them are fed, none of them hears anything back, and the carrier believes its
+/// path is up. Then the endpoint moves once and the claim is rebuilt on the new carrier
+/// (`HANDOFF.md` §4 I).
+#[cfg(mh_l3_client)]
+const CLAIM_SILENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a claim's lanes may refuse the device's frames for want of queue space
+/// before they are judged too slow and the claim rebuilt.
+///
+/// This is the **bulk** counterpart of the silence rule: a lane that is fed, answers,
+/// and still cannot keep up shows up as backpressure at the hub (`overflow_packets`),
+/// and a path that policed the carrier for a minute leaves exactly that — the ramp
+/// after such a stage times out at its first level while the interactive series reads
+/// 1.5 ms (`HANDOFF.md` §4 I). Five seconds of refused frames is a lane that is not
+/// going to recover its rate on its own.
+#[cfg(mh_l3_client)]
+const CLAIM_SLOW_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The least time between two *stalled* rebuilds of the same claim — the pacing for a
+/// claim that has lanes and is not getting their rate, which `hopeless` (the lane-less
+/// gate) cannot pace.
+#[cfg(mh_l3_client)]
+const LANE_STALL_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A claim's delivery: its peak, its last cumulative total, and since when it has been
+/// far below that peak.
+#[cfg(mh_l3_client)]
+type Rate = (u64, u64, Option<std::time::Instant>);
+
+/// How far below its own recent peak a claim's delivery may sit before its lanes are
+/// judged unable to recover.
+#[cfg(mh_l3_client)]
+const CLAIM_RATE_FLOOR_PCT: u64 = 20;
+
+/// How long it may sit there.
+///
+/// Three seconds, not ten: the ramp's first level is bounded at twenty-six, and a repair
+/// that lands after the measurement has ended is a repair the user never sees. Long
+/// enough that a single slow round trip is not a verdict, short enough to fit inside the
+/// first level of the cell this rule exists for (`HANDOFF.md` §4 I).
+///
+/// The third and last shape of "the lanes are not working": a claim that carries, that
+/// nobody refuses, and that delivers a fraction of what it delivered a minute ago — the
+/// state a path that policed the carrier's datagrams leaves behind (`HANDOFF.md` §4 I).
+/// Ten seconds is longer than one TCP retransmit round and shorter than the twenty
+/// minutes the original defect cost.
+#[cfg(mh_l3_client)]
+const CLAIM_RATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a lane's peer last reported and what this end last handed it, for the
+/// claim-wide silence test.
+#[cfg(mh_l3_client)]
+type LaneSilence = (u64, u64, std::time::Instant);
+
+/// How long a freshly registered claim may have no lane before the allocator
+/// stops treating that as "still joining".
+///
+/// A claim's first lanes are opened by the registration path itself; the grace is
+/// what keeps the allocator from dialling beside them.
+#[cfg(mh_l3_client)]
+const LANE_JOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Failed lane dials after which the claim reports itself at `WARN`.
+///
+/// Five, not three: a healthy startup asks for its lanes while the hub is still
+/// being built, and three attempts inside the first second warned on every start
+/// (measured 2026-11-23). Five attempts span the first fifteen seconds of the
+/// backoff, which a healthy claim never reaches and a stuck one always does.
+#[cfg(mh_l3_client)]
+const LANE_DIAL_WARN_AFTER: u32 = 5;
 
 /// One claim, as the allocator knows it.
 #[cfg(mh_l3_client)]
@@ -2857,7 +3496,23 @@ struct ClaimEntry {
     /// apart: a lane that *failed* leaves the claim short of its target, so the
     /// replacement is dialed; a lane retired on purpose lowered the target
     /// first, so that request is refused.
+    ///
+    /// **It is a want, not a tally of attempts.** An earlier version raised it
+    /// by one on every `dial()`, so a dial that never landed asked for one more
+    /// lane instead of satisfying the one already wanted: measured 2026-11-23, a
+    /// claim whose carrier was refused dialled once a second for minutes, and
+    /// every attempt made the claim want another lane (`HANDOFF.md` §4 I).
     target: usize,
+    /// When this claim was registered, so the allocator can tell a claim whose
+    /// lanes are still joining from one whose lanes are all gone.
+    registered_at: std::time::Instant,
+    /// Dial attempts that have not produced a lane, and when the next one may be
+    /// made. A claim that cannot get a lane must not ask on every tick: the
+    /// attempt interval doubles up to [`LANE_DIAL_BACKOFF_MAX`] and one `WARN`
+    /// says so, because a claim with no lane is an operator fact and not a
+    /// per-second one.
+    dial_attempts: u32,
+    next_dial_at: std::time::Instant,
 }
 
 #[cfg(mh_l3_client)]
@@ -2872,6 +3527,13 @@ impl LanePool {
             started: std::time::Instant::now(),
             switched: std::sync::atomic::AtomicBool::new(false),
             draining: std::sync::Mutex::new(HashMap::new()),
+            restarted: std::sync::Mutex::new(HashMap::new()),
+            silence: std::sync::Mutex::new(HashMap::new()),
+            backpressure: std::sync::Mutex::new(HashMap::new()),
+            rate: std::sync::Mutex::new(HashMap::new()),
+            restarted_stalled: std::sync::Mutex::new(HashMap::new()),
+            last_lend: std::sync::Mutex::new(std::time::Instant::now()),
+            carried: std::sync::Mutex::new(std::collections::HashSet::new()),
             carrier_sample: std::sync::Mutex::new(HashMap::new()),
             carrier_streak: std::sync::Mutex::new(HashMap::new()),
             req_tx,
@@ -2898,6 +3560,9 @@ impl LanePool {
                     args,
                     share,
                     target: share,
+                    registered_at: std::time::Instant::now(),
+                    dial_attempts: 0,
+                    next_dial_at: std::time::Instant::now(),
                 },
             );
         }
@@ -2917,18 +3582,27 @@ impl LanePool {
     /// on purpose lowered the target first, so this answers no — otherwise the
     /// allocator would undo its own move on every request.
     fn wants_another_lane(&self, endpoint: &Endpoint) -> bool {
-        let Some((tun, target)) = self.claims.lock().ok().and_then(|claims| {
-            claims
-                .get(endpoint)
-                .map(|entry| (entry.tun.clone(), entry.target))
+        let Some((tun, target, chosen)) = self.claims.lock().ok().and_then(|claims| {
+            claims.get(endpoint).map(|entry| {
+                (
+                    entry.tun.clone(),
+                    entry.target,
+                    entry.args.carrier.carrier(),
+                )
+            })
         }) else {
             return true;
         };
         match TunHub::get_or_spawn(&tun, Direction::Source) {
             Ok(hub) => {
+                // **Only a lane that can still carry counts** (`satisfies_allotment`):
+                // a lane on the carrier this claim has left is live and useless, and
+                // counting it is what made this end refuse the peer's replacement —
+                // the claim then carried nothing until the session ended
+                // (`HANDOFF.md` §4 I).
                 hub.member_stats()
                     .iter()
-                    .filter(|lane| lane.endpoint == *endpoint && lane.live)
+                    .filter(|lane| lane.satisfies_allotment(*endpoint, chosen))
                     .count()
                     < target
             }
@@ -2965,8 +3639,7 @@ impl LanePool {
         let handing_over: Vec<(ServiceId, LaneId)> = self
             .draining
             .lock()
-            .map(|draining| draining.keys().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|draining| draining.keys().copied().collect());
         let mut loads = Vec::with_capacity(claims.len());
         let mut used = 0;
         for (endpoint, entry) in claims.iter() {
@@ -3059,8 +3732,7 @@ impl LanePool {
         let asked: Vec<(ServiceId, LaneId)> = self
             .draining
             .lock()
-            .map(|draining| draining.keys().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|draining| draining.keys().copied().collect());
         for (service, lane) in asked {
             let Some(state) = self.drain_state.take(service, lane) else {
                 // No answer yet: give up on a drain that has been waiting too
@@ -3150,17 +3822,53 @@ impl LanePool {
     /// diagnostic switch (a measurement hatch, not policy), then lending.
     fn step(&self) {
         self.drain_step();
+        self.claim_fallback_step();
         self.carrier_step();
         self.diagnostic_switch();
         if !self.lend {
             return;
         }
         let (loads, used) = self.snapshot();
+        // **A claim with no lane at all is short by definition**, and nothing
+        // else will dial one: `lanes::plan` deliberately skips a lane-less claim
+        // (its lanes may still be joining) and the peer only asks for a channel
+        // when it has a visitor to place, which it cannot do without a lane. A
+        // claim whose every lane died — which is what a UDP block on the
+        // carrier's leg does — was therefore stranded for the rest of the run
+        // (`HANDOFF.md` §4 I). The grace separates "still joining" from "all
+        // gone"; the per-claim backoff keeps a failed dial from spinning.
+        for load in &loads {
+            if load.lanes.is_empty() && self.mature(&load.endpoint) {
+                self.dial(&load.endpoint, false);
+                // **And when dialling has stopped working, rebuild.** A claim that
+                // has been short of every lane for four failed attempts is not a
+                // claim whose next dial will land — it is one whose replacement
+                // path has stopped working, and the honest repair is to put it
+                // through the path that works (`SessionRequest::Restart`).
+                if let Some(service) = self.hopeless(&load.endpoint) {
+                    warn!(
+                        "Claim {}: no lane after several attempts; rebuilding its data plane",
+                        load.endpoint
+                    );
+                    self.restart(service);
+                }
+            }
+        }
         // Nothing to move between, and no move without a reason.
         if loads.len() < 2 {
             return;
         }
         let Some(plan) = lanes::plan(&loads, self.budget(), used) else {
+            // Nothing is short, so whatever a claim was waiting on has arrived:
+            // its next failed dial, if any, starts from a second again. **Only a
+            // claim that has a lane**: a claim with none is short by definition
+            // (see the loop above), and resetting its backoff here made it dial
+            // once a tick — 1 079 `WARN`s in four minutes, measured 2026-11-23.
+            for load in &loads {
+                if !load.lanes.is_empty() {
+                    self.note_satisfied(&load.endpoint);
+                }
+            }
             return;
         };
         match plan {
@@ -3168,18 +3876,35 @@ impl LanePool {
                 // Room under the budget means a claim is holding fewer lanes than
                 // the configuration gave it — a lane died and its replacement has
                 // not arrived — so this hands the room to the claim that needs it
-                // rather than waiting for the dead one.
-                info!(
-                    "Lane allocator: claim {to} has more flows than lanes and the lane budget has \
-                     room; dialing a lane"
-                );
-                self.dial(&to);
+                // rather than waiting for the dead one. It is a **restore**: the
+                // want is already there, and a dial that fails must not raise it
+                // (`dial`, `grow = false`).
+                self.dial(&to, false);
             }
             lanes::Plan::Lend {
                 from,
                 from_slot,
                 to,
             } => {
+                // **A lend is expensive and it feeds on itself.** Moving a lane retires
+                // the donor's idle one and dials for the receiver; the donor is then a
+                // lane short, which makes it the next tick's `short`, and the two claims
+                // hand the same lane back and forth — measured 2026-11-28 on the release
+                // sweep: bursts of three lends inside three seconds, alternating between
+                // two claims, through the capacity ramp, and the level they landed in
+                // timed out (`HANDOFF.md` §4 I.1). One lend per this window is enough for
+                // a policy that is deciding where a *lane* should live.
+                let lent_recently = self
+                    .last_lend
+                    .lock()
+                    .is_ok_and(|at| at.elapsed() < LEND_COOLDOWN);
+                if lent_recently {
+                    debug!(
+                        "Lane {from_slot} of claim {from}: a lane moved less than \
+                         {LEND_COOLDOWN:?} ago; not lending another this tick"
+                    );
+                    return;
+                }
                 let Some(hub) = self.hub(&from) else {
                     return;
                 };
@@ -3198,10 +3923,14 @@ impl LanePool {
                 {
                     entry.target = entry.target.saturating_sub(1).max(1);
                 }
+                if let Ok(mut at) = self.last_lend.lock() {
+                    *at = std::time::Instant::now();
+                }
                 info!("Lane allocator: lent lane {from_slot} of claim {from} to claim {to}");
                 // Only now, with the donor's lane on its way out: a swap, never
-                // a growth.
-                self.dial(&to);
+                // a growth — but the *receiver's* want does rise with the channel
+                // it is about to hold.
+                self.dial(&to, true);
             }
         }
     }
@@ -3269,8 +3998,8 @@ impl LanePool {
         for (endpoint, args, lane) in targets {
             let choice = &args.carrier;
             let other = match choice.carrier() {
-                Carrier::Kcp => Carrier::Tcp,
-                Carrier::Tcp => Carrier::Kcp,
+                Carrier::Mhd => Carrier::Tcp,
+                Carrier::Tcp => Carrier::Mhd,
             };
             // `prefer` is per *endpoint* and the choice is shared by every claim
             // dialing it, so the first claim moves it and the rest find it
@@ -3377,7 +4106,7 @@ impl LanePool {
         // with: `MOLEHILL_DATA_CARRIER` exists so a measurement can pin one
         // carrier, `prefer` refuses to move it, and asking the peer to drain
         // lanes anyway would take them out of service for a switch that cannot
-        // happen. (Measured: the "forced KCP" control of the first A/B asked for
+        // happen. (Measured: the "forced mhd" control of the first A/B asked for
         // four drains, one per round, and moved lanes while claiming to be the
         // arm where nothing moves.)
         if crate::transport::carrier::forced_carrier().is_some() {
@@ -3405,17 +4134,13 @@ impl LanePool {
             // Only lanes that are not already being handed over are candidates:
             // a second drain for the same lane would be about a connection that
             // is already on its way out.
-            let handing_over: Vec<LaneId> = self
-                .draining
-                .lock()
-                .map(|draining| {
-                    draining
-                        .keys()
-                        .filter(|(asked, _)| *asked == service)
-                        .map(|(_, lane)| *lane)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let handing_over: Vec<LaneId> = self.draining.lock().map_or_default(|draining| {
+                draining
+                    .keys()
+                    .filter(|(asked, _)| *asked == service)
+                    .map(|(_, lane)| *lane)
+                    .collect()
+            });
             let evidence: Vec<lanes::LaneEvidence> = evidence
                 .into_iter()
                 .filter(|lane| !handing_over.contains(&lane.lane))
@@ -3461,16 +4186,370 @@ impl LanePool {
         }
     }
 
-    /// Dial one more lane for a claim, and count it as wanted.
-    fn dial(&self, endpoint: &Endpoint) {
-        let args = self.claims.lock().ok().and_then(|mut claims| {
-            claims.get_mut(endpoint).map(|entry| {
-                entry.target += 1;
-                Arc::clone(&entry.args)
+    /// Move the endpoint's carrier and rebuild this claim, on the recovery switch.
+    ///
+    /// **The cooldown does not apply here.** It exists so *quality* decisions cannot
+    /// flap; a claim whose every lane is fed and silent is not making a quality
+    /// decision — it is trying to get its data plane back.
+    fn move_and_rebuild(
+        &self,
+        endpoint: Endpoint,
+        args: &Arc<RunDataChannelArgs>,
+        other: crate::transport::carrier::Carrier,
+    ) {
+        #[cfg(feature = "multiplex")]
+        let switched = args.carrier.prefer_for_lane(
+            other,
+            "every lane of this claim is fed and none of them hears back",
+        );
+        #[cfg(not(feature = "multiplex"))]
+        let switched = false;
+        if let Some(service) = self.hopeless(&endpoint) {
+            warn!(
+                "Claim {endpoint}: every lane is fed and silent; moving the endpoint to \
+                 {other:?} ({switched}) and rebuilding the claim's data plane"
+            );
+            self.restart(service);
+        }
+    }
+
+    /// Rebuild a claim whose lanes will not take the device's frames, and say so.
+    fn rebuild_for_backpressure(&self, endpoint: Endpoint) -> bool {
+        let Some(service) = self.stalled_rebuild(&endpoint) else {
+            return false;
+        };
+        warn!(
+            "Claim {endpoint}: its lanes have refused the device's frames for \
+             {CLAIM_SLOW_BUDGET:?}; rebuilding its data plane"
+        );
+        self.restart(service);
+        true
+    }
+
+    /// Is this claim delivering a fraction of its own recent peak while it still has
+    /// flows that want the lanes?
+    fn rate_collapsed(
+        &self,
+        endpoint: Endpoint,
+        members: &[crate::transparent::hub::MemberStat],
+    ) -> bool {
+        // Demand, not merely traffic: a claim with no flow placed is idle, and an idle
+        // claim is not a slow one.
+        if members.iter().map(|member| member.flows).sum::<usize>() == 0 {
+            return false;
+        }
+        let total: u64 = members
+            .iter()
+            .map(|member| member.counters.enqueued_packets + member.counters.injected_packets)
+            .sum();
+        let Ok(mut rate) = self.rate.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let Some((peak, last, low)) = rate.get(&endpoint).copied() else {
+            rate.insert(endpoint, (total, total, None));
+            return false;
+        };
+        let current = total.saturating_sub(last);
+        // A peak that is never forgotten would rebuild a claim that legitimately slows
+        // down for the rest of the session: it decays, one part in sixty-four a tick.
+        let peak = peak.saturating_sub(peak / 64).max(current);
+        if peak == 0 || current * 100 >= peak * CLAIM_RATE_FLOOR_PCT {
+            rate.insert(endpoint, (peak, total, None));
+            return false;
+        }
+        let since = low.unwrap_or(now);
+        rate.insert(endpoint, (peak, total, Some(since)));
+        since.elapsed() >= CLAIM_RATE_BUDGET
+    }
+
+    /// Rebuild a claim whose lanes deliver a fraction of what they used to, and say so.
+    fn rebuild_for_slow_rate(&self, endpoint: Endpoint) -> bool {
+        let Some(service) = self.stalled_rebuild(&endpoint) else {
+            return false;
+        };
+        warn!(
+            "Claim {endpoint}: its lanes deliver far below their own recent peak; \
+             rebuilding its data plane"
+        );
+        if let Ok(mut rate) = self.rate.lock() {
+            rate.remove(&endpoint);
+        }
+        self.restart(service);
+        true
+    }
+
+    /// The rebuild pacing for a claim that **has** lanes and is not getting their rate.
+    ///
+    /// `hopeless` is the *lane-less* claim's gate and it never opens for a claim with
+    /// lanes (`dial_attempts` is zero there), so sharing it made both the backpressure
+    /// and the rate rule dead code — measured 2026-11-26: the release sweep's `l3`
+    /// capacity level timed out with the backend having accepted six connections and
+    /// **zero** rebuilds, because the rule that exists for exactly that state could not
+    /// get past a gate that asks "how many dials have failed?".
+    fn stalled_rebuild(&self, endpoint: &Endpoint) -> Option<ServiceId> {
+        let service = {
+            let claims = self.claims.lock().ok()?;
+            claims.get(endpoint).map(|entry| entry.args.service_id)?
+        };
+        if self.started.elapsed() < LANE_REBUILD_GRACE {
+            return None;
+        }
+        let mut restarted = self.restarted_stalled.lock().ok()?;
+        if restarted
+            .get(endpoint)
+            .is_some_and(|at| at.elapsed() < LANE_STALL_RESTART_COOLDOWN)
+        {
+            return None;
+        }
+        restarted.insert(*endpoint, std::time::Instant::now());
+        Some(service)
+    }
+
+    /// Have this claim's lanes spent long enough refusing the device's frames for want
+    /// of queue space to be called too slow?
+    fn lanes_slow(
+        &self,
+        endpoint: Endpoint,
+        members: &[crate::transparent::hub::MemberStat],
+    ) -> bool {
+        let overflow: u64 = members
+            .iter()
+            .map(|member| member.counters.overflow_packets)
+            .sum();
+        let Ok(mut backpressure) = self.backpressure.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        match backpressure.get(&endpoint).copied() {
+            Some((seen, since)) if overflow > seen => {
+                backpressure.insert(endpoint, (overflow, since));
+                since.elapsed() >= CLAIM_SLOW_BUDGET
+            }
+            Some(_) => false,
+            None => {
+                backpressure.insert(endpoint, (overflow, now));
+                false
+            }
+        }
+    }
+
+    /// Move the endpoint's carrier and rebuild a claim whose **every** lane is fed and
+    /// silent while the carrier believes its own path is up.
+    ///
+    /// The decision is the carrier rule's (one choice per endpoint) but the evidence is
+    /// the claim's, which is the only granularity at which "fed and silent" is a
+    /// statement about the carrier rather than about one lane.
+    fn claim_fallback_step(&self) {
+        let Ok(guard) = self.claims.lock() else {
+            return;
+        };
+        let claims: Vec<(Endpoint, String, bool, crate::transport::carrier::Carrier)> = guard
+            .iter()
+            .map(|(endpoint, entry)| {
+                let carrier = entry.args.carrier.as_ref();
+                let chosen = carrier.carrier();
+                let usable = carrier.usable();
+                (*endpoint, entry.tun.clone(), usable, chosen)
             })
+            .collect();
+        drop(guard);
+        for (endpoint, tun, usable, chosen) in claims {
+            if !usable || crate::transport::carrier::forced_carrier().is_some() {
+                continue;
+            }
+            let Ok(hub) = TunHub::get_or_spawn(&tun, Direction::Source) else {
+                continue;
+            };
+            let Ok(mut silence) = self.silence.lock() else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            let members: Vec<_> = hub
+                .member_stats()
+                .into_iter()
+                .filter(|member| member.endpoint == endpoint && member.live)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            // Only a claim that has carried something can be *silent*: one that has never
+            // carried is starting.
+            let carried = members.iter().any(|member| {
+                member.counters.injected_packets > 0 || member.counters.enqueued_packets > 0
+            });
+            let known = {
+                let Ok(mut set) = self.carried.lock() else {
+                    return;
+                };
+                if carried {
+                    set.insert(endpoint);
+                }
+                set.contains(&endpoint)
+            };
+            if !known {
+                continue;
+            }
+            let mut all_silent = true;
+            for member in &members {
+                let offered = member.remote.map_or(0, |remote| u64::from(remote.offered));
+                let fed = member.counters.enqueued_packets;
+                let key = (endpoint, member.slot);
+                if let Some((seen_offered, seen_fed, since)) = silence.get(&key).copied() {
+                    if offered != seen_offered || fed < seen_fed {
+                        silence.insert(key, (offered, fed, now));
+                        all_silent = false;
+                    } else if fed == seen_fed || since.elapsed() < CLAIM_SILENT_BUDGET {
+                        all_silent = false;
+                    }
+                } else {
+                    silence.insert(key, (offered, fed, now));
+                    all_silent = false;
+                }
+            }
+            drop(silence);
+            if !all_silent {
+                continue;
+            }
+            // **Or it is fed, answering, and too slow.** Backpressure first (the queue
+            // says so directly), then the rate itself.
+            if self.lanes_slow(endpoint, &members) && self.rebuild_for_backpressure(endpoint) {
+                continue;
+            }
+            if self.rate_collapsed(endpoint, &members) && self.rebuild_for_slow_rate(endpoint) {
+                continue;
+            }
+            if !all_silent {
+                continue;
+            }
+            // Every lane is fed and silent: move the endpoint, then rebuild the claim so
+            // its replacement set is dialled on the carrier that just changed.
+            let other = match chosen {
+                crate::transport::carrier::Carrier::Mhd => crate::transport::carrier::Carrier::Tcp,
+                crate::transport::carrier::Carrier::Tcp => crate::transport::carrier::Carrier::Mhd,
+            };
+            let Ok(guard) = self.claims.lock() else {
+                return;
+            };
+            let Some(args) = guard.get(&endpoint).map(|entry| Arc::clone(&entry.args)) else {
+                continue;
+            };
+            drop(guard);
+            self.move_and_rebuild(endpoint, &args, other);
+        }
+    }
+
+    /// Dial one more lane for a claim, at most once per backoff step.
+    ///
+    /// `grow` separates the two reasons a dial happens, and they are not the same
+    /// bookkeeping:
+    ///
+    /// * **restore** (`grow == false`) — a lane failed and the claim is short of
+    ///   the want it already has. Raising the want here is what turned one lost
+    ///   lane into an unbounded one (`HANDOFF.md` §4 I);
+    /// * **transfer** (`grow == true`) — a lend moved a lane's want from the donor
+    ///   to this claim, so the receiver's want rises with the channel it is about
+    ///   to hold.
+    ///
+    /// A dial that fails leaves the want alone and doubles the wait to the next
+    /// one; the attempt after [`LANE_DIAL_WARN_AFTER`] reports itself at `WARN`
+    /// once, because a claim that cannot get a lane is a fact an operator needs
+    /// and a per-second line is not.
+    fn dial(&self, endpoint: &Endpoint, grow: bool) {
+        let args = self.claims.lock().ok().and_then(|mut claims| {
+            let entry = claims.get_mut(endpoint)?;
+            let now = std::time::Instant::now();
+            if now < entry.next_dial_at {
+                return None;
+            }
+            entry.dial_attempts = entry.dial_attempts.saturating_add(1);
+            let wait = lane_dial_backoff(entry.dial_attempts);
+            entry.next_dial_at = now + wait;
+            if grow {
+                entry.target = entry.target.saturating_add(1);
+            }
+            // **No carrier switch here.** The choice is one per endpoint while a claim
+            // is one of five, so five claims asking for "the other carrier" in the same
+            // tick alternate it five times and land it wherever the last one left it
+            // (`HANDOFF.md` §4 I). The carrier moves in `claim_fallback_step`, on the
+            // claim's own evidence and once per chance; the repair here is the rebuild.
+            if entry.dial_attempts == LANE_DIAL_WARN_AFTER {
+                warn!(
+                    "Lane allocator: claim {endpoint} has dialled for a lane {} times without \
+                     getting one; retrying at most every {} s",
+                    entry.dial_attempts,
+                    wait.as_secs().max(1)
+                );
+            } else {
+                debug!(
+                    "Lane allocator: claim {endpoint} dials a lane (attempt {}, next in {} s)",
+                    entry.dial_attempts,
+                    wait.as_secs().max(1)
+                );
+            }
+            Some(Arc::clone(&entry.args))
         });
         if let Some(args) = args {
-            spawn_data_channel(args, None, None);
+            spawn_data_channel(args, None, None, std::time::Instant::now());
+        }
+    }
+
+    /// Ask the session to rebuild this claim's data plane.
+    fn restart(&self, service: ServiceId) {
+        let _ = self.req_tx.send(SessionRequest::Restart(service));
+    }
+
+    /// Has this claim had time to open its share of lanes yet?
+    fn mature(&self, endpoint: &Endpoint) -> bool {
+        self.claims.lock().is_ok_and(|claims| {
+            claims
+                .get(endpoint)
+                .is_some_and(|entry| entry.registered_at.elapsed() >= LANE_JOIN_GRACE)
+        })
+    }
+
+    /// Has this claim failed to get a lane long enough that its own replacement
+    /// path should be considered broken? Answers the service to rebuild.
+    fn hopeless(&self, endpoint: &Endpoint) -> Option<ServiceId> {
+        let service = {
+            let claims = self.claims.lock().ok()?;
+            let entry = claims.get(endpoint)?;
+            if entry.dial_attempts < LANE_RESTART_AFTER
+                || self.started.elapsed() < LANE_REBUILD_GRACE
+            {
+                return None;
+            }
+            entry.args.service_id
+        };
+        let switches = self
+            .claims
+            .lock()
+            .ok()
+            .and_then(|claims| {
+                claims
+                    .get(endpoint)
+                    .map(|entry| entry.args.carrier.switches())
+            })
+            .unwrap_or(0);
+        let mut restarted = self.restarted.lock().ok()?;
+        if let Some((at, seen)) = restarted.get(endpoint) {
+            // One rebuild per chance: the carrier has to have moved since the last
+            // one, and the clock keeps a hopeless claim from a tight loop.
+            if at.elapsed() < LANE_RESTART_COOLDOWN || *seen == switches {
+                return None;
+            }
+        }
+        restarted.insert(*endpoint, (std::time::Instant::now(), switches));
+        Some(service)
+    }
+
+    /// The claim has the lanes it wants: its backoff, if any, is over.
+    fn note_satisfied(&self, endpoint: &Endpoint) {
+        if let Ok(mut claims) = self.claims.lock()
+            && let Some(entry) = claims.get_mut(endpoint)
+        {
+            entry.dial_attempts = 0;
+            entry.next_dial_at = std::time::Instant::now();
         }
     }
 }
@@ -3515,18 +4594,61 @@ fn open_channels(active: &ActiveService, count: usize) {
     // what makes that spread structural rather than a property of the pool's
     // current size (D24).
     for _ in 0..count {
-        open_data_channel(active, None);
+        open_data_channel(active, None, std::time::Instant::now());
     }
 }
 
 /// Open one data channel for a service, as a stripe of a named group when the
 /// server asked for one.
-fn open_data_channel(active: &ActiveService, stripe: Option<StripeOpen>) {
+fn open_data_channel(
+    active: &ActiveService,
+    stripe: Option<StripeOpen>,
+    queued_at: std::time::Instant,
+) {
+    // **When this end started the open, and how long the command sat queued.**
+    // Absolute epoch milliseconds so it joins with the server's `ask_ms` for the
+    // same group: `now_ms - ask_ms - queued_us` is what the command spent on the
+    // control session itself, with this end's own queueing taken out.
+    if crate::transport::stats::enabled() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        // `StripeOpen` only exists with the multiplex feature, so the group is
+        // read through the same gate that gives it a field.
+        #[cfg(feature = "multiplex")]
+        let group = stripe.as_ref().map_or(0, |s| s.group);
+        #[cfg(not(feature = "multiplex"))]
+        let group = 0;
+        info!(
+            group,
+            now_ms,
+            queued_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "mhd channel open started"
+        );
+    }
+    // Every data channel this end dials, with the service it serves and whether
+    // it is a claim's lane. A dial that never happens and a dial that is refused
+    // before it reaches the wire look identical without this line, and the L3
+    // acceptance's failure was exactly that ambiguity: the claim had no lane, the
+    // counters said so, and nothing said whether this end ever asked for one.
+    #[cfg(mh_l3_client)]
+    debug!(
+        service = %active.args.service_id,
+        claim = ?active.lane,
+        stripe = stripe.is_some(),
+        "dialling a data channel"
+    );
+    #[cfg(not(mh_l3_client))]
+    debug!(
+        service = %active.args.service_id,
+        stripe = stripe.is_some(),
+        "dialling a data channel"
+    );
     #[cfg(feature = "multiplex")]
     let tunnel = active.tunnel.as_ref();
     #[cfg(not(feature = "multiplex"))]
     let tunnel = None;
-    spawn_data_channel(active.args.clone(), tunnel, stripe);
+    spawn_data_channel(active.args.clone(), tunnel, stripe, queued_at);
 }
 
 /// One endpoint's control session: the connection, its command loop, and every
@@ -3562,6 +4684,15 @@ struct ClientSession {
     /// flight*. They are re-registered once that registration is done rather
     /// than from inside it, which would nest one verdict wait in another.
     pending_drops: Vec<ServiceId>,
+    /// When each service last finished a rebuild. A drop report inside
+    /// [`REBUILD_DROP_GRACE`] belongs to the data plane that rebuild replaced.
+    rebuilt_at: std::sync::Mutex<HashMap<ServiceId, std::time::Instant>>,
+    /// Where a failed channel open reports its group, and the session loop's end
+    /// of it: the loop is the only place that can write a session command
+    /// (§4.465).
+    #[cfg(feature = "multiplex")]
+    refuse_tx: mpsc::UnboundedSender<(ServiceId, [u8; 4])>,
+    refuse_rx: mpsc::UnboundedReceiver<(ServiceId, [u8; 4])>,
     /// The session's one tunnel pool, by key (`session:<data endpoint>`).
     ///
     /// The session owns it, not a service: every service of the session draws
@@ -3679,6 +4810,11 @@ impl ClientSession {
 
     /// One connection's life: connect, authenticate once, then serve every
     /// service until the connection or the shutdown ends it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the session loop: every control command, the refusal report and shutdown. \
+                  Splitting the match is a refactor for its own commit."
+    )]
     async fn run(&mut self) -> Result<()> {
         let mut control_addr = AddrMaybeCached::new(&self.remote_addr);
         control_addr.resolve().await?;
@@ -3706,6 +4842,11 @@ impl ClientSession {
         // sibling's command (`await_verdict`). The inner buffer is empty once
         // the handshake has read its frame, so nothing is copied twice.
         let mut rd = BufReader::new(rd);
+        // The frame in flight, held across the loop's iterations: `select!`
+        // recreates the read each time its other branch wins, and a read that
+        // starts over would lose the tag byte it had already consumed (see
+        // `ControlFrame`).
+        let mut frame = crate::protocol::ControlFrame::new();
 
         info!("Control session established, remote {}", self.remote_addr);
 
@@ -3720,13 +4861,33 @@ impl ClientSession {
 
         loop {
             tokio::select! {
-                cmd = read_control_cmd(&mut rd) => match cmd? {
+                cmd = read_control_cmd(&mut rd, &mut frame) => match cmd? {
                     // A visitor needs a channel for that service.
-                    ControlChannelCmd::CreateDataChannelFor(id) => self.open_channel(id),
+                    ControlChannelCmd::CreateDataChannelFor(id) => {
+                        debug!(%id, "client asked for a data channel");
+                        // Stamped here, not in the task: everything the client
+                        // reports starts at that task's first poll, so a command
+                        // that waited in this loop is otherwise invisible — and
+                        // this loop is one task doing decode, placement and
+                        // spawn at four thousand commands a second.
+                        self.open_channel(id, std::time::Instant::now());
+                    }
                     // A visitor's stripe group: the group is known, so the
                     // channel can be placed on a tunnel of its own (D24).
                     ControlChannelCmd::CreateDataChannelForStripe(id, group, index, count) => {
-                        self.open_stripe_channel(id, group, index, count);
+                        if crate::transport::stats::enabled() {
+                            // The same group the server stamped when it asked: the
+                            // difference is the control-plane hop, and its size
+                            // decides between deleting the request and deleting the
+                            // hand-off.
+                            debug!(
+                                group = u32::from_be_bytes(group),
+                                at_us = crate::transport::stats::epoch_us(),
+                                "channel request read by the client"
+                            );
+                        }
+                        debug!(%id, group = %hex::encode(group), index, count, "client asked for a stripe");
+                        self.open_stripe_channel(id, group, index, count, std::time::Instant::now());
                     }
                     // The server will never forward that group: the stripes
                     // parked for it are capacity nobody can use.
@@ -3787,6 +4948,45 @@ impl ClientSession {
                         self.deregister(id, &mut wr).await?;
                     }
                     #[cfg(mh_l3_client)]
+                    Some(SessionRequest::Restart(id)) => {
+                        // **The deregistration has to reach the wire.** Taking the entry
+                        // first and then calling `self.deregister` sent nothing: that
+                        // method only writes the command when its own `remove` returns
+                        // something, and the entry was already gone — so the server kept
+                        // the old registration, the `Register` that followed was a second
+                        // registration of a service it still held, and the claim stayed
+                        // dead. Measured 2026-11-27 on the release sweep: seven client
+                        // rebuilds, **one** registration on the server (`HANDOFF.md`
+                        // §4 I.1).
+                        if self.services.contains_key(&id) {
+                            #[cfg(mh_l3_client)]
+                            self.forget_claim(id);
+                            if let Some(entry) = self.services.remove(&id) {
+                                debug!("Deregistering service {id} for a rebuild");
+                                write_session_cmd(&mut wr, &SessionCmd::Deregister(id)).await?;
+                                // **Let the peer finish tearing the claim down.** A
+                                // deregistration is asynchronous on the server: its
+                                // claim's task ends when its channel set does, and a
+                                // registration that lands inside that window opens lanes
+                                // that join and carry nothing (`HANDOFF.md` §4 I). The
+                                // pause is the same order as the server's own
+                                // replacement backoff.
+                                tokio::time::sleep(LANE_RESTART_PAUSE).await;
+                                self.services.insert(
+                                    id,
+                                    ServiceEntry {
+                                        slot: entry.slot,
+                                        state: ServiceState::Registering,
+                                    },
+                                );
+                                self.register(id, &nonce, &mut rd, &mut wr).await?;
+                                self.note_rebuilt(id);
+                                self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
+                                info!("Service {id}: data plane rebuilt");
+                            }
+                        }
+                    }
+                    #[cfg(mh_l3_client)]
                     Some(SessionRequest::DrainLane { service, lane, cancel }) => {
                         let cmd = if cancel {
                             SessionCmd::CancelDrain(service, lane)
@@ -3804,6 +5004,12 @@ impl ClientSession {
                         "Heartbeat timed out after {} seconds",
                         heartbeat_timeout.unwrap_or_default().as_secs()
                     );
+                }
+                // A channel this end could not open: tell the server at once, so
+                // the pairing waiting for that group stops waiting instead of
+                // sitting out its budget (§4.460).
+                Some((service, group)) = self.refuse_rx.recv() => {
+                    write_session_cmd(&mut wr, &SessionCmd::ChannelRefused(service, group)).await?;
                 }
                 _ = &mut self.shutdown_rx => break,
             }
@@ -3824,6 +5030,9 @@ impl ClientSession {
     /// rejected as a stale nonce. Each service builds a fresh pool when it
     /// re-activates.
     fn services_to_reregister(&mut self) -> Vec<ServiceId> {
+        if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+            rebuilt.clear();
+        }
         #[cfg(feature = "multiplex")]
         self.pools.clear();
         for entry in self.services.values_mut() {
@@ -3978,50 +5187,46 @@ impl ClientSession {
             .collect();
 
         #[cfg(mh_l3_client)]
-        let claims = self
-            .lane_pool
-            .as_ref()
-            .map(|pool| {
-                let claims: HashMap<String, (String, u16)> = self
-                    .services
-                    .values()
-                    .map(|entry| {
+        let claims = self.lane_pool.as_ref().map_or_default(|pool| {
+            let claims: HashMap<String, (String, u16)> = self
+                .services
+                .values()
+                .map(|entry| {
+                    (
+                        entry.slot.service.remote_bind_addr.clone(),
                         (
-                            entry.slot.service.remote_bind_addr.clone(),
-                            (
-                                entry.slot.service.name.clone(),
-                                entry.slot.service.transparent_lanes,
-                            ),
-                        )
-                    })
-                    .collect();
-                pool.snapshot()
-                    .0
-                    .into_iter()
-                    .map(|load| {
-                        let endpoint = load.endpoint.to_string();
-                        let (name, configured_lanes) = claims
-                            .get(&endpoint)
-                            .cloned()
-                            .unwrap_or_else(|| (endpoint.clone(), 0));
-                        crate::status::ClaimSnapshot {
-                            name,
-                            endpoint,
-                            configured_lanes: Some(configured_lanes),
-                            lanes: load
-                                .lanes
-                                .into_iter()
-                                .map(|lane| crate::status::LaneStatus {
-                                    slot: lane.slot,
-                                    flows: lane.flows,
-                                    handover: lane.handover,
-                                })
-                                .collect(),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                            entry.slot.service.name.clone(),
+                            entry.slot.service.transparent_lanes,
+                        ),
+                    )
+                })
+                .collect();
+            pool.snapshot()
+                .0
+                .into_iter()
+                .map(|load| {
+                    let endpoint = load.endpoint.to_string();
+                    let (name, configured_lanes) = claims
+                        .get(&endpoint)
+                        .cloned()
+                        .unwrap_or_else(|| (endpoint.clone(), 0));
+                    crate::status::ClaimSnapshot {
+                        name,
+                        endpoint,
+                        configured_lanes: Some(configured_lanes),
+                        lanes: load
+                            .lanes
+                            .into_iter()
+                            .map(|lane| crate::status::LaneStatus {
+                                slot: lane.slot,
+                                flows: lane.flows,
+                                handover: lane.handover,
+                            })
+                            .collect(),
+                    }
+                })
+                .collect()
+        });
 
         #[cfg(not(mh_l3_client))]
         let claims = Vec::new();
@@ -4067,6 +5272,11 @@ impl ClientSession {
                 // still wants one.
                 #[cfg(mh_l3_client)]
                 SessionRequest::DrainLane { .. } => {}
+                // A rebuild that arrives while the session is (re)connecting is
+                // already happening: the service is re-registered by the sweep
+                // that follows this call, from the slot this end still holds.
+                #[cfg(mh_l3_client)]
+                SessionRequest::Restart(_) => {}
             }
         }
     }
@@ -4143,6 +5353,10 @@ impl ClientSession {
     /// A `ServiceDropped` is queued rather than served here: re-registering
     /// from inside a registration would nest one verdict wait in another.
     async fn await_verdict<R: AsyncBufRead + Unpin>(&mut self, rd: &mut R) -> Result<Ack> {
+        // This loop is not a `select!`, so nothing cancels the read mid-frame;
+        // the frame is still the reader's state rather than a local buffer, so
+        // the one reader serves both callers.
+        let mut frame = crate::protocol::ControlFrame::new();
         loop {
             let framed = {
                 let peek = rd
@@ -4160,10 +5374,12 @@ impl ClientSession {
             if framed {
                 return read_register_result(rd).await;
             }
-            match read_control_cmd(rd).await? {
-                ControlChannelCmd::CreateDataChannelFor(id) => self.open_channel(id),
+            match read_control_cmd(rd, &mut frame).await? {
+                ControlChannelCmd::CreateDataChannelFor(id) => {
+                    self.open_channel(id, std::time::Instant::now());
+                }
                 ControlChannelCmd::CreateDataChannelForStripe(id, group, index, count) => {
-                    self.open_stripe_channel(id, group, index, count);
+                    self.open_stripe_channel(id, group, index, count, std::time::Instant::now());
                 }
                 ControlChannelCmd::ReleaseStripedGroup(id, group) => {
                     self.release_stripe_group(id, group);
@@ -4344,6 +5560,24 @@ impl ClientSession {
     )]
     fn note_lane_drain(&self, _id: ServiceId, _lane: [u8; 4], _state: u8) {}
 
+    /// Remember that a service's fresh data plane is ready for teardown reports
+    /// from its predecessor to arrive.
+    fn note_rebuilt(&self, id: ServiceId) {
+        if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+            rebuilt.insert(id, std::time::Instant::now());
+        }
+    }
+
+    /// Whether a drop report describes the data plane a rebuild just replaced.
+    #[must_use]
+    fn recently_rebuilt(&self, id: ServiceId) -> bool {
+        self.rebuilt_at.lock().is_ok_and(|rebuilt| {
+            rebuilt
+                .get(&id)
+                .is_some_and(|at| within_rebuild_grace(*at, std::time::Instant::now()))
+        })
+    }
+
     /// Re-register every service the server reported dropped while this
     /// session was busy answering a registration.
     async fn drain_dropped<R, W>(&mut self, nonce: &Nonce, rd: &mut R, wr: &mut W) -> Result<()>
@@ -4352,6 +5586,10 @@ impl ClientSession {
         W: AsyncWrite + Unpin,
     {
         while let Some(id) = self.pending_drops.pop() {
+            if self.recently_rebuilt(id) {
+                debug!(service = %id, "ignoring a drop report for the data plane a rebuild just replaced");
+                continue;
+            }
             self.re_register(id, nonce, rd, wr).await?;
         }
         Ok(())
@@ -4402,7 +5640,7 @@ impl ClientSession {
     ///
     /// Per endpoint rather than per service: the decision is about a network
     /// path, and services that dial the same address share it — including the
-    /// one bounded KCP attempt it costs when the path cannot carry KCP.
+    /// one bounded mhd attempt it costs when the path cannot carry mhd.
     #[cfg(any(feature = "multiplex", mh_l3_client))]
     fn carrier_for(&mut self, data_addr: &AddrMaybeCached) -> Arc<CarrierChoice> {
         let key = data_addr.addr.clone();
@@ -4503,6 +5741,8 @@ impl ClientSession {
         let active = ActiveService {
             args: Arc::new(RunDataChannelArgs {
                 session_nonce: *nonce,
+                #[cfg(feature = "multiplex")]
+                refuse_tx: self.refuse_tx.clone(),
                 service_id: id,
                 remote_addr: data_addr,
                 connector: slot.transport.clone(),
@@ -4511,7 +5751,7 @@ impl ClientSession {
                 socket_opts: SocketOpts::for_service(),
                 service: slot.service.clone(),
                 udp: build_udp_hub(&slot.service, pins),
-                #[cfg(all(feature = "multiplex", feature = "kcp", feature = "noise"))]
+                #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
                 noise: slot.data.noise.clone(),
                 #[cfg(feature = "multiplex")]
                 channels: std::sync::atomic::AtomicU64::new(0),
@@ -4546,8 +5786,8 @@ impl ClientSession {
     }
 
     /// One visitor arrived: hand the server one more channel for that service.
-    fn open_channel(&self, id: ServiceId) {
-        self.open_placed_channel(id, None);
+    fn open_channel(&self, id: ServiceId, queued_at: std::time::Instant) {
+        self.open_placed_channel(id, None, queued_at);
     }
 
     /// The server asked for one stripe of a named group
@@ -4556,7 +5796,14 @@ impl ClientSession {
     ///
     /// A command whose metadata contradicts itself is a wire error, not a
     /// channel to open: it is refused here, where nothing has been placed yet.
-    fn open_stripe_channel(&self, id: ServiceId, group: [u8; 4], index: u8, count: u8) {
+    fn open_stripe_channel(
+        &self,
+        id: ServiceId,
+        group: [u8; 4],
+        index: u8,
+        count: u8,
+        queued_at: std::time::Instant,
+    ) {
         if count == 0 || index >= count {
             debug!(
                 "Ignoring a stripe request for group {group:02x?} that claims stripe {index} of \
@@ -4573,7 +5820,7 @@ impl ClientSession {
         });
         #[cfg(not(feature = "multiplex"))]
         let stripe = None;
-        self.open_placed_channel(id, stripe);
+        self.open_placed_channel(id, stripe, queued_at);
     }
 
     /// The server gave up on a stripe group before forwarding it
@@ -4584,6 +5831,12 @@ impl ClientSession {
     /// on the way out: a stripe the client was already opening when the
     /// release was written must not park after it.
     fn release_stripe_group(&self, id: ServiceId, group: [u8; 4]) {
+        debug!(
+            %id,
+            group = %hex::encode(group),
+            known = self.services.contains_key(&id),
+            "the server released a stripe group"
+        );
         if let Some(entry) = self.services.get(&id)
             && let ServiceState::Active(active) = &entry.state
         {
@@ -4593,7 +5846,12 @@ impl ClientSession {
     }
 
     /// Open one data channel for a service the server asked about.
-    fn open_placed_channel(&self, id: ServiceId, stripe: Option<StripeOpen>) {
+    fn open_placed_channel(
+        &self,
+        id: ServiceId,
+        stripe: Option<StripeOpen>,
+        queued_at: std::time::Instant,
+    ) {
         let Some(entry) = self.services.get(&id) else {
             debug!("The server asked for a data channel for unknown service {id}");
             return;
@@ -4617,7 +5875,7 @@ impl ClientSession {
                     );
                     return;
                 }
-                open_data_channel(active, stripe);
+                open_data_channel(active, stripe, queued_at);
             }
             ServiceState::Rejected => {
                 debug!("Ignoring a data channel request for rejected service {id}");
@@ -4656,7 +5914,9 @@ impl ClientSession {
         // rebuilds both.
         debug!(service = %entry.slot.service.name, "Service dropped by the server, re-registering");
         entry.state = ServiceState::Registering;
-        self.register(id, nonce, rd, wr).await
+        self.register(id, nonce, rd, wr).await?;
+        self.note_rebuilt(id);
+        Ok(())
     }
 
     /// Tell the lane allocator a service is gone, so its claim stops counting
@@ -4672,8 +5932,15 @@ impl ClientSession {
         let Some(endpoint) = active.lane else {
             return;
         };
+        let tun = active.args.service.transparent_tun.clone();
         if let Some(pool) = self.lane_pool.as_ref() {
             pool.unregister(&endpoint);
+        }
+        // **And the claim's flows go with it.** A rebuilt claim is a new claim at the same
+        // address; the flows the old one placed point into slots nothing carries any more,
+        // and the next visitor's packet would be dropped there (`HANDOFF.md` §4 I).
+        if let Ok(hub) = TunHub::get_or_spawn(&tun, Direction::Source) {
+            hub.forget_claim(&endpoint);
         }
     }
 
@@ -4683,6 +5950,9 @@ impl ClientSession {
         #[cfg(mh_l3_client)]
         self.forget_claim(id);
         if self.services.remove(&id).is_some() {
+            if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
+                rebuilt.remove(&id);
+            }
             debug!("Deregistering service {id}");
             write_session_cmd(wr, &SessionCmd::Deregister(id)).await?;
         }
@@ -4700,6 +5970,38 @@ mod tests {
         reason = "tests unwrap and expect on values they just constructed"
     )]
     use super::*;
+
+    /// A transparent task reports the old data plane's death after a local
+    /// rebuild has already registered its replacement. That report is stale;
+    /// one for a data plane that failed later is not.
+    #[test]
+    fn a_drop_report_inside_the_rebuild_grace_is_stale() {
+        let now = std::time::Instant::now();
+        assert!(within_rebuild_grace(
+            now.checked_sub(std::time::Duration::from_millis(300))
+                .unwrap(),
+            now,
+        ));
+        assert!(!within_rebuild_grace(
+            now.checked_sub(REBUILD_DROP_GRACE).unwrap(),
+            now,
+        ));
+        assert!(within_rebuild_grace(
+            now.checked_add(std::time::Duration::from_secs(1)).unwrap(),
+            now,
+        ));
+    }
+
+    /// The wait a claim pays between lane dials: a second, doubling, capped —
+    /// so a claim that lost its lane to a network condition is back within a
+    /// second of it ending, and one that cannot get a lane costs a line a minute.
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_claim_that_cannot_get_a_lane_backs_off() {
+        let secs: Vec<u64> = (0..8).map(|n| lane_dial_backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(lane_dial_backoff(99).as_secs(), 30);
+    }
 
     /// A tunnel's byte counts accumulate per tunnel, and the snapshot is cumulative
     /// so a policy can difference two of them into a window.

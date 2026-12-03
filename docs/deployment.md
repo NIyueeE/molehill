@@ -249,14 +249,13 @@ serve transparent clients but cannot be one (its stack has no source-address
 policy routing). The daemon installs no route itself; the platform decides
 which half is the operator's, as the table below states.
 
-One sizing note before the recipes: a claim's inner flows are spread over its
-lanes, and the lanes of a client's claims are lent between them as their flows
-come and go — but only if the budget leaves a claim with something to spare
-(`[transparent.data].tunnels`, at least two per claim). Measured, that is
-worth a great deal when the *carrier connections* are the limit (a long-haul or
-lossy path) and nothing on a fast, short one, at the cost of more connections
-and more CPU; the numbers and the `lend = false` switch are
-[Configuration](./configuration.md#transparent-l3-services) and
+A claim's inner flows are spread over its lanes, and the lanes of a client's
+claims are lent between them as their flows come and go — but only if the
+budget leaves a claim with something to spare (`[transparent.data].tunnels`, at
+least two per claim). Measurements show a benefit when the *carrier connections*
+are the limit (a long-haul or lossy path), but none on a fast, short path. The
+cost is more connections and more CPU; the numbers and the `lend = false` switch
+are [Configuration](./configuration.md#transparent-l3-services) and
 [Benchmarks](./benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 
 The server serves L3 only if **its own** config asks for it: the
@@ -278,25 +277,22 @@ The supported combinations are:
 The Linux recipes below are the reference shape; the macOS and Windows server
 sections follow them.
 
-Both Linux recipes start from the same two facts:
+Both Linux recipes start from the same three facts:
 
 - **The claimed address is not a listener.** Nothing may bind it on the server;
   the server needs a route that hands its packets to the TUN device.
 - **The client owns the address.** Its TUN device carries the claimed address,
   and a source rule sends the replies the local application emits back into the
   tunnel.
-- **The TUN MTU is the packet-size lever — and, since v0.11.0, the smaller
-  half of it.** A userspace data path pays per packet, so the MTU decides how
-  many packets a given byte rate costs. Measured on one host, the same bulk
-  flow through an L3 claim moved **1.84×** the throughput at an 8000-byte TUN
-  MTU (with a link MTU to match) than at 1400, at **a third** of the CPU per
-  byte — and at that packet size one L3 flow matches the forwarding path on
-  the same host
-  ([Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model)).
-  v0.11.0 narrows the gap at 1400 too: the daemon now attaches the device with
+- **The TUN MTU is the packet-size lever — and the smaller half of it.** A
+  userspace data path pays per packet, so the MTU decides how many packets a
+  given byte rate costs. The dated measurement at 1400 and 8000 bytes, with its
+  post-offload caveat, is in
+  [Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
+  At 1400 bytes, the daemon also reduces this cost: it attaches the device with
   `IFF_VNET_HDR` and declares its segmentation offloads, so the kernel hands
-  the reader GSO super-frames (up-to-64 KiB units) instead of one 1400-byte
-  packet per read — the packing that lever bought, taken by the binary. The
+  the reader GSO super-frames (up to 64 KiB) instead of one 1400-byte packet per
+  read. This gives the binary the packing benefit. The
   MTU remains worth raising where the path between the two ends actually
   allows it (fewer per-syscall headers, less ACK traffic), but a 1400-byte TUN
   no longer caps a bulk flow at per-packet syscalls. The L3 path does not
@@ -363,11 +359,10 @@ A `[transparent]` config started with `--client` is refused; a server with
 
 ### Recipe A: an address routed to the server
 
-The clean, NAT-free case: the upstream network routes the claimed address (a
-routed /32, or an address out of a block delivered to this host) to the server,
-and the address is **not** configured on any of its interfaces — so packets
-addressed to it are forwarded, which is exactly what the TUN device needs. One
-route is the whole server side.
+Without NAT, the upstream network routes the claimed address (a routed /32, or
+an address out of a block delivered to this host) to the server, and the address
+is **not** configured on any of its interfaces. Packets addressed to it are
+therefore forwarded. One route is the whole server side.
 
 ```bash
 # ---------- server ----------
@@ -505,7 +500,7 @@ brings it up with MTU 1400, and on the client assigns each claimed address
 that is not already on it. An existing device is used as it is, so pre-create
 it to choose another MTU. That is the same pair of steps the macOS daemon
 takes unconditionally (a `utunN` and its claimed addresses) and the device
-step the Windows daemon takes for its adapter, so the three stay symmetric.
+step the Windows daemon takes for its adapter.
 
 Everything else stays the recipes above on every platform: the server's
 forwarding switch, `rp_filter` and each claim's route (or the mark and policy
@@ -640,8 +635,7 @@ instance needs the same Linux prerequisites as the recipe above.
 
 ### What each run mode needs
 
-The three modes ask the host for different things, and only one of them asks
-for anything unusual:
+The host requirements differ by mode:
 
 | What is needed | `molehill --server` (forwarding) | `molehill --client` (forwarding) | An L3 pair (`--server` + `--transparent`) |
 |---|---|---|---|
@@ -652,8 +646,7 @@ for anything unusual:
 | Source policy routing | no | no | Linux `ip rule`; macOS pf `route-to`; **Windows cannot** (use WSL2) |
 | Ports below 1024 | only if a service asks for one | no | only if a claim asks for one |
 
-Two of those are worth stating precisely, because they are the ones a working
-deployment fails on:
+Two requirements need particular care:
 
 - **On Linux, a server that serves L3 — and only such a server — needs `CAP_NET_ADMIN`.**
   The capability is asked for by the `[server.transparent]` table, so a
@@ -661,11 +654,11 @@ deployment fails on:
   refuses L3 registrations by policy. A forwarding-only server needs nothing
   special, which is why the capability belongs to the unit that needs it
   (see [systemd](#systemd)).
-- **On Linux, `ip_forward` is checked, not assumed.** With it off, the kernel drops
+- **On Linux, the daemon checks `ip_forward`.** With it off, the kernel drops
   every packet addressed to a claim before the daemon reads a byte: the
-  process sees a healthy TUN and a silent device, which is the one failure
-  mode that looks like nothing at all. The daemon refuses the first
-  transparent registration with the exact `sysctl` line to run.
+  process sees a healthy TUN and a silent device, so the failure can look like
+  nothing is wrong. The daemon refuses the first transparent registration
+  with the exact `sysctl` line to run.
 
 ### Operational notes
 
@@ -801,9 +794,9 @@ docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
 ```
 
 The image carries the full default feature set (`server`, `client`, `noise`,
-`hot-reload`, `multiplex`, `kcp`, `transparent`), so neither the data plane's
-KCP sessions nor the transparent (L3) services need a different image. Pin a
-release tag (`ghcr.io/niyueee/molehill:v0.11.0`) instead of `:latest` when you
+`hot-reload`, `multiplex`, `mhd`, `transparent`), so neither the data plane's
+mhd sessions nor the transparent (L3) services need a different image. Pin a
+release tag (`ghcr.io/niyueee/molehill:v1.0.0`) instead of `:latest` when you
 want reproducible upgrades.
 
 Two consequences of running as UID 1000:
@@ -818,8 +811,8 @@ Two consequences of running as UID 1000:
   the privileged host port onto it (`-p 80:8080` with
   `remote_bind_addr = "0.0.0.0:8080"`).
 
-Docker / Podman Compose (host networking — simplest on Linux; the server
-must expose arbitrary service ports):
+Docker / Podman Compose with host networking (the server must expose arbitrary
+service ports):
 
 ```yaml
 # compose.yaml - usage: docker compose up -d  (or: podman compose up -d)
@@ -850,7 +843,7 @@ services:
 Bridge-network variant for Docker Desktop (macOS/Windows): keep the same
 file, drop `network_mode: host` from both services, add a `ports:` list to
 the server — `"2333:2333"` for the control channel and the TCP data plane,
-`"2333:2333/udp"` for the KCP data plane (the carrier the data plane tries
+`"2333:2333/udp"` for the mhd data plane (the carrier the data plane tries
 first) and one entry per exposed service (e.g. `"5202:5202"`) —
 and point the client at the compose DNS name with
 `default_remote_addr = "molehill-server:2333"`.
@@ -887,10 +880,30 @@ The client variant is the same file with
 `Volume=/etc/molehill/client.toml:/app/client.toml:ro` and
 `Exec=client.toml`.
 
+## Runtime threads
+
+A molehill process runs its I/O on a Tokio runtime sized to `min(8, available
+cores)` worker threads; `TOKIO_WORKER_THREADS` overrides that count.
+
+The trade is between latency and CPU, and the default takes latency. Fewer
+threads can reduce CPU usage: an idle worker still looks for work, so extra
+threads may spend time on bytes another thread is already moving. But fewer
+threads also means a **new connection's handshake queues behind whatever is
+already running**. First-stage handshake readings varied more between runs
+than between thread settings on the benchmark host, so treat the thread count
+as a setting to measure on your own deployment rather than a published speed
+figure. If a deployment's arrivals matter, set `TOKIO_WORKER_THREADS` and
+measure its own path.
+
+Lower it when CPU is the scarce resource: `TOKIO_WORKER_THREADS=4` is the setting
+to measure on a small box serving many long-lived streams, and raise it further
+when a process serves enough concurrent services that the workers, not the CPU,
+are the limit.
+
 ## Network requirements
 
-- The **server** must be reachable from the Internet: `server.control.bind_addr`, `server.data.bind_addr` (when set) and every registered `remote_bind_addr` need inbound access (open the ports in the firewall or port-forward them on the public server). Add the matching **UDP** port as well: the data plane tries KCP, so the KCP listener binds `server.data.bind_addr` — the control port by default — and TCP plus UDP coexist on that port number.
-- The **client** only needs outbound access to `server.control.bind_addr` (and the data endpoint when it differs; TCP, plus UDP for the KCP data plane); no inbound port is required behind the NAT.
+- The **server** must be reachable from the Internet: `server.control.bind_addr`, `server.data.bind_addr` (when set) and every registered `remote_bind_addr` need inbound access (open the ports in the firewall or port-forward them on the public server). Add the matching **UDP** port as well: the data plane tries mhd, so the mhd listener binds `server.data.bind_addr` — the control port by default — and TCP plus UDP coexist on that port number.
+- The **client** only needs outbound access to `server.control.bind_addr` (and the data endpoint when it differs; TCP, plus UDP for the mhd data plane); no inbound port is required behind the NAT.
 - Running in a container: the image runs as UID 1000 and cannot bind ports below 1024 — see [Container](#container) for the port and config-permission consequences.
 - `client.control.default_remote_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
 
@@ -899,6 +912,6 @@ The client variant is the same file with
 - The shared token is mandatory. Use long random values.
 - `allow_ports` is your authorization boundary: only list what clients genuinely need. Without it, the server exposes nothing regardless of what clients request.
 - The config file contains tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Tokens are masked (`MASKED`) in logs.
-- Use the `noise` transport when traffic traverses untrusted networks; `plain` forwards unencrypted.
+- Use `data_enable = true` when traffic traverses untrusted networks; `false` leaves data channels plain. The control channel is always Noise.
 - Noise private keys are secrets too.
 

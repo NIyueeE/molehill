@@ -12,8 +12,6 @@ mod cli;
 mod common;
 mod config;
 mod core;
-#[cfg(feature = "kcp")]
-mod kcp;
 pub mod logging;
 #[cfg(feature = "multiplex")]
 mod mux;
@@ -25,6 +23,16 @@ mod stripe;
 #[cfg(mh_l3)]
 mod transparent;
 mod transport;
+
+/// The pool-less `mhd` lane pair the bench's protocol-level harness drives.
+///
+/// `#[doc(hidden)]` for the same reason the other measurement-facing exports are:
+/// it is a seam for pricing the engine, not a supported API, and its one promise
+/// is that no product path goes through it (see the module docs for what it
+/// deliberately does not measure).
+#[cfg(all(feature = "mhd", any(feature = "client", feature = "server")))]
+#[doc(hidden)]
+pub mod probe;
 
 pub use cli::Cli;
 use cli::KeypairType;
@@ -170,6 +178,10 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
 
     // Raise `nofile` limit on linux and mac
     let _ = fdlimit::raise_fd_limit();
+
+    // The opt-in phase reporter, whichever carrier ends up carrying the data:
+    // a run that prices the record layer has to be able to see it on both.
+    crate::transport::stats::spawn_reporter();
 
     // Spawn a config watcher. The watcher will send a initial signal to start the instance with a config
     let config_path = args

@@ -435,10 +435,33 @@ class ArmTurn:
         self.config = dict(deployment.configs)
         for launch in deployment.launches:
             self._spawn(launch.role, list(launch.argv))
+        self._start_pressure()
         ready = topo.wait_target(
             deployment.endpoint.host, deployment.endpoint.port, timeout=30.0
         )
         return self.pids(), ready
+
+    def _start_pressure(self) -> None:
+        """Sample the host's pressure and run-queue for the length of the arm.
+
+        The host load is the one field of the end-of-arm capture that was not an
+        effect of the arm being wedged (`HANDOFF.md` §4.354), and a single reading at
+        the end cannot say whether the wait came before or after. This writes one
+        line a second, so it can.
+        """
+        script = (
+            "while :; do "
+            'printf "%s " "$(date +%s)"; '
+            "cat /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory "
+            "2>/dev/null | tr '\n' ' '; "
+            "vmstat 1 2 | tail -1; "
+            "sleep 1; done"
+        )
+        log = self.dir / "pressure.log"
+        with log.open("ab") as fh:
+            self.pressure = subprocess.Popen(
+                ["/bin/sh", "-c", script], stdout=fh, stderr=subprocess.STDOUT
+            )
 
     def _topology(self) -> topology.Topology:
         """The campaign's topology, which exists before any turn starts."""
@@ -477,7 +500,7 @@ class ArmTurn:
         fh = path.open("ab")
         # The daemons inherit this process's environment, which is where the
         # diagnostic switches live: a run that forces a carrier
-        # (`MOLEHILL_DATA_CARRIER=kcp`) inherited it from the shell that started
+        # (`MOLEHILL_DATA_CARRIER=mhd`) inherited it from the shell that started
         # the bench, and the results record inherited `MOLEHILL_*` switches as
         # instrumentation, so the forcing is auditable rather than implied.
         env = dict(os.environ)
@@ -496,6 +519,13 @@ class ArmTurn:
         return out
 
     def stop(self, grace: float = 0.3) -> None:
+        pressure = getattr(self, "pressure", None)
+        if pressure is not None:
+            with contextlib.suppress(OSError):
+                pressure.kill()
+            with contextlib.suppress(Exception):
+                pressure.wait(timeout=5)
+            self.pressure = None
         for p in self.procs.values():
             with contextlib.suppress(OSError):
                 p.kill()
@@ -507,6 +537,34 @@ class ArmTurn:
         # that is being timed passes `grace=0`: the wait is exactly what it
         # measures.
         time.sleep(grace)
+
+
+#: Failure reasons that belong to the instrument, not to the arm under test.
+#:
+#: `iperf3`'s client exits with this line when its own control socket closes, and
+#: its sink then shows the streams established with **zero bytes** for the whole
+#: stage — which looks exactly like a carrier that forwards a connection and drops
+#: its payload. It is not: measured 2026-11-03 on the release sweep, the sender's
+#: window grew to 13.5 MB with the flight at zero through the stages that lost
+#: their cells, i.e. the carrier was idle. A second attempt is what separates the
+#: two, and the first attempt's reason travels in the sample's evidence so the gate
+#: still sees that the cell was lost once.
+INSTRUMENT_FAILURES = ("control socket has closed unexpectedly",)
+
+
+def instrument_failure(cells: list) -> str | None:
+    """The reason to retry a scenario, when every cell failed for the instrument.
+
+    `None` means the failure, if any, is the arm's: a cell that failed for any
+    other reason is reported as it stands.
+    """
+    if not cells or any(cell.ok for cell in cells):
+        return None
+    for cell in cells:
+        reason = cell.reason or ""
+        if any(marker in reason for marker in INSTRUMENT_FAILURES):
+            return reason
+    return None
 
 
 def arm_turn(camp: Campaign, arm: model.Arm, rnd: int, warmup: bool) -> list:
@@ -557,6 +615,22 @@ def arm_turn(camp: Campaign, arm: model.Arm, rnd: int, warmup: bool) -> list:
             except Exception as exc:  # noqa: BLE001 — one cell must not kill a run
                 reason = f"{type(exc).__name__}: {exc}"[:400]
                 cells = [workloads.Cell("", False, reason=reason)]
+            retried = instrument_failure(cells)
+            if retried is not None:
+                _log(
+                    f"    [{arm.id}] {scenario.id} retrying once: the instrument "
+                    f"failed ({retried[:60]})"
+                )
+                turn.restart()
+                ctx.restart_arm = turn.restart
+                try:
+                    again = workloads.run(scenario.kind, ctx, params)
+                except Exception as exc:  # noqa: BLE001 — the retry may fail too
+                    reason = f"{type(exc).__name__}: {exc}"[:400]
+                    again = [workloads.Cell("", False, reason=reason)]
+                for cell in again:
+                    cell.evidence["retried_after"] = retried[:200]
+                cells = again
             cost = round(time.perf_counter() - t0, 3)
             for cell in cells:
                 cell.evidence["scenario_cost_s"] = cost
@@ -649,6 +723,15 @@ def run_campaign(camp: Campaign) -> dict:
             samples = arm_turn(camp, arm, rnd, warmup)
             camp.results["samples"].extend(samples)
             camp.save()
+            _capture_host_state(camp, arm, rnd)
+            # **A fresh topology per arm.** One `Topology` per campaign means every
+            # arm of every round shares the same three namespaces, veths and qdiscs,
+            # with only the tool's daemons swapped -- and a soak's twenty minutes of
+            # churn leaves sockets, port bindings and shaper state behind. That is
+            # the one cross-instance state a defect which appears only when a
+            # campaign starts the tool more than once could live in
+            # (`HANDOFF.md` §4.350), so the arms are given their own.
+            _reopen_topology(camp)
     return camp.results
 
 
@@ -681,8 +764,9 @@ def build_results(camp: Campaign, pre: dict, provenance: dict, started: str) -> 
                         "MOLEHILL_CARRIER_SWITCH_AT",
                         "MOLEHILL_TUNNEL_SWITCH_AT",
                         "MOLEHILL_L3_STATS",
-                        "MOLEHILL_KCP_STATS",
+                        "MOLEHILL_MHD_STATS",
                         "MOLEHILL_TUNNEL_STATS",
+                        "MOLEHILL_MHD_SEAL",
                         "MOLEHILL_POOL_STATS",
                         "MOLEHILL_STRIPE_COUNT",
                     }
@@ -748,6 +832,17 @@ def _prepare(args) -> Campaign:
     _log(f"bench: results {out}")
     _log("bench: host probes (the machine's own baseline)...")
     rev, clean, dirty = hostinfo.git_revision(exclude=out)
+    # **A run that cannot name its revision must not measure.** Five hours of samples
+    # whose provenance reads `unknown` are not evidence of anything (§10), and the
+    # failure is silent: the run completes, every cell is measured, and only the release
+    # review notices. Measured 2026-11-28 — the first probe after a host restart came
+    # back `unknown` and the sweep was wasted (`HANDOFF.md` §4 I.1).
+    if rev == "unknown":
+        raise PreflightError(
+            "cannot name the revision this run would measure: `git describe` failed "
+            "three times in the repository. A result nobody can check out is not a "
+            "measurement — fix the checkout and start again."
+        )
     provenance = {
         # `[revision, tree_clean]`, the shape `githooks/pre-tag` reads, plus the
         # paths themselves: a boolean nobody can check is a claim, and the list
@@ -780,6 +875,73 @@ def _open_topology(camp: Campaign, args) -> topology.Topology:
         f"condition {args.condition} on the {args.condition_leg} leg"
     )
     return topo
+
+
+def _capture_host_state(camp: Campaign, arm: model.Arm, rnd: int) -> None:
+    """What this arm left behind, inside its namespaces and on the host.
+
+    The one question twenty-two rounds could not answer is what differs between an
+    instance of a campaign that wedges and one that does not. This writes the same
+    list for every arm -- socket counts, the kernel's own limits, the qdiscs still
+    installed -- so the two can be diffed line by line instead of guessed at
+    (`HANDOFF.md` §4.351).
+    """
+    topo = camp.topo
+    if topo is None:
+        return
+    out: list = [f"arm {arm.id} round {rnd}"]
+    probes = (
+        ("host loadavg", ["cat", "/proc/loadavg"]),
+        ("host ss -s", ["ss", "-s"]),
+        ("host udp sockets", ["ss", "-u", "-a"]),
+        ("host tcp sockets", ["ss", "-t", "-a"]),
+        (
+            "host sysctl",
+            [
+                "sysctl",
+                "net.core.rmem_max",
+                "net.core.wmem_max",
+                "net.ipv4.ip_local_port_range",
+                "net.ipv4.tcp_tw_reuse",
+            ],
+        ),
+    )
+    for title, argv in probes:
+        got = topology.run(argv, check=False)
+        out.append(f"--- {title} (rc {got.returncode})")
+        out.append((got.stdout or "")[:4000].strip())
+    for ns in topology.NS_ALL:
+        for title, argv in (
+            ("ss -s", ["ss", "-s"]),
+            ("udp", ["ss", "-u", "-a"]),
+            ("tc", ["tc", "qdisc", "show"]),
+        ):
+            got = topo.ns_run(ns, argv, check=False)
+            out.append(f"--- {ns} {title} (rc {got.returncode})")
+            out.append((got.stdout or "")[:2000].strip())
+    path = camp.work / "hoststate"
+    path.mkdir(parents=True, exist_ok=True)
+    name = f"rnd{rnd}-{arm.id.replace('/', '_')}.txt"
+    (path / name).write_text("\n".join(out) + "\n")
+
+
+def _reopen_topology(camp: Campaign) -> None:
+    """Tear the namespaces down and build a fresh set for the next arm.
+
+    The campaign's topology is created once (`_open_topology`), which is what made
+    every arm share it. Recreating it between arms costs a few seconds and is the
+    only way to tell a defect that the *tool* carries from one the *shared
+    namespaces* carry (`HANDOFF.md` §4.350).
+    """
+    backend = camp.backend
+    if backend is not None:
+        backend.stop()
+        camp.backend = None
+    topo = camp.topo
+    if topo is not None:
+        topo.down()
+        camp.topo = None
+    _open_topology(camp, camp.args)
 
 
 def _sigint(signum, frame):  # noqa: ARG001 — signal handlers take both

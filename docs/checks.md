@@ -8,10 +8,10 @@ Three layered gates guard the repository, split by moment and weight:
 | every branch push | `githooks/pre-push` | heavy (minutes) | security & dependency policy & freshness & tests (audit, deny, outdated, test) |
 | every release tag | `githooks/pre-tag` | light (seconds) | release state: tag↔version, changelog section, bench assets, container-job greps + advisory checklist |
 
-The split is deliberate: pre-commit is the fast per-commit quality loop,
-pre-push is the heavyweight loop every branch push pays, and pre-tag is a
-light release-readiness review. A tag-only push runs that review and stops
-there — the tagged commit's heavy gates ran when its branch was pushed, and
+Pre-commit provides the fast per-commit quality loop, pre-push the heavyweight
+loop every branch push pays, and pre-tag a light release-readiness review. A
+tag-only push runs that review and stops there — the tagged commit's heavy gates
+ran when its branch was pushed, and
 re-running them on the tag would make the release depend on the local machine. git has no native tag hook, so pre-tag fires at the two tag moments:
 `just tag` runs it before creating the tag, and pre-push runs it for every
 `v*` tag in a push (before the heavy gates, so a violation fails fast). It is
@@ -67,7 +67,7 @@ benches-only change still runs the full Rust chain there — the hook path is a
 latency split, never a coverage split, and the classification is deliberately
 wider than "python": the shell helpers under `bench/` are equally compile-free.
 
-Three properties make this safe rather than a bypass:
+Three properties keep this path from becoming a bypass:
 
 - the classifier reads the **actual change set** — the staged paths for a
   commit, the pushed commit range for a push — and the three patterns are
@@ -107,23 +107,49 @@ take a `security-scan:allow` marker with a reason; `check-secrets` skips them.
 | 7 | bench model | `just bench-selfcheck` | the performance model's own rules: metric registry, verdicts, comparability (see "The performance model", below) |
 | 8 | clippy | `cargo clippy --all-targets -- -D warnings` | strict lints, default features |
 | 9 | clippy (gates) | `cargo clippy --all-targets --no-default-features --features server,client -- -D warnings` | feature-gated code paths |
+| 10 | clippy (harness) | `cargo clippy -p mhd-transport-harness --all-targets -- -D warnings` | the bench's protocol-level harness (`bench/transport_harness`), a workspace member that links this crate: gates 8 and 9 build only the default members, so without this row a change on either side can break the tool silently |
 
-Note the template difference: clippy runs twice (default features, then
+Clippy runs twice (default features, then
 `server,client` only) instead of once with `--all-features`, because the
 second pass covers the minimal no-default-features build that the
 default-feature pass never compiles. `just check` runs the identical chain.
+
+Gate 10 exists because the harness is a **second package in the same
+workspace**: it shares `Cargo.lock` (so it is built from the versions the
+product ships, not a fresh resolution) but not the default-member selection
+(so the product's clippy passes never see it). `githooks/benches-only` matches
+that: a `.rs`, `Cargo.toml` or `Cargo.lock` anywhere under `bench/` is **not** a
+benches-only change, because it is code that is compiled.
 
 ## On every branch push — `githooks/pre-push`
 
 | # | Gate | Command | Purpose |
 |---|------|---------|---------|
-| 10 | audit | `cargo audit` | RustSec security advisories |
-| 11 | deny | `cargo deny check` | licenses / bans / advisories policy (deny.toml) |
-| 12 | outdated | `cargo outdated --root-deps-only` | outdated direct dependencies |
-| 13 | test | `cargo test --quiet -- --test-threads=1` | test suite (serial by design) |
+| 11 | audit | `cargo audit` | RustSec security advisories |
+| 12 | deny | `cargo deny check` | licenses / bans / advisories policy (deny.toml) |
+| 13 | outdated | `cargo outdated --root-deps-only` | outdated direct dependencies |
+| 14 | test | `cargo test --quiet -- --test-threads=1` | test suite (serial by design) |
 
 Tests run **serially** (`--test-threads=1`): the integration suite spawns real
 server/client pairs on fixed ports; parallel execution races on them.
+
+**These gates run in order and stop at the first failure, so a gate that cannot reach
+the network hides everything after it.** `cargo audit` fetches the RustSec database on
+every run, and when that fetch fails — no route to `github.com`, a proxy, a DNS outage —
+the push stops at gate 10 and gates 11–13 have **not run at all**, which is not the same
+as having passed. Prove it by hand before believing a green tree during an outage:
+
+```bash
+cargo audit  # with --no-fetch, to read the local database offline
+cargo clippy --all-targets -- -D warnings # gate 5, run alone
+cargo test --quiet -- --test-threads=1    # gate 13, run alone
+```
+
+Two more details apply during an outage: the duplicate-crate `warning[duplicate]`
+lines `cargo audit` prints are informational (a graph with two versions of `base64` is
+normal here), and running `cargo audit` with the `--no-fetch` flag proves the
+*database's* verdict rather than
+that it is current — so say which of the two you ran.
 
 A push that carries a `v*` tag runs the release review (`githooks/pre-tag`,
 below). A tag-only push stops after the review; a push that also carries a
@@ -171,7 +197,9 @@ job), `just py-lint` (ruff check + format, also in the pre-commit gate),
 `just py-typecheck` (pyright, also in the pre-commit gate),
 `just py-fmt` (ruff's auto-fix), `just bench-selfcheck` (the performance model's
 own checks, also in the pre-commit gate), `just bench-deps` (iperf3 + iproute2
-on the benchmark host), `just container` (scratch image), and `just interop`
+on the benchmark host), `just primitives` (the data path's primitive cost
+table: copy, allocation, the record layer's AEAD — a table, not an assertion),
+`just container` (scratch image), and `just interop`
 (the interop matrix, below). The performance model's own commands are
 `just bench <verb>`, in the section below.
 
@@ -179,10 +207,10 @@ on the benchmark host), `just container` (scratch image), and `just interop`
 
 Every other test compiles **both** ends from the working tree, so no gate in
 the chain can see a wire-format break: a change that stops this build from
-talking to the previous release passes all of them. `just interop` closes that
-hole by running a real server and a real client as subprocesses with one of
-them the *released asset* — a binary built from today's tree cannot test
-yesterday's protocol.
+talking to the previous release passes all of them. `just interop` tests that
+path with a real server and a real client as subprocesses, one of them the
+*released asset* — a binary built from today's tree cannot test yesterday's
+protocol.
 
 `bench/src/bench/utils/interop.py` (run as `just bench interop`) downloads the
 newest release (asset for this host, cached under `~/tmp/interop`;
@@ -270,12 +298,12 @@ One of its commands is in the check chain, and the rest are measurements:
 | `just bench report` / `just bench compare` / `just bench gate` | no | render a stored run; A/B two of them (or refuse); gate a release run |
 | `just bench plot` | no | the charts and markdown tables of a results file |
 | `just bench peers fetch` | no | fetch the peer tools' release binaries into `~/tmp/bench-peers` (override with `--peer-dir`) |
-| `just bench interop`, `just bench udp-stress`, `just bench l3`, `just bench l3-census`, `just bench mux` | no | the supporting instruments in `bench/src/bench/utils/` |
+| `just bench interop`, `just bench udp-stress`, `just bench l3`, `just bench l3-census`, `just bench mux`, `just bench phases`, `just bench observe` | no | the supporting instruments in `bench/src/bench/utils/`: `phases` turns the carrier's own meters into a per-phase budget, `observe` samples a process set's resident set over time |
 
 The model asserts nothing about the tool and gates nothing in CI: it produces
-numbers and verdicts, the gate decides whether a *release* run may be published,
-and `docs/release.md` owns the ritual. Keeping its self-check in the fast gate
-is what keeps the *rules* enforced even when nobody is measuring — a metric
+numbers and verdicts, and the gate decides whether a *release* run may be
+published. `docs/release.md` owns the ritual. The self-check stays in the fast
+gate so the *rules* are enforced even when nobody is measuring — a metric
 definition that contradicts the code, or a comparability rule that stopped
 refusing, fails a commit rather than a campaign.
 

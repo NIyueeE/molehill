@@ -17,14 +17,14 @@
 
 use bytes::Bytes;
 
-use crate::kcp::KCP_OVERHEAD;
+use crate::transport::mhd::MHD_OVERHEAD;
 
 /// Datagrams per syscall. 32 × ~1.5 KiB ≈ 48 KiB per wake; far below
 /// `UIO_MAXIOV`, and a whole burst fits in one call.
 ///
 /// Portable on purpose: it also bounds the non-Linux batch, where it is the
 /// number of plain `send_to` calls a batch may cost.
-pub const BATCH: usize = 32;
+pub const BATCH: usize = 64;
 
 /// Either a contiguous span of the batch's staging buffer, or a staged
 /// header plus an external payload — the engine segment's own buffer,
@@ -35,9 +35,18 @@ pub const BATCH: usize = 32;
 pub enum Span {
     /// A whole datagram at `off..off + len` inside the batch buffer.
     Staged { off: usize, len: usize },
-    /// A two-iovec datagram: a `KCP_OVERHEAD` header at `hdr_off` inside
+    /// A two-iovec datagram: a `MHD_OVERHEAD` header at `hdr_off` inside
     /// the batch buffer, then `payload` by reference. The `Bytes` handle
     /// is an O(1) share of the engine segment's buffer.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the carrier's pump currently stages every packet; this \
+                      is the zero-copy shape the batched send path keeps for \
+                      the owned-write seam, exercised by udp_batch's test"
+        )
+    )]
     Split { hdr_off: usize, payload: Bytes },
 }
 
@@ -46,7 +55,7 @@ impl Span {
     pub fn len(&self) -> usize {
         match self {
             Span::Staged { len, .. } => *len,
-            Span::Split { payload, .. } => KCP_OVERHEAD + payload.len(),
+            Span::Split { payload, .. } => MHD_OVERHEAD + payload.len(),
         }
     }
 }

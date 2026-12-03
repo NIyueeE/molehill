@@ -238,6 +238,114 @@ dev_snapshot() {
     cpu_ticks "$SRV_PID" server >>"$out"
 }
 
+# Kernel drops per interface, for one arm.
+#
+# An interface that drops in the kernel is invisible to every counter the daemons
+# keep: the packet never reaches them, so nothing is "refused" and nothing is
+# "lost", and a flow simply stops. That is the one place a "the tunnel lost my
+# flow" report can still hide, so the arms that matter record it.
+drop_snapshot() {
+    local out="$1"
+    : >"$out"
+    for ns in "$NS_CLI" "$NS_SRV" "$NS_VIS"; do
+        ip netns exec "$ns" cat /proc/net/dev 2>/dev/null \
+            | awk -v ns="$ns" '/:/ { gsub(":", "", $1); print ns, $1, $4, $5, $12, $13 }' \
+            >>"$out"
+    done
+}
+
+# The interfaces that dropped anything, with their four counter columns.
+drop_report() {
+    local file="$1"
+    awk '$3 + $4 + $5 + $6 > 0 {
+        printf "  %s %-10s rx_err=%s rx_drop=%s tx_err=%s tx_drop=%s\n",
+               $1, $2, $3, $4, $5, $6
+    }' "$file"
+}
+
+# What one arm cost, counters and all: the difference between two snapshots,
+# interface by interface.
+#
+# `drop_report` above answers "has anything dropped since boot", which on a
+# fresh topology is always no. The question these arms ask is "did *this* run
+# drop anything", and only a delta answers it. A TUN whose queue fills while the
+# daemon is between reads drops silently, and that is one of the two shapes the
+# sixteen-flow stall can still take (see HANDOFF.md).
+drop_delta() {
+    local before="$1" after="$2"
+    awk '
+        FILENAME == ARGV[1] { key = $1 " " $2; was[key] = $3 " " $4 " " $5 " " $6; next }
+        {
+            key = $1 " " $2
+            if (!(key in was)) next
+            split(was[key], b, " ")
+            rx_err = $3 - b[1]; rx_drop = $4 - b[2]
+            tx_err = $5 - b[3]; tx_drop = $6 - b[4]
+            if (rx_err + rx_drop + tx_err + tx_drop > 0) {
+                printf "  %s %-10s rx_err=%d rx_drop=%d tx_err=%d tx_drop=%d\n",
+                       $1, $2, rx_err, rx_drop, tx_err, tx_drop
+            }
+        }' "$before" "$after"
+}
+
+# The one set of counters `/proc/net/dev` does not carry.
+#
+# A packet this daemon injects into its own device and the namespace then fails
+# to route is *not* an interface drop: it lands in the IP or TCP error counters,
+# or in the listen-queue overflow counters when the backend's accept queue is
+# full. `nstat -n` resets the kernel's baseline so the second call reports what
+# this arm did, and only the counters that can explain a lost flow are kept —
+# `nstat -az` prints several hundred.
+snmp_reset() {
+    local ns
+    for ns in "$NS_CLI" "$NS_SRV" "$NS_VIS"; do
+        ip netns exec "$ns" nstat -n >/dev/null 2>&1 || true
+    done
+}
+
+snmp_report() {
+    local out="$1" ns
+    : >"$out"
+    for ns in "$NS_CLI" "$NS_SRV" "$NS_VIS"; do
+        ip netns exec "$ns" nstat -az 2>/dev/null \
+            | awk -v ns="$ns" '
+                $2 + 0 == 0 { next }
+                $1 ~ /^(IpInHdrErrors|IpInAddrErrors|IpInDiscards|IpOutNoRoutes|IpInNoRoutes)$/ ||
+                $1 ~ /^(TcpInErrs|TcpInCsumErrors)$/ ||
+                $1 ~ /^(TcpExtListenOverflows|TcpExtListenDrops|TcpExtTCPBacklogDrop|TcpExtTCPReqQFullDrop|TcpExtTCPRcvQDrop|TcpExtTCPAbortOnMemory|TcpExtTCPTimeouts|TcpExtTCPAbortFailed)$/ {
+                    printf "  %s %-26s %s\n", ns, $1, $2
+                }' >>"$out"
+    done
+}
+
+# Whether an interface actually carried the packets it was given.
+#
+# The drop columns answer "was anything refused"; this answers "was it sent at
+# all", which is the question left when a packet the daemon wrote into its own
+# device reaches no counter and no visitor. Counts, so every interface is printed
+# and the reader compares the two ends of a lane.
+traffic_snapshot() {
+    local out="$1" ns
+    : >"$out"
+    for ns in "$NS_CLI" "$NS_SRV" "$NS_VIS"; do
+        ip netns exec "$ns" cat /proc/net/dev 2>/dev/null \
+            | awk -v ns="$ns" '/:/ { gsub(":", "", $1); print ns, $1, $3, $11 }' \
+            >>"$out"
+    done
+}
+
+traffic_delta() {
+    local before="$1" after="$2"
+    awk '
+        FILENAME == ARGV[1] { was[$1 " " $2] = $3 " " $4; next }
+        {
+            key = $1 " " $2
+            if (!(key in was)) next
+            split(was[key], b, " ")
+            printf "  %s %-10s rx_pkts=%d tx_pkts=%d\n", $1, $2, $3 - b[1], $4 - b[2]
+        }' "$before" "$after"
+}
+
 # utime + stime of one process, in ticks. The tokio runtime's threads are all
 # in this process, so one number covers the whole data path.
 cpu_ticks() {
@@ -660,6 +768,7 @@ echo "================= MANY FLOWS ================="
 # that is per-core (one reader, one channel task per direction) shows up as a
 # rate that does not grow with the flow count.
 dev_snapshot "$LOG/many.before"
+drop_snapshot "$LOG/many.drops"
 MANY_START=$(date +%s.%N)
 MANY_RC=0
 ip netns exec "$NS_VIS" uv run "$HERE/visitor.py" --target "$PUBLIC_IP:$PUBLIC_PORT" \
@@ -675,6 +784,8 @@ awk -v s="$MANY_START" -v e="$MANY_END" -v c="$CONCURRENT_CONNS" -v n="$CONCURRE
     printf "%d flows x %d round trips of %d B in %.3fs, %.0f round trips/s aggregate \
 (diagnostic, not a benchmark)\n", c, n, b, d, c * n / d
 }'
+echo "--- kernel drops on that arm (any interface with one) ---"
+drop_report "$LOG/many.drops"
 wire_report "many ${CONCURRENT_CONNS}x${CONCURRENT_REQUESTS}x${SMALL_BYTES}B" \
     "$LOG/many.before" "$LOG/many.after" "$LOG/many.report"
 
@@ -761,6 +872,8 @@ PIDS+=("$LEND_CLI")
 # The busy claim's flow count is what makes it short of lanes, so the load runs
 # in the background while the allocator looks, and the change happens under it.
 LEND_RC=0
+drop_snapshot "$LOG/lend.drops.before"
+snmp_reset
 ip netns exec "$NS_VIS" uv run "$HERE/visitor.py" --target "$PUBLIC_IP:$PUBLIC_PORT" \
     --connections "$CONCURRENT_CONNS" --requests "$CONCURRENT_REQUESTS" --size "$SMALL_BYTES" \
     >"$LOG/lend-visitor.log" 2>&1 &
@@ -770,7 +883,13 @@ if wait_for "$LOG/lend-client.log" "lent lane"; then
     LEND_LENT=1
 fi
 wait "$LEND_VISITOR" || LEND_RC=$?
+drop_snapshot "$LOG/lend.drops.after"
+snmp_report "$LOG/lend.snmp"
 cat "$LOG/lend-visitor.log"
+echo "--- kernel drops across the lend (any interface that moved) ---"
+drop_delta "$LOG/lend.drops.before" "$LOG/lend.drops.after"
+echo "--- and the counters /proc/net/dev does not carry ---"
+cat "$LOG/lend.snmp"
 echo "--- lending client log (the allocator's lines) ---"
 grep "Lane allocator" "$LOG/lend-client.log" || true
 
@@ -804,6 +923,7 @@ NOLEND_CLI=$!
 PIDS+=("$NOLEND_CLI")
 
 NOLEND_RC=0
+drop_snapshot "$LOG/nolend.drops.before"
 ip netns exec "$NS_VIS" uv run "$HERE/visitor.py" --target "$PUBLIC_IP:$PUBLIC_PORT" \
     --connections "$CONCURRENT_CONNS" --requests "$CONCURRENT_REQUESTS" --size "$SMALL_BYTES" \
     >"$LOG/nolend-visitor.log" 2>&1 &
@@ -811,10 +931,60 @@ NOLEND_VISITOR=$!
 # Long enough that the allocator's tick has run many times over the load: the
 # absence below is a measured absence, not a race with the first tick.
 wait "$NOLEND_VISITOR" || NOLEND_RC=$?
+drop_snapshot "$LOG/nolend.drops.after"
 sleep 2
 cat "$LOG/nolend-visitor.log"
+echo "--- kernel drops across the same load, no lend (any interface that moved) ---"
+drop_delta "$LOG/nolend.drops.before" "$LOG/nolend.drops.after"
 echo "--- lending-off client log (the allocator's lines, expected: none) ---"
 grep "Lane allocator" "$LOG/nolend-client.log" || echo "(none)"
+
+echo
+echo "================= ONE CLAIM, THE SAME FOUR LANES ================="
+# The control that tells the two candidate causes apart. Both arms above stall
+# the sixteen-flow load, and they differ from the arm that passes in *two* ways:
+# a second claim, and twice the lane budget. This one keeps the budget and the
+# load and removes the claim, so "the busy claim is starved by a sibling that
+# carries nothing" and "four lanes cost more than two" stop being the same
+# experiment.
+kill "$NOLEND_SRV" "$NOLEND_CLI" 2>/dev/null || true
+sleep 0.5
+IDLE_CLAIM=""
+CLAIM_LANES=4
+LENDING=off
+write_configs
+echo "--- client.toml (one claim, four lanes) ---"
+cat "$LOG/client.toml"
+
+ip netns exec "$NS_SRV" "$BIN" --server "$LOG/server.toml" >"$LOG/solo-server.log" 2>&1 &
+SOLO_SRV=$!
+PIDS+=("$SOLO_SRV")
+if ! wait_port "$NS_SRV" "$CONTROL_PORT"; then
+    echo "the one-claim server never listened on :$CONTROL_PORT" >&2
+    dump_log "$LOG/solo-server.log"
+    exit 1
+fi
+ip netns exec "$NS_CLI" "$BIN" --transparent "$LOG/client.toml" >"$LOG/solo-client.log" 2>&1 &
+SOLO_CLI=$!
+PIDS+=("$SOLO_CLI")
+
+SOLO_RC=0
+drop_snapshot "$LOG/solo.drops.before"
+traffic_snapshot "$LOG/solo.traffic.before"
+snmp_reset
+ip netns exec "$NS_VIS" uv run "$HERE/visitor.py" --target "$PUBLIC_IP:$PUBLIC_PORT" \
+    --connections "$CONCURRENT_CONNS" --requests "$CONCURRENT_REQUESTS" --size "$SMALL_BYTES" \
+    >"$LOG/solo-visitor.log" 2>&1 || SOLO_RC=$?
+drop_snapshot "$LOG/solo.drops.after"
+traffic_snapshot "$LOG/solo.traffic.after"
+snmp_report "$LOG/solo.snmp"
+cat "$LOG/solo-visitor.log"
+echo "--- kernel drops across it (any interface that moved) ---"
+drop_delta "$LOG/solo.drops.before" "$LOG/solo.drops.after"
+echo "--- and the counters /proc/net/dev does not carry ---"
+cat "$LOG/solo.snmp"
+echo "--- what each interface actually carried ---"
+traffic_delta "$LOG/solo.traffic.before" "$LOG/solo.traffic.after"
 
 echo
 echo "================= NEGATIVE: THE VALVE COUNTS LANES ================="
@@ -828,6 +998,7 @@ echo "================= NEGATIVE: THE VALVE COUNTS LANES ================="
 kill "$SRV_PID" "$CLI_PID" 2>/dev/null || true
 kill "$LEND_SRV" "$LEND_CLI" 2>/dev/null || true
 kill "$NOLEND_SRV" "$NOLEND_CLI" 2>/dev/null || true
+kill "$SOLO_SRV" "$SOLO_CLI" 2>/dev/null || true
 sleep 0.5
 IDLE_CLAIM=""
 CLAIM_LANES=2
@@ -1013,6 +1184,12 @@ if [ "$VALVE_REFUSED" -eq 1 ]; then
     pass "the operator's valve refuses a claim's surplus lane, naming the cap"
 else
     fail "the operator's valve never refused the lane over the cap"
+fi
+
+if [ "$SOLO_RC" -eq 0 ] && grep -q "^VISITOR OK" "$LOG/solo-visitor.log"; then
+    pass "one claim on the same four lanes carries the same load"
+else
+    fail "one claim on the same four lanes carries the same load (exit $SOLO_RC)"
 fi
 
 if [ "$VALVE_RC" -eq 0 ] && grep -q "^VISITOR OK" "$LOG/valve-visitor.log"; then

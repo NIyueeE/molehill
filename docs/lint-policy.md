@@ -40,7 +40,7 @@ Fix the code first; a waiver is the last resort, and only code-level:
 - a one-line reason comment at the waiver point is mandatory (plus a linked
   issue, if any).
 
-Only two legitimate scenarios:
+A waiver is legitimate in only two scenarios:
 
 1. **genuinely unavoidable** — the business need demands it and no equally
    reasonable alternative exists;
@@ -113,7 +113,7 @@ equivalent of `#[expect(clippy::...)]` plus its reason comment.
 `just py-lint` runs `ruff check` and `ruff format --check`; `just py-fmt`
 applies the formatter's fixes.
 
-The selected set is deliberately wider than "the code already passes":
+The selected set deliberately goes beyond the code's current needs:
 `B` (bugbear, e.g. `zip(strict=)`), `E7` (ambiguous `l`/`O`/`I` names, which
 the base rules cannot see), `ARG` (an unused argument is a dead parameter or
 a stale signature), `PTH` (these tools build and read paths constantly),

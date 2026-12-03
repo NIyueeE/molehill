@@ -567,14 +567,21 @@ async fn striped_data_channels() -> Result<()> {
     // channels silently sharing a tunnel.
     //
     // The size is the configured count, not a number the group produced: the
-    // pool was already at four before the first visitor, and it stays there.
+    // pool was already at four before the first visitor. **Plus the spares a
+    // carrier move is allowed** (`SPARE_MAX`, which this test cannot name from
+    // outside the crate): this session serves one bulk service, so the pool is
+    // moving its tunnels to the kernel carrier one spare at a time and giving the
+    // over-represented carrier's idle ones back — a carrying tunnel is never
+    // removed, so while the stripes hold every datagram tunnel the pool sits one
+    // or two over its count. What this assertion is for is that the group did not
+    // collapse onto a single tunnel.
     let sizes: Vec<usize> = molehill_rathole::live_pools()
         .iter()
         .map(|pool| pool.size)
         .collect();
     assert!(
-        sizes.iter().all(|size| *size == 4),
-        "the stripe group's client must keep its four pinned tunnels: {sizes:?}"
+        sizes.iter().all(|size| (4..=6).contains(size)),
+        "the stripe group's client must keep its four pinned tunnels, plus at most the two \n         spares a carrier move may hold: {sizes:?}"
     );
 
     info!("a second visitor gets its own stripe group");
@@ -847,56 +854,56 @@ async fn mixed_transports() -> Result<()> {
     Ok(())
 }
 
-/// The KCP data plane: data tunnels are KCP-over-UDP sessions (Noise-wrapped
+/// The mhd data plane: data tunnels are mhd-over-UDP sessions (Noise-wrapped
 /// with the control transport's keys, `[client.data].tunnels` established at
 /// service start — the default 4 when unwritten); the control channel stays
 /// TCP+Noise. Full lifecycle.
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
 #[tokio::test]
-async fn kcp_tunnel() -> Result<()> {
+async fn mhd_tunnel() -> Result<()> {
     init();
 
     spawn_tcp_backends();
 
-    test("tests/for_tcp/kcp_tunnel.toml", Type::Tcp, None).await?;
+    test("tests/for_tcp/mhd_tunnel.toml", Type::Tcp, None).await?;
 
     Ok(())
 }
 
-/// The KCP carrier is orthogonal to a service's *shape*: this fixture pins a
-/// KCP pool, and the KCP listener must accept the tunnel hello and carry the
+/// The mhd carrier is orthogonal to a service's *shape*: this fixture pins a
+/// mhd pool, and the mhd listener must accept the tunnel hello and carry the
 /// service's data channels as streams of those sessions. Full lifecycle, over
 /// Noise.
 ///
-/// The *direct*-channel-over-KCP leg this used to cover is gone with the `mode`
+/// The *direct*-channel-over-mhd leg this used to cover is gone with the `mode`
 /// key: after it, a direct data channel is only ever a transparent claim's lane,
 /// and a claim's lanes need a TUN device on both ends — the root-only acceptance
 /// script (`just l3-accept`), not this suite.
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
 #[tokio::test]
-async fn kcp_tunnel_carries_streams() -> Result<()> {
+async fn mhd_tunnel_carries_streams() -> Result<()> {
     init();
 
     spawn_tcp_backends();
 
-    test("tests/for_tcp/kcp_tunnel.toml", Type::Tcp, None).await?;
+    test("tests/for_tcp/mhd_tunnel.toml", Type::Tcp, None).await?;
 
     Ok(())
 }
 
-/// KCP tunnels on the default data-plane endpoint: with neither
-/// `[client.data].default_addr` nor `[server.data].bind_addr` set, the KCP sessions
-/// dial the control address over UDP — TCP control and UDP KCP data share
+/// mhd tunnels on the default data-plane endpoint: with neither
+/// `[client.data].default_addr` nor `[server.data].bind_addr` set, the mhd sessions
+/// dial the control address over UDP — TCP control and UDP mhd data share
 /// one port number (different protocols). Two sessions share the single UDP
 /// listener, demuxed by peer address + conversation id.
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
 #[tokio::test]
-async fn kcp_same_port() -> Result<()> {
+async fn mhd_same_port() -> Result<()> {
     init();
 
     spawn_tcp_backends();
 
-    test("tests/for_tcp/kcp_same_port.toml", Type::Tcp, None).await?;
+    test("tests/for_tcp/mhd_same_port.toml", Type::Tcp, None).await?;
 
     Ok(())
 }

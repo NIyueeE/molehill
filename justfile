@@ -42,6 +42,12 @@ fmt:
 test:
     cargo test -- --test-threads=1
 
+# Price the primitives the data path is built from (copy, allocation, the
+# record layer's AEAD): a table, not an assertion. Release, because an
+# unoptimised copy says nothing about the one the product runs.
+primitives:
+    cargo test --release --test primitives_test -- --ignored --nocapture
+
 # Run the full check chain (identical to hooks + CI: fmt/secrets/machete/docs/ruff/clippy + audit/deny/outdated/test).
 check:
     #!/usr/bin/env bash
@@ -119,7 +125,8 @@ l3-accept-ipv6 *ARGS:
 #   sudo -n just bench --ab-arm l3 --binary-b /path/to/other/build
 #   just bench list | report FILE | gate FILE | compare A B | doctor
 #   just bench peers fetch                  # the reference-tool binaries
-#   just bench interop | udp-stress | l3 | l3-census | mux
+#   just bench interop | udp-stress | l3 | l3-census | mux | phases | observe
+#   just bench plot ~/tmp/bench-*.json   # PNGs land in ./bench-charts/<run>/
 #   just bench plot ~/tmp/bench-*.json --out-dir ~/tmp/charts
 bench *ARGS:
     #!/usr/bin/env bash
@@ -168,7 +175,7 @@ container:
     #!/usr/bin/env bash
     set -euo pipefail
     cd "$(git rev-parse --show-toplevel)"
-    cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features server,client,noise,hot-reload,multiplex,kcp,transparent
+    cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features server,client,noise,hot-reload,multiplex,mhd,transparent
     mkdir -p img/bin/amd64
     cp target/x86_64-unknown-linux-musl/release/molehill img/bin/amd64/
     docker build -f Containerfile -t molehill img/

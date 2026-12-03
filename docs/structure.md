@@ -1,12 +1,11 @@
 # Repository structure
 
 
-What every file and directory in this repository is for, and which page owns
-which topic (see "Documentation responsibilities" below — the ownership
-contract, not just a list). Deeper docs: [configuration](configuration.md),
-[deployment](deployment.md), [transport](transport.md),
-[benchmarks](benchmarks.md), [internals](internals.md),
-[build guide](build-guide.md).
+This page maps the repository's files and directories. The documentation
+responsibilities table below defines which page owns each topic. Deeper docs:
+[configuration](configuration.md), [deployment](deployment.md),
+[transport](transport.md), [benchmarks](benchmarks.md),
+[internals](internals.md), [build guide](build-guide.md).
 
 ## Root
 
@@ -21,8 +20,8 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 | `bench/` | the performance model's own uv project: `pyproject.toml` (dependencies, console script, ruff + pyright configuration), `uv.lock` (committed), and the package under `src/bench/` |
 | `.editorconfig` | editor defaults (4-space Rust, 2-space YAML/TOML, md keeps trailing spaces) |
 | `AGENTS.md` | repository rules for AI agents and humans; entry point for every session |
-| `HANDOFF.md` | current working state, decisions, open threads — read after AGENTS.md |
-| `HANDOFF-archive.md` | the closed half: incidents, superseded sweeps, measurement records and retracted diagnoses, indexed at the top |
+| `HANDOFF.md` | current working state, decisions, open threads, and this cycle's rounds — read after AGENTS.md |
+| `HANDOFF-archive.md` | the closed half: incidents, superseded sweeps, measurement records, retracted diagnoses, and every round no longer current — indexed at the top, numbers unchanged so an older citation still resolves |
 | `CHANGELOG.md` | single source of release notes (Keep a Changelog); gates releases |
 | `CONTRIBUTING.md` / `SECURITY.md` | contributor setup; private vulnerability reporting |
 | `README.md` / `README.zh.md` | bilingual landing pages; must document edition, channel, `just setup`, `just check`, hooks activation |
@@ -63,10 +62,11 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 | `src/core/server.rs` | server mode: registration policy, eager binding, the session registry, connection pools, UDP affinity |
 | `src/status.rs` | the client's read-only status API: one hand-written `GET /status` on its own loopback listener, JSON only, behind a required bearer token — services from the session and pools from the registry, with no protocol parser on the control connection; the block and its answer are in [configuration](configuration.md), "Status API" |
 | `src/logging.rs` | colored span-aware log formatter |
-| `src/transport.rs` + `src/transport/` | `Transport` trait + tcp (plain) / noise (the `noise_stream.rs` record wrapper — ported from snowstorm and since extended in-repo: one-sweep record reads, direct decrypt into the caller's buffer, owned-record writes, opt-in session resume) / multiplex (the tunnel pool: establishment, placement and repair) / `pool.rs` (that policy's arithmetic, kept pure and separately testable) / kcp implementations |
-| `src/kcp.rs` + `src/kcp/` | internal KCP (ARQ) protocol engine — self-maintained, algorithm aligned with the reference C implementation by skywind3000, plus the SACK extensions the adapter needs; kept in-repo so nothing external needs patching and the module follows molehill's own rules. The tokio adapter around it (pump task, channels, send batching / receive coalescing, pacer, keepalive) is `src/transport/kcp.rs` |
-| `src/mux.rs` + `src/mux/` | the yamux framing engine — vendored from rust-yamux 0.14 and maintained in-repo (like the KCP engine), wire-identical with the yamux specification and tokio-native (tokio IO traits, no compat shim); the `multiplex` transport integrates it through `src/transport/multiplex.rs` |
-| `src/stripe.rs` | the stripe group: spreads one visitor connection over a growing number of data channels with numbered 32 KiB chunks (starts at 1, grows under backpressure) — the frame a chunk is read into crosses to the stripe by ownership, and the receiver reassembles by sequence number; design in docs/internals.md, "Data-channel striping" |
+| `src/transport.rs` + `src/transport/` | `Transport` trait + tcp (plain) / noise (the `noise_stream.rs` record wrapper — ported from snowstorm and since extended in-repo: one-sweep record reads, direct decrypt into the caller's buffer, owned-record writes, opt-in session resume) / multiplex (the lane pool: establishment, placement and repair) / `pool.rs` (that policy's arithmetic, kept pure and separately testable) / `carrier.rs` (the runtime carrier choice and its fallback) |
+| `src/transport/mhd.rs` + `src/transport/mhd/` | the `mhd` carrier — this repository's own code, descended from skywind3000's KCP for its loss-detection rules and otherwise a different design (byte-offset streams, a 64-bit acknowledgement bitmap, native multi-stream lanes, a per-lane root sealed with AES-256-GCM). `wire.rs` is the format, `stream.rs` the two per-stream buffers, `recovery.rs` the pure loss/timer rules, `conn.rs` the connection state machine, `cipher.rs` the lane's keys, `lane.rs` the async seam, `pump.rs` the UDP socket pump, the lane the pool holds and the listener |
+| `src/probe.rs` | the measurement seam over the `mhd` carrier: one lane, dialed or accepted, with an open and an accept and nothing above them — no pool, no stripe placement, no forwarding, no control session. It exists so the bench's protocol-level harness can price the engine separately from the product path; `#[doc(hidden)]`, and no product path goes through it. What it deliberately cannot measure — the tunnel hello's round trip, which needs a live session — is stated in its module docs and in `HANDOFF-archive.md` §4.99 |
+| `src/mux.rs` + `src/mux/` | the yamux framing engine — vendored from rust-yamux 0.14 and maintained in-repo, wire-identical with the yamux specification and tokio-native (tokio IO traits, no compat shim); the `multiplex` transport integrates it through `src/transport/multiplex.rs`, and only the TCP carrier uses it |
+| `src/stripe.rs` | the stripe group: spreads one visitor connection over the data channels the pairing gave it — the width is fixed there and never adapts — with numbered 32 KiB chunks; the frame a chunk is read into crosses to the stripe by ownership, and the receiver reassembles by sequence number; design in docs/internals.md, "Data-channel striping" |
 | `src/transparent/` | the transparent (L3) data path — the `tun-rs` device wrapper (`tun.rs`), the wire/device frame conversion (`frame.rs`: Linux vnet/GSO ↔ bare IPv4 or IPv6), the header-only packet parser (`ip.rs`), the per-device hub with its endpoint table and per-claim lane sets (`hub.rs`), the flow placement that spreads a claim's inner flows over its lanes (`flow.rs`), the endpoint table, drop counters and stats line (`mod.rs`), and the platform-specific startup prerequisite checks (`check.rs`). Linux and macOS run both ends; Windows can serve; behind the `transparent` feature (which implies `carrier` and `noise`). Design in docs/internals.md, "Transparent (L3) services" |
 
 ## Tests, benches, examples, docs
@@ -78,6 +78,7 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 | `tests/session_test.rs` | the session server contract driven by a hand-written client (one session, N services, per-service rejection, deregistration, the tunnel prologue) |
 | `tests/log_budget_test.rs` | drives the real binary and counts what an operator sees: a healthy run must emit no WARN/ERROR, bounded INFO, and no message shape more than three times |
 | `tests/interop_test.rs` | this build against the previous release's binary: each side refuses the other's dialect on that connection alone, an unknown dialect is refused the same way, and a refusing process keeps serving a peer of its own version (`#[ignore]`d; `just interop` sets `MOLEHILL_OLD_BIN`) |
+| `tests/primitives_test.rs` | the data path's primitive cost table, in the shape the engine uses them: a 1400-byte copy hot and through a 64 MiB ring, the allocation shapes, `Bytes` clone/slice/split, and the record layer's AEAD through `ring` — AES-256-GCM, which seals records, beside the handshake's ChaCha20-Poly1305 for comparison. `#[ignore]`d — it asserts nothing; `just primitives` runs it in release |
 | `tests/hot_reload_test.rs` | the config watcher against a real binary: a changed file reaches the running service |
 | `tests/noise_keys_test.rs` | `--genkey` and the Noise key/PSK paths end to end, including the refusal when a key does not match |
 | `tests/startup_failure_test.rs` | a process that cannot serve its instance ends instead of running deaf |
@@ -89,8 +90,12 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 | `bench/src/bench/probes/` | the traffic generators the engine spawns in the visitor namespace, each a standalone PEP 723 script and blind to the tunnel: `rr.py` (round-trip rate and latency; `--fresh` measures the setup cost), `series.py` (the staged run's interactive, UDP and churn streams as NDJSON), `udp.py` (paced loss and spacing, and the blast ceiling) |
 | `bench/src/bench/utils/interop.py` | fetches the **previous release's** binary for the interop matrix — the asset users download, never a build from source; resolves the newest tag and prints the path `just interop` exports as `MOLEHILL_OLD_BIN` (`just bench interop`) |
 | `bench/src/bench/utils/udp_stress.py` | the UDP worker-queue overflow instrument (D27's missing evidence): offers load a worker's 1024-datagram queue can actually feel, with a receive-only sink reported beside the offered rate and a control arm; an unreached step is called inconclusive, not "no drops" (`just bench udp-stress`) |
+| `bench/src/bench/utils/echo_check.py` | the **load generator's own health check**: runs the campaign's backend (`workloads.ECHO_SRC`) and asserts a full-duplex 8 MiB echo is byte-exact, reports how many bytes it absorbs while its peer reads nothing (the coupling bound a stalled transfer gets blamed on), and that a bulk connection announces `ECHO DONE`. It exists because a harness that stalls is indistinguishable from a carrier that stalls, and three carrier instruments were once built for one; an assertion tool, outside the check chain (`uv run --project bench --locked python src/bench/utils/echo_check.py`) |
 | `bench/src/bench/utils/mux/gap_profile.sh` | the multiplexing *attribution* tool: builds a symbol-carrying bench-profile binary, runs one iperf3 flow through one molehill pair on loopback and reports where the CPU went (self time per symbol and per daemon), which is what turns "multiplexing costs +87 % CPU per byte" into a list of functions. Not a measurement — the cost of an arm is the model's job; this answers *where*, not *how much*. Outside the check chain (`just bench mux`) |
+| `bench/src/bench/utils/phases.py` | the carrier's *phase budget*, read from the logs `MOLEHILL_MHD_STATS=1` writes: seconds per carried Gbit and nanoseconds per event for every phase the engine times, with each sampled phase scaled back to the round's real event count. The attribution half of `cpu_s_per_gbit` — the model owns the claim, this says where it went (`just bench phases`; `docs/benchmarks.md`, "Reading a result") |
+| `bench/src/bench/utils/observe.py` | the resident-set *curve*: samples `/proc` for a process set (RSS, descriptors, threads) into NDJSON and prints peak/mean/last per process, so a plateau and a leak can be told apart where the model's `rss_peak_mib` keeps only the peak (`just bench observe`) |
 | `bench/src/bench/utils/l3/` | the transparent-L3 *acceptance* harness: `run.sh` builds the real binaries and drives three network namespaces (visitor, server, client) to prove the client owns the public `ip:port` and the server holds no connection state for the flow; `visitor.py` and `echo_service.py` are its PEP 723 peers, and `wire_report.py` turns the per-arm `/proc/net/dev` and CPU samples into carried packet sizes, wire bytes per carried packet and the ceiling a header compressor could reach; `tcp_tso_census.py` is the GSO census behind the L3 path's offload decision. `run_ipv6.sh` is the focused IPv6 acceptance companion (`just l3-accept-ipv6`). These are assertion tools, not measurements. Linux-only and root-only, outside the check chain (see docs/checks.md) |
+| `bench/transport_harness/` | the **protocol-level carrier harness**: raw TCP (L1) and the `mhd` carrier's own stream (L2), one request/response workload over both, with no pool, no tunnel hello, no yamux and no backend. A workspace member (`Cargo.lock` shared with the product, so it measures the versions the product ships) and `publish = false`. It emits NDJSON on stdout — `listening`, `lane_setup`, `attempt`, `served`, `summary` — and compares every echo with what it sent, because a carrier that truncates would otherwise produce a fine-looking distribution for work it did not do. The bench runner drives it through the `transport` scenario — the control arm runs `--mode tcp` (L1), a tool arm `--mode mhd` (L2), with the listener in the server namespace and the dialer in the visitor's — and its four numbers are declared metrics (`transport_open_p99_us`, `transport_first_byte_p99_us`, `transport_recovery_p99_us`, `transport_stream_error_rate_pct`), stated once in [benchmarks](benchmarks.md) |
 | `benches/records/` | the published results of the release sweeps (`results-soak-vX.Y.Z.json` from the retired soak model, `results-bench-vX.Y.Z.json` going forward), with their charts in `assets/`. The only thing left under `benches/`; a results file is evidence for a published number, not scratch space |
 | `docs/configuration.md` | every setting: meaning, default, allowed values, logging, tuning, troubleshooting, and the decision tree |
 | `docs/deployment.md` (+ `.zh.md`) | ready-to-run configurations for common scenarios, systemd units, container/compose/Quadlet recipes, network requirements, deployment security |
@@ -100,8 +105,8 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 ### Documentation responsibilities
 
 **One topic, one home.** Every fact is written once, in the page that owns it,
-and every other page links to it. A fact written twice is a fact that will go
-stale in one of the two places — this table is the contract.
+and every other page links to it. A fact written twice will go stale in one of
+the two places. The table below is the contract.
 
 **One audience, one voice.** The Audience column is the voice contract:
 **users** read task-oriented pages that state what is true now, **contributors**
@@ -117,7 +122,7 @@ page.
 | `configuration.md` + `.zh.md` | users | every setting: meaning, default, allowed values, logging, tuning, troubleshooting | measured costs (→ benchmarks), release history, the recipes (→ deployment) |
 | `deployment.md` + `.zh.md` | users | how to stand it up: worked examples, systemd units, container/compose/Quadlet recipes, network requirements, deployment security | what a setting means (→ configuration), measured costs (→ benchmarks) |
 | `transport.md` + `.zh.md` | users | Noise transport setup: keys, patterns, resume | configuration reference, measured costs |
-| `benchmarks.md` + `.zh.md` | users | the benchmark method: what is measured, how to read the charts, the stage schedule, the SLO, the test types, per-decision measurements, comparability, how to reproduce a run (including the two-build screen) — and the bench model's standard: its metric registry, scenarios, profiles, verdict rules and how to run, report and compare a campaign | the release ritual and its gate (→ release), configuration reference, what each gate runs (→ checks) |
+| `benchmarks.md` + `.zh.md` | users | the benchmark method: what is measured, how to read the charts, the stage schedule, the SLO, the test types, per-decision measurements, comparability, how to reproduce a run (including the two-build screen) — and the bench model's standard: **what a one-round release record may claim and what needs the rounds+A/A profile**, the **two-leg coverage contract** (each deployment class on the leg where it happens), its metric registry, scenarios, profiles, verdict rules, the **revision rule**, and how to run, report and compare a campaign | the release ritual and its gate (→ release), configuration reference, what each gate runs (→ checks) |
 | `CHANGELOG.md` | users | what changed, per release (past tense, one change per entry) | design rationale |
 | `CONTRIBUTING.md` | contributors | setup, the gate summary, the commit convention, test and release pointers | the full gate tables (→ checks), the waiver forms (→ lint-policy) |
 | `build-guide.md` | contributors | building from source, feature flags, minimal binaries | gate tables, release mechanics |
