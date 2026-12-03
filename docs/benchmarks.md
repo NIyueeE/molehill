@@ -886,18 +886,10 @@ must act on:
 
 Stated so a reader does not ask a chart for something it never measured:
 
-- **`l3`'s capacity ramp, once it follows a schedule that policed UDP.** The ramp
-  is healthy on its own (`L1` 5.82 to `L8` 10.34 Gbit/s, one to eight streams
-  sustained) and after any *single* stage of the release schedule, but it times
-  out at its first level when it follows the whole schedule — or one minute of
-  `udp_throttled` on the carrier's leg — while every stage of that same run's
-  timeline is green and its interactive series reads ~1.5 ms. That is a **bulk
-  recovery** limit rather than a liveness one: after a policed path the claim's
-  throughput streams do not get their rate back, and the ramp's first level is the
-  first bulk that asks. Until the state that stays throttled is named (HANDOFF.md,
-  §4 I), `l3`'s ramp cells are **not quotable**: `just bench gate` reports their
-  coverage as missing, which is the honest reading of a cell the model cannot
-  produce.
+- **A capacity reading from an incomplete ramp.** A missing level is not a zero
+  and not a capacity result. The current release record reports a ramp result for
+  all six arms; `just bench gate` still refuses a record whose declared ramp cells
+  are missing.
 
 - **A churn comparison, until its instrument is fixed.** `churn-16` opens a
   fresh connection per request and the reading is not yet trustworthy: in three
@@ -945,30 +937,27 @@ Stated so a reader does not ask a chart for something it never measured:
   null on 2026-11-08 (see [HANDOFF.md](../HANDOFF.md) §4.125) and the change was
   reverted, so a reorder-window claim needs a cell the model does not have yet.
 
-- **A carrier that beats a TCP-based tool on this host.** On a clean loopback
-  cell the mhd carrier's round trip is about **45 µs against 20 µs for a plain TCP
+- **A carrier microbenchmark as a cross-tool claim.** On a clean loopback cell
+  the mhd carrier's round trip is about **45 µs against 20 µs for a plain TCP
   socket**, and a proxied request about **113 µs against rathole's 61** — because
   TCP's loopback path is kernel to kernel while a userspace datagram carrier needs
   a task hop the kernel does not, measured at 9.4 µs per direction. Removing it
   would take one socket per connection and was declined as too large a change to
-  the configuration surface, so no cell on this page shows mhd ahead of frp or
-  rathole. What the carrier buys — per-stream recovery over an unreliable
+  the configuration surface. The per-carrier rows below compare mhd with TCP
+  inside molehill. What the carrier buys — per-stream recovery over an unreliable
   datagram, no head-of-line blocking across the pool's streams, optional datagram
-  semantics — is **not compared against another tool by any scenario here**: the
-  loss cells move mhd's own tail (see ["Where mhd wins"](#where-mhd-wins-and-where-it-loses-2026-11-19)) but every
-  arm in them is molehill, and the reorder-window cell does not exist. See
-  [HANDOFF.md](../HANDOFF.md) §4.134 and §4.145.
+  semantics — is measured on those rows (see ["Where mhd wins"](#where-mhd-wins-and-where-it-loses-2026-11-19)),
+  where every arm is molehill. The release sweep's tunnel-leg table compares
+  complete tool paths; it does not isolate one carrier inside each tool. The
+  reorder-window cell does not exist. See [HANDOFF.md](../HANDOFF.md) §4.134 and
+  §4.145.
 
-- **A tool's own transport under impairment, on the same leg for every tool.**
-  The staged schedule shapes the **visitor** leg (`condition_leg: visitor`), so
-  the hop a tool does not own carries the queue and each arm's own transport
-  runs clean — which is why every shaped stage on this page is a tie.
-  `--condition-leg tunnel` moves the same conditions onto the hop between the
-  server and the client, where a TCP tunnel multiplexing many streams and a
-  datagram carrier with its own windows face different problems; a run that way
-  is the comparison "who survives when *their* path loses packets", and no
-  published table is that run. What this repository's two carriers do on that
-  leg is ["Where mhd wins"](#where-mhd-wins-and-where-it-loses-2026-11-19).
+- **A tool's own transport under an impairment outside the release schedule.**
+  The published tunnel-leg table covers the declared `@tunnel` stages on the hop
+  between the server and the client. Another condition or leg needs a focused
+  run; the visitor-leg table does not measure the carrier's own path. What this
+  repository's two carriers do on the tunnel leg in the per-carrier measurements
+  is ["Where mhd wins"](#where-mhd-wins-and-where-it-loses-2026-11-19).
 
 - **One broken visitor's cost to the next, as a metric.** A `stall` cell was
   built for it — eight visitors holding connections they never read (4 KiB
@@ -1004,8 +993,9 @@ Stated so a reader does not ask a chart for something it never measured:
   standing claim.
 - **One sample per condition.** A staged cell is one walk of that schedule, so
   a single run cannot state its own repeatability for a condition it visits
-  once. The schedule visits `clean` twice (the run's own replicate) and the
-  A/A pair measures the rest; a difference smaller than the floors is not
+  once. The schedule visits `clean` twice (the run's own replicate). Repeatability
+  for the other conditions requires a comparison profile with an A/A pair; the
+  release sweep does not run one. A difference smaller than the floors is not
   resolvable by that run.
 - **The control plane under degradation.** Only the data leg is shaped: the
   tool's own control channel stays on the unshaped path, because shaping it
@@ -1288,57 +1278,56 @@ loopback in a container, so `clean` is a lower bound on what a real path does to
 you which carrier to run: the product decides at runtime, falling back to TCP when a session cannot be established,
 and `MOLEHILL_DATA_CARRIER` exists to separate the two for exactly this measurement.
 
-### Where the product stands against the peers (2026-11-25, this model)
+### Where the product stands against the peers (2026-12-03, this model)
 
-One `sweep` run of this model — the staged timeline, the capacity ramp and the
-half-close cell, the product's two architectures beside frp 0.72.0, rathole 0.5.0
-and nps 0.26.10 — **one round, no A/A twin**, so every row here is directional: it
-says which side of a cell an arm is on, not how far. `molehill` is the product as
-it ships (`l4`, auto carrier); `l3` is its transparent arm, which has no peer and
-is therefore compared only with the control. The file it comes from is
-`benches/records/results-bench-v1.0.0.json` — the release record for this tag, the
-one `just bench gate` passes on without a baseline, and the next baseline.
-`just bench plot <record> --markdown` prints these tables in full, per leg.
+One `sweep` run of this model on **2026-12-03** — the staged timeline, the
+capacity ramp and the half-close cell, the product's two architectures beside
+frp 0.72.0, rathole 0.5.0 and nps 0.26.10 — **one round, no A/A twin**, so every
+row is a per-cell reading, not a speed difference. `molehill` is the product as
+it ships (`l4`, auto carrier); `l3` is its transparent arm, which has no
+like-for-like peer among the reference tools. The file it comes from is
+`benches/records/results-bench-v1.0.0.json`: revision
+`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+measured triples. `just bench gate` reports **PASS** without a baseline; this
+record is the next baseline. `just bench plot <record> --markdown` prints these
+tables in full, per leg.
 
 **Interactive p99 (ms), visitor leg** — the path the visitor's own connection
-crosses. Every stage after `clean` is shaped, so no winner is marked in them:
+crosses. Every degraded stage is shaped, so no winner is marked in those columns;
+`clean` and `clean#2` are unshaped:
 
 | arm | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean#2 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| control | 2.762 | 401.389 | 1073.847 | 1061.426 | 1618.831 | 432.480 | 196.484 | 2910.786 | 1179.030 | 107.643 | 3.136 |
-| molehill | 4.434 | 401.552 | 1072.768 | 1053.098 | 2212.327 | 433.168 | 195.660 | 2894.120 | 1180.588 | 106.501 | 2.239 |
-| l3 | 2.035 | 402.104 | 1059.330 | 1065.152 | 2049.744 | 429.041 | 195.373 | 82.394 | 1189.158 | 105.886 | 10.520 |
-| frp | 1.989 | 401.548 | 1069.314 | 1070.820 | 2053.390 | 426.833 | 196.842 | 3442.223 | 1201.561 | 108.424 | 15.530 |
-| rathole | 2.394 | 401.780 | 1068.491 | 1065.593 | 2461.230 | 437.597 | 196.757 | 3679.847 | 1192.447 | 106.141 | 1.909 |
-| nps | 70.661 | 602.125 | 1060.053 | 1086.395 | 2077.155 | 429.029 | 195.927 | 3917.243 | 1215.476 | 148.906 | 201.264 |
+| control | 3.032 | 401.508 | 1064.385 | 1055.627 | 1649.576 | 431.506 | 196.947 | 3396.235 | 1210.053 | 108.429 | 3.339 |
+| molehill | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
+| l3 | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
+| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
+| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
+| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
 
 **Interactive p99 (ms), tunnel leg** — the hop the tool owns, where its own carrier
-lives. This is the half of the schedule that separates the architectures:
+lives. The stage names' `@tunnel` suffix is omitted from the column labels:
 
 | arm | rtt100 | loss1 | loss5 | rate100_shallow | mtu1280 | udp_throttled | udp_blocked |
 |---|---|---|---|---|---|---|---|
-| control | 401.645 | 1065.814 | 1855.883 | 3637.633 | 2.766 | 2.832 | 2.820 |
-| molehill | 401.827 | 64.197 | 1002.411 | 268.204 | 2.554 | 1.752 | 26.969 |
-| l3 | 401.656 | 61.278 | 1027.257 | 350.400 | 7.147 | 6.701 | 8.576 |
-| frp | 808.996 | 90.487 | 2347.441 | 2265.115 | 2.558 | 25.967 | 8.474 |
-| rathole | 201.670 | 263.635 | 1252.822 | 2507.705 | 2.078 | 2.103 | 1.988 |
-| nps | 1821.582 | 263.806 | 4824.733 | 2877.878 | 87.255 | 200.971 | 79.736 |
+| control | 401.218 | 1071.813 | 1457.189 | 3452.179 | 3.178 | 3.201 | 3.338 |
+| molehill | 410.638 | 66.480 | 1047.973 | 1405.807 | 2.858 | 1.677 | 65.760 |
+| l3 | 626.788 | 61.597 | 1024.810 | 340.541 | 3.723 | 1.598 | 3.516 |
+| frp | 806.045 | 85.455 | 3469.997 | 2262.429 | 7.773 | 31.373 | 18.022 |
+| rathole | 201.455 | 262.769 | 1215.710 | 2324.807 | 2.195 | 1.997 | 2.095 |
+| nps | 2996.047 | 315.335 | 3777.324 | 2867.904 | 17.503 | 201.079 | 16.379 |
 
-Capacity ramp: control, molehill, `l3` and rathole sustain **8 of 8** streams, nps
-7, frp 4. Half-close: control, molehill, `l3` and rathole deliver the answer a
-half-closed visitor is owed (65 536 bytes); frp and nps deliver none.
+Capacity ramp: control, molehill, `l3`, rathole and nps sustain **8 of 8** streams;
+frp sustains **6 of 8**. Half-close: control, molehill, `l3` and rathole deliver
+**65 536 bytes**; frp and nps deliver **0 bytes**.
 
-**Read it as three sentences.** On the visitor leg nothing separates the forwarding
-tools once the path is shaped — the queue is the queue, and the `clean` cell is
-bimodal for every arm that forwards in user space, so one round cannot rank it. On
-the **tunnel leg** the product's own carrier is the difference: at 1 % loss under
-the carrier, `l3` answers in 61 ms and `molehill` in 64 where the control needs
-1 066, and when the network refuses UDP outright `l3` answers in 8.6 ms because its
-claim recovers its lanes; `frp` reads 809 ms at `rtt100` under the carrier and
-2 347 ms at `loss5`, and `nps` never gets under 79 ms anywhere on that leg. Nothing
-here ranks `frp` above the product or the product above `frp` on the visitor leg;
-what the tunnel leg shows is that a tool which owns its own carrier can repair loss
-it would otherwise pay for twice.
+**Per-cell readings.** On the visitor leg, `clean` / `clean#2` p99 reads 1.9 /
+1.7 ms for `molehill` and 1.9 / 4.2 ms for `l3`. On the tunnel leg,
+`loss1@tunnel` reads 66.5 ms for `molehill`, 61.6 ms for `l3` and 1 071.8 ms
+for the control. At `udp_blocked@tunnel`, `molehill` reads 65.8 ms and `l3`
+3.5 ms. For `frp`, `rtt100@tunnel` reads 806.0 ms and `loss5@tunnel` 3 470.0 ms.
+The lowest `nps` tunnel-leg reading is 16.4 ms (`udp_blocked@tunnel`); its
+`rtt100@tunnel` reading is 2 996.0 ms.
 
 
 ### Warm and cold

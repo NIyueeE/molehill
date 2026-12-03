@@ -90,13 +90,20 @@ settings, and the two numbers worth measuring on your own path:
 
 Every tool is driven through the identical workload while the path follows the
 stage schedule, changed in place so a session is never rebuilt. This is the
-v1.0.0 sweep on one host, with the v1.0.0 binary's defaults: the `mhd` carrier
-forwards over a pool of four UDP lanes that each carry their own streams, the
-control channel and every record are sealed with AES-256-GCM, and the pool
-places a service's **new** streams on the carrier that service's traffic suited.
-One round, no A/A twin, so every row here is directional — it says which side of
-a cell an arm is on, not how far. The comparability rule is in
-[Benchmarks](./docs/benchmarks.md#comparability).
+v1.0.0 sweep run on **2026-12-03** on one host, with the v1.0.0 binary's defaults:
+the `mhd` carrier forwards over a pool of four UDP lanes that each carry their
+own streams, the control channel and every record are sealed with AES-256-GCM,
+and the pool places a service's **new** streams on the carrier that service's
+traffic suited. The reference tools are frp 0.72.0, rathole 0.5.0 and nps 0.26.10.
+One round, no A/A twin, so the tables report per-cell facts only — whether a cell
+met the SLO, a capacity result, a half-close result or a reading's side of a
+declared threshold — not a speed difference between arms. The comparability rule
+is in [Benchmarks](./docs/benchmarks.md#comparability).
+
+The record is `benches/records/results-bench-v1.0.0.json`: revision
+`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+measured triples. `just bench gate` reports **PASS** without a baseline; it is the
+next baseline.
 
 ![molehill and the peers over the stage schedule](assets/bench-v1.0.0-timeline.png)
 
@@ -104,32 +111,37 @@ The same run as small multiples — one panel per stage, a lollipop per tool:
 
 ![Interactive RTT per stage, per tool](assets/bench-v1.0.0-stages.png)
 
-**Interactive stream RTT p99, per stage, on each leg** (ms). Every stage after
-`clean` is shaped — the harness installed the queue or the delay that dominates
-it — so no winner is marked in those columns. Sample counts and the full reading
-rules: [Benchmarks](./docs/benchmarks.md#how-to-read-a-cell).
+**Interactive stream RTT p99, per stage, on the visitor leg** (ms). The degraded
+stages are shaped — the harness installed the queue or the delay that dominates
+it — so no winner is marked in those columns; `clean` and `clean#2` are unshaped.
+Sample counts and the full reading rules:
+[Benchmarks](./docs/benchmarks.md#how-to-read-a-cell).
 
 | tool | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean (repeat) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| molehill (L4) | 4.434 | 401.552 | 1072.768 | 1053.098 | 2212.327 | 433.168 | 195.660 | 2894.120 | 1180.588 | 106.501 | 2.239 |
-| molehill (L3) | 2.035 | 402.104 | 1059.330 | 1065.152 | 2049.744 | 429.041 | 195.373 | 82.394 | 1189.158 | 105.886 | 10.520 |
-| frp | 1.989 | 401.548 | 1069.314 | 1070.820 | 2053.390 | 426.833 | 196.842 | 3442.223 | 1201.561 | 108.424 | 15.530 |
-| rathole | 2.394 | 401.780 | 1068.491 | 1065.593 | 2461.230 | 437.597 | 196.757 | 3679.847 | 1192.447 | 106.141 | 1.909 |
-| nps | 70.661 | 602.125 | 1060.053 | 1086.395 | 2077.155 | 429.029 | 195.927 | 3917.243 | 1215.476 | 148.906 | 201.264 |
+| molehill (L4) | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
+| molehill (L3) | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
+| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
+| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
+| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
+
+On the visitor leg, `clean` / `clean#2` p99 reads 1.9 / 1.7 ms for
+`molehill (L4)` and 1.9 / 4.2 ms for `molehill (L3)`.
 
 The **tunnel leg** is the second half of the schedule — the hop the tool owns,
-where its own carrier lives — and it is the half that separates the architectures:
-at 1 % loss under the carrier `molehill (L3)` answers in **61 ms** where the
-tool-free control needs **1 066 ms**, and when the network refuses UDP outright it
-answers in **8.6 ms** because its claim recovers its lanes. Full tunnel-leg table:
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-11-25-this-model).
+where its own carrier lives. At `loss1@tunnel`, p99 reads 66.5 ms for
+`molehill (L4)`, 61.6 ms for `molehill (L3)` and 1 071.8 ms for the tool-free
+control. At `udp_blocked@tunnel`, the two product arms read 65.8 ms and 3.5 ms,
+respectively. Full tunnel-leg table:
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
-Bulk throughput is in the charts below and in
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-11-25-this-model).
+The published p99 tables here and in
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model)
+report interactive RTT only; the timeline chart also shows bulk throughput.
 The capacity ramp sustains **8 of 8 streams** for the control, `molehill` (both
-architectures) and rathole, 7 for nps and 4 for frp; the half-close cell delivers
-the answer a half-closed visitor is owed for the same four and none for the other
-two.
+architectures), rathole and nps, and **6 of 8** for frp. The half-close cell
+returns **65 536 bytes** for the control, `molehill` (both architectures) and
+rathole, and **0 bytes** for frp and nps.
 
 
 **How to read the arms.** `molehill (L3)` is this project's second architecture,
@@ -145,8 +157,9 @@ control channel; the cost of that choice is measured at
 [Benchmarks](./docs/benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 
 The rest of the run's chart set: `bench-v1.0.0-capacity.png` (the load ramp),
-`bench-v1.0.0-drift.png` (RSS, fds and threads over the run) and
-`bench-v1.0.0-cost.png` (CPU-seconds per carried Gbit).
+`bench-v1.0.0-cells.png` (the timeline cells), `bench-v1.0.0-drift.png` (RSS, fds
+and threads over the run) and `bench-v1.0.0-cost.png` (CPU-seconds per carried
+Gbit).
 
 ## Quickstart
 

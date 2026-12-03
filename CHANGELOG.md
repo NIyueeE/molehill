@@ -7,109 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **The benchmark record is a re-baseline.** The gate no longer treats every
-  silence the same way: one inside a stage — the tool failing on a path it was
-  measured on — fails the run, and one between two stages, where the harness is
-  changing the path and waiting for the leg to go quiet, is reported with its
-  length and does not. That is a change to the method (`bench/src/bench`), so the
-  next record is not comparable with the previous tag's by construction: it is
-  gated **without** a baseline and becomes the baseline the release after this
-  one is measured against.
-
-### Security
-
-- **`curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620** (a scalar
-  multiplication bug in that crate's AVX-512 backend). No published release of
-  `snow` can carry the fix — 0.10.0 is the newest and it requires
-  `curve25519-dalek 4.1.3` — so the Noise implementation is vendored under
-  `vendor/snow` with that one requirement changed and everything else untouched
-  (its whole use of the crate is `MontgomeryPoint`'s two clamped-multiplication
-  helpers, which 5.1.0 still provides). `vendor/snow/PATCH.md` says how to drop
-  the patch once upstream ships it.
-
-### Fixed
-
-- **A stale drop report can no longer replace a freshly rebuilt transparent
-  claim.** A local rebuild deregisters the old claim, whose transparent task
-  then reports `ServiceDropped`; that report can arrive after the replacement
-  registration is already active. Re-registering on it replaced the fresh
-  handle and left the claim dialling into `early eof` for ever. A service now
-  ignores drop reports for two seconds after a rebuild, long enough for the old
-  data plane's teardown to arrive.
-- **A stage boundary no longer makes the tunnel pool swap carriers around an
-  interactive pairing.** The traffic-class reading can flip twice in fifty
-  milliseconds while the harness changes paths; the pool acted on each reading,
-  gave an idle mhd tunnel back and immediately dialed its TCP replacement. Two
-  interactive connections then timed out inside the next measured stage. After
-  the first mix, a changed target must now persist for 500 ms before the pool
-  resizes; the first mix still applies immediately.
-- **A lossy mhd lane no longer floods a drop-tail hop until the control channel
-  times out.** The congestion window deliberately stays open on loss, but the
-  pacer only engaged when RTT inflation revealed a queue; a shaper can drop
-  heavily without raising RTT, and the window's rate could override the drain
-  gain anyway. The pacer now compares posted bytes with confirmed bytes over the
-  same window, engages when posting runs ahead of delivery, and caps a paced
-  lane at a fraction of confirmed delivery. The full timeline's heartbeat
-  timeout and in-cell wedges are gone, and its gate passes.
-- **A transparent lane opened immediately after registration finds its queue.**
-  The server acknowledged a transparent registration before publishing its new
-  data-channel handle. A client opens lanes on that acknowledgement, so a lane
-  could arrive while the service was still absent from the registry and was
-  closed as unknown — the post-block `early eof` storm. A transparent claim has
-  no public listener and requests no lane before the acknowledgement, so its
-  handle is now published first; the TCP and UDP ordering is unchanged.
-- **A busy transparent device no longer starves interactive flows.** The TUN
-  reader drained until `WouldBlock`, with no bound and no yield; under continuous
-  bulk it could hold a worker indefinitely. It now returns after 32 frames and
-  yields between batches. In the full-duration `l3` sweep the capacity ramp went
-  from **6 of 8** to **8 of 8**, its gate passes, and `clean#2` reads 2.99 ms.
-- **A transparent claim keeps its negotiated frame format when its last lane is
-  replaced.** Losing the last member removed the claim's routing entry, including
-  the `Ip`/`Vnet` format its lanes carry. The replacement joined as a live member
-  but recreated the entry without that format, so every device frame was dropped
-  before the lane lookup: the capacity ramp saw a live lane, zero forwarded
-  frames and a rising `no_channel` counter. A joining lane now restores the
-  format carried by its start command, and a lane that disagrees with an existing
-  claim entry is still refused before it takes a slot.
-- **A lane no longer hands a narrowing path a backlog it cannot drain.** The
-  carrier posted its egress as fast as the socket accepted it, and its send
-  buffer was bounded in *bytes* — a sixteen-mebibyte credit window, which is four
-  milliseconds of a thirty-gigabit path and one and a quarter seconds of a
-  hundred-megabit one. A path that narrowed under a bulk stream therefore left
-  tens of seconds of queued data in the lane, and every interactive stream
-  sharing that hop waited behind it: measured as a resident silence of 15–45 s
-  in the bench's tunnel-leg schedule, on a path whose own condition was one the
-  product is expected to survive. A lane now **paces** its egress at the larger
-  of its flight's rate and the rate the path is delivering, and bounds its send
-  buffer by *time* (a hundred milliseconds of that rate). A path that shows no
-  queue is left unspaced, so a clean lane keeps the throughput it had.
-- **A lane that is seeing a queue now paces below its rate, and a stream that
-  repairs without progress gives the lane back.** Pacing at exactly the delivered
-  rate holds a drop-tail queue permanently full, which is invisible to the carrier
-  and fatal to the control channel — its own socket on the same hop — so a visitor's
-  pairing waited out an RTO ladder while a bulk transfer ran. The pacer drains to
-  three quarters of the delivered rate while a queue is present and probes at five
-  quarters while the path is empty, and the delivered rate is a windowed maximum so
-  the drain phase cannot ratchet it down. A stream that has posted sixty-four
-  repairs with no byte confirmed is no longer picked ahead of the lane's other
-  streams: a peer that retired a stream acks nothing, and one such stream was
-  measured re-sending **829 048** times while its lane carried a hundred megabits.
-- **`just bench gate` judges a silence where it happened.** A silence inside a
-  stage — the tool failing on a path it was measured on — fails the run; the same
-  silence between two stages, where the harness is changing the path and waiting
-  for the leg to go quiet, is reported with its length and does not. Judging both
-  the same way made the axis a coin flip on one build (0 to 7 wedges on the same
-  schedule) and failed two release sweeps whose every measured cell was clean.
-- **`just bench gate` reports where a silence was, not only how long.** A wedge
-  used to be one number per arm, which named no location: a silence inside a
-  measured stage and one in the stretch between two stages — where the harness is
-  changing the path under the tool — read identically, and the two point at
-  different code. Each silence now carries the stretch it covered and either the
-  stage it began in or the boundary it fell across.
-
-## [1.0.0] - 2026-11-23
+## [1.0.0] - 2026-12-03
 
 ### Known gaps
 
@@ -316,6 +214,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
+
 - **A cell asks the one question a rate cannot: does a half-closed visitor still
   get its answer?** `half-close` sends a request, shuts its own send direction
   and still expects the rest of the response — the shape a
@@ -447,14 +347,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The release record is the 2026-11-25 sweep, and the gate passes on it without a
-  baseline**: 171 arm/scenario/cell triples, the staged schedule and the load ramp for
-  all six arms, `l3` sustaining 8 of 8 streams where the previous record had nine
-  coverage failures in that cell. `benches/records/results-bench-v1.0.0.json` and the
-  chart set in `assets/` are that run; the published tables in `README.md` and
+- **The benchmark record is a re-baseline.** The gate no longer treats every
+  silence the same way: one inside a stage — the tool failing on a path it was
+  measured on — fails the run, and one between two stages, where the harness is
+  changing the path and waiting for the leg to go quiet, is reported with its
+  length and does not. That is a change to the method (`bench/src/bench`), so the
+  next record is not comparable with the previous tag's by construction: it is
+  gated **without** a baseline and becomes the baseline the release after this
+  one is measured against.
+
+- **The release record is the 2026-12-03 sweep, and the gate passes on it without
+  a baseline**: 173 arm/scenario/cell triples, the staged schedule and the load ramp
+  for all six arms. `control`, `molehill`, `l3`, rathole and nps sustain 8 of 8
+  streams; frp sustains 6. `benches/records/results-bench-v1.0.0.json` and the chart
+  set in `assets/` are that run; the published tables in `README.md` and
   `docs/benchmarks.md` are generated from it.
 
+### Security
+
+- **`curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620** (a scalar
+  multiplication bug in that crate's AVX-512 backend). No published release of
+  `snow` can carry the fix — 0.10.0 is the newest and it requires
+  `curve25519-dalek 4.1.3` — so the Noise implementation is vendored under
+  `vendor/snow` with that one requirement changed and everything else untouched
+  (its whole use of the crate is `MontgomeryPoint`'s two clamped-multiplication
+  helpers, which 5.1.0 still provides). `vendor/snow/PATCH.md` says how to drop
+  the patch once upstream ships it.
+
 ### Fixed
+
+- **A stale drop report can no longer replace a freshly rebuilt transparent
+  claim.** A local rebuild deregisters the old claim, whose transparent task
+  then reports `ServiceDropped`; that report can arrive after the replacement
+  registration is already active. Re-registering on it replaced the fresh
+  handle and left the claim dialling into `early eof` for ever. A service now
+  ignores drop reports for two seconds after a rebuild, long enough for the old
+  data plane's teardown to arrive.
+- **A stage boundary no longer makes the tunnel pool swap carriers around an
+  interactive pairing.** The traffic-class reading can flip twice in fifty
+  milliseconds while the harness changes paths; the pool acted on each reading,
+  gave an idle mhd tunnel back and immediately dialed its TCP replacement. Two
+  interactive connections then timed out inside the next measured stage. After
+  the first mix, a changed target must now persist for 500 ms before the pool
+  resizes; the first mix still applies immediately.
+- **A lossy mhd lane no longer floods a drop-tail hop until the control channel
+  times out.** The congestion window deliberately stays open on loss, but the
+  pacer only engaged when RTT inflation revealed a queue; a shaper can drop
+  heavily without raising RTT, and the window's rate could override the drain
+  gain anyway. The pacer now compares posted bytes with confirmed bytes over the
+  same window, engages when posting runs ahead of delivery, and caps a paced
+  lane at a fraction of confirmed delivery. The full timeline's heartbeat
+  timeout and in-cell wedges are gone, and its gate passes.
+- **A transparent lane opened immediately after registration finds its queue.**
+  The server acknowledged a transparent registration before publishing its new
+  data-channel handle. A client opens lanes on that acknowledgement, so a lane
+  could arrive while the service was still absent from the registry and was
+  closed as unknown — the post-block `early eof` storm. A transparent claim has
+  no public listener and requests no lane before the acknowledgement, so its
+  handle is now published first; the TCP and UDP ordering is unchanged.
+- **A busy transparent device no longer starves interactive flows.** The TUN
+  reader drained until `WouldBlock`, with no bound and no yield; under continuous
+  bulk it could hold a worker indefinitely. It now returns after 32 frames and
+  yields between batches. In the full-duration `l3` sweep the capacity ramp went
+  from **6 of 8** to **8 of 8**, its gate passes, and `clean#2` reads 2.99 ms.
+- **A transparent claim keeps its negotiated frame format when its last lane is
+  replaced.** Losing the last member removed the claim's routing entry, including
+  the `Ip`/`Vnet` format its lanes carry. The replacement joined as a live member
+  but recreated the entry without that format, so every device frame was dropped
+  before the lane lookup: the capacity ramp saw a live lane, zero forwarded
+  frames and a rising `no_channel` counter. A joining lane now restores the
+  format carried by its start command, and a lane that disagrees with an existing
+  claim entry is still refused before it takes a slot.
+- **A lane no longer hands a narrowing path a backlog it cannot drain.** The
+  carrier posted its egress as fast as the socket accepted it, and its send
+  buffer was bounded in *bytes* — a sixteen-mebibyte credit window, which is four
+  milliseconds of a thirty-gigabit path and one and a quarter seconds of a
+  hundred-megabit one. A path that narrowed under a bulk stream therefore left
+  tens of seconds of queued data in the lane, and every interactive stream
+  sharing that hop waited behind it: measured as a resident silence of 15–45 s
+  in the bench's tunnel-leg schedule, on a path whose own condition was one the
+  product is expected to survive. A lane now **paces** its egress at the larger
+  of its flight's rate and the rate the path is delivering, and bounds its send
+  buffer by *time* (a hundred milliseconds of that rate). A path that shows no
+  queue is left unspaced, so a clean lane keeps the throughput it had.
+- **A lane that is seeing a queue now paces below its rate, and a stream that
+  repairs without progress gives the lane back.** Pacing at exactly the delivered
+  rate holds a drop-tail queue permanently full, which is invisible to the carrier
+  and fatal to the control channel — its own socket on the same hop — so a visitor's
+  pairing waited out an RTO ladder while a bulk transfer ran. The pacer drains to
+  three quarters of the delivered rate while a queue is present and probes at five
+  quarters while the path is empty, and the delivered rate is a windowed maximum so
+  the drain phase cannot ratchet it down. A stream that has posted sixty-four
+  repairs with no byte confirmed is no longer picked ahead of the lane's other
+  streams: a peer that retired a stream acks nothing, and one such stream was
+  measured re-sending **829 048** times while its lane carried a hundred megabits.
+- **`just bench gate` judges a silence where it happened.** A silence inside a
+  stage — the tool failing on a path it was measured on — fails the run; the same
+  silence between two stages, where the harness is changing the path and waiting
+  for the leg to go quiet, is reported with its length and does not. Judging both
+  the same way made the axis a coin flip on one build (0 to 7 wedges on the same
+  schedule) and failed two release sweeps whose every measured cell was clean.
+- **`just bench gate` reports where a silence was, not only how long.** A wedge
+  used to be one number per arm, which named no location: a silence inside a
+  measured stage and one in the stretch between two stages — where the harness is
+  changing the path under the tool — read identically, and the two point at
+  different code. Each silence now carries the stretch it covered and either the
+  stage it began in or the boundary it fell across.
 
 - **A transparent claim that has lost every lane gets one back.** A claim whose
   lanes all ended — which is what a network that refuses the carrier's datagrams
@@ -770,6 +768,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symptom beyond the sender reporting that the peer's credit was blocking it.
 
 ### Changed
+
+
 
 - **The bench is the product's only feedback channel now, and it says so.** A
   release record may claim a **per-cell fact** — the SLO held, a wedge or none,
