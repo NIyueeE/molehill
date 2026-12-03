@@ -16,23 +16,22 @@
   <img src="https://img.shields.io/github/last-commit/NIyueeE/molehill.svg">
 </p>
 
-<p align="center">A secure, stable, high-performance reverse proxy for NAT traversal — now with transparent (L3) clients, where the device behind NAT owns its own public IP.</p>
+<p align="center">A secure, stable, high-performance reverse proxy for NAT traversal, with transparent (L3) clients.</p>
 
 [English](README.md) | [简体中文](README.zh.md)
 
 molehill exposes a service on a device behind NAT to the Internet through a server with a public IP, like [frp](https://github.com/fatedier/frp) and [ngrok](https://github.com/inconshreveable/ngrok).
 
-**Two ways to expose a service**, and the choice is the client's:
+The client chooses how to expose a service:
 
 - **Forwarding (L4)** — the server binds a public port and relays connections
   into the tunnel. The usual shape, and what every tool in this space does.
 - **Transparent (L3)** — the client **owns the public `ip:port` itself**. The
   server routes whole IP packets into the tunnel and the client's own kernel
   answers the visitor, so the backend sees the visitor's real source address
-  and the server holds no connection state for the flow at all. This is the
-  mode you want when the real source address matters — a mail server, a game
-  server, anything that logs or rate-limits by peer — and it is the reason a
-  reverse proxy in front of it is not a compromise. Linux and macOS clients and
+  and the server holds no connection state for the flow at all. Use this
+  mode when the real source address matters — a mail server, a game server,
+  anything that logs or rate-limits by peer. Linux and macOS clients and
   servers; Windows servers; a Windows client runs under WSL2.
 
 <!-- TOC -->
@@ -55,7 +54,7 @@ molehill exposes a service on a device behind NAT to the Internet through a serv
   Linux and macOS run both ends; a Windows server can serve a transparency
   claim, while a Windows client runs under WSL2. A `[transparent]` block is a
   run mode of its own: the server binds nothing, routes whole IP packets into
-  the tunnel, and the **client's kernel answers the visitor** — so the backend
+  the tunnel, and the client's kernel answers the visitor — so the backend
   sees the visitor's real source address, TCP keeps its end-to-end semantics,
   and the server holds no socket and no per-flow state for the connection.
   Nothing is translated; both IPv4 and IPv6 are carried. It lowers into the same
@@ -72,15 +71,15 @@ molehill exposes a service on a device behind NAT to the Internet through a serv
 - **High throughput** — measured against frp, rathole and nps on one host with the same method; the published numbers are [below](#benchmarks).
 - **Small binary** — the `minimal` profile builds a **1.84 MiB** client binary and a **2.55 MiB** embedded one (measured 2026-10-17; see the [build guide](docs/build-guide.md)).
 - **Client-authoritative services** — the server needs no per-service configuration: clients declare what to expose (including the public port) and the server enforces an `allow_ports` whitelist. One shared token authenticates everything.
-- **Multiplexing** — every data channel of a forwarding service rides as a yamux stream over one of a fixed pool of tunnel connections (`[client.data].tunnels`, default 4) — no per-connection handshakes, dramatically fewer file descriptors, throughput beyond a single TCP flow, and head-of-line isolation (a lost segment stalls only its own tunnel). The pool is established at service start and never resized for load (a dead tunnel is repaired); the data plane itself runs over mhd (feature `mhd`) and falls back to TCP when an mhd session cannot be established, which is what `MOLEHILL_DATA_CARRIER` forces apart for a measurement. A transparent (L3) claim is the one shape that does not multiplex — its channels *are* its carrier connections, allotted by the lane budget and lent between claims as their flows come and go (`[transparent.data].lend`) — and the `[client.data]` knobs are covered in [Configuration](./docs/configuration.md).
-- **Security** — a shared token is mandatory and the `allow_ports` whitelist bounds what any client can expose. The control channel **always** speaks Noise with the fixed KK handshake: both ends know each other's static X25519 key, so a man in the middle can impersonate neither, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *service* or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
+- **Multiplexing** — every data channel of a forwarding service rides as a yamux stream over one of a fixed pool of tunnel connections (`[client.data].tunnels`, default 4) — no per-connection handshakes, fewer file descriptors, throughput beyond a single TCP flow, and head-of-line isolation (a lost segment stalls only its own tunnel). The pool is established at service start and never resized for load (a dead tunnel is repaired); the data plane itself runs over mhd (feature `mhd`) and falls back to TCP when an mhd session cannot be established, which is what `MOLEHILL_DATA_CARRIER` forces apart for a measurement. A transparent (L3) claim is the one shape that does not multiplex — its channels *are* its carrier connections, allotted by the lane budget and lent between claims as their flows come and go (`[transparent.data].lend`) — and the `[client.data]` knobs are covered in [Configuration](./docs/configuration.md).
+- **Security** — a shared token is mandatory and the `allow_ports` whitelist bounds what any client can expose. The control channel always speaks Noise with the fixed KK handshake: both ends know each other's static X25519 key, so a man in the middle can impersonate neither, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *service* or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
 - **An optional status API** — a token-gated `GET /status` on its own listener, answering what the client is carrying as JSON, so a panel or a script can read it. See [Configuration](./docs/configuration.md).
 - **Hot reload** — services can be added or removed dynamically by hot-reloading the configuration file.
 
 ## Benchmarks
 
 Single-machine comparison (`visitor -> server -> client -> backend`, all four
-hops on one host), measured **through the tunnel**: the probes dial each tool's
+hops on one host), measured through the tunnel: the probes dial each tool's
 exposed port, never the backend it forwards to. Method, chart reading and
 reproduction: [Benchmarks](./docs/benchmarks.md); the decision tree behind the
 settings, and the two numbers worth measuring on your own path:
@@ -88,9 +87,9 @@ settings, and the two numbers worth measuring on your own path:
 
 ### The v1.0.0 run
 
-Every tool is driven through the identical workload while the path follows the
-stage schedule, changed in place so a session is never rebuilt. This is the
-v1.0.0 sweep run on **2026-12-03** on one host, with the v1.0.0 binary's defaults:
+The harness drives every tool through the same workload and changes the path
+in place between stages, so it never rebuilds a session. This is the v1.0.0
+sweep run on **2026-12-03** on one host, with the v1.0.0 binary's defaults:
 the `mhd` carrier forwards over a pool of four UDP lanes that each carry their
 own streams, the control channel and every record are sealed with AES-256-GCM,
 and the pool places a service's **new** streams on the carrier that service's
@@ -156,7 +155,7 @@ A deployment that wants the data plane unencrypted sets
 control channel; the cost of that choice is measured at
 [Benchmarks](./docs/benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 
-The rest of the run's chart set: `bench-v1.0.0-capacity.png` (the load ramp),
+The run's other charts are `bench-v1.0.0-capacity.png` (the load ramp),
 `bench-v1.0.0-cells.png` (the timeline cells), `bench-v1.0.0-drift.png` (RSS, fds
 and threads over the run) and `bench-v1.0.0-cost.png` (CPU-seconds per carried
 Gbit).

@@ -86,9 +86,9 @@ The ritual produces three artifacts and one verdict: the results file
 refreshed README benchmark numbers, and `just bench gate`'s verdict on the run
 (plus its comparison against the previous tag when a baseline is given).
 
-The sweep is one profile of the one model, so the staged schedule and the load
-ramp travel in the same artifact: `--profile sweep` runs the `timeline` and
-`capacity` scenarios over the arms the profile names (`molehill`, `frp`,
+The sweep uses one profile of the benchmark model, so the staged schedule and
+the load ramp travel in the same artifact: `--profile sweep` runs the `timeline`
+and `capacity` scenarios over the arms the profile names (`molehill`, `frp`,
 `rathole`, `nps`). They are two instruments and never cross-check each other —
 the schedule answers what happens as the path changes over time, the ramp
 answers where the ceiling is — and every cell records the scenario and stage it
@@ -148,10 +148,9 @@ only third-party runtime dependency is the optional `plot` extra.
    The release review enforces the provenance half of this step: the results
    file records the revision it was measured at, and `githooks/pre-tag` fails
    the tag if `src/`, `tests/`, `Cargo.*`, `build.rs` or `bench/src/bench/` changed
-   between that revision and the reviewed commit — a chart whose numbers
-   describe code that is no longer here is the one thing a reader cannot see.
-   Doc and asset commits after the sweep are fine; that is how the ritual lands
-   it.
+   between that revision and the reviewed commit. This prevents a chart from
+   describing code that is no longer in the release. Doc and asset commits
+   after the sweep are fine; that is how the ritual lands it.
 5. `just bench gate benches/records/results-bench-vX.Y.Z.json \
    --baseline benches/records/results-bench-v<previous>.json`
    — the gate: coverage (every cell the scenarios declared), the endpoint
@@ -186,15 +185,14 @@ results file reduced by an older analysis is refused as a baseline, though
 either file can still be re-rendered by the current code) and the
 **pre-registered endpoints** (`--primary`). After a model revision, the
 records measured under the previous one must be re-measured before they can
-gate anything — which is the point of recording the version.
+gate anything; the recorded version is what lets the gate enforce this.
 
 ## Comparing two builds (development screening)
 
-Outside the release ritual, the question is usually *"is this direction worth
-pursuing?"* — and the answer must be minutes, not hours. That is the `screen`
-profile: one condition, one workload, two builds (or two configurations of one
-build) measured in the same rotation, with a per-metric verdict that clears the
-run's own noise floor:
+Outside the release ritual, the `screen` profile answers whether a direction is
+worth pursuing in minutes. It measures one condition and workload across two
+builds (or two configurations of one build) in the same rotation, with a
+per-metric verdict that clears the run's own noise floor:
 
 ```bash
 # build both, then one interleaved A/B
@@ -203,10 +201,10 @@ just bench --profile screen --ab-arm molehill --binary-b /path/to/other/build \
 just bench compare ~/tmp/bench-ab.json ~/tmp/bench-ab-first.json
 ```
 
-It is the fast, development-time form of
-[benchmarks.md](benchmarks.md#running-it)'s two-build comparison — minutes
-instead of a sweep, and the verdict says "no claim" when the difference is
-inside the instrument's own scatter.
+This is the development-time form of
+[benchmarks.md](benchmarks.md#running-it)'s two-build comparison. It runs in
+minutes and reports "no claim" when the difference is inside the instrument's
+own scatter.
 
 ## What the release workflow does
 
@@ -239,5 +237,5 @@ inside the instrument's own scatter.
 without creating a release: dispatch it manually from the Actions tab, choose
 a `ref` (commit SHA, branch, or tag) and `targets` (`linux`, `linux-arm64`,
 `macos`, `macos-x64`, `windows`). Artifacts are ephemeral (7-day retention) and
-are never a Release;
+are never release artifacts;
 the usage rules and typical uses are in [AGENTS.md §6](../AGENTS.md).

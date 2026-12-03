@@ -22,7 +22,7 @@ For example, to build `molehill` with the `client` and `noise` feature:
 cargo build --release --no-default-features --features client,noise
 ```
 
-(Note that the default feature set is `server`, `client`, `noise`,
+The default feature set is `server`, `client`, `noise`,
 `hot-reload`, `multiplex`, `mhd` and `transparent`; `transparent` needs a TUN
 device — Linux and macOS run both ends, Windows can serve but not claim — and
 pulls the `tun-rs` dependency. `transparent` implies `carrier`, which owns the
@@ -31,7 +31,7 @@ channel that carries its registration is always Noise. A claim's own traffic
 is one connection per lane and never yamux. `multiplex` also implies `carrier`
 for the tunnel pool, and `mhd` implies `multiplex` (an mhd tunnel is a mux
 tunnel).
-A Windows server also needs `wintun.dll` at runtime.)
+A Windows server also needs `wintun.dll` at runtime.
 
 The feature graph is additive:
 
@@ -79,7 +79,7 @@ executable.
 
 The `release` build profile optimizes for the program's running time, not the binary size.
 
-However, the `minimal` profile enables lots of optimization for the binary size to produce a much smaller binary.
+The `minimal` profile optimizes for binary size and produces a much smaller binary.
 
 For example, to build `molehill` with `client` feature with the `minimal` profile:
 

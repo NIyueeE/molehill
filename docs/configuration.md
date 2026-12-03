@@ -48,7 +48,7 @@ file says.
 A typical setup:
 
 1. Generate one X25519 keypair per host with `molehill --genkey` (see [Transport](./transport.md)).
-2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`. That's all.
+2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`.
 3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_remote_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
 4. Start the server first, then the client. Both run indefinitely; the client retries automatically while the server is unreachable.
 
@@ -137,9 +137,8 @@ A typical setup:
 The tunnel pool is one per session, pinned at the count its configuration
 names — so the keys that described a pool's *initial* size, a
 per-service pool, or a late-0.8 health check are gone. A config that still carries one does not
-start: the refusal names every key it found and what to write instead (a bare
-"unknown field" tells you *that* something is wrong without telling you what to
-write). Write this instead:
+start: the refusal names every key it found and what to write instead. Use
+these replacements:
 
 | Removed key | Write instead |
 |---|---|
@@ -276,13 +275,13 @@ from, and their provenance — is in [Benchmarks](benchmarks.md#what-each-config
 The v1.0.0 release sweep and its per-leg tables are in
 [Benchmarks](benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
-**Validate the choice** with the exposure you care about: `ping` / in-game
+Validate the choice with the exposure you care about: `ping` / in-game
 feel for latency, `iperf3` on the exposed port for raw throughput, and the
 real traffic of your service. To compare two configurations or two builds on
 your own hardware, [Benchmarks](benchmarks.md#reproduce-it-yourself) has the
 commands.
 
-Here is the full configuration specification:
+Full configuration specification:
 
 ```toml
 [client]
@@ -413,7 +412,7 @@ service always multiplexes (there is no `mode` to write), and a
   stream to retire and is refused if none does. Size `tunnels` for the
   concurrency you expect; the measurements behind the sizing are in
   [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
-- **The carrier is not a choice you write.** The data plane dials mhd
+- **The data plane chooses the carrier.** It dials mhd
   (feature `mhd`, in the default set) and falls back to TCP when a session
   cannot be established, because which of the two works is a property of the
   network between the two ends: UDP may be blocked, shaped, or fine today and
@@ -437,11 +436,9 @@ service always multiplexes (there is no `mode` to write), and a
   address, **TCP control and UDP mhd share one port number**: TCP and UDP
   are distinct protocols, so both sockets bind the same port without
   conflict (remember to open both protocols in the firewall/NAT).
-- Building without the feature removes the option entirely, and such a
-  build must not see the corresponding tables at all: a config that
-  contains `[client.data]` or `[server.data]` is rejected there (unknown
-  keys — `deny_unknown_fields`). Delete those tables and every data channel is
-  a connection of its own.
+- A build without the feature rejects `[client.data]` and `[server.data]` as
+  unknown keys (`deny_unknown_fields`). Delete those tables and every data
+  channel is a connection of its own.
 
 **Binding the data plane separately.** By default both planes share the
 control address. To put the data plane on its own port, set both sides:
@@ -610,10 +607,10 @@ on macOS `auto` resolves to a free `utunN` (logged, so a static pf rule needs
 an explicit `utunN`); on Windows it names the Wintun adapter. The server and
 client each have their own value, and they need not match.
 
-**The lane budget's default is two lanes per claim, and that is a trade, not
-a preference.** A claim's data path is serialized per lane — one device reader
-and one injector — so a busy claim's throughput follows its lanes, and so does
-the pressure it puts on the reader every claim shares. More lanes raise the
+**The lane budget defaults to two lanes per claim.** A claim's data path is
+serialized per lane — one device reader and one injector — so a busy claim's
+throughput follows its lanes, and so does the pressure it puts on the reader
+every claim shares. More lanes raise the
 bulk ceiling but can consume the interactive stream's SLO headroom; the dated
 measurements and their pre-v0.11.0 caveat are in
 [Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
@@ -643,9 +640,9 @@ pair and the lanes' switch:
 
 and `[transparent].tun` is where a device is named.
 
-A claim has no carrier key, and one fewer thing to get wrong: each lane rides
-whatever the data plane dials (mhd, falling back to TCP), and the carrier's
-session *is* the data channel, with no multiplexer above it. What a claim does
+A claim has no carrier key. Each lane rides whatever the data plane dials (mhd,
+falling back to TCP), and the carrier's session *is* the data channel, with no
+multiplexer above it. What a claim does
 choose is how many lanes it gets (`[transparent.data].tunnels`). A claim never
 multiplexes: its lanes are its carrier connections, and its throughput is the
 sum of them. The measured comparison with a pooled stream is in
@@ -778,9 +775,9 @@ The level says who has to act, not how alarming the event sounds:
 | `INFO` | lifecycle: something started, stopped or changed state | a service registered, a control channel established, a shutdown |
 | `DEBUG` | one connection's or one session's business | a visitor whose local service refused the connection, a data channel that ended, a retry after the first, the lane a new flow was placed on |
 
-Consequences worth stating, because they are what keeps a busy log readable:
+These rules keep a busy log readable:
 
-- **A failed request is not a WARN.** A visitor whose `local_addr` refuses the connection is one closed connection; that line is `DEBUG`, and `docs/configuration.md#a-local-service-that-is-down` describes what the visitor sees.
+- **A failed request is one closed connection.** If `local_addr` refuses the connection, the line is `DEBUG`; `docs/configuration.md#a-local-service-that-is-down` describes what the visitor sees.
 - **A repeating condition is reported once.** A client that starts before its server, or retries with the wrong token, produces one `INFO`/`WARN` and then `DEBUG` until it recovers; a healthy run emits no `WARN` or `ERROR` at all. `tests/log_budget_test.rs` measures exactly that against the real binary, so the guarantee is enforced rather than intended.
 - **`RUST_LOG=debug` is the troubleshooting level** and is expected to be voluminous: it is where per-connection detail lives.
 
@@ -789,9 +786,9 @@ Consequences worth stating, because they are what keeps a busy log readable:
 Six environment variables turn on aggregated diagnostics, one `INFO` line per
 second per subject; two change behaviour instead (which carrier the data plane
 dials, and whether an `mhd` lane seals); and two schedule diagnostic carrier
-switches (one per claim, one per tunnel). The six are off by default, they never
-change the forwarding path, and turning one on is the consent — a line an operator would have to raise `RUST_LOG` to see never reaches
-anything:
+switches (one per claim, one per tunnel). The six are off by default and do not
+change the forwarding path. Enabling one opts into lines that would otherwise
+require raising `RUST_LOG`:
 
 | Switch | Emitted | Carries |
 |---|---|---|
@@ -834,10 +831,10 @@ TCP keepalive is also enabled by default on these sockets (20s idle time, 8s pro
 
 An optional, read-only view of what a running **client** is carrying: its
 services, their tunnel pools with per-tunnel bytes and mhd ARQ health, and a
-transparent client's claims and lanes. JSON over one HTTP endpoint — the
-frontend is deliberately someone else's program (the split mihomo's
-external-controller made standard): point a panel or a script at the answer,
-this daemon ships no UI.
+transparent client's claims and lanes. JSON over one HTTP endpoint. The
+frontend is a separate program, following the split used by mihomo's
+external-controller: point a panel or a script at the endpoint. This daemon
+ships no UI.
 
 ```toml
 [client]
@@ -944,7 +941,7 @@ truncated; the counts cover the whole pool.
 A transparent (L3) client writes the same block as `[transparent.status]`; the
 answer carries its claims and their lanes beside its pools.
 
-Absent, the block is off: no listener, no port, nothing to probe. Present:
+Without the block, the feature is off: no listener or endpoint. With the block:
 
 - `GET /status` (the only path, the only method) answers
   `application/json` when the request carries
@@ -981,7 +978,7 @@ Binding it beyond the loopback publishes the machine's own topology —
 make that decision deliberately, with the token, and behind whatever the
 host already has.
 
-Plain `curl` is the whole client: one header, one path, JSON out.
+Use `curl` with one header and one path to read the JSON.
 
 ```sh
 # Per-tunnel health: what each tunnel carried, and what its carrier made it re-send
@@ -1012,7 +1009,7 @@ deployments are in [Deployment & examples](./deployment.md).
 
 - **A service is registered for as long as its client runs.** There is no health check and no health-driven deregistration: `local_addr` does not have to be up when the client starts, and nothing is withdrawn from the server when it goes down.
 - A visitor whose request cannot be forwarded to `local_addr` (connection refused, timeout, ...) gets a **failed request for that connection only** — the same thing any reverse proxy in front of a dead backend does. The visitor's client sees the connection close or reset; the reason is logged on the client (`service=<name>`). Other visitors and every other service of that client are unaffected.
-- The consequence for operations: recovering a backend needs no action from molehill. Start it whenever you like, and the already-registered service forwards again — and a backend that flaps does not cost the client a re-registration cycle.
+- Recovering a backend needs no action from molehill. Start it whenever you like, and the already-registered service forwards again — and a backend that flaps does not cost the client a re-registration cycle.
 - **Upgrading from 0.9.0 or earlier:** the `health_check` key was removed. Delete it from `[client.services.<name>]` — a config that still carries it does not start, and the refusal names the key and what to write instead (see the migration table above).
 
 ### UDP services

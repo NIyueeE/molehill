@@ -1,6 +1,6 @@
 # Transport
 
-The control channel always speaks Noise, and it speaks one handshake:
+The control channel always uses Noise with one handshake:
 **Noise_KK_25519_ChaChaPoly_BLAKE2s**. KK authenticates both ends — the
 client knows the server's static key and the server knows the client's — so a
 man-in-the-middle cannot impersonate either, and a config cannot select an
@@ -13,9 +13,9 @@ encryption, and the per-service and L3 overrides. The removed tables are on
 
 ## Noise Protocol
 
-The [Noise Protocol](http://noiseprotocol.org/noise.html) is a lightweight,
-easy-to-configure way to encrypt the connection: X25519 keys and no PKI. Every
-handshake is fresh, so each connection derives its own keys.
+The [Noise Protocol](http://noiseprotocol.org/noise.html) encrypts connections
+with X25519 keys and no PKI. Every handshake is fresh, so each connection
+derives its own keys.
 
 ### Generate a keypair
 
@@ -62,7 +62,7 @@ handshake; session records use AES-256-GCM.
 
 ### Control and data channels
 
-The **control channel is always encrypted** with the client's pair. It
+The control channel is always encrypted with the client's pair. It
 publishes the session nonce the data channels authenticate with, so a plaintext
 control leg would hand that credential to everyone on the path; a server
 refuses a plaintext control channel on the connection it arrives on.

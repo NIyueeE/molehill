@@ -1,12 +1,11 @@
 # Repository structure
 
 
-What every file and directory in this repository is for, and which page owns
-which topic (see "Documentation responsibilities" below — the ownership
-contract, not just a list). Deeper docs: [configuration](configuration.md),
-[deployment](deployment.md), [transport](transport.md),
-[benchmarks](benchmarks.md), [internals](internals.md),
-[build guide](build-guide.md).
+This page maps the repository's files and directories. The documentation
+responsibilities table below defines which page owns each topic. Deeper docs:
+[configuration](configuration.md), [deployment](deployment.md),
+[transport](transport.md), [benchmarks](benchmarks.md),
+[internals](internals.md), [build guide](build-guide.md).
 
 ## Root
 
@@ -105,8 +104,8 @@ contract, not just a list). Deeper docs: [configuration](configuration.md),
 ### Documentation responsibilities
 
 **One topic, one home.** Every fact is written once, in the page that owns it,
-and every other page links to it. A fact written twice is a fact that will go
-stale in one of the two places — this table is the contract.
+and every other page links to it. A fact written twice will go stale in one of
+the two places. The table below is the contract.
 
 **One audience, one voice.** The Audience column is the voice contract:
 **users** read task-oriented pages that state what is true now, **contributors**

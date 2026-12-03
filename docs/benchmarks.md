@@ -57,7 +57,7 @@ Absolute throughput therefore describes *this* host; the shapes, the ordering
 and the SLO behaviour are what travel. The topology exists so that an L4 arm
 (terminated TCP), an L3 arm (whole packets over a TUN) and the control arm are
 measured on **the same path**: they differ in the address the visitor dials and
-in the mode written into their configuration, and in nothing else.
+in the mode written into their configuration.
 
 An interactive stream's p99 at or under **50 ms**, with an error rate at or
 under **0.5 %**, is the SLO: the break condition of the capacity ramp, the
@@ -67,15 +67,14 @@ not a failure.
 
 ## The standard: what this bench is for, and what it may claim
 
-This page describes **the** instrument, not one of several. From v1.0.0 on, a
-question about how the product behaves on a network is answered here or it is
-answered by a guess: the bench is the product's only feedback channel, so it is
-held to two standards at once — it must **cover** the networks the product is
-expected to meet, and it must **not be able to lie** about them. Everything in
-this section is a rule the rest of the page obeys.
+This page describes the repository's benchmark instrument. From v1.0.0 on, the
+bench answers questions about how the product behaves on a network; other
+answers are guesses. It is the product's only feedback channel, so it must
+**cover** the networks the product is expected to meet and report them accurately.
+The rules in this section govern the rest of the page.
 
-**Two artifacts, two kinds of claim.** They are different instruments and mixing
-them is how a number becomes a story:
+Release records and comparison records are different instruments with
+different claim limits:
 
 | artifact | profile | what it may claim | what it may not |
 |---|---|---|---|
@@ -100,11 +99,10 @@ compared with a reading from the other.
 **Coverage is declared, and the gate enforces it.** The release schedule walks
 eighteen stages over every deployment class the product is meant to survive
 (below). `expected_cells` derives that list from the same schedule the workload
-runs, and `just bench gate` refuses a record that is missing a cell it declared:
-a release artifact whose coverage silently shrank is the one failure a reader
-cannot see.
+runs, and `just bench gate` refuses a record that is missing a declared cell, so
+a release artifact cannot silently lose coverage.
 
-**A change to the bench is a revision, not an edit.** Anything under
+**A change to the bench is a revision.** Anything under
 `bench/src/bench/` moves the method fingerprint, so it invalidates every record
 measured before it. Therefore: a change lands with (1) the reason in
 `CHANGELOG.md`, (2) a re-baseline — the next record measured under the new method
@@ -113,30 +111,28 @@ affected tables in this page and the landing page's benchmark section updated in
 the same commit, and (4) `HANDOFF.md` told what moved and what it cost. Adding a
 scenario "to see" is not a revision: measure it as a diagnostic first, and only a
 scenario that separates arms or asks a categorical question earns a place in the
-schedule. And **nothing under `bench/src/bench/` may change while a release run
-is in flight** — the record names the revision it measured and the release review
+schedule. **Nothing under `bench/src/bench/` may change while a release run is in
+flight.** The record names the revision it measured, and the release review
 diffs that revision against the tag commit, so a plotter fix committed mid-run
-makes the artifact unusable for a release. That is not a hypothetical: two commits
-landed three minutes into a four-hour run on 2026-11-22 and the run was restarted.
+makes the artifact unusable for a release. On 2026-11-22, two commits landed three
+minutes into a four-hour run, and the run was restarted.
 
-**What trust rests on, mechanically** — every item is a check, not an intention:
+Each item below is enforced by a check:
 the record names its revision, tree state, host and fingerprint before its first
 sample; the endpoint invariant is re-checked on the recorded samples; a missing
 number is a typed absence with its reason, never a zero; the analysis version is
 part of a record, so an old file cannot be re-read as a new one; the tool-free
 control arm runs every cell a tool arm runs **and the release profile includes
-it**, because a published reading with no floor of its own is a number without a
-scale; and the drift, wedge and capacity axes are gated rather than reported.
+it**, so each published reading has a reference point; and the drift, wedge and
+capacity axes are gated rather than reported.
 
 ## The bench model (the measurement standard)
 
-`bench/src/bench/` is the standard and the only runner. The sweep the
-release publishes is not a second instrument: it is this model's `sweep`
-profile — the eighteen-stage `timeline` over two legs, the `capacity` ramp and the
-`half-close` cell, over the tool-free control, the product and the reference tools —
-which is why the
-schedule, the ramp and the categorical cell travel in one results file, under one
-schema, behind one gate.
+`bench/src/bench/` is the standard and the only runner. The release sweep uses
+its `sweep` profile: the eighteen-stage `timeline` over two legs, the `capacity`
+ramp and the `half-close` cell, over the tool-free control, the product and the
+reference tools. The schedule, the ramp and the categorical cell therefore
+travel in one results file, under one schema, behind one gate.
 
 ```bash
 sudo -n just bench                     # the smoke profile, about a minute
@@ -217,8 +213,8 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
   the run prints the floors beside its tables — and, under the verdicts, a
   planning line for every cell the run *cannot* resolve: how many rounds
   would reach the metric's floor, or that the cell is too noisy for rounds to
-  fix. A resolution of 16 % is a statement about the run, not an excuse: it
-  now comes with the number that acts on it.
+  fix. A resolution of 16 % is reported with the number of rounds that would
+  reach the metric's floor.
 - **A claim is pre-registered, tested, and interval-checked.** Three legs,
   each reported in the verdict line instead of hidden:
   - *materiality* — the median difference clears the metric's floor and the
@@ -238,9 +234,9 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
   scenario's headline metric; `--primary metric=…,scenario=…[,arm=…][,cell=…]`
   declares more (or narrower) ones *before the run*, and the declaration is
   part of the fingerprint — picking the winner after seeing the numbers
-  changes the file's identity, not just its story. Every other comparison is
-  **exploratory**: reported with its numbers, never a claim. The primary
-  family's p-values go through a Benjamini-Hochberg correction and a claim
+  changes the file's identity as well as its interpretation. Every other
+  comparison is **exploratory**: reported with its numbers, never a claim. The
+  primary family's p-values go through a Benjamini-Hochberg correction and a claim
   must also survive it.
 - **A verdict has five states, and "no claim" is now three of them.**
   `claim`; `directional` (a direction the interval straddles or the design
@@ -269,10 +265,11 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
   stream's per-second median, p99 and failure count, the intervals between its
   own attempts (a probe slower than its cadence reports the probe's load as the
   path's), the window's own edges in unix time, and the churn rate the stage
-  asked for beside the one it achieved. A ninety-second median is the same
-  number for a flat stage and for one that began fast and slowed, and that
-  difference is what a first stage is. The results file is written as the run
-  goes, so an interrupted campaign is still analysable.
+  asked for beside the one it achieved. A ninety-second median cannot
+  distinguish a flat stage from one that began fast and slowed; the per-second
+  shape can.
+  The results file is written as the run goes, so an interrupted campaign is
+  still analysable.
 - **Results live outside the tree** unless the run *is* the release sweep: a
   run writes `~/tmp/bench-<stamp>.json` and its artifacts beside it (the
   invoking user's home, even under `sudo`); `--out`/`--work` move them, and an
@@ -418,8 +415,8 @@ fingerprint, a shortened run can never be mistaken for a published one.
 | `carrier` | 3 (+0 warm-up) | ~240 s | one condition held long, bulk spine off: is the L3 wedge the carrier alone? |
 
 ## How to read the charts
-Seven figures, each answering one question, each drawn only when the run carried
-that data and each carrying its method in the footer:
+Seven figures answer one question apiece. The run draws a figure only when it
+carried the data, and each footer states its method:
 
 - **the timeline master** — per arm, the interactive stream's per-stage p50
   (solid step line) and p99 (dashed) on a log axis, the SLO as a dashed line,
@@ -461,8 +458,8 @@ comparison the schedule supports.
   measured it is named.** The reading is the sender's bytes over the stage's
   measured window, span-weighted — not its best second, because netem releases a
   shaped burst into whichever interval it likes, so the peak is a property of the
-  shaper's schedule. The **measurement**, not the class, decides which side
-  speaks: when the sender's accounting is defeated — the client's `end` event
+  shaper's schedule. The **measurement** decides which side supplies the reading:
+  when the sender's accounting is defeated — the client's `end` event
   says so, or at least half the stage's intervals read zero bytes, which is what
   a socket buffer absorbing a stage looks like — the reading is the
   **receiver's own window**, which the plot and README mark (`*`); when there is
@@ -477,10 +474,10 @@ comparison the schedule supports.
   applies to a per-stage p99. So the gate *reports* a shaped stage's number and
   fails only a blow-up (3× or more), and the README marks those columns as
   context instead of picking a winner in them. **The queue's depth is stated
-  per class and its drops are recorded**, so "the shaper dominated this cell" is
-  a reading rather than an excuse: a stage whose qdisc dropped what it was
-  offered, or sat at its limit, is measuring the shaper, and its interactive
-  number says nothing about the tool.
+  per class and its drops are recorded**, so the evidence shows when the shaper
+  dominates a cell: a stage whose qdisc dropped what it was offered, or sat at
+  its limit, is measuring the shaper, and its interactive number says nothing
+  about the tool.
 - **A stage that carried no reading says so, with the reason.** `— (reason)` in
   the plot's table, and `bulk_gbps_source` in the results file, distinguish "the
   path carried nothing" from "nobody could measure what it carried". A bare
@@ -489,8 +486,8 @@ comparison the schedule supports.
 - **A stage that asked for bulk and carried nothing is a failure, not a fast
   stage.** Its latency is a measurement of an idle path, so a cell with
   `streams > 0` and exactly zero carried bytes is `ok=False` with that reason, and
-  the gate refuses it as an unmeasured round rather than gating its (excellent)
-  latency. Measured: five of six last-stage cells in one campaign carried nothing
+  the gate refuses it as an unmeasured round instead of accepting its low latency
+  as a pass. Measured: five of six last-stage cells in one campaign carried nothing
   while reporting a pass, because a tool that stops forwarding scores its best
   number on its emptiest stage. The test is exactly zero and never a threshold — a
   **rate-shaped** stage legitimately reads small (`rate20` carrying 19 Mbit/s
@@ -508,9 +505,8 @@ comparison the schedule supports.
 
 ### The load generator's own limits
 
-The visitor is a client under load, and a client has limits that are not the
-tool's. One of them changes a reading enough to be worth stating: the churn
-cells open a **fresh connection per request**, about 2 900 a second, so the
+The visitor is a client under load, so its limits can affect a reading. The
+churn cells open a **fresh connection per request**, about 2 900 a second, so the
 visitor namespace accumulates roughly 174 000 sockets in `TIME_WAIT` against a
 28 231-port default range. When it runs dry the probe's connect is refused, it
 backs off 50 ms, and those waits land inside the measured window — a round that
@@ -539,8 +535,7 @@ applied to its holds.
 - **`sweep`** is the release schedule: eighteen stages, each a deployment class
   imposed **on the leg where that class actually happens** — the visitor's own
   connection, or the hop the tool owns (its carrier). It brackets the walk with
-  the same condition at both ends, because whether a tool is still the tool it
-  was after all of it is part of the question;
+  the same condition at both ends to measure recovery;
 - **`soak`** rotates a shorter one for a longer time: `clean` → `loss1` →
   `rtt100` → `loss5` → `clean`;
 - **`single`** is one stage — the fixed operating point a `cost` or a `screen`
@@ -589,16 +584,15 @@ same vocabulary without the schedule: one cell, one condition, one number.
 | 17 | `udp_blocked@tunnel` | tunnel | a network that refuses UDP: the data plane's first carrier cannot be established, so the stage measures the **TCP fallback** | `iptables -j DROP` for UDP | 120 s |
 | 18 | `clean` | visitor | recovery — is the tool still the tool it was? | nothing | 150 s |
 
-**Every row is one of three controlled comparisons, and a reader has to say
-which one they are making.** † marks a pair that varies **one** parameter at one
-rate — a queue depth — so it can answer "is this the shaper, or the tool". ‡
-marks a condition measured on **both legs**: `loss1` and `loss1@tunnel` differ in
-exactly one thing, the leg the condition sits on, so the difference between the
-two rows is what the tool's own hop costs under that loss. And every row is
-measured on every arm at once, the tool-free **control** arm included, which is
-what makes an arm-to-arm difference a comparison rather than a number. A cell
-from one leg is never compared with a cell from the other; the names carry the
-leg so they cannot be.
+**Every row is one of three controlled comparisons; state which one applies.**
+† marks a pair that varies **one** parameter at one rate — a queue depth — so it
+can answer "is this the shaper, or the tool". ‡ marks a condition measured on
+**both legs**: `loss1` and `loss1@tunnel` differ in exactly one thing, the leg the
+condition sits on, so the difference between the two rows is what the tool's own
+hop costs under that loss. Every row is measured on every arm at once, including
+the tool-free **control** arm, so arm-to-arm differences are controlled
+comparisons. A cell from one leg is never compared with a cell from the other;
+the names carry the leg so they cannot be.
 
 Three declared conditions are **not** in the schedule, because each is a variant
 of a class the schedule already walks and earns its place only in a focused
@@ -625,9 +619,8 @@ read as a property of the tool for a whole cycle. The classes that shape a delay
 now carry 10 000 packets (100 000 packets/s at 100 ms), the same value
 `loss1_buf` established for "tail drops out of the way without a standing
 queue"; a class that *means* to tail-drop states its own smaller limit, and
-`loss1` does. The reading is checkable rather than promised: each stage's qdisc
-drops and standing backlog travel in its evidence beside the devices'
-counters.
+`loss1` does. Each stage's evidence records qdisc drops and standing backlog
+beside the devices' counters, so the reading can be checked.
 
 ### The MTU classes
 
@@ -653,10 +646,10 @@ together with the `carrier` rows below.
 ### A stage owns its condition
 
 Each stage of a timeline **imposes its own condition and puts the leg back to clean
-when the stage ends, whether it succeeded or failed.** That is not tidiness: a stage
-that dies mid-way (a tool that stops answering, a sink that never starts) used to
-leave its condition installed, and every stage and every *arm* after it then ran on a
-path nobody had asked for. Measured, and it cost a whole five-arm sweep — one arm lost
+when the stage ends, whether it succeeded or failed.** Without the restore, a
+stage that dies mid-way (a tool that stops answering, a sink that never starts)
+leaves its condition installed, and every later stage and *arm* runs on a path
+nobody had asked for. Measured, and it cost a whole five-arm sweep — one arm lost
 `loss5`, four of its stages followed, the next arm lost two of its own plus all eight
 capacity levels, and the two arms after it carried nothing at all, so the gate reported
 69 failures in which the *reference tools* were the ones with zero streams.
@@ -749,15 +742,15 @@ first attempt's reason, so the gate still sees that the cell was lost once, and 
 second failure stands as a failure. Every other reason is reported as it happens,
 with no second attempt.
 
-**And the capacity ramp retries once when its first level ran out of the harness's
+**The capacity ramp also retries once when its first level ran out of the harness's
 clock.** `capacity` asks what a tool can carry, not how fast it recovers, so a first
 level that times out on the twenty-six-second harness bound is the instrument saying the
 tool was still recovering from whatever the run did before it — the ramp waits for the
 workload's own port before it starts, and that port answers before a bulk stream can be
 carried. The retry is a fresh ramp after a settle, it happens at most once, and the
 retried cells carry `retried_after`. Measured 2026-11-26: the same build and schedule
-read the first level green in one run and a 26 s timeout in the next, which is a coin
-flip the instrument must not pass to a reader as a capacity number.
+read the first level green in one run and a 26 s timeout in the next. The
+instrument must not report that variation as a capacity result.
 
 ## Running it
 
@@ -860,8 +853,8 @@ must act on:
   two 5.1–5.5 s answers in a 5 %-loss stage were reported as L4 "going silent",
   and every tool pays those, because a fresh TCP connection's SYN ladder on a
   lossy path is 1 s and then 3 s. The threshold is **two attempt budgets**
-  (2 × 5 s) for the same reason: at one budget, a single unanswered attempt is
-  a silence by construction, and the axis becomes a coin flip. **Every silence
+  (2 × 5 s) for the same reason: at one budget, a single unanswered attempt would
+  always count as a silence. **Every silence
   carries its location**: the stretch it covered, and either the stage window it
   began in (`inside <stage>`) or the boundary between two (`between <one> and
   <other>`). Those point at different code — inside a stage is the tool failing
@@ -884,8 +877,6 @@ must act on:
   match.
 
 ## What the model cannot answer
-
-Stated so a reader does not ask a chart for something it never measured:
 
 - **A capacity reading from an incomplete ramp.** A missing level is not a zero
   and not a capacity result. The current release record reports a ramp result for
@@ -1013,8 +1004,6 @@ Stated so a reader does not ask a chart for something it never measured:
 
 
 
-Stated so a reader does not ask a chart for something it never measured:
-
 ## What each configuration choice costs (per-decision measurements)
 
 The pool's own thresholds — refuse placement at 56 streams of the engine's 64,
@@ -1055,7 +1044,7 @@ in the run. `bulk-1` is one TCP flow through the tunnel, `bulk-n` is eight.
 | `l3~aa` (same arm twice) | 4.214 | 3.847 | 7.214 | 5.961 |
 | `l4` (forwarding, same topology) | 8.991 | 22.333 | 7.996 | 22.629 |
 
-Two things are worth reading off it:
+The table shows two results:
 
 * **The L3 path does not scale with flows.** Eight flows move *less* than one
   (3.9 against 4.3 Gbit/s), while the forwarding path nearly triples
@@ -1087,9 +1076,9 @@ lever" remain the conclusions of the paired measurement above, but the packet
 size inside the device is no longer the operator's alone to set, and the
 serialized per-packet reader is no longer the whole of the ceiling.
 
-**What the ceiling then is.** The same topology, with the TUN MTU at 8000 and
-the link MTU at 9000, against the forwarding path with its pool capped — the
-`l4-mux1` arm is one tunnel, so it prices a single carrier connection:
+With the same topology, the TUN MTU at 8000 and the link MTU at 9000, the
+forwarding path's pool is capped for comparison — the `l4-mux1` arm is one
+tunnel, so it prices a single carrier connection:
 
 | Arm | `bulk-1` (1 flow) | `bulk-n` (8 flows) |
 |---|---|---|
@@ -1106,9 +1095,9 @@ tunnels. A claim carried by **one** channel therefore sits at that per-connectio
 ceiling by construction, which is why its `bulk-n` is *below* its `bulk-1`:
 eight flows through one channel is the same connection.
 
-**The measurement that introduced a claim's member set** is what finally moved
-the ceiling. The model called the knobs `members` / `[transparent.data].default_members`
-at the time (default 1, so every arm above keeps its meaning); the current model
+The run that introduced a claim's member set moved the ceiling. The model called
+the knobs `members` / `[transparent.data].default_members` at the time (default 1,
+so every arm above keeps its meaning); the current model
 calls the connection budget `[transparent.data].tunnels` and the members lanes.
 With four members, inner flows hashed across them by a canonical 5-tuple, jumbo
 path, four measured rounds an arm and the A/A twin in the run:
@@ -1129,8 +1118,8 @@ so this clears the noise by an order of magnitude. The rest of the cells hold:
 that already exist), `wire_per_visitor_byte` unchanged, and the one-member
 claim's carrier retransmits fall from 518 to **0**.
 
-Two findings ride with it. The fan-out is visible per member — every measured
-round spread its flows over 3 or 4 of 4 slots, and **both ends agreed on the
+Two further findings come from the same run. The fan-out is visible per member —
+every measured round spread its flows over 3 or 4 of 4 slots, and **both ends agreed on the
 split to within a point** (23/52/24/0 server-side against 23/53/24/0 client-side),
 which is the canonical key verified in production rather than in a unit test.
 And the first run of this slice read 11.282/13.142 instead of the table above:
@@ -1143,8 +1132,8 @@ port set and every stride.
 The operator's copy of the packet-size finding, with its recipe, is
 [deployment.md](deployment.md#transparent-services).
 
-**And the lever on an ordinary path — no jumbo frames and no wire change — is
-the lane budget.** The ceiling is a serialized per-packet path (one device
+**On an ordinary path, the lever is the lane budget; no jumbo frames or wire
+change are needed.** The ceiling is a serialized per-packet path (one device
 reader and one injector per claim), so a claim's throughput follows its *lanes*
 and the budget decides how many it may hold. One host, one binary, five claims,
 eight inner flows: a claim at one lane carries 2.351 Gbit/s, at two 3.283, at
@@ -1199,11 +1188,11 @@ each scenario prints, tool against the control arm of the same run.
 
 ### What a fresh connection costs, per carrier (2026-11-12)
 
-The one axis where the two carriers are not close. Measured with
-`MOLEHILL_DATA_CARRIER` pinning one per run, the same binary both times, over the
-`dev` profile's `churn-16` (a fresh connection per request, sixteen at once, six
-rounds, each run's own A/A twin) and its `rr-16` (sixteen connections held open
-across many requests):
+The largest gap between the two carriers is in fresh connections. The
+measurement pins one carrier per run with `MOLEHILL_DATA_CARRIER`, uses the same
+binary both times, and covers the `dev` profile's `churn-16` (a fresh connection
+per request, sixteen at once, six rounds, each run's own A/A twin) and its `rr-16`
+(sixteen connections held open across many requests):
 
 | | `churn-16` `mhd` | `churn-16` TCP | `rr-16` `mhd` | `rr-16` TCP |
 |---|---|---|---|---|
@@ -1225,9 +1214,11 @@ directional at the percent level the two files' floors resolve.
 
 ### Where mhd wins, and where it loses (2026-11-19)
 
-The carrier question has an answer **per path condition, and it is not one carrier**. Same binary, one arm, three
-rounds, one `MOLEHILL_DATA_CARRIER` pin per run, **the condition imposed on the leg the carrier crosses**
-(`--condition-leg tunnel`), ten-second bulk samples, no instrumentation switches.
+The carrier comparison gives a different answer for each path condition. Each
+run uses the same binary and one arm for three rounds, with one
+`MOLEHILL_DATA_CARRIER` pin, **the condition imposed on the leg the carrier
+crosses** (`--condition-leg tunnel`), ten-second bulk samples and no
+instrumentation switches.
 
 | cell | condition | mhd p99 | TCP p99 | mhd Gbit/s | TCP Gbit/s | verdict |
 |---|---|---|---|---|---|---|
@@ -1235,7 +1226,7 @@ rounds, one `MOLEHILL_DATA_CARRIER` pin per run, **the condition imposed on the 
 | `loss1` | 10 ms + 1 % loss | **22.7 ms** | 247 ms | 0.74 | **2.10** | **mhd** on the tail, TCP on throughput |
 | `loss5` | 100 ms + 5 % loss | **288 ms** | 1 096 ms | 0.11 | **0.13** | **mhd** on the tail, parity on throughput |
 
-**Read it as one sentence.** On a path that loses packets, mhd removes the kernel's retransmission penalty from
+On a path that loses packets, mhd removes the kernel's retransmission penalty from
 small flows — **the interactive tail is 11× tighter at 1 % loss and 3.8× at 5 %** — and it carries **less bulk than
 TCP at both**; on a path that loses nothing, TCP wins every axis.
 
@@ -1249,7 +1240,7 @@ CPU-seconds) and **3.2× the resident memory** (54 against 17 MiB). On the 1 %-l
 bytes and spends **3.7× the CPU per Gbit** (1.62 against 0.44), because the window stops opening after the first
 loss: [internals](internals.md#multiplexing) states that defect and the eight mechanisms that failed to move it.
 
-**Two method notes, because they change how a row reads.** An earlier version of this table imposed every condition
+**Two method details affect these rows.** An earlier version of this table imposed every condition
 but `clean` on the **visitor** leg — the path the carrier does not cross — so it priced a visitor-side impairment
 with a clean carrier path, and it read p99 1 061 ms on mhd against 1 052 on TCP, a dead heat, where the same cell
 on the carrier's own leg reads **22.7 against 247**. `--condition-leg` defaults to `visitor`; a carrier measurement
@@ -1257,7 +1248,7 @@ has to name `tunnel`. And the bulk window matters at high latency: on five-secon
 *ahead* (0.087 against 0.068) because the TCP arm is still leaving slow start, which is why a high-latency cell uses
 ten.
 
-**The mixed cell says the same thing louder.** The table above prices bulk against bulk. On the `cost` cell — bulk
+**The mixed cell shows the same result.** The table above prices bulk against bulk. On the `cost` cell — bulk
 spine, interactive, churn and UDP together, one carrier pinned per run — the kernel carrier reads **p99 1.89 ms at
 14.51 Gbit/s** where mhd reads **12.65 ms at 8.42**, with `dropped_packets` zero on both: the lane's tail there is
 queueing inside the lane, not repair. So on a clean path the kernel carrier wins **both** axes, which is what the
@@ -1352,12 +1343,12 @@ first stage after a restart was six times worse at the median than the carrier w
 In that diagnostic, a deployment was choosing between a carrier that beat TCP once it had
 been running and one that was slower for the first stage of a run.
 
-**And that stage's cost is not a start-up cost.** Within it the latency *rises*: the stage's
+**That stage's cost is not a start-up cost.** Within it the latency *rises*: the stage's
 first twenty arrivals sit at 2.14 ms — the speed the carrier keeps — and its remaining few
 hundred at 72.78 ms. A start-up cost would do the opposite. So the table's twelve
 milliseconds is an average over a stage that begins fast and slows.
 
-**Where it goes is measured, in two distributions over one second of a round.** Every stage
+**Two distributions over one second of a round show where the time goes.** Every stage
 of an arrival is timed behind `MOLEHILL_MHD_STATS`, at one scale:
 
 | segment | p50 | p99 |
@@ -1368,12 +1359,12 @@ of an arrival is timed behind `MOLEHILL_MHD_STATS`, at one scale:
 | writing the pairing command on it | 2 µs | — |
 | the visitor's first byte after pairing | 13 µs | — |
 
-**The tail was a queue with a lottery in it.** The wait for a channel was longer than
+**The tail came from a queue that woke every waiting pairing.** The wait for a channel was longer than
 everything else in the path put together — the client's whole side of an arrival is 2.1 ms
 at the median and 7.3 at its worst — and the reason was that the queue woke *every* waiting
 pairing on *every* arrival while exactly one of them could win. Ten wakes per arrival made a
-visitor's wait the number of draws it lost: about five for the median and about a hundred for
-the unlucky hundredth, which is the nineteen milliseconds measured. A channel now names the
+visitor's wait depend on how many pairings won before it: about five for the median and about
+a hundred for the unlucky hundredth, which is the nineteen milliseconds measured. A channel now names the
 request that asked for it, in four bytes of both prologues, and is delivered to that pairing
 alone. An interleaved A/B with its own twin put `churn-16`'s p99 at **10.27 ms against
 21.95, −53 %**, and the pairing's own p99 at **7.6 ms**. The median rose 2.93 → 3.71 ms,
@@ -1540,8 +1531,8 @@ waits for the echo, the echo waits for the visitor to read — and two runs of
 20 MB and 100 MB were reported as throughput when they were five-second stalls.
 The arm now streams in `BULK_CHUNK` chunks, which exercises the same full-size
 packets without the deadlock, and `PROFILE_BUILD=release` selects the build (the
-default is `debug`, because it builds fastest). A number from this instrument
-without its build is not a number.
+default is `debug`, because it builds fastest). A reading from this instrument
+must name its build.
 
 **Comparability.** One host, no shaping, one connection per arm, measured
 between `9507a7a` and this revision; the arms are comparable with each other and

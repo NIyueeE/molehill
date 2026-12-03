@@ -655,15 +655,15 @@ and no `v1.0.0` tag exists.
 | release record | `p3330`, installed as `benches/records/results-bench-v1.0.0.json`; 173 measured triples, gate **PASS** without a baseline |
 | gates | `just check`, `just bench gate`, `just tag-check`; `just interop` and `just l3-accept` evidence remains below |
 
-The 1.0.0 line exists to make **mhd the carrier a user should want by default**,
-not merely one that passes a gate. Priorities are fixed:
+The 1.0.0 line aims to make mhd the carrier a user should want by default,
+rather than one that only passes a gate. Priorities are fixed:
 **latency > throughput > memory > processor**. Nothing about the configuration
 model moves: no key is added, removed or renamed, and no default changes.
 
-**Where the plan lives — read this first after a context loss.**
+Where the plan lives — read this first after a context loss.
 
-The **approved plan's original text** is `MHD-FINALIZATION-PLAN.md` in the
-checkout root. It is **deliberately untracked** (`.gitignore` names it): it is the
+The approved plan's original text is `MHD-FINALIZATION-PLAN.md` in the
+checkout root. It is deliberately untracked (`.gitignore` names it): it is the
 recovery copy this file and the session objective both point at, so a compacted
 or resumed session can reread the whole plan verbatim instead of reconstructing
 it from summaries. Never `git add` it, never rewrite it as release copy, and
@@ -682,7 +682,7 @@ in place rather than amended with a second story — a superseded paragraph in a
 untracked file is a paragraph nobody can date.
 
 **The plan file was replaced whole on 2026-11-09** (third version, approved that
-day). It is now the **D0–D5** plan: settle the copies, instrument the lane, choose
+day). It is now the D0–D5 plan: settle the copies, instrument the lane, choose
 the fix from the readings, then judge it — with the lossy-path penalty as the
 subject rather than a closed decision. The two earlier texts (the 2026-11-07
 phases 0–6 and the same-day §12 P1–P5) are superseded; their measurements, closed
@@ -743,7 +743,7 @@ Binding constraints, all still in force:
 The current release baseline is the final `p3330` sweep in
 `benches/records/results-bench-v1.0.0.json`: six arms, one round, **173 measured
 arm/scenario/cell triples**, measured on the clean committed revision `b7a8f59`.
-`just bench gate` **PASSes** it without a baseline, with no drowned cells and no
+`just bench gate` passes it without a baseline, with no drowned cells and no
 in-cell wedge. Capacity is 8/8 for control, `molehill`, `l3`, rathole and nps,
 and 6/8 for frp; half-close is 65 536 bytes for control, both product
 architectures and rathole, and zero for frp and nps. The published tables and
@@ -811,10 +811,11 @@ ramp carries a count, and the gate judges the ramp.)
 
 - **bulk-n against a baseline.** The gate judges the regression half only when it
   is given `--baseline`, and this is a method-changing release, so it ran without
-  one (§7). The objective's "within 15 %" is therefore **unproven**, not met.
+  one (§7). The objective's "within 15 %" is therefore unproven and cannot be
+  counted as met.
 - **`churn-16` and `rr-16` across the reconnect/reuse paths** — the two scenarios
   that would show what a reused connection costs, as opposed to a new one.
-- **A real path.** Every number above is loopback inside a container, which is the
+- A real path. Every number above is loopback inside a container, which is the
   friendliest path for every arm and the least like a deployment.
 
 ---
@@ -2400,7 +2401,7 @@ Those three historical results were re-run on that tree rather than carried over
 the stripe layer, the stats instruments and the server's stream setup, and a gate result from
 before those changes would have described a different binary.
 
-**Host and harness traps** (each cost real time this cycle)
+Host and harness traps (each cost real time this cycle)
 
 - **Fixed ports.** The integration test binds 2333/2334. A killed test leaves its
   binary alive holding them, and every later run then fails at startup with
