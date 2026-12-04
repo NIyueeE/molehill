@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A transparent client whose default lane budget exceeds 1024 carrier
+  connections is refused when the config loads. The ceiling was checked only
+  against a written `[transparent.data].tunnels`, so a client with more than
+  512 claims silently defaulted to two lanes each; the refusal names the
+  default and the budget to write.
+
 - A session's reconnect-backoff cap no longer depends on start order. Services
   started in the order the hash map yielded them, so two services on one
   endpoint with different `retry_backoff_max` values gave the session a

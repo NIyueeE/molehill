@@ -8,7 +8,7 @@ use std::path::Path;
 use tokio::fs;
 
 #[cfg(feature = "carrier")]
-use crate::common::constants::MAX_TRANSPARENT_LANES;
+use crate::common::constants::{DEFAULT_CLAIM_LANES, MAX_TRANSPARENT_LANES};
 use crate::common::constants::{
     DEFAULT_MAX_UDP_WORKERS, DEFAULT_UDP_BUFFER_SIZE, MAX_UDP_WORKERS_CAP,
 };
@@ -1526,16 +1526,19 @@ impl Config {
         Ok(())
     }
 
-    /// Refuse a lane budget that cannot give every claim a connection of its
-    /// own.
+    /// Refuse a lane budget a transparent client cannot hold: one that cannot
+    /// give every claim a connection of its own, or one above the cap.
     ///
     /// A claim's lane **is** a carrier connection — a transparent client never
     /// multiplexes — so a budget below the number of claims drawing on that
     /// carrier cannot be honoured: some claim would have no carrier at all. One
-    /// lane per claim is therefore both the default (when the key is unwritten)
-    /// and the floor, and the message names the count to write instead. The
-    /// upper bound is a resource guard, not a pool ceiling: `tunnels` here is
-    /// [`MAX_TRANSPARENT_LANES`], not [`MAX_MUX_TUNNELS_CAP`].
+    /// lane per claim is therefore the floor, and the message names the count
+    /// to write instead. The upper bound is a resource guard, not a pool
+    /// ceiling: `tunnels` here is [`MAX_TRANSPARENT_LANES`], not
+    /// [`MAX_MUX_TUNNELS_CAP`], and it applies to the budget the client
+    /// resolves — the written one, or the default of [`DEFAULT_CLAIM_LANES`]
+    /// per claim — so a claim count whose default exceeds it is refused with
+    /// the same advice rather than silently dialled.
     ///
     /// Run on the L3 model's own block, before it is lowered: the key the
     /// message names is the one the reader wrote.
@@ -1547,10 +1550,29 @@ impl Config {
                 return Ok(());
             }
             let block = "[transparent.data]";
+            let cap = usize::from(MAX_TRANSPARENT_LANES);
             let Some(written) = transparent.written_budget() else {
+                let default = transparent.lane_budget();
+                if default > cap {
+                    let advice = if claims > cap {
+                        format!(
+                            "split the claims across clients: {claims} claims need one lane \
+                             each, which is already above {cap}"
+                        )
+                    } else {
+                        format!(
+                            "write `{block}.tunnels = {cap}`, or split the claims across clients"
+                        )
+                    };
+                    bail!(
+                        "`{block}.tunnels` is not configured, and this client's {claims} claims \
+                         default to {default} carrier connections ({claims} × \
+                         {DEFAULT_CLAIM_LANES}), above the {cap} a transparent client may hold \
+                         on one carrier; {advice}"
+                    );
+                }
                 return Ok(());
             };
-            let cap = usize::from(MAX_TRANSPARENT_LANES);
             if written > cap {
                 bail!(
                     "`{block}.tunnels = {written}` is above the {cap} carrier connections a \

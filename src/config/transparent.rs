@@ -513,6 +513,57 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
         );
     }
 
+    /// The cap is on the budget the client resolves, not only on the one the
+    /// operator wrote: a claim count whose default (two lanes each) exceeds it
+    /// is refused with the budget to write, not silently dialled. 512 claims
+    /// default to exactly 1024 lanes and load.
+    #[test]
+    fn a_default_lane_budget_above_the_cap_is_refused() {
+        let config_with = |claims: usize| {
+            let entries: Vec<String> = (0..claims)
+                .map(|i| {
+                    format!(
+                        "[transparent.claims.c{i}]\nremote_bind_addr = \"10.99.{}.{}:8443\"\n",
+                        i / 250,
+                        i % 250 + 1
+                    )
+                })
+                .collect();
+            let entries = entries.concat();
+            format!(
+                r#"
+[transparent]
+default_token = "t"
+tun = "l3test0"
+
+[transparent.control]
+default_remote_addr = "example.com:2333"
+
+[transparent.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+{entries}
+"#
+            )
+        };
+
+        let err = format!("{:#}", Config::from_str(&config_with(513)).unwrap_err());
+        assert!(
+            err.contains("[transparent.data].tunnels")
+                && err.contains("1026")
+                && err.contains("1024"),
+            "the refusal must name the key, the default and the cap: {err}"
+        );
+
+        let at_cap = Config::from_str(&config_with(512)).unwrap();
+        assert_eq!(
+            at_cap.into_l3_client().unwrap().client.unwrap().services["c0"].transparent_lanes,
+            DEFAULT_CLAIM_LANES,
+            "at the cap every claim still gets the default share"
+        );
+    }
+
     /// A budget below the claim count is refused with the number to write: a
     /// claim's lane is a connection of its own, so some claim would otherwise
     /// have no carrier at all.
