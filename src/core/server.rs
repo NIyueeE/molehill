@@ -2174,6 +2174,31 @@ fn counting_lane_stream(
     })
 }
 
+/// What one health report carries: the change since the previous one.
+///
+/// **Deltas, not cumulative counts.** The frame's three fields are 32 bits
+/// wide, and a cumulative byte count saturates them within seconds on a busy
+/// lane (4 GiB at 1 Gbit/s is 34 s) — after which every window the client
+/// differences reads zero and the rule that divides by them goes blind. The
+/// client adds each report to its own 64-bit totals, so a report that arrives
+/// out of order still counts. The first report has no previous one and carries
+/// the totals as they stand.
+#[cfg(feature = "multiplex")]
+fn report_delta(
+    previous: Option<(u64, u64, u64)>,
+    counters: (u64, u64),
+    handed: u64,
+) -> (u64, u64, u64) {
+    match previous {
+        Some((prev_out, prev_resent, prev_handed)) => (
+            counters.0.saturating_sub(prev_out),
+            counters.1.saturating_sub(prev_resent),
+            handed.saturating_sub(prev_handed),
+        ),
+        None => (counters.0, counters.1, handed),
+    }
+}
+
 /// Report one tunnel's mhd health back to the end that dialed it.
 ///
 /// The deciding end chooses a tunnel's carrier, and on a path that polices UDP
@@ -2217,20 +2242,7 @@ fn spawn_tunnel_health_reporter(
             if sent == Some((counters.0, counters.1, handed)) {
                 continue;
             }
-            // **Deltas since the previous report, not cumulative counts.** The
-            // frame's three fields are 32 bits wide, and a cumulative byte count
-            // saturates them within seconds on a busy lane (4 GiB at 1 Gbit/s is
-            // 34 s) — after which every window the client differences reads zero
-            // and the rule that divides by them goes blind. The client adds each
-            // report to its own 64-bit totals.
-            let (out, resent, handed_delta) = match sent {
-                Some((out, resent, handed)) => (
-                    counters.0.saturating_sub(out),
-                    counters.1.saturating_sub(resent),
-                    handed.saturating_sub(handed),
-                ),
-                None => (counters.0, counters.1, handed),
-            };
+            let (out, resent, handed_delta) = report_delta(sent, counters, handed);
             sent = Some((counters.0, counters.1, handed));
             let Some((service_id, tunnel)) = tunnel_id.get().copied() else {
                 // No stream has named this tunnel yet: there is no identity to
@@ -5797,6 +5809,24 @@ mod tests {
     /// A lane and a tunnel draw on the **same** session counter, which is what
     /// makes `[server.data].max_tunnels` a bound on the carrier
     /// connections one client holds rather than on one kind of them.
+    /// A health report carries the *change* since the previous one, in all
+    /// three counters. The first cut shadowed the previous `handed` with the
+    /// current one and reported zero bytes handed for ever — the pool's carrier
+    /// rule divides by that number, so the mistake read as "the rule never
+    /// fires" rather than as a bug in the reporter.
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn a_health_report_carries_the_change_since_the_last_one() {
+        assert_eq!(report_delta(None, (10, 2), 1_000), (10, 2, 1_000));
+        assert_eq!(
+            report_delta(Some((10, 2, 1_000)), (25, 7), 9_000),
+            (15, 5, 8_000)
+        );
+        // A counter that went backwards (a session replaced under the same
+        // handle) reports zero, never an underflow.
+        assert_eq!(report_delta(Some((25, 7, 9_000)), (3, 1), 4), (0, 0, 0));
+    }
+
     #[cfg(all(mh_l3_server, feature = "multiplex"))]
     // The module-level waiver cannot carry `expect_used`: this test is gated on
     // three cfgs, so most builds would leave the module's expectation
