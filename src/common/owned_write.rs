@@ -26,12 +26,13 @@ use tokio::io::AsyncWrite;
 
 /// A write target that can take an owned buffer without copying it.
 #[cfg_attr(
-    not(any(feature = "noise", feature = "mhd")),
+    not(feature = "noise"),
     expect(
         dead_code,
-        reason = "the boundary's consumer (the Noise owned-record path over \
-                  mhd) is feature-gated; a build without either feature has \
-                  no owned write to dispatch"
+        reason = "the boundary's consumer is the Noise owned-record path; a \
+                  build without `noise` has no owned write to dispatch, and \
+                  the carrier stream's impl is there for the day it takes \
+                  the owned path on its own type"
     )
 )]
 pub trait AsyncWriteOwned: AsyncWrite + Unpin {

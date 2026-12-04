@@ -1074,7 +1074,10 @@ impl IpTraffic {
 
 struct PacketLength {
     hello: usize,
-    #[cfg(feature = "client")]
+    /// Read by [`read_ack`], which exists for a client and for a server that
+    /// carries mhd (see that function); the gate is repeated here and in
+    /// `new` because a field, its initialiser and its reader have to agree.
+    #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
     ack: usize,
     #[cfg(feature = "server")]
     auth: usize,
@@ -1093,14 +1096,14 @@ impl PacketLength {
         let username = "default";
         let d = digest(username.as_bytes());
         let hello = Self::encoded_len(&Hello::ControlChannelHello(CURRENT_PROTO_VERSION, d));
-        #[cfg(feature = "client")]
+        #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
         let ack = Self::encoded_len(&Ack::Ok);
 
         #[cfg(feature = "server")]
         let auth = Self::encoded_len(&Auth(d));
         PacketLength {
             hello,
-            #[cfg(feature = "client")]
+            #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
             ack,
             #[cfg(feature = "server")]
             auth,
@@ -1304,7 +1307,11 @@ pub async fn read_auth<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Resul
 /// Fixed-size acks (auth result) keep using `read_ack`; variable-size ones
 /// (`RegisterRejected` carries a reason string) are exchanged through
 /// u16-length-prefixed frames via the helpers below.
-#[cfg(feature = "client")]
+///
+/// The mhd pump reads a stream open's acknowledgement on **both** sides — the
+/// client's lane and the one the listener accepted — so a server that carries
+/// mhd needs this as much as a client does.
+#[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
 pub async fn read_ack<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Result<Ack> {
     let mut bytes = vec![0u8; PACKET_LEN.ack];
     conn.read_exact(&mut bytes)
