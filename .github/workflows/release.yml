@@ -223,6 +223,14 @@ jobs:
           files: target/${{ matrix.target }}/release/${{ matrix.exe }}
           args: -q --best --lzma
 
+      - name: Smoke test the packed binary
+        # The build's own smoke test ran before UPX. Compression is optional
+        # (hence `continue-on-error` above), but a packed binary that will not
+        # start must fail the leg rather than ship.
+        if: startsWith(matrix.os, 'ubuntu') && matrix.cross == false
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.exe }} --help
+
       - name: Package
         shell: bash
         run: |
@@ -277,7 +285,11 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS 2>/dev/null || true
+          # One archive per build-matrix leg (ten targets). A missing one has
+          # to fail here — before the release exists — rather than leave a list
+          # that verifies whatever happened to be there.
+          test "$(ls -1 *.tar.gz *.zip | wc -l)" -eq 10
+          sha256sum *.tar.gz *.zip > SHA256SUMS
 
       # Published directly — there is no draft stage. The human checkpoint is
       # the tag push itself (AGENTS.md §5): the local pre-tag review

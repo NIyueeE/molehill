@@ -213,27 +213,32 @@ own scatter.
 ## What the release workflow does
 
 1. **pre-release checks**: Cargo.toml version ↔ tag version, CHANGELOG
-   section present, `cargo audit`.
+   section present, the benchmark ritual's artifacts committed, `cargo audit`.
 2. **build matrix** (10 targets): linux gnu + musl, aarch64 gnu + musl (native
    arm64 runners), arm/armv7 musl (`embedded` feature, via cross), macOS
    x86_64 + aarch64 on native x64/arm64 runners, Windows msvc. The full default
    feature set (`server,client,noise,hot-reload,multiplex,mhd,transparent`) is
    built by the x86_64/aarch64 legs, including the two GHCR image architectures;
    linux artifacts are UPX-compressed. The matrix builds every artifact and
-   smoke-tests each native one with `--help`; the test suite is CI's job (it
-   runs on the PR and on `main`, including both macOS architectures), not the
-   release's —
+   smoke-tests each native one with `--help`, the Linux ones again after UPX
+   (a packed binary that will not start fails the leg); the test suite is CI's
+   job (it runs on the PR and on `main`, including both macOS architectures),
+   not the release's —
    re-running it here duplicated CI and turned platform flakes into release
    blockers. The 32-bit `embedded` artifacts have no native runner and are
    cross-checked in CI.
 3. **GitHub Release**: published **directly** (no draft stage; the tag push
    itself is the human checkpoint), with notes extracted from `CHANGELOG.md`,
-   all archives, and a `SHA256SUMS` — never edit the notes by hand.
+   all archives, and a `SHA256SUMS` — never edit the notes by hand. One
+   archive per matrix leg is required: a missing one fails the job before the
+   release is created, so a partial checksum list is never published.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
    then smoke-tests it.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
-   secret.
+   secret. It runs beside the release rather than before it: a crates.io
+   failure leaves the binaries and the image published, and the job is
+   idempotent on a re-tag or a re-run.
 
 ## CD test builds: per-commit, per-platform artifacts
 
