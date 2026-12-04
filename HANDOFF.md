@@ -75,6 +75,42 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > the API accepts the request and leaves the setting off, which is how this
 > plan reports a feature it does not carry.
 
+> **Configuration-model review (2026-12-04).** Eight commits, `91c0ffa..e581991`.
+> What the review found, and what each fix decided:
+>
+> - **A `[server]` edit was a silent no-op.** The watcher compared only which
+>   blocks a file carried, so a changed token, whitelist or listener address
+>   produced no event: the running server kept the old configuration, nothing
+>   was logged, and the watcher moved on. An edit inside the block is a general
+>   change now, like the L3 client's.
+> - **A service's own `token` never authenticated anything.** The session's
+>   credential was the client-wide `default_token`, so the documented way to
+>   reach a server with a token of its own — a service with its own
+>   `remote_addr` and `token` — failed at authentication and was never retried.
+>   The token is part of a session's identity now (endpoint, keys, token); a
+>   foreign token gets a session of its own and is refused there, which keeps
+>   D2 — one bad credential costs one service — at session granularity. The
+>   server's registration-level check is unchanged, and is still what a
+>   hand-written peer meets.
+> - **A session's backoff cap depended on hash-map order.** The service that
+>   starts a session decides its `retry_backoff_max`; services start in name
+>   order now, and the configuration page says which service that is.
+> - **The default lane budget was unbounded.** The 1024-lane ceiling was
+>   checked only against a written `[transparent.data].tunnels`; it applies to
+>   the resolved budget now, so more than 512 claims are refused with the
+>   budget to write.
+> - **Four statements the code contradicted**, corrected in place: a heartbeat
+>   timeout below the floor is refused when the session connects (not at
+>   startup, and the floor follows the server's session count), removed keys
+>   are refused rather than warned about, service names need not be unique
+>   across a server's clients, and lane lending is not "the next step".
+>
+> **Not fixed, and why.** The status API's ask map is keyed by endpoint and
+> cloned into the listener at startup, so a session added by hot reload is
+> invisible to it and two sessions on one endpoint (different keys or tokens)
+> shadow each other. It is a real gap that this review's list did not carry;
+> closing it means sharing a live map with the listener.
+
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
 > shaped cell tied and a release run could compare arms only on a clean path. The product's own feedback channel therefore could
