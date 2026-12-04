@@ -720,7 +720,7 @@ pub const MAX_UDP_HEADER_LEN: usize = 32;
 // through the zero-allocation `read_slice` path instead.
 #[cfg_attr(
     not(feature = "client"),
-    allow(dead_code, reason = "client-only owned UDP payload")
+    expect(dead_code, reason = "client-only owned UDP payload")
 )]
 #[derive(Debug)]
 pub struct UdpTraffic {
@@ -815,7 +815,7 @@ impl UdpTraffic {
     /// per-packet allocations.
     #[cfg_attr(
         not(any(feature = "client", feature = "server")),
-        allow(dead_code, reason = "used by both run modes")
+        expect(dead_code, reason = "used by both run modes")
     )]
     pub async fn write_frame<T: AsyncWrite + Unpin>(
         writer: &mut T,
@@ -836,7 +836,7 @@ impl UdpTraffic {
     /// channel.
     #[cfg_attr(
         not(feature = "client"),
-        allow(dead_code, reason = "client-only UDP read path")
+        expect(dead_code, reason = "client-only UDP read path")
     )]
     pub async fn read<T: AsyncRead + Unpin>(
         reader: &mut T,
@@ -866,7 +866,7 @@ impl UdpTraffic {
     /// `scratch[..len]`. The oversized-packet policy is identical.
     #[cfg_attr(
         not(feature = "server"),
-        allow(dead_code, reason = "server-only zero-allocation read path")
+        expect(dead_code, reason = "server-only zero-allocation read path")
     )]
     pub async fn read_slice<T: AsyncRead + Unpin>(
         reader: &mut T,

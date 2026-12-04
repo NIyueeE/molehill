@@ -478,9 +478,9 @@ pointers, not copies:
 - **Build profiles** (`release` with lto/strip/panic=abort, `minimal` at
   `opt-level = "z"`, `bench`) and the scratch container image are
   [docs/build-guide.md](docs/build-guide.md).
-- **Unsafe** is denied crate-wide; the modules that opt in per item, the
-  `src/mux.rs` forbid and the single surviving `#[allow]` are
-  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe").
+- **Unsafe** is denied crate-wide; the items that opt in per item, the
+  `src/mux.rs` forbid and the two sanctioned module-level test waivers are
+  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe", "Test modules").
 - **The bench model is the `bench/` uv project**: one console script
   (`just bench <verb>`), ruff and pyright configured in
   `bench/pyproject.toml`, and the tool adapters that start the subject and every

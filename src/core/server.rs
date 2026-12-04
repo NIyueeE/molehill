@@ -951,12 +951,12 @@ async fn register_service(
     server_config: &Arc<ServerConfig>,
     #[cfg_attr(
         not(feature = "mhd"),
-        allow(unused_variables, reason = "only read by the mhd carrier-check arm")
+        expect(unused_variables, reason = "only read by the mhd carrier-check arm")
     )]
     shared: &Arc<ServerShared>,
     #[cfg_attr(
         not(feature = "mhd"),
-        allow(unused_variables, reason = "only read by the mhd carrier-check arm")
+        expect(unused_variables, reason = "only read by the mhd carrier-check arm")
     )]
     registry: &Arc<Registry>,
 ) -> Result<Registration> {

@@ -2565,7 +2565,7 @@ struct UdpHub {
     /// read there.
     #[cfg_attr(
         not(feature = "multiplex"),
-        allow(dead_code, reason = "the direct build has no tunnels to pin a peer to")
+        expect(dead_code, reason = "the direct build has no tunnels to pin a peer to")
     )]
     pins: Option<Arc<Pins>>,
 }
@@ -2958,17 +2958,7 @@ async fn run_udp_forwarder(
 /// channel registers with it, and every remote peer keeps one local
 /// forwarder socket regardless of which channel carries it (session
 /// affinity, see `UdpHub`). TCP services get `None`.
-fn build_udp_hub(
-    service: &ClientServiceConfig,
-    #[cfg_attr(
-        not(feature = "multiplex"),
-        allow(
-            unused_variables,
-            reason = "the unit handle is carried for shape; nothing pins without tunnels"
-        )
-    )]
-    pins: Arc<Pins>,
-) -> Option<Arc<UdpHub>> {
+fn build_udp_hub(service: &ClientServiceConfig, pins: Arc<Pins>) -> Option<Arc<UdpHub>> {
     match service.service_type {
         ServiceType::Udp => Some(Arc::new(UdpHub::new(
             UdpForwardParams {

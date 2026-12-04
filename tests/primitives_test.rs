@@ -23,16 +23,6 @@
     reason = "the table builds its own buffers and keys; a failure to build one \
               is a bug in the table, not an input it has to handle"
 )]
-#![expect(
-    clippy::cast_precision_loss,
-    reason = "iteration counts and nanosecond totals are far below 2^52, where \
-              an integer stops being exact in an f64"
-)]
-#![expect(
-    clippy::too_many_lines,
-    reason = "one cost table reads as one function; splitting it would hide the \
-              order the numbers are meant to be read in"
-)]
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -81,6 +71,11 @@ fn bench<F: FnMut()>(name: &str, mut body: F) -> f64 {
         }
         calls += 100;
     }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a call count is far below 2^52, where an integer stops being \
+                  exact in an f64"
+    )]
     let ns = start.elapsed().as_secs_f64() * 1e9 / calls as f64;
     println!("{name:<44} {ns:>10.1} ns/call");
     ns
@@ -89,7 +84,13 @@ fn bench<F: FnMut()>(name: &str, mut body: F) -> f64 {
 /// The same, reported per KiB as well, so a copy can be compared with a copy.
 fn bench_per_kib<F: FnMut()>(name: &str, bytes: usize, body: F) -> f64 {
     let ns = bench(name, body);
-    println!("{:<44} {:>10.2} ns/KiB", "", ns / (bytes as f64 / 1024.0));
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a buffer length is far below 2^52, where an integer stops \
+                  being exact in an f64"
+    )]
+    let per_kib = ns / (bytes as f64 / 1024.0);
+    println!("{:<44} {:>10.2} ns/KiB", "", per_kib);
     ns
 }
 
@@ -133,6 +134,11 @@ fn bench_carrier_aead() {
 
 #[test]
 #[ignore = "a cost table, not an assertion; run it with `just primitives`"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one cost table reads as one function; splitting it would hide the \
+              order the numbers are meant to be read in"
+)]
 fn primitives() {
     let source = [0x5au8; DATAGRAM];
     let mut hot = [0u8; DATAGRAM];
@@ -198,6 +204,11 @@ fn primitives() {
             }
             total += start.elapsed();
         }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a call count is far below 2^52, where an integer stops \
+                      being exact in an f64"
+        )]
         let ns = total.as_secs_f64() * 1e9 / calls as f64;
         println!(
             "{:<44} {ns:>10.1} ns/call",

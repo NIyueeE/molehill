@@ -1210,10 +1210,6 @@ async fn udp_buffer_size_bounds_a_datagram_without_breaking_the_channel() -> Res
 async fn test(
     config_path: &'static str,
     t: Type,
-    #[cfg_attr(
-        not(feature = "multiplex"),
-        allow(unused_variables, reason = "only read by the multiplex arm")
-    )]
     overrides: Option<ClientOverrides>,
 ) -> Result<()> {
     if cfg!(not(all(feature = "client", feature = "server"))) {

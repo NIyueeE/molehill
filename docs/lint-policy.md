@@ -40,6 +40,12 @@ Fix the code first; a waiver is the last resort, and only code-level:
 - a one-line reason comment at the waiver point is mandatory (plus a linked
   issue, if any).
 
+An item that is dead only in some feature combinations is waived where it is
+declared, with `#[cfg_attr(not(feature = "…"), expect(lint, reason = "…"))]`:
+the expectation then exists only in the builds that need it, and goes stale
+everywhere else. The condition has to select exactly the builds where the lint
+fires — `expect` reports an expectation nothing fulfils.
+
 A waiver is legitimate in only two scenarios:
 
 1. **genuinely unavoidable** — the business need demands it and no equally
