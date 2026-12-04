@@ -72,7 +72,32 @@ const SEND_RUN: usize = 44;
 /// bogus id learns nothing) except for one debug line.
 const MAX_CONNECTIONS: usize = 4096;
 
-/// Put one pass's datagrams on the wire.
+/// Whether a socket error is one this carrier rides out instead of reading it as
+/// the socket's own failure.
+///
+/// Two Windows behaviours reach a UDP socket that did nothing wrong:
+/// `WSAECONNRESET` (10054), the ICMP port-unreachable a *previous* datagram to a
+/// peer that has gone leaves for the next call on the sending socket, and
+/// `WSAENOBUFS` (10055), the system being out of buffer space for this one call.
+/// Neither says the lane is broken — a peer that has gone is the connection's
+/// dead-path timer to judge, and a buffer hiccup costs one retransmission — and a
+/// listener that treated the first as fatal lost every later lane on the socket,
+/// because its dispatcher is the only reader. Neither occurs on the other
+/// platforms, where the answer is `false` and an error stays fatal.
+#[cfg(windows)]
+fn transient_udp_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(10054 | 10055))
+}
+
+/// The same, where neither Windows error exists: nothing is transient. Defined
+/// only for the platforms whose arms call it, so no build carries it unused.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn transient_udp_error(_e: &std::io::Error) -> bool {
+    false
+}
+
+/// Put one pass's datagrams on the wire, answering how many of `spans` the
+/// kernel took.
 ///
 /// The state machine answers one packet per call, so the pass collects a run and
 /// hands it over whole where the platform can segment it: one syscall for the
@@ -84,7 +109,7 @@ async fn send_run(
     peer: SocketAddr,
     run: &[u8],
     spans: &[(usize, usize)],
-) -> std::io::Result<()> {
+) -> std::io::Result<usize> {
     use crate::transport::dgram::Span;
     use crate::transport::udp_batch::SendBatch;
     use std::os::fd::AsRawFd;
@@ -123,21 +148,33 @@ async fn send_run(
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(all.len())
 }
 
 /// The same, one datagram at a time (see the Linux version for the batched one).
+///
+/// It may answer fewer than `spans.len()`: a transient error stops the run, and
+/// what did not leave is still the connection's to retransmit.
 #[cfg(not(target_os = "linux"))]
 async fn send_run(
     socket: &UdpSocket,
     peer: SocketAddr,
     run: &[u8],
     spans: &[(usize, usize)],
-) -> std::io::Result<()> {
+) -> std::io::Result<usize> {
+    let mut posted = 0;
     for (off, len) in spans {
-        socket.send_to(&run[*off..*off + *len], peer).await?;
+        match socket.send_to(&run[*off..*off + *len], peer).await {
+            Ok(_) => posted += 1,
+            // Stop the run rather than the lane (see `transient_udp_error`).
+            Err(e) if transient_udp_error(&e) => {
+                tracing::debug!("mhd send stopped early after {posted} datagrams: {e}");
+                break;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    Ok(())
+    Ok(posted)
 }
 
 /// The staging buffers one pump reuses between passes.
@@ -684,7 +721,6 @@ async fn flush(
         shared.with(|conn| conn.note_pass(0, pass.elapsed()));
         return Ok((0, 0));
     }
-    let sent = spans.len();
     let posting = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
     // `send_run` waits on `socket.writable()` before each chunk it posts, and
     // that wait is the one place a pass can block for an unbounded time: a lane
@@ -693,9 +729,13 @@ async fn flush(
     // else in the pump charges that time, so it is measured here.
     let sampled = crate::transport::stats::enabled();
     let before_wait = Instant::now();
-    send_run(socket, peer, run, spans).await?;
-    crate::transport::stats::note_posted(spans.len());
-    shared.with(|conn| conn.note_posted(spans.len(), run.len()));
+    // What the kernel took, not what was built: a run a transient error stopped
+    // early leaves the rest to the retransmission timer, and the instruments,
+    // the pacer and `note_sent` are charged with what actually left.
+    let sent = send_run(socket, peer, run, spans).await?;
+    let bytes: usize = spans.iter().take(sent).map(|(_off, len)| *len).sum();
+    crate::transport::stats::note_posted(sent);
+    shared.with(|conn| conn.note_posted(sent, bytes));
     // The whole distribution, not only the extreme: a ten-millisecond post is
     // invisible to a hundred-millisecond bar, and ten milliseconds is the same
     // order as the arrival latency this pump is being measured for. Every pass
@@ -715,7 +755,7 @@ async fn flush(
         );
     }
     posting.stop(&crate::transport::stats::PHASES.tx_send);
-    crate::transport::stats::sent_run(sent, run.len());
+    crate::transport::stats::sent_run(sent, bytes);
     report_window(shared);
     log_stall(shared);
     for _ in 0..sent {
@@ -730,7 +770,7 @@ async fn flush(
     // ceiling until it refuses a visitor. `wake_readers` on an empty list is a
     // `mem::take` of nothing, so a pass that has nothing to wake costs a branch.
     shared.wake_readers();
-    Ok((sent, u64::try_from(run.len()).unwrap_or(u64::MAX)))
+    Ok((sent, u64::try_from(bytes).unwrap_or(u64::MAX)))
 }
 
 /// Read whatever the socket has right now, without waiting for readiness.
@@ -868,16 +908,28 @@ async fn receive(
     mut on_datagram: impl FnMut(std::net::SocketAddr, &[u8]),
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 65536];
-    let (len, from) = socket.recv_from(&mut buf).await?;
-    on_datagram(from, &buf[..len]);
-    // The same two books the batched path keeps, one datagram at a time: the
-    // per-pass receive instrument and the cadence line's read count. Without
-    // them a non-Linux host reads as one that receives nothing.
-    if crate::transport::stats::enabled() {
-        crate::transport::stats::received_run(1, len);
+    loop {
+        let (len, from) = match socket.recv_from(&mut buf).await {
+            Ok(read) => read,
+            // Nothing was received, so there is nothing to report: wait for the
+            // next datagram rather than ending the lane (see
+            // `transient_udp_error`).
+            Err(e) if transient_udp_error(&e) => {
+                tracing::debug!("mhd receive ignored a transient error: {e}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        on_datagram(from, &buf[..len]);
+        // The same two books the batched path keeps, one datagram at a time: the
+        // per-pass receive instrument and the cadence line's read count. Without
+        // them a non-Linux host reads as one that receives nothing.
+        if crate::transport::stats::enabled() {
+            crate::transport::stats::received_run(1, len);
+        }
+        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
     }
-    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
 }
 
 /// Why the pump's wait ended.
