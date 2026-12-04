@@ -369,8 +369,9 @@ There are no `[server.services.*]` blocks anymore. The lifecycle is:
 
 Rejections are permanent for that service run: the client logs the exact
 reason from the server and gives up until you fix the configuration or
-restart it. Service names must be unique per server; re-registration from a
-restarting client takes over cleanly.
+restart it. A name only labels the server's log lines — the server identifies
+a service by its session and id, so two clients may register the same name;
+re-registration from a restarting client takes over cleanly.
 
 ## Multiplexing (`multiplex` feature)
 
@@ -1038,7 +1039,7 @@ the peer's public key beside your private key.
 
 ### Multiple services and instances
 
-- One client config can forward many services (multiple `[client.services.<name>]` blocks), and several clients can connect to the same server. Each registered service name must be unique across all clients of a server.
+- One client config can forward many services (multiple `[client.services.<name>]` blocks), and several clients can connect to the same server. Service names are the table keys of one client config, so they are unique within that client; the server identifies a service by its session and id rather than by its name, so two different clients may register the same name — it only labels the server's log lines.
 - To run several independent molehill pairs on one host, use different ports for the control and data listeners and separate config files (the [systemd units](./deployment.md#systemd) show templated instances).
 
 ## Troubleshooting
