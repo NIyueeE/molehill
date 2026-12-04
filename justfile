@@ -48,7 +48,7 @@ test:
 primitives:
     cargo test --release --test primitives_test -- --ignored --nocapture
 
-# Run the full check chain (identical to hooks + CI: fmt/secrets/machete/docs/ruff/clippy + audit/deny/outdated/test).
+# Run the full check chain (pre-commit + pre-push — the chain CI's `full check chain` job runs).
 check:
     #!/usr/bin/env bash
     set -euo pipefail

@@ -7,7 +7,7 @@ Users start at [README.md](README.md).
 
 ```bash
 just setup        # activate git hooks + install missing check tools
-just check        # run the full chain (same as CI)
+just check        # run the full chain (pre-commit + pre-push; CI adds the jobs below)
 ```
 
 `just setup` installs the four cargo check tools (machete, audit, outdated,

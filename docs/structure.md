@@ -33,7 +33,7 @@ responsibilities table below defines which page owns each topic. Deeper docs:
 
 | Path | Purpose |
 |------|---------|
-| `githooks/pre-commit` | fast gates: fmt, secret scan, machete, docs alignment, ruff lint + format, pyright, bench-model self-check, clippy ×2 (benches-only changes take a compile-free path via `githooks/benches-only`) |
+| `githooks/pre-commit` | fast gates: fmt, secret scan, machete, docs alignment, ruff lint + format, pyright, bench-model self-check, clippy ×3 (benches-only changes take a compile-free path via `githooks/benches-only`) |
 | `githooks/pre-push` | heavy gates: audit, deny, outdated, tests; runs the release review (pre-tag) on `v*` tag pushes |
 | `githooks/pre-tag` | light release review (via `just tag` + on tag pushes): tag↔version, changelog section, bench assets, container-job greps, advisory checklist |
 | `githooks/docs-only` | change-set classifier: all docs paths → pre-commit/pre-push take the two-gate docs-only path |
@@ -43,7 +43,7 @@ responsibilities table below defines which page owns each topic. Deeper docs:
 | `githooks/changelog-notes` | the one extractor for a version's `CHANGELOG.md` section (single dated section, prose, empty `[Unreleased]`); called by `githooks/pre-tag` and `release.yml` |
 | `.github/workflows/ci.yml` | `just check` chain + feature powerset (plus test-target compilation for the transparent set) + per-feature test matrix + minimal-size check + musl checks (full set on x86_64 and native aarch64; `embedded` via cross) + native musl test jobs (x86_64 and aarch64) + 5-target builds/tests, including both macOS architectures on native runners (skipped for docs-only changes) |
 | `.github/workflows/docs.yml` | the docs-only half: `githooks/check-docs` for changes limited to markdown, `docs/`, `assets/` |
-| `.github/workflows/release.yml` | tag-driven release: version/changelog gates, 10-target matrix (each leg native on its architecture), direct release, GHCR, crates.io |
+| `.github/workflows/release.yml` | tag-driven release: version/changelog gates, 10-target matrix (7 legs native, 3 via `cross`), direct release, GHCR, crates.io |
 | `.github/workflows/test-build.yml` | manual per-commit CD test builds (never publishes) |
 | `.github/dependabot.yml` | weekly cargo + GitHub Actions + uv (`/bench`) updates |
 | `.github/ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md` | issue forms (blank issues disabled), PR checklist |

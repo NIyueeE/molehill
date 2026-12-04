@@ -4,7 +4,7 @@ Three layered gates guard the repository, split by moment and weight:
 
 | Moment | Gate | Weight | What it guards |
 |--------|------|--------|----------------|
-| every commit | `githooks/pre-commit` | fast (~1 min) | code quality: fmt, secrets, machete, docs sync, ruff lint + format, bench-model self-check, clippy ×2 |
+| every commit | `githooks/pre-commit` | fast (~1 min) | code quality: fmt, secrets, machete, docs sync, ruff lint + format, bench-model self-check, clippy ×3 |
 | every branch push | `githooks/pre-push` | heavy (minutes) | security & dependency policy & freshness & tests (audit, deny, outdated, test) |
 | every release tag | `githooks/pre-tag` | light (seconds) | release state: tag↔version, changelog section, bench assets, container-job greps + advisory checklist |
 
@@ -28,9 +28,10 @@ docs-alignment check, which is precisely what a docs edit can break. A commit
 mixing docs and code paths runs both workflows.
 
 Beyond that chain, CI runs jobs this page does not cover — the feature powerset,
-the alternative feature-set test matrix, the native musl test jobs, the
-cross-platform builds and the musl checks of what `release.yml` ships. Their roster, and what each one guards, is
-owned by the "Automation" table in [structure.md](structure.md).
+the alternative feature-set test matrix, the minimal-size build, the native musl
+test jobs, the cross-platform builds and the musl checks of what `release.yml`
+ships. Their roster, and what each one guards, is owned by the "Automation" table
+in [structure.md](structure.md).
 
 ## Tools
 
@@ -109,10 +110,11 @@ take a `security-scan:allow` marker with a reason; `check-secrets` skips them.
 | 9 | clippy (gates) | `cargo clippy --all-targets --no-default-features --features server,client -- -D warnings` | feature-gated code paths |
 | 10 | clippy (harness) | `cargo clippy -p mhd-transport-harness --all-targets -- -D warnings` | the bench's protocol-level harness (`bench/transport_harness`), a workspace member that links this crate: gates 8 and 9 build only the default members, so without this row a change on either side can break the tool silently |
 
-Clippy runs twice (default features, then
-`server,client` only) instead of once with `--all-features`, because the
-second pass covers the minimal no-default-features build that the
-default-feature pass never compiles. `just check` runs the identical chain.
+Clippy runs three times — default features, `server,client` only, then the
+harness — instead of once with `--all-features`, because the second pass covers
+the minimal no-default-features build that the default-feature pass never
+compiles and the third covers the workspace member the product's passes never
+build. `just check` runs the identical chain.
 
 Gate 10 exists because the harness is a **second package in the same
 workspace**: it shares `Cargo.lock` (so it is built from the versions the
@@ -136,13 +138,13 @@ server/client pairs on fixed ports; parallel execution races on them.
 **These gates run in order and stop at the first failure, so a gate that cannot reach
 the network hides everything after it.** `cargo audit` fetches the RustSec database on
 every run, and when that fetch fails — no route to `github.com`, a proxy, a DNS outage —
-the push stops at gate 10 and gates 11–13 have **not run at all**, which is not the same
+the push stops at gate 11 and gates 12–14 have **not run at all**, which is not the same
 as having passed. Prove it by hand before believing a green tree during an outage:
 
 ```bash
 cargo audit  # with --no-fetch, to read the local database offline
-cargo clippy --all-targets -- -D warnings # gate 5, run alone
-cargo test --quiet -- --test-threads=1    # gate 13, run alone
+cargo clippy --all-targets -- -D warnings # gate 8, run alone
+cargo test --quiet -- --test-threads=1    # gate 14, run alone
 ```
 
 Two more details apply during an outage: the duplicate-crate `warning[duplicate]`
@@ -185,15 +187,23 @@ enforced mechanically — no gate can review prose.
 ## One-shot run
 
 ```bash
-just check   # identical to hooks + CI (pre-commit + pre-push)
+just check   # pre-commit + pre-push — exactly what CI's `full check chain` job runs
 just tag     # release review (githooks/pre-tag) + create the local v* tag
 just tag-check   # run only the release review, without tagging
 ```
 
+`just check` is the whole hook chain, not the whole of CI: the feature powerset
+and the transparent test-target check, the alternative-feature test matrix, the
+minimal-size build, the musl checks and native musl tests, and the five
+cross-platform builds run only there (roster: [structure.md](structure.md),
+"Automation"). `just powerset` reproduces the `features` job; the rest need a
+target toolchain no recipe installs.
+
 Other recipes: `just fmt` / `just py-fmt` (auto-fix), `just test` (the full
 serial suite), `just test-fast` (lib tests + the core integration subset,
-~1 min), `just powerset` (feature powerset via cargo-hack, CI's `features`
-job), `just py-lint` (ruff check + format, also in the pre-commit gate),
+~1 min), `just powerset` (the `features` job: feature powerset via cargo-hack,
+then the transparent test targets),
+`just py-lint` (ruff check + format, also in the pre-commit gate),
 `just py-typecheck` (pyright, also in the pre-commit gate),
 `just py-fmt` (ruff's auto-fix), `just bench-selfcheck` (the performance model's
 own checks, also in the pre-commit gate), `just bench-deps` (iperf3 + iproute2
@@ -291,7 +301,7 @@ One of its commands is in the check chain, and the rest are measurements:
 
 | Command | In the chain? | What it is |
 |---|---|---|
-| `just bench-selfcheck` | **yes** — a fast gate in `githooks/pre-commit` | the model's own checks: the metric registry is consistent, the verdict rules do what they say, comparability refuses what it must, the probes compile, and — when a release binary is present — every arm's config is built, parsed and loaded by that binary. No root, no topology, about a second. |
+| `just bench-selfcheck` | **yes** — a fast gate in `githooks/pre-commit` | the model's own checks: the metric registry is consistent, the verdict rules do what they say, comparability refuses what it must, the probes compile, the plotter's table renderer reads a synthetic record, and — when a release binary is present — every arm's config is built, parsed and loaded by that binary. No root, no topology, no plot extra, about a second. |
 | `just bench` | no | a campaign (`--profile smoke\|dev\|full\|stage\|soak\|screen\|sweep`): root-only (three network namespaces), minutes to hours, results outside the tree unless `--out` says otherwise |
 | `just bench doctor` | no | what this host can measure, and what it cannot (root, TUN, iperf3, the peer binaries) |
 | `just bench list` | no | the registry: every metric, condition, timeline, arm and profile |

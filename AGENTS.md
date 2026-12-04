@@ -35,6 +35,9 @@ Before touching anything, verify three things:
    check, plus pyright — run in the pre-commit chain from the `bench/` project;
    install: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 
+   `cargo-hack` is not a hook dependency, but `just powerset` (CI's `features`
+   job) needs it: `cargo install cargo-hack --locked`.
+
    Note: `cargo fmt` and `cargo clippy` are guaranteed by the components
    declared in `rust-toolchain.toml`; rustup installs them with the toolchain.
 
@@ -466,9 +469,10 @@ pointers, not copies:
   Platform predicates are emitted once by `build.rs` (`mh_linux`, `mh_macos`,
   `mh_windows`, `mh_l3`, `mh_l3_client`, `mh_l3_server`); L3 code uses those,
   not repeated `target_os`/feature combinations.
-  Clippy runs twice in the pre-commit gate: the second pass covers the
+  Clippy runs three times in the pre-commit gate: the second pass covers the
   minimal no-default-features `server,client` build that the default-feature
-  pass never compiles.
+  pass never compiles, and the third covers the bench's protocol-level harness
+  (a workspace member the product's passes do not build).
 - **Tests are serial** (`--test-threads=1`): integration tests spawn real
   server/client pairs on fixed ports. `cargo run -- server.toml|client.toml`;
   `cargo run -- --genkey` (noise keypair).
