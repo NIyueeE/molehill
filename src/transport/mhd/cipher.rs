@@ -111,7 +111,10 @@ impl StreamCipher {
         let aead = UnboundKey::new(&AES_256_GCM, &key)
             .ok()
             .map(LessSafeKey::new);
-        // The stack copy is wiped; the cipher keeps its own expanded schedule.
+        // Best-effort only: a plain `fill` of a buffer that is about to go out
+        // of scope is a dead store the optimiser may drop, and the cipher keeps
+        // its own expanded schedule, which nothing here can wipe. It is the
+        // documented limit of this wipe, not a guarantee.
         key.fill(0);
         aead.map(|aead| Self { aead })
     }
