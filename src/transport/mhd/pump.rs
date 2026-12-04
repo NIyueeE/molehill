@@ -27,8 +27,26 @@ use super::wire::{MAX_DATAGRAM, ResetCode};
 /// one datagram per call.
 #[cfg(target_os = "linux")]
 type Batch = crate::transport::udp_batch::RecvBatch;
+
+/// The one datagram a non-Linux read takes, in a buffer the pump reuses.
+///
+/// A 64 KiB array on the stack is a `large_stack_arrays` error and travels
+/// inside every future the pump awaits, which is what makes that future a
+/// `large_futures` one; the batched twin keeps its buffers off the stack for
+/// the same reason.
 #[cfg(not(target_os = "linux"))]
-type Batch = ();
+struct Batch {
+    buf: Box<[u8]>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Batch {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; 65536].into_boxed_slice(),
+        }
+    }
+}
 
 /// Bind the local socket of a connection.
 pub(crate) async fn bind() -> std::io::Result<Arc<UdpSocket>> {
@@ -820,14 +838,18 @@ fn drain_ready(
     }
 }
 
-/// The same, one datagram at a time.
+/// The same, one datagram at a time: at most one batch's worth of reads per
+/// call, and one wake-up per drain rather than one per datagram.
 #[cfg(not(target_os = "linux"))]
-fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: SocketAddr) {
+fn drain_ready(socket: &UdpSocket, batch: &mut Batch, shared: &Arc<Shared>, peer: SocketAddr) {
     let mut datagrams = 0usize;
     let mut bytes = 0usize;
-    loop {
-        let mut buf = [0u8; 65536];
-        match socket.try_recv_from(&mut buf) {
+    // The batched twin takes one batch per call, and for the same reason this
+    // stops at one batch's worth: a drain that ran until the socket was empty
+    // could outlast the lane's own timers on a saturated inbound direction.
+    // Whatever is left is read by the pump's next pass.
+    for _ in 0..SEND_RUN {
+        match socket.try_recv_from(&mut batch.buf) {
             Ok((len, from)) => {
                 if from != peer {
                     continue;
@@ -836,16 +858,18 @@ fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: 
                 bytes += len;
                 let now = Instant::now();
                 shared.with(|conn| {
-                    let _ = conn.on_datagram(now, &buf[..len]);
+                    let _ = conn.on_datagram(now, &batch.buf[..len]);
                 });
-                wake_touched(shared);
-                shared.wake_writers();
-                shared.wake_streams();
             }
             Err(_) => break,
         }
     }
-    // Once per drain, as the batched twin does once per batch.
+    // Once per drain, as the batched twin does once per batch: a wake-up
+    // schedules the reader task, and one per datagram is one scheduler call
+    // per 1.4 KiB to hand out the same bytes.
+    wake_touched(shared);
+    shared.wake_writers();
+    shared.wake_streams();
     if crate::transport::stats::enabled() && datagrams > 0 {
         crate::transport::stats::received_run(datagrams, bytes);
     }
@@ -903,13 +927,12 @@ async fn receive(
 #[cfg(not(target_os = "linux"))]
 async fn receive(
     socket: &UdpSocket,
-    _batch: &mut (),
+    batch: &mut Batch,
     reads: &std::sync::atomic::AtomicU64,
     mut on_datagram: impl FnMut(std::net::SocketAddr, &[u8]),
 ) -> std::io::Result<()> {
-    let mut buf = [0u8; 65536];
     loop {
-        let (len, from) = match socket.recv_from(&mut buf).await {
+        let (len, from) = match socket.recv_from(&mut batch.buf).await {
             Ok(read) => read,
             // Nothing was received, so there is nothing to report: wait for the
             // next datagram rather than ending the lane (see
@@ -920,7 +943,7 @@ async fn receive(
             }
             Err(e) => return Err(e),
         };
-        on_datagram(from, &buf[..len]);
+        on_datagram(from, &batch.buf[..len]);
         // The same two books the batched path keeps, one datagram at a time: the
         // per-pass receive instrument and the cadence line's read count. Without
         // them a non-Linux host reads as one that receives nothing.
@@ -1006,7 +1029,7 @@ pub(crate) fn spawn(
         #[cfg(target_os = "linux")]
         let mut batch = crate::transport::udp_batch::RecvBatch::new(SEND_RUN, 2048);
         #[cfg(not(target_os = "linux"))]
-        let mut batch = ();
+        let mut batch = Batch::new();
         let mut staging = Staging::new();
         // Once a second the pump asks the question a reader cannot answer about
         // itself: are there streams with bytes waiting and nobody polling them?
@@ -2172,7 +2195,7 @@ fn spawn_dispatcher(
     #[cfg(target_os = "linux")]
     let mut batch = crate::transport::udp_batch::RecvBatch::new(16, 2048);
     #[cfg(not(target_os = "linux"))]
-    let mut batch = ();
+    let mut batch = Batch::new();
     tokio::spawn(async move {
         let mut cadence = Cadence::default();
         loop {
