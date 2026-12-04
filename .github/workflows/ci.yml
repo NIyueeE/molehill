@@ -39,6 +39,9 @@ jobs:
       # actions pinned to commit SHAs (supply-chain hardening); Dependabot
       # tracks the "# vX" comments. See AGENTS.md.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The secret scan below diffs against the base of the push.
+          fetch-depth: 0
 
       # rust-toolchain.toml (channel = stable + clippy/rustfmt) resolves
       # automatically; the pin freezes the action code, not the toolchain.
@@ -56,6 +59,22 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      # `githooks/check-secrets` scans *staged* changes, and nothing is staged
+      # in CI — so inside `just check` it scans nothing. This is the step that
+      # actually scans what the push adds.
+      - name: Secret scan on the pushed range
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            echo "::warning::first push to this branch — scanning the whole tree"
+            githooks/check-secrets --range "$(git hash-object -t tree /dev/null) HEAD"
+            exit 0
+          else
+            base="${{ github.event.before }}"
+          fi
+          githooks/check-secrets --range "${base}...HEAD"
 
       - name: Full check chain (fmt/secrets/machete/docs/ruff/pyright/clippy + audit/deny/outdated/test)
         run: just check

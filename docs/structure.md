@@ -38,7 +38,7 @@ responsibilities table below defines which page owns each topic. Deeper docs:
 | `githooks/pre-tag` | light release review (via `just tag` + on tag pushes): tag↔version, changelog section, bench assets, container-job greps, advisory checklist |
 | `githooks/docs-only` | change-set classifier: all docs paths → pre-commit/pre-push take the two-gate docs-only path |
 | `githooks/benches-only` | change-set classifier: all paths under `bench/` or `benches/records/` → pre-commit skips the cargo gates, pre-push skips the heavy gates (runtime tooling, never compiled) |
-| `githooks/check-secrets` | staged-changes secret scan (`security-scan:allow` marker to waive a line) |
+| `githooks/check-secrets` | staged-changes secret scan, or a pushed range with `--range` (what CI scans); `security-scan:allow` marker to waive a line |
 | `githooks/check-docs` | docs ↔ code alignment (hook commands, lints, feature-name registry, docs-only paths ↔ the workflows, edition, channel, README index, CI entry) |
 | `githooks/changelog-notes` | the one extractor for a version's `CHANGELOG.md` section (single dated section, prose, empty `[Unreleased]`); called by `githooks/pre-tag` and `release.yml` |
 | `.github/workflows/ci.yml` | `just check` chain + feature powerset (plus test-target compilation for the transparent set) + per-feature test matrix + minimal-size check + musl checks (full set on x86_64 and native aarch64; `embedded` via cross) + native musl test jobs (x86_64 and aarch64) + 5-target builds/tests, including both macOS architectures on native runners (skipped for docs-only changes) |

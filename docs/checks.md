@@ -19,7 +19,10 @@ not part of `just check` — it needs a release state (dated changelog section,
 committed bench results) and would fail on ordinary development commits.
 release.yml re-enforces the version and changelog invariants remotely. CI runs
 pre-commit + pre-push via `just check` on every pull request and on pushes to
-`main`/`dev` **that touch code**; a push that only deletes a branch carries no
+`main`/`dev` **that touch code**, and its `check` job adds one step `just check`
+has no local equivalent for: a secret scan of the pushed range
+(`githooks/check-secrets --range <base>...HEAD`), because the hook's own scan
+reads staged changes and nothing is staged in CI. A push that only deletes a branch carries no
 commits, so both workflows skip it (`github.event.deleted`) — the same rule
 pre-push applies. A change limited to markdown, `docs/` or
 `assets/` cannot move the Rust gates, so `ci.yml` filters those paths out and
@@ -100,7 +103,7 @@ take a `security-scan:allow` marker with a reason; `check-secrets` skips them.
 | # | Gate | Command | Purpose |
 |---|------|---------|---------|
 | 1 | fmt | `cargo fmt --all -- --check` | code style |
-| 2 | secrets | `githooks/check-secrets` | secret scan on staged changes |
+| 2 | secrets | `githooks/check-secrets` | secret scan on staged changes (or on a pushed range with `--range <base>...HEAD`, which is what CI scans — nothing is staged there) |
 | 3 | machete | `cargo machete` | unused dependencies |
 | 4 | docs | `githooks/check-docs` | docs ↔ code alignment (includes the feature-name registry: every `[features]` row must be documented in docs/build-guide.md; and the explicit feature lists that build the release artifacts — `release.yml`'s full-set musl entries, the CI musl check's full-set list, `just container` — must equal Cargo.toml's default set) |
 | 5 | python lint | `just py-lint` | ruff check + format over the `bench/` project (config in `bench/pyproject.toml`; auto-fix: `just py-fmt`) |
