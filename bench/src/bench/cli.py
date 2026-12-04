@@ -184,14 +184,12 @@ def cmd_compare(args) -> int:
 
 
 def cmd_plot(rest: list[str]) -> int:
-    """Render charts/tables, importing matplotlib only when asked for."""
-    try:
-        # Lazy on purpose: the model runs without the plot extra installed.
-        from bench import plot  # noqa: PLC0415
-    except ImportError as exc:
-        print(f"bench plot: matplotlib is unavailable ({exc})", file=sys.stderr)
-        print("run it through the project extra: just bench plot ...", file=sys.stderr)
-        return 1
+    """Render charts/tables; the backend is bound by `plot.main` on first use."""
+    # Local on purpose: `plot` is the output surface, not part of a run, so a
+    # campaign never loads it — and it imports nothing from matplotlib until a
+    # figure is asked for, which is what keeps the model free of the plot extra.
+    from bench import plot  # noqa: PLC0415 - loaded only when a chart is wanted
+
     return plot.main(rest)
 
 
@@ -567,9 +565,10 @@ def _check_arms(c: Checker) -> None:
     # two were one value, and the half-close table printed `-` for every arm while
     # the record carried 65 536 bytes (`HANDOFF.md` §4 I). The check renders a
     # synthetic record, so it costs nothing and cannot drift from the file format.
-    # Imported here: `plot` needs matplotlib, which only the plotting extra installs,
-    # and a `bench run` must not need the plotter's dependencies.
-    from bench import plot  # noqa: PLC0415 - matplotlib is the plotting extra's
+    # Imported here, not at module level: `plot` is the output surface and a run
+    # never needs it. Its tables are pure — the backend is bound on first use by
+    # the figures — so this needs no plot extra.
+    from bench import plot  # noqa: PLC0415 - the output surface, not the model
 
     synthetic = plot.Run(
         results={"samples": []},

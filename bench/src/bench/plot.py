@@ -45,15 +45,18 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 from bench import analysis, model
+
+if TYPE_CHECKING:
+    # The backend is bound on first use by `_backend()`, so these names are what
+    # the type checker reads while the module itself imports nothing from
+    # matplotlib: the tables below are pure, and a gate that renders one must
+    # not need the plot extra.
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
 
 #: One house style, decided once: readability over decoration.
 DPI = 130
@@ -83,6 +86,25 @@ ARM_COLORS = (
     "#4e342e",
     "#37474f",
 )
+
+
+def _backend() -> tuple[ModuleType, type[Line2D], type[Patch]]:
+    """The plotting backend, bound on first use.
+
+    The figures need the plot extra and the tables do not, so the backend cannot
+    be imported at module level: the model's selfcheck renders one table in a
+    plain environment, and a `bench run` must never need the plotter's
+    dependencies. Every function that draws calls this first; after the first
+    call it is three dictionary lookups.
+    """
+    import matplotlib  # noqa: PLC0415 - optional extra
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: PLC0415 - optional extra
+    from matplotlib.lines import Line2D  # noqa: PLC0415 - optional extra
+    from matplotlib.patches import Patch  # noqa: PLC0415 - optional extra
+
+    return plt, Line2D, Patch
 
 
 @dataclass(frozen=True)
@@ -423,6 +445,7 @@ def udp_points(run: Run) -> list:
 # --- figure plumbing --------------------------------------------------------
 def apply_style() -> None:
     """Set the one house style every figure is drawn in."""
+    plt, _, _ = _backend()
     plt.rcParams.update(
         {
             "font.size": FONT,
@@ -495,6 +518,7 @@ def footer(fig, run: Run, extra: str = "") -> None:
 
 def save(fig, out: Path) -> None:
     """Write one figure and say where (a silent render is a lost figure)."""
+    plt, _, _ = _backend()
     fig.savefig(out, dpi=DPI, bbox_inches="tight", pad_inches=0.28, facecolor="white")
     plt.close(fig)
     print(f"wrote {out}")
@@ -574,10 +598,11 @@ def log_limits(ax, values: list, floor: float) -> None:
 # --- the master: the stage timeline ----------------------------------------
 def timeline_legend() -> list:
     """The master's encoding, stated once (a per-panel legend covers data)."""
+    _, line2d, patch = _backend()
     return [
-        Line2D([], [], lw=1.4, color="0.35", label="stage p50 (interactive)"),
-        Line2D([], [], lw=1.0, ls="--", color="0.35", label="stage p99"),
-        Line2D(
+        line2d([], [], lw=1.4, color="0.35", label="stage p50 (interactive)"),
+        line2d([], [], lw=1.0, ls="--", color="0.35", label="stage p99"),
+        line2d(
             [],
             [],
             ls="--",
@@ -585,10 +610,10 @@ def timeline_legend() -> list:
             color=SLO_COLOR,
             label=f"SLO p99 {model.SLO_RTT_P99_MS:g} ms",
         ),
-        Patch(color=CLEAN_FACE, label="clean stage"),
-        Patch(color=DEGRADED_FACE, label="degraded stage"),
-        Line2D([], [], ls=":", lw=1.1, color="0.35", label="leg boundary"),
-        Line2D([], [], ls="", marker="x", color="0.55", label="no reading"),
+        patch(color=CLEAN_FACE, label="clean stage"),
+        patch(color=DEGRADED_FACE, label="degraded stage"),
+        line2d([], [], ls=":", lw=1.1, color="0.35", label="leg boundary"),
+        line2d([], [], ls="", marker="x", color="0.55", label="no reading"),
     ]
 
 
@@ -708,6 +733,7 @@ def render_timeline(run: Run, out: Path, title: str) -> None:
     bands, with the per-stage bulk throughput in a second panel when the
     scenario produced any.
     """
+    plt, _, _ = _backend()
     scenario = richest_staged(run)
     cells = stage_cells(run, scenario) if scenario else []
     if not cells or not run.arms:
@@ -817,6 +843,7 @@ def render_stages(run: Run, out: Path, title: str) -> None:
     worst single round trip, and an `x` is an arm this cell measured nothing
     for: which arm holds the tail, per condition, at a glance.
     """
+    plt, _, _ = _backend()
     panels = [
         (scenario, cell["cell"])
         for scenario in run.scenarios_of(model.Kind.STAGED)
@@ -902,6 +929,7 @@ def render_capacity(run: Run, out: Path, title: str) -> None:
     the SLO line and each arm's last sustainable level marked: the level is the
     answer, and the curve shows how close the next one came to losing it.
     """
+    plt, _, _ = _backend()
     scenarios = run.scenarios_of(model.Kind.CAPACITY)
     if not scenarios or not run.arms:
         return
@@ -996,6 +1024,7 @@ def render_udp(run: Run, out: Path, title: str) -> None:
     against the offered rate, one line per arm: the rate where a curve leaves
     the diagonal is the answer.
     """
+    plt, _, _ = _backend()
     points = udp_points(run)
     if not points or not run.arms:
         return
@@ -1039,6 +1068,7 @@ def drift_panel(ax, run: Run, scenario: str, panel: DriftPanel, base: float) -> 
     the summary's own number, and a level without its slope cannot say whether
     anything leaked.
     """
+    _, line2d, _ = _backend()
     unit = model.METRICS[panel.slope_metric].unit
     handles = []
     for arm in run.arms:
@@ -1054,7 +1084,7 @@ def drift_panel(ax, run: Run, scenario: str, panel: DriftPanel, base: float) -> 
             )
         slope = run.median(scenario, "run", arm, panel.slope_metric)
         label = f"{arm}: no slope" if slope is None else f"{arm}: {slope:+.3f} {unit}"
-        handles.append(Line2D([], [], color=color, lw=1.4, label=label))
+        handles.append(line2d([], [], color=color, lw=1.4, label=label))
     ax.set_ylabel(panel.label, fontsize=FONT)
     ax.margins(y=0.25)  # headroom, so the legend does not sit on the lines
     ax.legend(handles=handles, loc="upper left", ncol=min(len(handles), 3))
@@ -1066,6 +1096,7 @@ def render_drift(run: Run, out: Path, title: str) -> None:
     RSS, open descriptors and threads from the run cell's own samples, with the
     summary's slope per minute in the legend: a leak is a slope, not a level.
     """
+    plt, _, _ = _backend()
     scenario = drift_scenario(run)
     panels = [
         panel
@@ -1113,6 +1144,7 @@ def render_cost(run: Run, out: Path, title: str) -> None:
     run with several such cells groups the bars by cell, because one average
     across the schedule would hide which condition the CPU went to.
     """
+    plt, _, patch = _backend()
     cells = cost_cells(run)
     if not cells or not run.arms:
         return
@@ -1149,7 +1181,7 @@ def render_cost(run: Run, out: Path, title: str) -> None:
     )
     ax.set_ylabel("CPU-seconds per carried Gbit (lower is better)")
     ax.legend(
-        handles=[Patch(color=run.color(arm), label=arm) for arm in run.arms],
+        handles=[patch(color=run.color(arm), label=arm) for arm in run.arms],
         loc="upper left",
         ncol=min(len(run.arms), 3),
     )
@@ -1213,6 +1245,7 @@ def render_cells(run: Run, out: Path, title: str) -> None:
     units (Gbit/s, 1/s, bytes) and their ranges differ by five orders of
     magnitude, so a shared y-axis draws the bulk bars as a line on the floor.
     """
+    plt, _, _ = _backend()
     cells = exposure_cells(run)
     if not cells or not run.arms:
         return
@@ -1599,6 +1632,14 @@ def main(argv=None) -> int:
     """Render every figure the file supports, and the tables on request."""
     args = parse_args(argv)
     run = load_run(args.results)
+    # Bound here, where its absence is a sentence a reader can act on rather
+    # than a traceback from the first figure.
+    try:
+        _backend()
+    except ImportError as exc:
+        print(f"bench plot: matplotlib is unavailable ({exc})", file=sys.stderr)
+        print("run it through the project extra: just bench plot ...", file=sys.stderr)
+        return 1
     apply_style()
     stem = f"bench-{run.meta.get('fingerprint') or 'unfingerprinted'}"
     # **Never beside the record.** A record's own directory is where the committed
