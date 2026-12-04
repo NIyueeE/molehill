@@ -1386,11 +1386,13 @@ impl MhdLane {
             Conn::new(next_wire_id(), true),
             crate::transport::health::SessionHealth::new(),
         );
-        let task = spawn(Arc::clone(&socket), peer, Arc::clone(&shared));
         let registered = std::sync::atomic::AtomicBool::new(false);
         // The task owns the socket and the lane; when the lane drops, the
-        // connection closes and the task's next pass ends it.
-        std::mem::forget(task);
+        // connection closes and the task's next pass ends it. Dropping the
+        // handle is what detaches a task, so the pump keeps running either way;
+        // `mem::forget` would only keep the finished task's allocation alive for
+        // ever, once per dialed lane.
+        drop(spawn(Arc::clone(&socket), peer, Arc::clone(&shared)));
         Ok(Arc::new(Self {
             id,
             counters: crate::transport::multiplex::TunnelCounters::for_lane_with(Some(Arc::clone(
@@ -2218,8 +2220,10 @@ fn spawn_dispatcher(
                         table.insert(packet.id, Arc::clone(&shared));
                         drop(table);
                         let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let task = spawn_sender(Arc::clone(&socket), from, Arc::clone(&shared));
-                        std::mem::forget(task);
+                        // Detached, not forgotten: dropping the handle lets the
+                        // task's allocation go when the sender ends, and
+                        // `mem::forget` would leak one per admitted lane.
+                        drop(spawn_sender(Arc::clone(&socket), from, Arc::clone(&shared)));
                         let lane = Arc::new(MhdLane {
                             id,
                             counters: crate::transport::multiplex::TunnelCounters::for_lane_with(
