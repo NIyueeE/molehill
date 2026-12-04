@@ -654,6 +654,19 @@ struct Client {
     status_configured: tokio::sync::watch::Sender<Vec<crate::status::ConfiguredService>>,
 }
 
+/// The order the client's services start in: by name.
+///
+/// A session's `retry_backoff_max` is decided by the service that starts it
+/// (one session, one reconnect loop), so the order has to be a property of the
+/// file. The hash map's own iteration order is not: two services on one
+/// endpoint with different caps gave the session a different cap from one run
+/// to the next.
+fn startup_order(services: &HashMap<String, ClientServiceConfig>) -> Vec<ClientServiceConfig> {
+    let mut ordered: Vec<ClientServiceConfig> = services.values().cloned().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    ordered
+}
+
 impl Client {
     // Create a Client from `[client]` config block. The transport is
     // resolved per service (see `ClientTransport`), so there is nothing
@@ -697,8 +710,7 @@ impl Client {
     ) -> Result<()> {
         // Every service dials its endpoint on a session the client shares with
         // the others; the session reconnects and re-registers on its own.
-        let services: Vec<ClientServiceConfig> = self.config.services.values().cloned().collect();
-        for config in services {
+        for config in startup_order(&self.config.services) {
             self.add_service(config)?;
         }
 
@@ -814,7 +826,10 @@ impl Client {
         };
         // The cap belongs to the session (one reconnect loop), so the service
         // that starts it decides: its own key, else the client-wide one, else
-        // the adaptive default (resolved per failure inside the session).
+        // the adaptive default (resolved per failure inside the session). At
+        // startup that is the first service by name that dials the endpoint
+        // (see [`startup_order`]); a service added by hot reload decides only
+        // the session it creates.
         let retry_backoff_max = cfg
             .retry_backoff_max
             .or(self.config.control.retry_backoff_max);
@@ -5974,6 +5989,23 @@ mod tests {
         reason = "tests unwrap and expect on values they just constructed"
     )]
     use super::*;
+
+    /// Services start in name order, so which service starts a session — and
+    /// with it which service's `retry_backoff_max` the session's single
+    /// reconnect loop uses — is a property of the file rather than of the hash
+    /// map's iteration order.
+    #[test]
+    fn services_start_in_name_order() {
+        let mut services = HashMap::new();
+        for name in ["web", "ssh", "dns", "api"] {
+            services.insert(name.to_owned(), ClientServiceConfig::with_name(name));
+        }
+        let order: Vec<String> = startup_order(&services)
+            .into_iter()
+            .map(|service| service.name)
+            .collect();
+        assert_eq!(order, vec!["api", "dns", "ssh", "web"]);
+    }
 
     /// A transparent task reports the old data plane's death after a local
     /// rebuild has already registered its replacement. That report is stale;

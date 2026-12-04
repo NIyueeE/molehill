@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A session's reconnect-backoff cap no longer depends on start order. Services
+  started in the order the hash map yielded them, so two services on one
+  endpoint with different `retry_backoff_max` values gave the session a
+  different cap from one run to the next. They start in name order now, and
+  the configuration page says which service decides the cap.
+
 - A service's own `token` authenticates the control session it starts. The
   session's credential was always the client-wide `default_token`, so the
   documented way to reach a server with a token of its own — a service with
