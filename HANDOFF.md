@@ -149,6 +149,30 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   pool is *established*, not when it is repaired; and a quality switch is
 >   undone by the next reachability event after its 120 s hold. Both are
 >   strategy changes and wait for the A/B.
+> - **Measured, 2026-12-04 (`~/tmp/rule-{off,on,tcp,mhd}.json`, `police` at
+>   scale 2, revision `be41f46`): the pool's carrier rule did not fire once.**
+>   With `MOLEHILL_TUNNEL_CARRIER_RULE=1` the record is the rule-off record
+>   without a single suspicion, probe or move. The reason is structural: the
+>   class policy sends a bulk service to the TCP pool and never moves a running
+>   stream, so the mhd tunnels carry only conversational services; the model's
+>   conversational traffic is ~7 KiB/s (64-byte pings at 20/s, churn at 16/s,
+>   64-byte datagrams at 50/s) against a suspicion floor of 64 KiB/s per tunnel
+>   and a probe floor of 8192 B/s; and at that volume the 10 000 packets/s
+>   policer never bites, so the re-sent share stays near zero.
+>   Reference points on the same three stages (Gbit/s, the control's in
+>   brackets): forced TCP 14.4 / 14.4 / 14.8 (112.7 / 93.6 / 112.2); `auto`
+>   7.6 / 12.5 / 15.7 (110.5 / 130.4 / 119.1); rule on 7.8 / 15.3 / 15.7
+>   (105.0 / 110.7 / 103.8); forced mhd 8.8 / 3.2 / no sample (114.3 / 124.7 /
+>   100.1) — three of four bulk streams carried nothing under the policer, and
+>   the next clean stage's bulk run could not finish. The class policy, not the
+>   rule, is what keeps bulk off a starved carrier.
+> - **So the default stays off, and what is left is a design question.** The
+>   three shapes the rule could meet each fail it differently: chatty TCP is
+>   under the suspicion floor, bulk is on TCP by class, and a long-lived UDP
+>   flow gives a probe no new stream to carry (inconclusive for its budget, then
+>   a ten-minute backoff). A workload that separates rule-on from rule-off needs
+>   conversational volume *and* a stream of new connections at a rate the
+>   policer bites — a method revision nobody has written yet.
 
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
