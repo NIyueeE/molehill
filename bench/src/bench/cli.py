@@ -1928,6 +1928,167 @@ def _check_qdisc_parse(c: Checker) -> None:
     )
 
 
+def _check_carrier_evidence(c: Checker) -> None:
+    """The carrier instrument reads a decision the way the daemon wrote it.
+
+    The lines are the real ones from a release run's `client.log`: a pool
+    established on mhd, a fallback at a stage's first second, the reap and the
+    repair that followed, and the reachability line that put the endpoint back.
+    The window covers the last three, so the instrument has to replay the
+    establishment (outside it) to answer the window's starting state.
+    """
+
+    def stamp_line(*parts: str) -> str:
+        return "".join(parts)
+
+    log = Path(tempfile.mkdtemp(prefix="bench-carrier-")) / "client.log"
+    lines = [
+        stamp_line(
+            "2026-12-03T09:00:00.000000Z  INFO  pool-stats: tunnel pool established ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" tunnels=4 established=4',
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295161Z  INFO  mhd could not be established to ",
+            "10.10.0.254:2400 (the lane is gone); using TCP for it and retrying ",
+            "mhd in 60s.",
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295195Z  INFO  pool-stats: tunnel pool reaped ",
+            'dead tunnels pool=session:10.10.0.254:2400 carrier="mhd" ',
+            'reason="dead" from=4 to=3',
+        ),
+        stamp_line(
+            "2026-12-03T09:30:57.546271Z  INFO  pool-stats: tunnel pool repaired ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" reason="repair" ',
+            "from=3 to=4",
+        ),
+        stamp_line(
+            "2026-12-03T09:31:00.000000Z  INFO  mhd is reachable again at ",
+            "10.10.0.254:2400; using it",
+        ),
+        stamp_line(
+            "2026-12-03T09:40:00.000000Z  INFO  mhd lane handshake completed lane=9"
+        ),
+    ]
+    log.write_text("\n".join(lines) + "\n")
+
+    def epoch(stamp: str) -> float:
+        value = inst._epoch(stamp)
+        if value is None:
+            raise ValueError(f"unparsable stamp {stamp!r}")
+        return value
+
+    since = epoch("2026-12-03T09:28:50.000000")
+    until = epoch("2026-12-03T09:31:30.000000")
+    evidence = inst.carrier_events([log], since, until)
+    c.equal(
+        "carrier: the endpoint's state before the window is replayed",
+        evidence["endpoint_carrier"]["start"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: a reachability event puts the endpoint back",
+        evidence["endpoint_carrier"]["end"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: the window's own events are counted by kind",
+        evidence["events"],
+        {"fallback": 1, "reachable": 1},
+    )
+    c.equal(
+        "carrier: a line after the window is not counted",
+        evidence["lines"],
+        4,
+    )
+    c.equal(
+        "carrier: the pool's size is replayed to both window edges",
+        evidence["pools"]["session:10.10.0.254:2400"]["mhd"],
+        {"start": 4, "end": 4},
+    )
+    c.equal(
+        "carrier: a log without a decision is an empty count, not a zero carrier",
+        inst.carrier_events([log], epoch("2026-12-04T00:00:00.000000"), until)[
+            "events"
+        ],
+        {},
+    )
+
+
+def _check_bulk_gate(c: Checker) -> None:
+    """A stage that declared bulk and carried none fails the gate.
+
+    The shape is the one the v1.0.0 release record had: a subject arm's stage
+    whose `iperf3` produced nothing (a typed absence the stage keeps so its
+    arrivals survive), a peer's, and the scenario's own summary cell, which
+    carries no bulk measurement and must not be judged for one.
+    """
+
+    def results(throughput: float | None) -> dict:
+        metrics: dict = {"rtt_p99_ms": 1.0}
+        if throughput is not None:
+            metrics["throughput_gbps"] = throughput
+        return {
+            "meta": {
+                "arms": [{"id": "l3", "kind": "l3"}, {"id": "nps", "kind": "peer"}],
+                "scenarios": [{"id": "timeline", "params": {"streams": 4}}],
+            },
+            "samples": [
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "loss5@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": metrics,
+                    "evidence": {
+                        "iperf_failure": "iperf3 error: unable to receive results"
+                    },
+                },
+                {
+                    "arm": "nps",
+                    "scenario": "timeline",
+                    "cell": "rate100_shallow@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "run",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+            ],
+        }
+
+    lines: list = []
+    failures = analysis._bulk(results(None), lines)
+    c.equal(
+        "bulk gate: a subject stage without throughput is one failure", len(failures), 1
+    )
+    c.check(
+        "bulk gate: the failure names the arm, the cell and the reason",
+        "l3 / timeline[loss5@tunnel]" in failures[0] and "iperf3 error" in failures[0],
+        failures[0],
+    )
+    c.check(
+        "bulk gate: a peer's absence is a finding, not a failure",
+        any("peer finding" in line and "nps" in line for line in lines),
+        str(lines),
+    )
+    lines = []
+    c.equal(
+        "bulk gate: a stage with throughput passes",
+        analysis._bulk(results(1.0), lines),
+        [],
+    )
+
+
 def cmd_selfcheck(args) -> int:
     del args
     c = Checker()
@@ -1949,6 +2110,8 @@ def cmd_selfcheck(args) -> int:
     _check_provenance(c)
     _check_socket_query(c)
     _check_topology(c)
+    _check_carrier_evidence(c)
+    _check_bulk_gate(c)
     return c.report()
 
 

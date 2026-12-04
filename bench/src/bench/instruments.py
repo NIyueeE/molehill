@@ -660,6 +660,234 @@ def worst_lane_duplicate_pct(
     return round(share, 2), evidence
 
 
+#: The daemon lines that name a carrier decision, by the kind of decision. The
+#: product chooses its data plane's carrier at runtime — mhd first, TCP when a
+#: session cannot be established, a re-probe when the cooldown elapses, and (for
+#: a claim) a lane moved on measured evidence — so "which carrier carried this
+#: cell" is not a setting the harness can read back. It is what the client
+#: logged, and these are those lines.
+CARRIER_EVENTS: tuple = (
+    (
+        "fallback",
+        re.compile(
+            r"mhd (?:could not be established to|fell back to TCP for) "
+            r"(?P<endpoint>\S+) \((?P<why>[^)]*)\)"
+        ),
+    ),
+    (
+        "switch",
+        re.compile(
+            r"Data carrier for (?P<endpoint>\S+) switched from (?P<from>\w+) "
+            r"to (?P<to>\w+) \((?P<why>[^)]*)\)"
+        ),
+    ),
+    ("reachable", re.compile(r"mhd is reachable again at (?P<endpoint>\S+); using it")),
+    (
+        "reachable_held",
+        re.compile(
+            r"mhd is reachable again at (?P<endpoint>\S+), but a carrier "
+            r"switch is being held"
+        ),
+    ),
+    (
+        "lane_handover",
+        re.compile(
+            r"Data carrier for claim (?P<endpoint>\S+): lane (?P<lane>\d+) "
+            r"refused its share"
+        ),
+    ),
+    (
+        "drain_timeout",
+        re.compile(
+            r"Lane (?P<lane>\d+) of service (?P<service>\d+): no drain answer within"
+        ),
+    ),
+    (
+        "rebuild",
+        re.compile(
+            r"Claim (?P<endpoint>\S+): (?:every lane is fed and silent|its lanes have "
+            r"refused the device's frames|its lanes deliver far below)"
+        ),
+    ),
+    (
+        "rule_probe",
+        re.compile(r"carrier rule: suspicion confirmed; probing the other carrier"),
+    ),
+    (
+        "rule_move",
+        re.compile(r"carrier rule: the probe's carrier carries materially more"),
+    ),
+    (
+        "rule_revert",
+        re.compile(r"carrier rule: the probe's carrier carries materially less"),
+    ),
+    (
+        "rule_inconclusive",
+        re.compile(r"carrier rule: probe inconclusive for its whole budget"),
+    ),
+    (
+        "rule_handover",
+        re.compile(
+            r"carrier rule: (?:tunnel re-sent its share of the window|the convicted "
+            r"tunnel cannot drain right now)"
+        ),
+    ),
+    (
+        "class_changed",
+        re.compile(
+            r"pool-stats: a service's traffic class changed .* from=\"(?P<from>\w+)\" "
+            r"to=\"(?P<to>\w+)\""
+        ),
+    ),
+    (
+        "pool_add",
+        re.compile(
+            r"pool-stats: this session carries both kinds of service; adding one "
+            r"tunnel on the short carrier"
+        ),
+    ),
+    (
+        "pool_give_back",
+        re.compile(r"pool-stats: the mix converged; giving the spare tunnel back"),
+    ),
+    (
+        "handover_timeout",
+        re.compile(r"carrier handover timed out; pool resumes its ordinary repair"),
+    ),
+    ("mhd_handshake", re.compile(r"mhd lane handshake completed")),
+)
+
+#: The two pool lines that state a pool's size on one carrier: its establishment
+#: and every later resize (a repair up, a reap down). Replayed in order they give
+#: the pool's size per carrier at any instant, which is the only place an L4
+#: arm's actual carrier mix exists.
+POOL_ESTABLISHED = re.compile(
+    r"pool-stats: tunnel pool established pool=(?P<pool>\S+) "
+    r"carrier=\"(?P<carrier>\w+)\" tunnels=(?P<tunnels>\d+)"
+)
+POOL_RESIZED = re.compile(
+    r"pool-stats: tunnel pool (?:repaired|reaped dead tunnels) pool=(?P<pool>\S+) "
+    r"carrier=\"(?P<carrier>\w+)\" .*? from=(?P<from>\d+) to=(?P<to>\d+)"
+)
+
+
+#: How many of the window's own decision lines the evidence keeps verbatim. The
+#: counts are complete; the lines are a sample, so a reader can see what a
+#: counted event looked like without the evidence growing a log per cell.
+CARRIER_LOG_LINES = 8
+
+
+def _carrier_line(line: str) -> tuple:
+    """What one daemon line says about the carrier, as `(kind, after, pool, size)`.
+
+    `kind` names the decision (`None` for a pool line), `after` is the carrier
+    the endpoint is on once the line has been applied (`None` when the line does
+    not move it), and `(pool, size)` is a pool's size on one carrier. All four
+    are empty for a line that says nothing about the carrier.
+    """
+    for name, pattern in CARRIER_EVENTS:
+        match = pattern.search(line)
+        if match is None:
+            continue
+        after = {"fallback": "tcp", "reachable": "mhd"}.get(name)
+        if name == "switch":
+            after = match.group("to")
+        return (name, after, None, 0)
+    established = POOL_ESTABLISHED.search(line)
+    if established is not None:
+        pool = (established.group("pool"), established.group("carrier"))
+        return (None, None, pool, int(established.group("tunnels")))
+    resized = POOL_RESIZED.search(line)
+    if resized is not None:
+        pool = (resized.group("pool"), resized.group("carrier"))
+        return (None, None, pool, int(resized.group("to")))
+    return (None, None, None, 0)
+
+
+def _apply(state: dict, after, pool, size: int) -> None:
+    """Move the replayed state one line forward (see [`_carrier_line`])."""
+    if after is not None:
+        state["carrier"] = after
+    if pool is not None:
+        state["pools"][pool] = size
+
+
+def _count(counts: dict, log: list, kind: str, line: str) -> None:
+    """Count one decision inside the window, and keep its line while there is room."""
+    counts[kind] = counts.get(kind, 0) + 1
+    if kind != "mhd_handshake" and len(log) < CARRIER_LOG_LINES:
+        log.append(line.strip()[:200])
+
+
+def _replay(paths: list[Path], since: float, until: float, first: str) -> tuple:
+    """`(start, end, counts, lines, log)`: the decision replayed over the logs.
+
+    `start` is the state the window begins in (every line before it, applied in
+    order), `end` the state it leaves, and the rest is what happened inside it.
+    """
+    state: dict = {"carrier": first, "pools": {}}
+    start: dict = {"carrier": first, "pools": {}}
+    counts: dict = {}
+    log: list = []
+    lines = 0
+    for path in paths:
+        with contextlib.suppress(OSError), path.open(errors="replace") as handle:
+            for line in handle:
+                stamp = _epoch(line[:26])
+                if stamp is None or stamp > until:
+                    continue
+                kind, after, pool, size = _carrier_line(line)
+                if kind is None and pool is None:
+                    continue
+                _apply(state, after, pool, size)
+                if stamp < since:
+                    start = {"carrier": state["carrier"], "pools": dict(state["pools"])}
+                    continue
+                lines += 1
+                if kind is not None:
+                    _count(counts, log, kind, line)
+    return start, state, counts, lines, log
+
+
+def carrier_events(paths: list[Path], since: float, until: float) -> dict:
+    """What the client decided about the data plane's carrier, and what it logged.
+
+    A results file that records only an arm's *mode* (`arm_data_carrier: auto`)
+    cannot say which carrier carried a cell, so a reader cannot tell a cell that
+    rode the fallback from one that rode the first choice — which is the whole
+    subject of `udp_blocked@tunnel`, and of any A/B of the carrier policy. This
+    reads it out of the daemons' own logs.
+
+    The endpoint's decision is replayed as the state machine it is (a fallback
+    goes to TCP, a switch goes to its target, a reachability event goes back to
+    mhd) from the start of the log, and sampled at the window's two edges; the
+    events inside the window are counted by kind. The L4 pool's size per carrier
+    is replayed the same way from the pool's own lines, so a cell that ran on
+    both carriers says so.
+
+    Evidence, never a verdict: an empty event count is a cell where the product
+    made no move, which is not the same as a cell nobody read.
+    """
+    forced = os.environ.get("MOLEHILL_DATA_CARRIER", "").strip().lower()
+    first = "tcp" if forced == "tcp" else "mhd"
+    start, state, counts, lines, log = _replay(paths, since, until, first)
+    pools: dict = {}
+    for (pool, name), end in sorted(state["pools"].items()):
+        pools.setdefault(pool, {})[name] = {
+            "start": start["pools"].get((pool, name), 0),
+            "end": end,
+        }
+    return {
+        "window_s": round(until - since, 2),
+        "lines": lines,
+        "first_carrier": first,
+        "endpoint_carrier": {"start": start["carrier"], "end": state["carrier"]},
+        "pools": pools or None,
+        "events": dict(sorted(counts.items())),
+        "log": log,
+    }
+
+
 def _epoch(stamp: str):
     """A log line's ISO-8601 UTC instant as a POSIX timestamp, or `None`.
 

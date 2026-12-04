@@ -802,7 +802,14 @@ meta.
   conditions, the instrument cadences, the SLO), the provenance (revision, the
   binary's sha256 and its own `--version` line, host identity, both calibration
   probes, and the load average the run started under) and the arm list; `samples` is one record per arm, round, scenario
-  and cell, each with its metrics, its typed absences and its evidence;
+  and cell, each with its metrics, its typed absences and its evidence — which
+  includes `carrier`: the endpoint's carrier at both edges of the cell's
+  window, the L4 pool's size per carrier, and the fallback, switch,
+  reachability and rebuild events the client logged inside it, read from the
+  daemons' own logs. `meta.molehill_switches` records every `MOLEHILL_*`
+  variable the run carried, because the daemons inherit the runner's
+  environment and a switch the record does not name is a switch a reader
+  cannot account for;
   `summary` is what the analysis derived from those samples — and
   `just bench report` recomputes it, because the samples are the evidence and
   the summary is a rendering of it. The load average is the host's, not the
@@ -835,6 +842,12 @@ published. It reports what it saw for every question and fails the ones a human
 must act on:
 
 - **coverage** — every cell the scenarios declared, for every arm;
+- **the bulk spine** — a stage that declared bulk streams carries a throughput
+  sample. A stage whose `iperf3` produced nothing still measured its arrivals,
+  so coverage counts it; the gate now refuses a subject or control stage that
+  declared bulk and carries none, and reports a reference peer's as a finding.
+  Two `l3` cells of the v1.0.0 record (`loss5@tunnel`, `udp_throttled@tunnel`)
+  are why: the arm's bulk never started and nothing failed;
 - **the endpoint invariant** — no L4 or peer arm dialed the backend it forwards
   to (a transparent arm is the documented exception: the visitor dials the
   address the client owns, and the client's kernel delivers it);

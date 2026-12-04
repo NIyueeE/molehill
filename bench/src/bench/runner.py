@@ -756,22 +756,16 @@ def build_results(camp: Campaign, pre: dict, provenance: dict, started: str) -> 
             # binaries) is exactly what a between-file comparison contrasts,
             # while a method key difference names files that measured
             # different things. The reader decides; the file has to say.
+            #
+            # Every `MOLEHILL_*` variable the process carries, not a list of the
+            # ones someone remembered: the daemons inherit this environment
+            # (`subprocess.Popen(env=dict(os.environ))` above), so a switch the
+            # list omits is a switch a run had and its record does not name.
+            # `MOLEHILL_TUNNEL_CARRIER_RULE` was exactly that.
             "molehill_switches": {
                 name: os.environ[name]
-                for name in sorted(
-                    {
-                        "MOLEHILL_DATA_CARRIER",
-                        "MOLEHILL_CARRIER_SWITCH_AT",
-                        "MOLEHILL_TUNNEL_SWITCH_AT",
-                        "MOLEHILL_L3_STATS",
-                        "MOLEHILL_MHD_STATS",
-                        "MOLEHILL_TUNNEL_STATS",
-                        "MOLEHILL_MHD_SEAL",
-                        "MOLEHILL_POOL_STATS",
-                        "MOLEHILL_STRIPE_COUNT",
-                    }
-                    & set(os.environ)
-                )
+                for name in sorted(os.environ)
+                if name.startswith("MOLEHILL_")
             },
             "started": started,
             "finished": "",

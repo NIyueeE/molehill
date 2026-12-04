@@ -1527,6 +1527,13 @@ def _stage_metrics(
         list(span.lane_logs), span.since, span.since + span.seconds
     )
     evidence["lane_duplicates"] = lane
+    # Which carrier carried the stage, and what the client decided about it
+    # inside the window: the arm's mode says `auto`, and the fallback, the
+    # re-probe and the lane policy are the difference between two cells that
+    # otherwise read the same.
+    evidence["carrier"] = inst.carrier_events(
+        list(span.lane_logs), span.since, span.since + span.seconds
+    )
     absent = _stage_absences(metrics, interaction, datagrams, churn, series)
     if share is None:
         absent["mhd_lane_dup_pct"] = inst.unavailable(
@@ -2326,6 +2333,9 @@ def _capacity_level(ctx: Ctx, level: int, settle: float, params: dict) -> Cell:
     built = _iperf_cell(Spot(ctx, window, f"L{level}"), result, metrics)
     built.evidence["series_log"] = str(log)
     built.evidence["streams"] = level
+    built.evidence["carrier"] = inst.carrier_events(
+        [ctx.work / "server.log", ctx.work / "client.log"], t0, t1
+    )
     return built
 
 

@@ -158,7 +158,8 @@ only third-party runtime dependency is the optional `plot` extra.
    after the sweep are fine; that is how the ritual lands it.
 5. `just bench gate benches/records/results-bench-vX.Y.Z.json \
    --baseline benches/records/results-bench-v<previous>.json`
-   — the gate: coverage (every cell the scenarios declared), the endpoint
+   — the gate: coverage (every cell the scenarios declared), the bulk spine (a
+   stage that declared bulk streams carries a throughput sample), the endpoint
    invariant, the SLO on the clean stages, the drift and wedge axes, the
    capacity ramp, and the regression half when a comparable baseline is given.
    It blocks the tag on a violation; a peer that misses the SLO is reported

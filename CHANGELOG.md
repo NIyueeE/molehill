@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bench records which carrier carried each cell. A staged or capacity
+  cell's evidence now carries `carrier`: the endpoint's carrier at both edges
+  of its window, the L4 pool's size per carrier, and the fallback, switch,
+  reachability and rebuild events the client logged inside it, read from the
+  daemons' logs. `meta.molehill_switches` records every `MOLEHILL_*` variable
+  a run carried — it listed nine by name and omitted
+  `MOLEHILL_TUNNEL_CARRIER_RULE`, which is the switch that arms the pool's
+  carrier rule. `just bench gate` gained the bulk-spine check: a stage that
+  declared bulk streams and carries no throughput sample fails for a subject
+  or control arm and is reported as a finding for a peer. The v1.0.0 release
+  record fails it on two `l3` cells (`loss5@tunnel`, `udp_throttled@tunnel`),
+  whose bulk never started.
+
 - `[client.control].default_remote_addr` is `[client.control].default_addr` and
   `[client.data].default_data_addr` is `[client.data].default_addr`: each key
   lost the word that repeated its table. The old names are refused with the

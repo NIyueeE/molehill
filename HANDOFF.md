@@ -121,6 +121,26 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
 > for the same reason the other nine keys use it.
 
+> **The carrier-policy validation, started 2026-12-04.** The harness half:
+>
+> - **A record could not say which carrier carried a cell.** A staged or
+>   capacity cell's evidence now carries `carrier`: the endpoint's carrier at
+>   both edges of the window, the L4 pool's size per carrier, and the fallback,
+>   switch, reachability and rebuild events the client logged inside it.
+>   `meta.molehill_switches` records every `MOLEHILL_*` variable a run carried;
+>   it listed nine by name and omitted `MOLEHILL_TUNNEL_CARRIER_RULE`.
+> - **`just bench gate` did not notice a stage with no bulk.** The bulk-spine
+>   check does: a stage that declared bulk streams and carries no throughput
+>   sample fails for a subject or control arm, and is a finding for a peer. The
+>   v1.0.0 record fails it on `l3` `loss5@tunnel` and `udp_throttled@tunnel` —
+>   the arm's bulk never started, and the record was green.
+> - **What the v1.0.0 run's own logs show** (`~/tmp/bench-20261203-080101`,
+>   still on disk): the L4 arm fell back once, at `udp_blocked@tunnel`, and
+>   never logged a return; the L3 arm switched mhd → tcp on quality evidence
+>   during visitor-side `rtt100`, gave a drain up after 30 s, was rebuilt
+>   24 minutes later and returned to mhd on a reachability event, and its
+>   `udp_blocked@tunnel` fallback printed no INFO line at all.
+
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
 > shaped cell tied and a release run could compare arms only on a clean path. The product's own feedback channel therefore could
