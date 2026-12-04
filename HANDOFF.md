@@ -28,6 +28,46 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > below are historical; where they describe an in-flight run or an older record,
 > this p3330 state supersedes them.
 
+> **2026-12-04 — the release branch is green again; what is left before a tag.**
+> `feat/v1.0.0` left `867fde4` with four failing CI checks and is now
+> twenty-one commits ahead. The run at `7932bd2` is 21/21; the tag checklist
+> asks for a green run on the commit being tagged, so read the latest run
+> rather than that number. What the four were, and what fixing them turned up:
+>
+> - **bench selfcheck** needed matplotlib in a fresh venv. The plotter's
+>   backend is bound on first use now, so the gate needs no plot extra and the
+>   tables stay pure.
+> - **feature powerset** failed at combination 15 of 97, and `--keep-going`
+>   showed fourteen more that had never compiled: `multiplex` without
+>   `noise`/`mhd` (the `owned_write` module gate) and `mhd,server` without
+>   `client` (`read_ack` and the length it reads).
+> - **macOS and Windows** did not compile (the non-Linux `receive` signature,
+>   `SO_REUSEPORT`), and Windows' first run then failed two integration tests:
+>   the non-Linux arms treated two transient Windows UDP errors
+>   (`WSAECONNRESET`, `WSAENOBUFS`) as fatal, and a listener's dispatcher is
+>   its socket's only reader.
+> - **The carrier review** found `mem::forget` on the pump's `JoinHandle` (one
+>   leaked task allocation per lane, both ends), refusal counters counted two
+>   or three times per datagram, and a per-datagram `warn!` on an oversized
+>   UDP packet.
+> - **The waiver audit** (109 waivers, every one with a reason) narrowed three
+>   of the four over-broad ones; `transport/stats.rs` keeps a module-level
+>   `allow(dead_code)`, which `docs/lint-policy.md` now names as the third
+>   sanctioned exception.
+> - **`snow`** is the crates.io 0.10.3, which requires `curve25519-dalek 5.1`
+>   itself: `vendor/snow` and the `[patch.crates-io]` section are gone, and the
+>   published crate resolves the same version the binaries are built from.
+>
+> **Still open.** The benchmark record predates this tree (the bench and the
+> carrier both moved), so a fresh sweep is required and `just tag-check` says
+> so; the dated `## [1.0.0]` section takes the tag day's date. Deliberately not
+> done: the powerset is not warning-clean (dozens of dead-code and
+> unused-import warnings in feature-poor combinations). The non-Linux arms'
+> behaviour is verified by CI's macOS and Windows legs; flipping the platform
+> predicate and compiling — and linting — on Linux is the local proxy, and it
+> is what showed that those arms did not satisfy this repository's lint set
+> until the read buffer moved into the pump's `Batch`.
+
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
 > shaped cell tied and a release run could compare arms only on a clean path. The product's own feedback channel therefore could
