@@ -1842,28 +1842,45 @@ impl TunnelPool {
         let Some(last) = previous.replace(now.clone()) else {
             return; // a first sample is a baseline, not a window
         };
-        let verdict = carrier_rule_verdict(&last, &now);
+        let stopped = carrier_rule_verdict(&last, &now);
         // The suspicion half: the worst re-sent share on any tunnel carrying
-        // material traffic. The delivery verdict above names a tunnel that
-        // *stops* delivering; the share names a sender that is *fighting* the
-        // path — on the policed condition it is the only local signal that
-        // fires at all (measured: 27 % there, delivery pinned at 99 % by the
-        // ARQ's own re-sends), and it fires on a merely lossy path too, which
-        // is why what it earns is a probe rather than a move.
+        // material traffic. The verdicts above name a tunnel that is *losing*;
+        // the share names a sender that is *fighting* the path, and it fires on
+        // a merely lossy path too, which is why what it earns is a probe rather
+        // than a move.
         let share = carrier_rule_suspicion(&last, &now);
-        self.log_window(&last, &now, verdict.is_some(), share);
+        let degraded = carrier_rule_degraded(&last, &now);
+        self.log_window(&last, &now, stopped.is_some() || degraded.is_some(), share);
         // An active probe is judged on every window, whether or not a
         // suspicion fired in it: the probe's verdict comes from the two
         // carriers' carried bytes, and gating it on the sender would gate the
         // answer on the metric measured to be the wrong shape.
         self.probe_judge(&last, &now);
         drop(previous);
-        let Some((tunnel_id, share_pct)) = verdict else {
-            // No delivery verdict: the streak resets (one clean tick is
-            // enough — the confirm ticks exist to ride out bursts, not to
-            // require a unanimous history). A share suspicion starts a probe
-            // directly: it needs no confirm streak, because nothing moves on
-            // it — the probe measures and the comparison decides.
+        // A tunnel that stopped delivering, or one that is both re-sending and
+        // delivering less than it was handed, is losing: the carrier is the
+        // problem, and the answer is the other one.
+        let losing = match (stopped, degraded) {
+            (Some((id, pct)), _) => Some((
+                id,
+                format!("tunnel {id} delivered {pct:.1}% of what the peer handed it"),
+            )),
+            (None, Some((id, share_pct, delivery_pct))) => Some((
+                id,
+                format!(
+                    "tunnel {id} re-sent {share_pct:.1}% of its datagrams and delivered \
+                     {delivery_pct:.1}% of what the peer handed it"
+                ),
+            )),
+            (None, None) => None,
+        };
+        let Some((tunnel_id, why)) = losing else {
+            // Nothing is losing: the streak resets (one clean tick is enough —
+            // the confirm ticks exist to ride out bursts, not to require a
+            // unanimous history). A share suspicion on a tunnel that still
+            // delivers starts a probe directly: it needs no confirm streak,
+            // because nothing moves on it — the probe measures and the
+            // comparison decides.
             if share.is_some() && self.probe_step() {
                 return;
             }
@@ -1887,68 +1904,50 @@ impl TunnelPool {
         }
         *streak = 0;
         drop(streak);
-        // The suspicion is confirmed — but the sender's own share cannot tell
-        // a policed carrier from a merely lossy one (measured, round 6: it
-        // fires on both classes), so the confirmed move is a **probe**, not a
-        // flip: hand one tunnel to the other carrier and let the two carry
-        // the same path side by side. `probe_step` starts it, or `false`
-        // means no probe is possible right now (a one-tunnel pool, a handover
-        // already in flight, the backoff still running) and the flip below
-        // is what the suspicion earned instead.
-        if self.probe_step() {
-            return;
-        }
-        // The move: exclude the tunnel from new placements, and flip the
-        // endpoint's choice so every later dial rides TCP under the switch
-        // cooldown. `prefer` is refused inside the cooldown — then the
-        // handover does not start either: a carrier that cannot change yet
-        // must not have a tunnel taken out of service for it.
-        let switched = self
-            .inner
-            .shared
-            .carrier_choice
-            .as_deref()
-            .is_none_or(|choice| {
-                choice.prefer(
-                    Carrier::Tcp,
-                    &format!(
-                        "tunnel {tunnel_id} re-sent {share_pct:.1}% of its datagrams over the window"
-                    ),
-                )
-            });
-        if !switched {
+        // The move. **The endpoint's choice first**, so every later repair dials
+        // the other carrier: that is the fallback's own mechanism, on measured
+        // evidence instead of on a dial that happened to fail. The convicted
+        // tunnel's handover follows and is best effort — on the path that armed
+        // the verdict a tunnel can die while it drains, and the ordinary repair
+        // then refills the pool on the carrier the choice now names. The first
+        // cut probed first, and the probe could not finish on the very path it
+        // was built for: its handover drained a tunnel the policer killed, the
+        // pool stayed on the losing carrier, and the service did not come back
+        // (`HANDOFF.md`, "the rule fires — and cannot finish").
+        let choice = self.inner.shared.carrier_choice.as_deref();
+        let switched = choice.is_none_or(|choice| choice.prefer(Carrier::Tcp, &why));
+        if !switched && choice.is_some_and(|choice| choice.carrier() != Carrier::Tcp) {
             debug!(
                 pool = %self.inner.shared.key,
                 "carrier rule: move to tcp deferred by the switch cooldown"
             );
             return;
         }
-        self.move_convicted_tunnel(tunnel_id, share_pct);
+        self.move_convicted_tunnel(tunnel_id, &why);
     }
 
-    /// The move a confirmed delivery verdict earns: hand the convicted tunnel
+    /// The move a confirmed losing verdict earns: hand the convicted tunnel
     /// to TCP through the handover, preferring it over the emptiest member.
     ///
     /// The verdict names a tunnel, but the handover's own selection is
     /// least-loaded-first; asking for the convicted id is what makes the log's
-    /// "handing it over" describe the tunnel that actually left.
-    fn move_convicted_tunnel(&self, convicted: usize, share_pct: f64) {
+    /// "handing it over" describe the tunnel that actually left. Best effort by
+    /// design: the endpoint's choice has already moved, so a tunnel that dies
+    /// instead of draining is replaced on the other carrier.
+    fn move_convicted_tunnel(&self, convicted: usize, why: &str) {
         if let Some(moved) = self.begin_handover_on(Carrier::Mhd, Carrier::Tcp, Some(convicted)) {
             if moved == convicted {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
-                    share = format!("{share_pct:.1}%"),
-                    "carrier rule: tunnel re-sent its share of the window; \
-                     handing it over to tcp"
+                    "carrier rule: {why}; handing it over to tcp"
                 );
             } else {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
                     convicted,
-                    share = format!("{share_pct:.1}%"),
-                    "carrier rule: the convicted tunnel cannot drain right now; \
+                    "carrier rule: {why}, and the convicted tunnel cannot drain right now; \
                      handing over the least-loaded one"
                 );
             }
@@ -2884,31 +2883,15 @@ impl TunnelPool {
         // falls through every tunnel in turn — so a pool that cannot satisfy it (it
         // rides one carrier, or its member refuses) serves the open exactly as it
         // did before this rule existed.
-        // While a carrier probe runs, every new stream the visitor opens is
-        // routed to the probe tunnel first: the comparison is meaningless
-        // unless the probed carrier carries traffic, and a probe that sits
-        // idle measures nothing while the incumbent's windows keep confirming
-        // its own lead (measured: four probes gave back on a first window of
-        // zero carried bytes against 3 MB/s on the incumbent — an idle
-        // tunnel, not a verdict). A stream here is one open; the probe's
-        // budget is seconds, and the drain hands its streams back if the
-        // verdict is Revert.
-        #[cfg(feature = "client")]
-        if let Some((probed, _)) = self
-            .inner
-            .shared
-            .probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            && let Some(probe_index) = state
-                .entries
-                .iter()
-                .position(|entry| entry.phase == TunnelPhase::Serving && entry.carrier == probed)
-        {
-            order.retain(|index| *index != probe_index);
-            order.insert(0, probe_index);
-        }
+        // **A probe is one tunnel among the pool's, and placement treats it
+        // like any other.** The first cut routed every new stream to the probe
+        // tunnel first, so that the probed carrier would carry something; on
+        // short-lived traffic that made the comparison a statement about
+        // placement rather than about carriers — the incumbents drained while
+        // the probe took every new stream, and any probe read "materially
+        // more". A probe that carries nothing is now handled where it belongs,
+        // by the verdict: below its bytes floor the window holds rather than
+        // reverts, and the budget gives the tunnel back.
         // The group's own tunnels first: a stripe takes one its siblings do not
         // have yet, and only when every tunnel is already part of the group (a
         // pool the group cannot spread over) does the exclusion give way — the
@@ -3801,6 +3784,17 @@ const CARRIER_RULE_MIN_HANDED_BYTES: u64 = 64 * 1024;
 /// framing, a stream retiring mid-window) are a few percent, not tens.
 const CARRIER_RULE_MIN_DELIVERY_PCT: f64 = 60.0;
 
+/// The delivery ratio below which a tunnel that is *also* re-sending is judged
+/// to be losing, in percent — the degraded verdict's ceiling.
+///
+/// 90 % is the measured gap, not a guess: the loaded tunnel under the `chatty`
+/// workload's policer read 81 % delivered with a 16 % re-sent share, and the
+/// same tunnels read 96-100 % with 0 % on the clean path either side. The
+/// stopped verdict's 60 % stays where it is; this one exists because a reliable
+/// carrier only shows a delivery gap once its ARQ cannot keep up, and by then a
+/// fifth of the traffic is already late.
+const CARRIER_RULE_DEGRADED_DELIVERY_PCT: f64 = 90.0;
+
 /// How many maintenance ticks make one judgement window (50 ms each: a second).
 ///
 /// Lengthening the window is what lets a *slow* carrier be judged at all; the
@@ -4031,6 +4025,53 @@ fn carrier_rule_suspicion(previous: &HealthSample, now: &HealthSample) -> Option
         };
         if share >= CARRIER_RULE_SUSPICION_SHARE_PCT && worst.is_none_or(|best| share > best) {
             worst = Some(share);
+        }
+    }
+    worst
+}
+
+/// The tunnel that is both fighting the path and delivering less than it was
+/// handed: `(tunnel id, re-sent share, delivery percent)`, worst delivery
+/// first.
+///
+/// The stopped verdict ([`carrier_rule_verdict`]) waits for a tunnel to deliver
+/// under 60 %, which on a reliable carrier means waiting for it to *stop*: mhd
+/// re-sends until the bytes arrive, so a policed path surfaces as a delivery
+/// gap only once the ARQ cannot keep up. The pair measured on the `chatty`
+/// workload under a 1 250 packets/s policer is 16 % re-sent with 81 % delivered,
+/// against 0 % and 96-100 % on the same tunnels before the policer — a tunnel
+/// losing a fifth of what it was handed while re-sending a sixth of what it
+/// sends is not a path to measure, it is a carrier to leave. Requiring *both*
+/// signals keeps a merely lossy path (re-sending, delivering) a probe's
+/// subject.
+#[cfg(feature = "client")]
+fn carrier_rule_degraded(previous: &HealthSample, now: &HealthSample) -> Option<(usize, f64, f64)> {
+    let mut worst: Option<(usize, f64, f64)> = None;
+    for (id, (emitted_now, resent_now, delivered_now, handed_now)) in now {
+        let Some((_, (out_prev, resent_prev, delivered_prev, handed_prev))) =
+            previous.iter().find(|(p, _)| p == id)
+        else {
+            continue;
+        };
+        let handed = handed_now.saturating_sub(*handed_prev);
+        if handed < CARRIER_RULE_MIN_HANDED_BYTES {
+            continue;
+        }
+        let Some(share) = window_share_pct(
+            emitted_now.saturating_sub(*out_prev),
+            resent_now.saturating_sub(*resent_prev),
+        ) else {
+            continue;
+        };
+        if share < CARRIER_RULE_SUSPICION_SHARE_PCT {
+            continue;
+        }
+        let delivery = delivery_pct(delivered_now.saturating_sub(*delivered_prev), handed);
+        if delivery >= CARRIER_RULE_DEGRADED_DELIVERY_PCT {
+            continue;
+        }
+        if worst.is_none_or(|(_, _, best)| delivery < best) {
+            worst = Some((*id, share, delivery));
         }
     }
     worst
@@ -4500,6 +4541,161 @@ mod tests {
         assert_eq!(carrier_rule_verdict(&before, &joined), None);
     }
 
+    /// The degraded verdict: a tunnel that is both re-sending and delivering
+    /// less than it was handed. Re-sending alone is a probe's subject and
+    /// delivering badly alone is the stopped verdict's; the pair is the shape
+    /// measured under the `chatty` profile's policer (16 % re-sent, 81 %
+    /// delivered) against the clean path's (0 %, 96-100 %).
+    #[test]
+    fn the_carrier_rule_judges_a_tunnel_that_is_fighting_and_losing() {
+        const MIB: u64 = 1 << 20;
+        let before = vec![(7usize, (100_000u64, 1u64, 5 * MIB, 5 * MIB))];
+        // 11.4 % re-sent, 98.75 % delivered: a path to measure, not a verdict.
+        let fighting = vec![(7, (200_000, 11_401, 5 * MIB + 7_900_000, 13 * MIB))];
+        assert_eq!(
+            carrier_rule_degraded(&before, &fighting),
+            None,
+            "re-sending while delivering is a probe's subject"
+        );
+        // The same re-sends with 81 % of the 8 MiB delivered: both signals.
+        let losing = vec![(7, (200_000, 11_401, 5 * MIB + 6_815_744, 13 * MIB))];
+        let (id, share, delivery) =
+            carrier_rule_degraded(&before, &losing).expect("both signals are the verdict");
+        assert_eq!(id, 7);
+        assert!((share - 11.4).abs() < 0.5, "{share}");
+        assert!((delivery - 81.3).abs() < 0.5, "{delivery}");
+        // Delivering badly without re-sending is the stopped verdict's.
+        let silent = vec![(7, (200_000, 1, 5 * MIB + 1_200_000, 13 * MIB))];
+        assert_eq!(carrier_rule_degraded(&before, &silent), None);
+    }
+
+    /// A confirmed losing verdict moves the **endpoint's choice**, so every
+    /// later repair dials the other carrier — the fallback's own mechanism, on
+    /// measured evidence instead of on a dial that happened to fail — and hands
+    /// the convicted tunnel over without probing first. The first cut probed
+    /// first, and the probe could not finish on the path that armed it.
+    #[cfg(feature = "mhd")]
+    #[tokio::test]
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+    )]
+    async fn a_confirmed_losing_verdict_moves_the_endpoints_choice() {
+        // SAFETY: single-threaded test process; read at this pool's creation
+        // (below), before any other pool in the suite is built.
+        unsafe {
+            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
+        }
+        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
+        let counters: Vec<std::sync::Arc<TunnelCounters>> = {
+            let state = pool.inner.state.lock();
+            state
+                .entries
+                .iter()
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
+                .collect()
+        };
+        let mut seq = 0u8;
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
+            seq = seq.wrapping_add(1);
+            for counters in &counters {
+                counters
+                    .delivered
+                    .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
+                counters.note_peer_health(arq, handed, seq);
+            }
+        };
+        window(7 << 20, 8 << 20, (100_000, 1_000));
+        for _ in 0..20 {
+            pool.carrier_rule_step();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "a healthy window moves nothing"
+        );
+
+        // The degraded pair — a tenth re-sent, 81 % delivered — for the three
+        // windows the rule confirms over.
+        for _ in 0..3 {
+            window(6_500_000, 8 << 20, (100_000, 10_000));
+            for _ in 0..20 {
+                pool.carrier_rule_step();
+            }
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "the verdict moved the endpoint: {:?}",
+            pool.snapshot()
+        );
+        assert!(
+            pool.inner.shared.probe.lock().unwrap().active.is_none(),
+            "a losing verdict does not probe"
+        );
+        assert!(
+            pool.snapshot().handover.is_some(),
+            "and it hands the convicted tunnel over: {:?}",
+            pool.snapshot()
+        );
+        drop(pool);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+
+    /// A probe is one tunnel among the pool's: new streams are spread over all
+    /// of them, not routed to the probe first. The first cut put the probe
+    /// first in every placement, which on short-lived traffic made the
+    /// incumbents drain and every probe read "materially more" — a statement
+    /// about placement rather than about carriers.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_probe_tunnel_is_placed_like_any_other() {
+        let (pool, _rxs) = duplex_pool_on(Carrier::Mhd, 3, 3);
+        {
+            let mut state = pool.inner.state.lock();
+            state.entries.push(PoolEntry {
+                carrier: Carrier::Tcp,
+                phase: TunnelPhase::Serving,
+                tunnel: as_lane(duplex_tunnel()),
+                _shutdown: tokio::sync::watch::channel(false).0,
+            });
+        }
+        pool.inner.shared.probe.lock().unwrap().active =
+            Some((Carrier::Tcp, std::time::Instant::now()));
+        let mut streams = Vec::new();
+        for _ in 0..8 {
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
+        }
+        let per_tunnel: Vec<(usize, Carrier)> = pool
+            .snapshot()
+            .tunnels
+            .iter()
+            .map(|(streams, _, _, carrier)| (*streams, *carrier))
+            .collect();
+        let probe_streams: usize = per_tunnel
+            .iter()
+            .filter(|(_, carrier)| *carrier == Carrier::Tcp)
+            .map(|(streams, _)| *streams)
+            .sum();
+        let incumbent_streams: usize = per_tunnel
+            .iter()
+            .filter(|(_, carrier)| *carrier == Carrier::Mhd)
+            .map(|(streams, _)| *streams)
+            .sum();
+        assert!(
+            probe_streams > 0 && incumbent_streams > 0,
+            "eight opens over three mhd tunnels and one probe use both: {per_tunnel:?}"
+        );
+        assert!(
+            probe_streams <= 3,
+            "the probe takes a share, not every stream: {per_tunnel:?}"
+        );
+    }
+
     /// The probe lifecycle on a real pool: the delivery signal confirms, a
     /// tunnel is handed to the other carrier, and the *carried bytes* decide —
     /// more, and the endpoint's choice moves (`prefer` is the authority, the
@@ -4532,18 +4728,18 @@ mod tests {
         // Baseline window: the peer hands both tunnels 8 MiB and this end
         // delivers nearly all of it — then the losing windows the rule reads.
         let mut seq = 0u8;
-        let mut handed_total: u64 = 0;
-        let mut window = |delivered: u64, handed: u64| {
+        // Deltas in: the peer's report is a delta since its last one, and this
+        // end's own counter is cumulative for the connection's life.
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
             seq = seq.wrapping_add(1);
-            handed_total = handed_total.saturating_add(handed);
             for counters in &counters {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed, seq);
+                counters.note_peer_health(arq, handed, seq);
             }
         };
-        window(7 << 20, 8 << 20);
+        window(7 << 20, 8 << 20, (100_000, 1_000));
         for _ in 0..20 {
             pool.carrier_rule_step();
         }
@@ -4552,10 +4748,13 @@ mod tests {
             "a delivering window starts nothing"
         );
 
-        // Losing windows until the suspicion confirms and the probe starts:
-        // the peer keeps handing 8 MiB, this end delivers 1 MiB — 12.5 %.
+        // Suspicious windows until the probe starts: the peer keeps handing
+        // 8 MiB and this end delivers 95 % of it while re-sending a tenth of
+        // its datagrams — the shape a merely lossy path has, which is what a
+        // probe is for. A tunnel that is *losing* does not probe any more: it
+        // moves the endpoint's choice (see the verdict tests below).
         for _ in 0..200 {
-            window(1 << 20, 8 << 20);
+            window(7_600_000, 8 << 20, (100_000, 10_000));
             for _ in 0..20 {
                 pool.carrier_rule_step();
             }
@@ -4584,8 +4783,9 @@ mod tests {
         // Wait for the handover to dial the probe's replacement, then let the
         // probe tunnel carry materially more than the incumbent tunnels: the
         // written half of the byte counters is what `probe_carried_bytes`
-        // differences, and a window of 4 MiB against 1 MiB is 4x — past the
-        // 1.5x edge with the measured 1.9x+ of the divergent cells to spare.
+        // differences, and the window below is 16 MiB against 8.6 — 1.86x,
+        // past the 1.5x edge with the measured 1.9x+ of the divergent cells to
+        // spare.
         for _ in 0..400 {
             pool.maintain().await;
             if pool.probe_tunnel_of(probed).is_some() {
@@ -4596,9 +4796,9 @@ mod tests {
         let probe_id = pool
             .probe_tunnel_of(probed)
             .expect("the probe's tunnel arrives with the handover's dial");
-        // One more losing window so the suspicion's health sample has a
+        // One more suspicious window so the suspicion's health sample has a
         // baseline, then the probe's carrying window.
-        window(1 << 20, 8 << 20);
+        window(7_600_000, 8 << 20, (100_000, 10_000));
         let probe_counters: std::sync::Arc<TunnelCounters> = {
             let state = pool.inner.state.lock();
             state
@@ -4608,9 +4808,11 @@ mod tests {
                 .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .expect("the probe tunnel is held")
         };
+        // 16 MiB on the probe against the 8.6 MiB the incumbent carried in the
+        // same window: 1.86x, past the 1.5x edge.
         probe_counters
             .delivered
-            .fetch_add(4 << 20, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(16 << 20, std::sync::atomic::Ordering::Relaxed);
         for counters in &counters {
             if !std::sync::Arc::ptr_eq(counters, &probe_counters) {
                 counters
@@ -4659,23 +4861,23 @@ mod tests {
                 .collect()
         };
         let mut seq = 0u8;
-        let mut handed_total: u64 = 0;
-        let mut window = |delivered: u64, handed: u64| {
+        // Deltas in: the peer's report is a delta since its last one, and this
+        // end's own counter is cumulative for the connection's life.
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
             seq = seq.wrapping_add(1);
-            handed_total = handed_total.saturating_add(handed);
             for counters in &counters {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed, seq);
+                counters.note_peer_health(arq, handed, seq);
             }
         };
-        window(7 << 20, 8 << 20);
+        window(7 << 20, 8 << 20, (100_000, 1_000));
         for _ in 0..20 {
             pool.carrier_rule_step();
         }
         for _ in 0..200 {
-            window(1 << 20, 8 << 20);
+            window(7_600_000, 8 << 20, (100_000, 10_000));
             for _ in 0..20 {
                 pool.carrier_rule_step();
             }
@@ -4704,7 +4906,7 @@ mod tests {
         let probe_id = pool
             .probe_tunnel_of(probed)
             .expect("the probe's tunnel arrives");
-        window(1 << 20, 8 << 20);
+        window(7_600_000, 8 << 20, (100_000, 10_000));
         // The probe carries a *tenth* of the incumbent average: a clear
         // Revert — and above the idle-window floor, so the comparison is a
         // measurement and not the routing artifact the floor exists to hold.

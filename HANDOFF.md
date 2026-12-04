@@ -203,6 +203,23 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   probe even when delivery is fine; a tunnel that is both re-sending and
 >   delivering less than it was handed is losing, whatever the 60 % floor.
 >   (4) A move never comes back: a TCP pool has no signal to probe mhd with.
+> - **Redesigned and re-measured (2026-12-04).** A confirmed losing verdict —
+>   stopped, or fighting and losing (≥ 4 % re-sent *and* < 90 % delivered) —
+>   moves the endpoint's choice and hands the convicted tunnel over, with no
+>   probe first; a probe is placed like any other tunnel. Unit tests cover the
+>   degraded verdict, the flip and the placement. Four runs
+>   (`~/tmp/c2-{p,l}-{off,on}.json`):
+>   - **policed**: both runs fell back to TCP on a failed repair dial within
+>     seconds and carried 192 / 200 connections/s; the rule never confirmed a
+>     verdict first. Its best case here is the one the fallback already covers.
+>   - **lossy (5 % on the tunnel leg)**: the short-connection load collapses on
+>     mhd with the rule off *and* on — 0.36 / 0.34 connections/s, a 2.8 s median
+>     setup — because the verdicts need 64 KiB/s handed per tunnel and a load
+>     that stalls has none. The lever there is the carrier's own stream open
+>     under loss, not a carrier rule.
+>   **So the rule stays off.** Nothing in these runs shows it improving a cell;
+>   what they show is where the problem is (mhd's short-connection behaviour
+>   under loss, and a fallback that depends on a dial failing).
 > - **So the default stays off, and what is left is a design question.** The
 >   three shapes the rule could meet each fail it differently: chatty TCP is
 >   under the suspicion floor, bulk is on TCP by class, and a long-lived UDP

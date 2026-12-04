@@ -40,6 +40,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The pool's carrier rule acts on a losing verdict without probing first. A
+  tunnel that stops delivering, or that is both re-sending and delivering less
+  than 90 % of what the peer handed it, now moves the endpoint's carrier
+  decision — so every later repair dials the other carrier, the fallback's own
+  mechanism on measured evidence — and hands the convicted tunnel over. It
+  probed first, and the probe's handover could not complete on the path that
+  armed it: the drained tunnel died, ordinary repair refilled the pool on the
+  losing carrier, and the service did not come back. A probe is also placed
+  like any other tunnel now; routing every new stream to it first made the
+  comparison a statement about placement on short-lived traffic. The rule stays
+  off by default: it has not been measured to improve a cell.
+
 - The server reports an mhd lane's health to the end that dialed it. A client's
   pool judges a tunnel on both ends' ARQ counters and on the bytes the peer
   handed it, and no server ever sent either for an mhd lane: the reporter was
