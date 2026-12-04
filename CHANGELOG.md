@@ -225,6 +225,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set in `assets/` are that run; the published tables in `README.md` and
   `docs/benchmarks.md` are generated from it.
 
+- The logo is a new mark: the mole in its burrow, with the tunnel's two ends on
+  either side of the ring (`assets/molehill.svg`). It is drawn for a light and a
+  dark page, and follows the reader's colour scheme.
+
 ### Security
 
 - `curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620 (a scalar
