@@ -266,7 +266,7 @@ default_token = "change-me" # 必填。必须与 `[server].default_token` 一致
 
 [client.control]
 default_remote_addr = "example.com:2333" # 必填。服务端地址
-# default_heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在启动时被拒绝(否则会把健康的服务端判死);设为 0 禁用检测
+# default_heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,并作为该会话的致命错误结束(下限取决于服务端当时声明的节奏;否则会把健康的服务端判死);设为 0 禁用检测
 retry_backoff_max = 30 # 可选。重连退避的上限,而非固定间隔:延迟按 3 倍增长并带抖动,最高不超过该值(抖动会让单次睡眠最长达到该上限的两倍)。不设置 = 自适应:随着连续失败次数增长依次为 1、2、4、8、16、32、60 秒。设置该值会把每次故障的上限固定下来
 
 [client.data]
@@ -882,8 +882,10 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 
 - 客户端根据服务端在会话确认里声明的节奏推导超时:`max(10 秒, 2 ×
   server.control.heartbeat_interval + 5 秒)`。除非需要别的取值,`client.control.default_heartbeat_timeout`
-  保持不设置;低于推导下限的取值会在启动时被拒绝,并在消息中同时给出服务端的
-  间隔与所需下限。
+  保持不设置;低于推导下限的取值会在会话连接时被拒绝,消息中同时给出服务端的
+  间隔与所需下限——该会话以一条 `ERROR` 结束且不再重试,进程与它的其他会话
+  继续运行。下限取决于服务端当时声明的节奏,因此适合空闲服务端的取值(节奏
+  30 秒,下限 65 秒)会被繁忙的服务端拒绝(节奏 60 秒,下限 125 秒)。
 - 一条会话只有一个计时器,因此超时是会话级的事实:服务无法覆盖它(该键已
   移除——见上方的迁移表),因为想要更快检测的服务仍会与同胞服务共用这个
   计时器。`client.control.default_heartbeat_timeout` 设为 0 则禁用检测。
@@ -960,7 +962,7 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 | 客户端出现 `Authentication failed` | 客户端与服务端的 `default_token` 不一致。 |
 | `Failed to connect to <addr>: Connection refused` | 服务端未运行、`client.control.default_remote_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
 | 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`client.control.default_remote_addr`、`client.services.<name>.remote_addr`、`client.data.default_data_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
-| 反复出现 `Heartbeat timed out` | 网络路径丢弃了连接,或服务端卡住。配置值*低于*推导下限不会出现在这里——它在启动时就被拒绝。 |
+| 反复出现 `Heartbeat timed out` | 网络路径丢弃了连接,或服务端卡住。配置值*低于*推导下限不会出现在这里——它在会话连接时就被拒绝。 |
 | Noise 握手失败 | 密钥对不匹配:每端都需要自己的私钥和对方的公钥。 |
 | 启动时拒绝 `[client.transport]` / `[server.transport]` | 线协议表已移动;改写 `[client.noise]` / `[server.noise]`(见上方迁移)。 |
 | UDP 流量不通 | 检查 `protocol = "udp"`;大于 `udp_buffer_size` 的数据报会被截断到该大小;空闲映射在其自适应寿命后超时。 |
