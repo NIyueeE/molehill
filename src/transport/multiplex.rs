@@ -1855,8 +1855,15 @@ impl TunnelPool {
         // suspicion fired in it: the probe's verdict comes from the two
         // carriers' carried bytes, and gating it on the sender would gate the
         // answer on the metric measured to be the wrong shape.
-        self.probe_judge(&last, &now);
+        let concluded = self.probe_judge(&last, &now);
         drop(previous);
+        if concluded {
+            // This window *was* the probe's evidence, and its verdict has been
+            // acted on. Reading the same window again as a suspicion would start
+            // the next probe at once — on the carrier the pool has just been
+            // moved to.
+            return;
+        }
         // A tunnel that stopped delivering, or one that is both re-sending and
         // delivering less than it was handed, is losing: the carrier is the
         // problem, and the answer is the other one.
@@ -2086,13 +2093,16 @@ impl TunnelPool {
 
     /// Judge the running probe on one window: the pool carrier's per-tunnel
     /// carried bytes against the probe tunnel's, acted on when they separate.
+    /// Answers whether this window **concluded** a probe (a verdict acted on,
+    /// or the budget expiring), which the caller must not read again as a
+    /// suspicion.
     ///
     /// A probe that stays inconclusive for [`CARRIER_RULE_PROBE_MAX`] is
     /// given back (and its backoff starts) here rather than by `probe_step`,
     /// because this is where the windows are — the caller already took the
     /// health sample the verdict reads.
     #[cfg(feature = "client")]
-    fn probe_judge(&self, last: &HealthSample, now: &HealthSample) {
+    fn probe_judge(&self, last: &HealthSample, now: &HealthSample) -> bool {
         let seconds = f64::from(CARRIER_RULE_WINDOW_TICKS) * 0.05;
         let probe_tunnel = {
             let probe = self
@@ -2124,15 +2134,15 @@ impl TunnelPool {
                         );
                         self.begin_handover(probed, self.inner.shared.carrier);
                     }
-                    return;
+                    return true;
                 }
-                None => return,
+                None => return false,
             }
         };
         let Some(probe_id) = self.probe_tunnel_of(probe_tunnel) else {
             // The probe's tunnel is gone (a repair removed it, or the handover
             // that dialled it has not completed): there is nothing to compare.
-            return;
+            return false;
         };
         let (chosen_bytes, probe_bytes) = probe_carried_bytes(last, now, probe_id);
         #[expect(
@@ -2143,74 +2153,87 @@ impl TunnelPool {
         let (chosen_per_s, probe_per_s) =
             (chosen_bytes as f64 / seconds, probe_bytes as f64 / seconds);
         // A probe whose window carried (near) nothing has not been measured:
-        // placement routes new streams to it, but a window can close before
-        // the first open lands. Judging an idle tunnel against a busy
+        // it is placed like any other tunnel, so a window can close before an
+        // open lands on it. Judging an idle tunnel against a busy
         // incumbent reads "carries less" on zero evidence and gives the probe
         // back — measured, four probes in a row reverted on exactly that
         // artifact. Hold until the probed carrier has carried material
         // traffic; the budget expires it if the routing never fills it.
         if probe_per_s < CARRIER_RULE_PROBE_MIN_BYTES_PER_S {
-            return;
+            return false;
         }
         match probe_verdict(chosen_per_s, probe_per_s) {
-            ProbeVerdict::Hold => {}
-            ProbeVerdict::Move => {
-                if !self.probe_conclude(probe_tunnel) {
-                    return;
-                }
-                info!(
-                    pool = %self.inner.shared.key,
-                    probe_bytes_per_s = format!("{probe_per_s:.0}"),
-                    chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
-                    "carrier rule: the probe's carrier carries materially more; \
-                     moving the pool to it"
-                );
-                let switched = self
-                    .inner
-                    .shared
-                    .carrier_choice
-                    .as_deref()
-                    .is_none_or(|choice| {
-                        choice.prefer(
-                            probe_tunnel,
-                            &format!(
-                                "probe tunnel carried {probe_per_s:.0} B/s against \
-                                 {chosen_per_s:.0} B/s on the pool's carrier"
-                            ),
-                        )
-                    });
-                if switched {
-                    // The probe's tunnel is the seed of the new carrier: the
-                    // move hands a tunnel of the *old* carrier to the probed
-                    // one, which is what flips the pool's entries over.
-                    self.begin_handover(self.inner.shared.carrier, probe_tunnel);
-                }
-            }
-            ProbeVerdict::Revert => {
-                if !self.probe_conclude(probe_tunnel) {
-                    return;
-                }
-                // The probed carrier carried less: the suspicion was a lossy
-                // path, not a policed one, and probing again at the next
-                // window would be churn. The backoff is what makes a healthy
-                // path pay one split tunnel for half a minute and nothing
-                // after ([`CARRIER_RULE_PROBE_BACKOFF`]).
-                self.inner
-                    .shared
-                    .probe
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .backoff_until = Some(std::time::Instant::now() + CARRIER_RULE_PROBE_BACKOFF);
-                info!(
-                    pool = %self.inner.shared.key,
-                    probe_bytes_per_s = format!("{probe_per_s:.0}"),
-                    chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
-                    "carrier rule: the probe's carrier carries materially less; \
-                     giving the tunnel back and backing off"
-                );
-                self.begin_handover(probe_tunnel, self.inner.shared.carrier);
-            }
+            ProbeVerdict::Hold => false,
+            ProbeVerdict::Move => self.probe_move(probe_tunnel, chosen_per_s, probe_per_s),
+            ProbeVerdict::Revert => self.probe_revert(probe_tunnel, chosen_per_s, probe_per_s),
         }
+    }
+
+    /// The probe's Move verdict: the probed carrier carried materially more.
+    /// Closes the probe, moves the endpoint's decision under the switch
+    /// cooldown, and hands the pool's tunnels over to the probed carrier — the
+    /// probe's own tunnel is the seed of the new carrier. `false` when another
+    /// path closed the probe first.
+    #[cfg(feature = "client")]
+    fn probe_move(&self, probed: Carrier, chosen_per_s: f64, probe_per_s: f64) -> bool {
+        if !self.probe_conclude(probed) {
+            return false;
+        }
+        info!(
+            pool = %self.inner.shared.key,
+            probe_bytes_per_s = format!("{probe_per_s:.0}"),
+            chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
+            "carrier rule: the probe's carrier carries materially more; \
+             moving the pool to it"
+        );
+        let switched = self
+            .inner
+            .shared
+            .carrier_choice
+            .as_deref()
+            .is_none_or(|choice| {
+                choice.prefer(
+                    probed,
+                    &format!(
+                        "probe tunnel carried {probe_per_s:.0} B/s against \
+                         {chosen_per_s:.0} B/s on the pool's carrier"
+                    ),
+                )
+            });
+        if switched {
+            // The probe's tunnel is the seed of the new carrier: the move hands
+            // a tunnel of the *old* carrier to the probed one, which is what
+            // flips the pool's entries over.
+            self.begin_handover(self.inner.shared.carrier, probed);
+        }
+        true
+    }
+
+    /// The probe's Revert verdict: the probed carrier carried materially less.
+    /// The suspicion was a lossy path, not a policed one, and probing again at
+    /// the next window would be churn; the backoff is what makes a healthy path
+    /// pay one split tunnel for half a minute and nothing after
+    /// ([`CARRIER_RULE_PROBE_BACKOFF`]).
+    #[cfg(feature = "client")]
+    fn probe_revert(&self, probed: Carrier, chosen_per_s: f64, probe_per_s: f64) -> bool {
+        if !self.probe_conclude(probed) {
+            return false;
+        }
+        self.inner
+            .shared
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backoff_until = Some(std::time::Instant::now() + CARRIER_RULE_PROBE_BACKOFF);
+        info!(
+            pool = %self.inner.shared.key,
+            probe_bytes_per_s = format!("{probe_per_s:.0}"),
+            chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
+            "carrier rule: the probe's carrier carries materially less; \
+             giving the tunnel back and backing off"
+        );
+        self.begin_handover(probed, self.inner.shared.carrier);
+        true
     }
 
     /// Close out a probe whose verdict has been acted on, or `false` when
