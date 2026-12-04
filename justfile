@@ -72,9 +72,13 @@ tag:
     git tag -a "v${version}" -m "molehill v${version}"
     echo "tagged v${version} — push it deliberately: git push origin v${version}"
 
-# Check all feature combinations (CI: features job; requires cargo-hack).
+# Check all feature combinations — the CI `features` job, both steps (requires
+# cargo-hack). `--keep-going` so one broken combination does not hide the rest.
 powerset:
-    cargo hack check --feature-powerset --no-dev-deps
+    cargo hack check --feature-powerset --no-dev-deps --keep-going
+    # The powerset checks the library, not test targets: this is the step that
+    # keeps a transparent-without-multiplex *test* build from rotting.
+    cargo check --tests --no-default-features --features server,client,transparent
 
 # Install benchmark system prerequisites (iperf3, tc/netem; the python
 # environment comes from `bench/uv.lock` through uv — install uv itself with:

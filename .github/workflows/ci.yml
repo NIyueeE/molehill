@@ -77,9 +77,11 @@ jobs:
         with:
           tool: cargo-hack
 
+      # `--keep-going`: one broken combination must not hide the others, or a
+      # single failure leaves most of the powerset unchecked.
       - name: Check all feature combinations
         run: >
-          cargo hack check --feature-powerset --no-dev-deps
+          cargo hack check --feature-powerset --no-dev-deps --keep-going
 
       # The powerset checks the library, not test targets. This was the gap
       # that let a transparent-without-multiplex test build rot: the feature
