@@ -21,11 +21,18 @@
 //! second like `MOLEHILL_MUX_STATS`'s framing counters: a reader who knows the
 //! window takes the first and the last line and divides.
 
+// One of the three sanctioned module-level waivers (docs/lint-policy.md,
+// "Module-level waivers"): every item here is used by the default feature set,
+// the waiver is absent in that set, and the readers — the reporter `lib.rs`
+// spawns, the stripe layer — are compiled in every build while the writers are
+// not, so no per-item `expect` is exact for all of them.
 #![cfg_attr(
     not(all(feature = "mhd", feature = "noise")),
     allow(
         dead_code,
-        reason = "the counters are read by the mhd carrier and the record layer; \n                 a build with neither still compiles the module, and nothing \n                 records into it"
+        reason = "every item is used by the default set; a build that lacks \
+                  `mhd` or `noise` compiles the module and records nothing \
+                  into most of it"
     )
 )]
 

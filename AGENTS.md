@@ -62,8 +62,8 @@ code-level.**
   outdated, docs alignment, secret scan, and anything added later): fix if fixable, waive
   only when genuinely unfixable, in code, at the narrowest scope, with a
   reason.
-- The waiver *forms* — which attribute, what scope counts as minimal, the one
-  sanctioned module-level exception, the `unsafe` rule and the python policy —
+- The waiver *forms* — which attribute, what scope counts as minimal, the
+  sanctioned module-level exceptions, the `unsafe` rule and the python policy —
   and the declared lint set are owned by
   [docs/lint-policy.md](docs/lint-policy.md): read it before writing a waiver.
   What each gate runs, and what to do when one blocks you, is
@@ -483,8 +483,8 @@ pointers, not copies:
   `opt-level = "z"`, `bench`) and the scratch container image are
   [docs/build-guide.md](docs/build-guide.md).
 - **Unsafe** is denied crate-wide; the items that opt in per item, the
-  `src/mux.rs` forbid and the two sanctioned module-level test waivers are
-  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe", "Test modules").
+  `src/mux.rs` forbid and the sanctioned module-level waivers are
+  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe", "Module-level waivers").
 - **The bench model is the `bench/` uv project**: one console script
   (`just bench <verb>`), ruff and pyright configured in
   `bench/pyproject.toml`, and the tool adapters that start the subject and every
