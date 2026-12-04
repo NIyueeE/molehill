@@ -1033,6 +1033,7 @@ the peer's public key beside your private key.
 ### Hot reload
 
 - Editing the client config while running: general changes (Noise keys, addresses, tokens, data-plane settings) restart the instance; adding, removing, or modifying a service applies without a restart (services are unregistered/re-registered over the existing control channels).
+- Editing the server config while running: any change to `[server]` restarts the instance. The server owns no per-service configuration, so there is nothing to apply incrementally; its clients reconnect and re-register on their own.
 - Keep the file valid while editing — an invalid config is rejected at startup or reload, and the previous state keeps running.
 
 ### Multiple services and instances

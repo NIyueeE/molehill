@@ -587,7 +587,7 @@ The client **derives** its timeout from that number — `max(10 s, 2 × interval
 
 ## Hot reload
 
-When the config file changes, the watcher compares the old and new configs: general changes (Noise keys, addresses, tokens, data-plane settings) trigger a full restart of the instance. Client service-level changes are applied without restarting the session:
+When the config file changes, the watcher compares the old and new configs: general changes (Noise keys, addresses, tokens, data-plane settings) trigger a full restart of the instance. The server's block is process-level, like the L3 client's: any edit inside it is a general change, so a server restarts rather than diffing — it owns no per-service configuration, and an edit that produced no event would leave it running on the old token, whitelist and listeners with nothing in the log. Client service-level changes are applied without restarting the session:
 
 - an **added** service (or one whose service block changed) is registered on the session that owns its endpoint — the session is created if this is the first service to dial it, and a re-registration on the same session keeps the service's id so the server takes the previous endpoint over;
 - a **removed** service is deregistered (`Deregister(service_id)`): the server drops that service's listener and releases its public port, while the session and its other services are untouched;

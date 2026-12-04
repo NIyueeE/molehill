@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Editing a running server's `[server]` block restarts the instance. The
+  watcher compared only which blocks a file carried, so a changed
+  `default_token`, `allow_ports` or listener address produced no event at all:
+  the running server kept the old configuration, nothing was logged, and the
+  watcher moved on. A client service edit was never affected.
+
 ## [1.0.0] - 2026-12-03
 
 ### Known gaps
