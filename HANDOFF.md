@@ -2512,6 +2512,15 @@ on the patched tree: `cargo tree -i curve25519-dalek` resolves **5.1.0** only, `
 `just check` passes end to end, `just interop` against the previous release passes, and the L3 acceptance suite reads
 **16 PASS / 0 FAIL**. `vendor/snow/PATCH.md` records what differs and how to drop it when upstream ships the fix.
 
+**Replaced by the upstream release, 2026-12-04.** `snow 0.10.3` requires `curve25519-dalek 5.1` itself, so the
+condition `PATCH.md` waited for holds: `vendor/snow` and the `[patch.crates-io]` section are gone and the
+dependency is the ordinary crates.io one. The compiled graph lost a duplicate set of RustCrypto crates with it
+(`snow 0.10.0` carried `chacha20poly1305 0.10` and `sha2 0.10` beside this crate's own 0.11 lines; 0.10.3 uses
+0.11 for both), and `cargo publish --dry-run --locked` resolves the same `snow 0.10.3` the binaries are built
+from — before this, the published crate would have resolved 0.10.3 while the release binaries were built from
+the vendored 0.10.0. Evidence on the switched tree is recorded in the 1.0.0 release notes and in the CI run
+that carried it.
+
 **What the decision looked like when it was open.** The path is `molehill-rathole → snow 0.10.0 → curve25519-dalek 4.1.3`,
 and `snow 0.10.0` is the newest published version of it (`cargo search snow`), so nothing on crates.io carries the fix
 yet. That leaves three deliberate options and no fourth:

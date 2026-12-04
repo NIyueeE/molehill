@@ -232,13 +232,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - `curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620 (a scalar
-  multiplication bug in that crate's AVX-512 backend). No published release of
-  `snow` can carry the fix — 0.10.0 is the newest and it requires
-  `curve25519-dalek 4.1.3` — so the Noise implementation is vendored under
-  `vendor/snow` with that one requirement changed and everything else untouched
-  (its whole use of the crate is `MontgomeryPoint`'s two clamped-multiplication
-  helpers, which 5.1.0 still provides). `vendor/snow/PATCH.md` says how to drop
-  the patch once upstream ships it.
+  multiplication bug in that crate's AVX-512 backend). `snow` 0.10.3 carries
+  that requirement itself, so the fix travels with the ordinary dependency: the
+  vendored copy this branch carried while 0.10.0 was the newest release is
+  gone, and the crate published to crates.io resolves the same `snow` the
+  binaries are built from.
 
 ### Fixed
 
