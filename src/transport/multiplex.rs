@@ -6874,26 +6874,26 @@ mod tests {
         // under the full suite, can stall a timer far past any local
         // expectation, which is where that deadline failed at 5 s).
         server0.abort();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The tick reaps the corpse and dials exactly one replacement, whoever
+        // gets there first (the pool's own task or this call). **One loop for
+        // both halves**: a corpse the driver has not marked yet is still the
+        // pool's one member, so a second loop keyed on `size` alone never ran
+        // at all on a runner that was slow to mark it — the Windows leg of CI
+        // failed exactly there, with "0 replacements dialed" for a repair that
+        // had never been asked for. The deadline is the loaded-runner one (30 s).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
-            let dead = pool
+            pool.maintain().await;
+            let all_live = pool
                 .inner
                 .state
                 .lock()
                 .entries
                 .iter()
-                .all(|e| !e.tunnel.is_alive());
-            if dead {
+                .all(|e| e.tunnel.is_alive());
+            if all_live && dials.load(Ordering::Relaxed) >= 1 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        // The tick reaps the corpse and dials exactly one replacement, whoever
-        // gets there first (the pool's own task or this call).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while pool.size() < 1 && std::time::Instant::now() < deadline {
-            pool.maintain().await;
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(pool.size(), 1, "the count is restored");
