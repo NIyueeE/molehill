@@ -1297,6 +1297,47 @@ def staged_series(params: dict) -> tuple:
     return names
 
 
+#: The probe's own default payload (`probes/series.py`'s `PING_BYTES`): 64 B,
+#: one cache line, the SLO's own size.
+SERIES_PING_BYTES = 64
+
+
+def _series_argv(mode: str, target: str, seconds: float, params: dict) -> list:
+    """One series probe's command line: its cadence and size, from the method.
+
+    The interactive and datagram series keep the ping's 64 B — they are the
+    SLO's instruments and their size is part of what the SLO means. The churn
+    series takes `churn_size`, because a profile that needs conversational
+    *volume* has to say so (the pool's carrier rule judges a tunnel on the bytes
+    handed to it), and a default that quietly measured 64 B would describe a run
+    that never happened.
+    """
+    return [
+        sys.executable,
+        str(SERIES_PROBE),
+        "--mode",
+        mode,
+        "--target",
+        target,
+        "--duration-s",
+        str(round(seconds, 2)),
+        "--interval-ms",
+        str(
+            params.get("ping_interval_ms", 50)
+            if mode != "udp"
+            else params.get("udp_interval_ms", 20)
+        ),
+        "--rate",
+        str(params.get("churn_per_s", 16)),
+        "--size",
+        str(
+            params.get("churn_size", SERIES_PING_BYTES)
+            if mode == "churn"
+            else SERIES_PING_BYTES
+        ),
+    ]
+
+
 def _series_probe(ctx: Ctx, spec: SeriesSpec, params: dict):
     """Start one series probe; return `(process, log path)`.
 
@@ -1306,25 +1347,7 @@ def _series_probe(ctx: Ctx, spec: SeriesSpec, params: dict):
     mode = spec.mode
     log = spec.log or ctx.work / f"series-{ctx.arm.id}-{mode}.ndjson"
     argv = ctx.topo.ns_argv(
-        topology.VIS_NS,
-        [
-            sys.executable,
-            str(SERIES_PROBE),
-            "--mode",
-            mode,
-            "--target",
-            spec.target,
-            "--duration-s",
-            str(round(spec.seconds, 2)),
-            "--interval-ms",
-            str(
-                params.get("ping_interval_ms", 50)
-                if mode != "udp"
-                else params.get("udp_interval_ms", 20)
-            ),
-            "--rate",
-            str(params.get("churn_per_s", 16)),
-        ],
+        topology.VIS_NS, _series_argv(mode, spec.target, spec.seconds, params)
     )
     fh = log.open("wb")
     proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT)

@@ -515,6 +515,27 @@ MTU 是**接口**属性而非 qdisc:使用这两档的阶段会改变该阶段�
 65536,没有它任何数据报都只占一个分片,"丢失一个分片的代价"根本无法测量。读这两
 档时请与下面的 `carrier` 各行合看。
 
+### 在 conversational 量级上会咬人的限速器
+
+`udp_throttled` 把 UDP 限到 10000 包/秒,高于 conversational 负载会发出的量——staged
+时间线自己的各条 series 是 64 字节的 ping,约 7 KiB/s——所以一个被限速的阶段从来不会让
+数据报载体**丢东西**。`udp_starved` 把它限到 2000 包/秒,`chatty` profile 再配上一条
+有体积的 churn series:每秒 200 条连接、每条 8 KiB(`churn_size`,时间线参数,默认是
+ping 的 64 字节),不带 bulk 主干,两侧是 clean 阶段。这份负载每个方向约 2600 个数据报
+每秒,限速器会吃掉其中四分之一:这正是池自己的 carrier 规则所针对的形态——它按"交给隧道
+的字节数"和"重传占比"起疑,按"新流承载了什么"判断探测——而其它任何 profile 都产生不了
+这种形态。`chatty-lossy` 是同一份负载跑在 5% 丢包的隧道腿上:怀疑在那里同样会触发,所以
+在限速路径上会迁移的规则,若不该迁移,就会在那里被抓到。
+
+```sh
+sudo -n just bench run --profile chatty --arms control,molehill
+MOLEHILL_TUNNEL_CARRIER_RULE=1 sudo -n just bench run --profile chatty --arms control,molehill
+sudo -n just bench run --profile chatty-lossy --arms control,molehill
+```
+
+每个格子的证据都带 `carrier`,所以一次运行会说明该阶段两端端点各在哪个载体上,以及
+客户端在阶段内记录了哪些回退、探测与迁移事件。
+
 ### 每个 stage 拥有自己的条件
 
 timeline 的每个 stage **装上自己的条件,并在 stage 结束时——无论成功还是失败——把那条腿

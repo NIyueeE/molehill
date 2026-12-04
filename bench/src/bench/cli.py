@@ -1928,6 +1928,24 @@ def _check_qdisc_parse(c: Checker) -> None:
     )
 
 
+def _check_series_argv(c: Checker) -> None:
+    """A profile's churn payload reaches the probe; the SLO's series keep theirs."""
+    chatty = {"churn_per_s": 200, "churn_size": 8192}
+    churn = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, chatty)
+    c.equal("the churn series carries the profile's payload", churn[-1], "8192")
+    c.equal("the churn series carries the profile's rate", churn[-3], "200")
+    interactive = workloads._series_argv(
+        "interactive", "10.10.0.254:2334", 60.0, chatty
+    )
+    c.equal(
+        "the interactive series keeps the ping's size whatever the churn does",
+        interactive[-1],
+        "64",
+    )
+    default = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, {})
+    c.equal("a profile that says nothing measures 64 B", default[-1], "64")
+
+
 def _check_carrier_evidence(c: Checker) -> None:
     """The carrier instrument reads a decision the way the daemon wrote it.
 
@@ -2112,6 +2130,7 @@ def cmd_selfcheck(args) -> int:
     _check_topology(c)
     _check_carrier_evidence(c)
     _check_bulk_gate(c)
+    _check_series_argv(c)
     return c.report()
 
 

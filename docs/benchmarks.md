@@ -642,6 +642,32 @@ exists at all: `lo` is MTU 65536, so without it every datagram fits in one
 fragment and the cost of a lost fragment is unmeasurable. Read the two classes
 together with the `carrier` rows below.
 
+### A policer that bites at conversational volume
+
+`udp_throttled` polices UDP to 10 000 packets/s, which is above what a
+conversational load emits — the staged timeline's own series are 64-byte pings,
+about 7 KiB/s — so a policed stage never makes the datagram carrier *lose*.
+`udp_starved` polices it to 2 000 packets/s, and the `chatty` profile pairs it
+with a churn series that has volume: 200 connections a second of 8 KiB each
+(`churn_size`, a timeline parameter whose default is the ping's 64 B), no bulk
+spine, bracketed by clean stages. That load offers about 2 600 datagrams a
+second per direction, so the policer takes a quarter of them: the shape the
+pool's own carrier rule is written for — it suspects a tunnel on the bytes
+handed to it and on the share it re-sends, and judges a probe on what new
+streams carry — and the shape no other profile produces. `chatty-lossy` is the
+same load on a 5 %-loss tunnel leg: the suspicion fires there too, so it is
+where a rule that moved on the policed path is caught moving when it should not.
+
+```sh
+sudo -n just bench run --profile chatty --arms control,molehill
+MOLEHILL_TUNNEL_CARRIER_RULE=1 sudo -n just bench run --profile chatty --arms control,molehill
+sudo -n just bench run --profile chatty-lossy --arms control,molehill
+```
+
+Each cell's evidence carries `carrier`, so a run says which carrier the endpoint
+was on at both edges of the stage and which fallback, probe and move events the
+client logged inside it.
+
 ### A stage owns its condition
 
 Each stage of a timeline **imposes its own condition and puts the leg back to clean

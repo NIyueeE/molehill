@@ -911,6 +911,18 @@ CONDITIONS: dict[str, Condition] = {
         # that does not is untouched.
         udp_limit=10_000,
     ),
+    "udp_starved": Condition(
+        "udp_starved",
+        "a path that polices UDP to two thousand packets a second: under what "
+        "the `chatty` profile's load offers (measured at about 2 600 per "
+        "direction), so the datagram carrier loses a quarter of what it sends "
+        "and pays its ARQ for it while the kernel carrier is untouched. The "
+        "`udp_throttled` ceiling (10 000/s) is above what a conversational load "
+        "emits, which is why that condition never arms the pool's carrier rule; "
+        "1 000/s was tried first and kills the lanes within seconds, which is "
+        "the fallback's subject rather than the rule's",
+        udp_limit=2_000,
+    ),
     "udp_blocked": Condition(
         "udp_blocked",
         "a path that drops UDP: the data plane's first carrier cannot be "
@@ -1018,6 +1030,27 @@ TIMELINES: dict[str, tuple] = {
     "police": (
         ("clean", 60.0),
         ("udp_throttled", 60.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # A conversational load with volume, under a policer that bites at that
+    # volume: the one shape the pool's carrier rule can act on. Its suspicion
+    # floor is bytes handed per tunnel and its probe needs new streams to carry,
+    # so the `chatty` profile pairs this timeline with a churn series that has
+    # both. Bracketed by clean stages, so the state a move leaves is visible.
+    "chatty": (
+        ("clean", 60.0),
+        ("udp_starved", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load on a merely lossy path: the suspicion the pool's carrier
+    # rule acts on fires here too (5 % loss is a 5 % re-sent share), so this is
+    # where a rule that moved on the policed path would be caught moving when it
+    # should not — if the kernel carrier is the wrong one for short connections
+    # at this loss, the move is a regression the probe's own comparison must
+    # refuse.
+    "chatty-lossy": (
+        ("clean", 60.0),
+        ("loss5", 120.0, "tunnel"),
         ("clean", 60.0),
     ),
     "vislegs": (
@@ -1780,6 +1813,12 @@ def scenario_catalog() -> list:
                 "ping_interval_ms": 50,
                 "udp_interval_ms": 20,
                 "churn_per_s": 16,
+                # Bytes one churn connection carries. 64 B is the ping's own
+                # size, and every profile that predates this key measures it. A
+                # profile that needs conversational *volume* raises it: the pool's
+                # carrier rule judges a tunnel on the bytes handed to it, and a
+                # 64-byte stream is three orders of magnitude under that floor.
+                "churn_size": 64,
                 "min_hold_s": 20.0,
                 "series": STAGED_SERIES,
             },
@@ -2135,6 +2174,48 @@ PROFILES |= {
         "budget_s": 900.0,
         "aa": False,
         "params": {"timeline": {"timeline": "police"}},
+    },
+    "chatty": {
+        "what": (
+            "a conversational load with volume under a policed carrier: does the "
+            "pool's carrier rule act, and what does it do?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty",
+                # No bulk spine: the churn series *is* the load, and a stage
+                # that also ran iperf3 would put a bulk service on the pool
+                # beside it (the class policy sends that to TCP, which is the
+                # subject of another profile).
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-lossy": {
+        "what": (
+            "the chatty load on a lossy tunnel leg: does the pool's carrier rule "
+            "move when it should not?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-lossy",
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
     },
     "vislegs": {
         "what": "diagnostic: the visitor-leg half of the schedule, then the ramp",
