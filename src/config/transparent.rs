@@ -187,14 +187,17 @@ impl TransparentClientConfig {
         }
     }
 
-    /// One claim's lane count: an equal share of the lane budget, never
-    /// below one.
+    /// One claim's lane count at start: an equal share of the lane budget,
+    /// never below one.
     ///
-    /// Equal share is the whole policy for now, and it is deliberately static:
-    /// it is a function of the configuration, so the capacity a deployment
-    /// offers does not depend on what it happened to be doing a minute ago.
-    /// Lending a lane that an idle claim is not using is the next step, and the
-    /// one that needs its own measurement (HANDOFF.md, L15).
+    /// The equal share is the starting policy, and it is a function of the
+    /// configuration alone, so the capacity a deployment offers does not
+    /// depend on what it happened to be doing a minute ago. What moves after
+    /// that is lending: with `[transparent.data].lend` on (the default) a lane
+    /// an idle claim is not using may be lent to a sibling carrying more flows
+    /// than lanes — never a claim's last one — and with it off the split stays
+    /// static. The measurement behind the default is HANDOFF.md, "Lending,
+    /// measured".
     pub(crate) fn claim_lanes(&self) -> usize {
         (self.lane_budget() / self.claims().max(1)).max(1)
     }
