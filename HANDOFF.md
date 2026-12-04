@@ -178,6 +178,31 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   seconds on a busy lane). Measured after the fix: `handed` 1.2 MB/s per loaded
 >   tunnel; still no suspicion, because at 1 000 packets/s the policer kills
 >   lanes within seconds instead of leaving a loaded tunnel re-sending.
+> - **With the evidence arriving, the rule fires — and cannot finish (measured
+>   2026-12-04, `chatty` at 1 250 packets/s, rule on).** The starved stage's
+>   loaded tunnel read 427 KiB handed, **16 % re-sent, 81 % delivered**; the
+>   suspicion started a probe (`probing the other carrier with one tunnel
+>   probe="tcp"`), which drains one tunnel and dials its replacement. Under the
+>   policer the drained tunnel died, the ordinary repair refilled the pool on
+>   **mhd** (the endpoint's choice had not moved), the handover was abandoned,
+>   and the pool stayed on a carrier whose lanes were dying every few seconds:
+>   the stage carried 41 connections/s against 200, and the *clean* stage after
+>   it carried **0.2 with a 100 % error rate**. The same condition with the rule
+>   inert fell back to TCP on a failed repair dial and stayed healthy — so on
+>   this path the fallback is what saves the pool, and whether it fires is a
+>   repair dial failing.
+> - **What the rule needs, in the order the measurements put it.** (1) A
+>   confirmed losing verdict must move the *endpoint's choice*, so every later
+>   repair dials the other carrier — the fallback's own mechanism, on evidence
+>   instead of on a failed dial — rather than depend on a handover the condition
+>   which armed the suspicion cannot let complete; the documentation already
+>   says a tunnel that stops delivering moves immediately, and the code probes
+>   first. (2) A probe that routes *every* new stream to its tunnel compares
+>   placement, not carriers, on short-lived traffic: the incumbents drain and
+>   any probe reads "materially more". (3) The re-sent share alone starts a
+>   probe even when delivery is fine; a tunnel that is both re-sending and
+>   delivering less than it was handed is losing, whatever the 60 % floor.
+>   (4) A move never comes back: a TCP pool has no signal to probe mhd with.
 > - **So the default stays off, and what is left is a design question.** The
 >   three shapes the rule could meet each fail it differently: chatty TCP is
 >   under the suspicion floor, bulk is on TCP by class, and a long-lived UDP
