@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A service's own `token` authenticates the control session it starts. The
+  session's credential was always the client-wide `default_token`, so the
+  documented way to reach a server with a token of its own — a service with
+  its own `remote_addr` and `token` — was refused at authentication and never
+  retried. The credential is part of a session's identity now: two services
+  share a session when endpoint, keys and token all match, and a service whose
+  token the server does not know is refused on a session of its own.
+
 - Editing a running server's `[server]` block restarts the instance. The
   watcher compared only which blocks a file carried, so a changed
   `default_token`, `allow_ports` or listener address produced no event at all:

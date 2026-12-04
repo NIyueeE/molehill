@@ -598,15 +598,16 @@ impl LaneDrainState {
     }
 }
 
-/// The identity of one control session: the endpoint and the wire stack it is
-/// dialed with.
+/// The identity of one control session: the endpoint it dials, the KK pair it
+/// authenticates with, and the token it proves.
 ///
-/// Two services share a session exactly when both match, so the normal case —
-/// every service of a client on one endpoint with one transport — is a single
-/// control connection for the whole client (D1). A service that declares its
-/// own transport keeps a connection of its own: one connection cannot be both
-/// plain and Noise, and quietly downgrading an encrypted service would be
-/// worse than one extra connection.
+/// Two services share a session exactly when all three match, so the normal
+/// case — every service of a client on one endpoint with the client-wide pair
+/// and token — is a single control connection for the whole client (D1). A
+/// service that overrides `noise` keeps a connection of its own (one
+/// connection cannot carry two KK identities), and so does a service that
+/// names another `token`: a server has one token, and a session that presented
+/// a different one would be refused with every service on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
     /// `[client.control].default_remote_addr`, or the service's own
@@ -616,6 +617,9 @@ struct SessionKey {
     /// control channel is always Noise, so the pair — not a transport type —
     /// is what distinguishes one session from another.
     noise: NoiseConfig,
+    /// The credential the session authenticates with: the service's own
+    /// `token`, else `[client].default_token`.
+    token: MaskedString,
 }
 
 /// A live session, as the client's other code sees it.
@@ -756,14 +760,19 @@ impl Client {
         Ok(())
     }
 
-    /// The endpoint and wire stack one service dials: its own `remote_addr`
-    /// when it declares one, else the client-wide control endpoint.
+    /// The endpoint, wire stack and credential one service dials: its own
+    /// `remote_addr` and `token` when it declares them, else the client-wide
+    /// control endpoint and token.
     fn session_key(&self, cfg: &ClientServiceConfig) -> SessionKey {
         SessionKey {
             addr: cfg
                 .endpoint_with(&self.config.control.default_remote_addr)
                 .to_owned(),
             noise: ClientTransport::noise_keys(&self.config, cfg),
+            token: cfg
+                .token
+                .clone()
+                .unwrap_or_else(|| self.config.default_token.clone()),
         }
     }
 
@@ -785,10 +794,7 @@ impl Client {
         let transport = Arc::new(ClientTransport::from_config(
             &ClientTransport::data_config(&self.config, &cfg),
         )?);
-        let token = cfg
-            .token
-            .clone()
-            .unwrap_or_else(|| self.config.default_token.clone());
+        let token = key.token.clone();
         let data = DataOpts::for_service(&self.config, &cfg);
         // The client opens its configured channels itself: a v4 registration
         // asks the server for none. A UDP service starts one worker — its
@@ -906,7 +912,7 @@ impl Client {
         let session = ClientSession {
             remote_addr: key.addr.clone(),
             transport,
-            token: self.config.default_token.clone(),
+            token: key.token.clone(),
             default_heartbeat_timeout: self.config.control.default_heartbeat_timeout,
             req_rx,
             ask_rx,
@@ -4661,7 +4667,9 @@ struct ClientSession {
     /// The wire stack the session dials with, shared with the data plane of
     /// every service that joined it.
     transport: Arc<ClientTransport>,
-    /// The session credential: `[client].default_token`, exactly as in v3.
+    /// The session credential: the `token` of the service that started this
+    /// session, else `[client].default_token` — the session key's own token,
+    /// so every service on it proves the same one.
     token: MaskedString,
     /// `[client.control].default_heartbeat_timeout`: an explicit constraint,
     /// or `None` to derive the timeout from the server's declared cadence.

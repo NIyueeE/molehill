@@ -100,7 +100,10 @@ pub struct ClientServiceConfig {
     /// is the adaptive default of [`crate::common::constants::backoff_cap`].
     pub retry_backoff_max: Option<u64>,
     /// Override `[client].default_token` for this service only — e.g. to
-    /// authenticate against a server that has its own token.
+    /// authenticate against a server that has its own token. The control
+    /// session this service starts authenticates with it (a service that names
+    /// another token therefore gets a session of its own), and the service's
+    /// registration proves it again.
     pub token: Option<MaskedString>,
     /// Override `[client.control].default_remote_addr` for this service
     /// only: the service's control channel (and, by default, its data

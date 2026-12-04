@@ -76,6 +76,13 @@ const SESSION_TOKEN_BAD: &str = "127.0.0.1:2377";
 const SESSION_HEARTBEAT_ADDR: &str = "127.0.0.1:2378";
 const SESSION_HEARTBEAT_EXPOSED: &str = "127.0.0.1:2379";
 
+// Ports for the two-token multi-server scenario
+// (`a_service_token_authenticates_its_own_session`): control 2390 (server A)
+// and 2391 (server B), exposed 2392 and 2393, in the free block above the
+// session fixtures.
+const TOKEN_SERVER_A_EXPOSED: &str = "127.0.0.1:2392";
+const TOKEN_SERVER_B_EXPOSED: &str = "127.0.0.1:2393";
+
 #[cfg(feature = "multiplex")]
 static MUX_CONFIG_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1763,8 +1770,11 @@ async fn a_rejected_service_leaves_its_session_and_siblings_running() -> Result<
 /// accepted, and one whose token differs is refused **alone**.
 ///
 /// The server owns no per-service token table, so the accepted service names
-/// the same value `[server].default_token` holds; the foreign one proves a
-/// different digest and is answered with its own `RegisterRejected`.
+/// the same value `[server].default_token` holds. The foreign one names
+/// another token, so the client dials a control session of its own for it,
+/// which the server refuses at authentication; the sibling's session is
+/// untouched, and the server's own session count proves the refused one never
+/// joined it.
 #[cfg(all(feature = "client", feature = "server"))]
 #[tokio::test]
 async fn a_foreign_service_token_rejects_only_that_service() -> Result<()> {
@@ -1806,6 +1816,57 @@ async fn a_foreign_service_token_rejects_only_that_service() -> Result<()> {
     client_shutdown_tx.send(true)?;
     server_shutdown_tx.send(true)?;
     let _ = tokio::join!(client, server);
+    Ok(())
+}
+
+/// A service that names another server's token authenticates against it: the
+/// control session it starts carries its own `token`, not the client-wide
+/// `default_token`. Server B knows only its own token, so a session that
+/// presented the client-wide one would be refused and the service would never
+/// register — while the sibling on server A has to keep working.
+#[cfg(all(feature = "client", feature = "server"))]
+#[tokio::test]
+async fn a_service_token_authenticates_its_own_session() -> Result<()> {
+    init();
+    spawn_tcp_backends();
+
+    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
+    let (server_a_shutdown_tx, server_a_shutdown_rx) = broadcast::channel(1);
+    let (server_b_shutdown_tx, server_b_shutdown_rx) = broadcast::channel(1);
+
+    let client = tokio::spawn(async move {
+        run_molehill_client(
+            "tests/for_tcp/multi_server_token_a.toml",
+            client_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    settle(1.0).await;
+    let server_a = tokio::spawn(async move {
+        run_molehill_server(
+            "tests/for_tcp/multi_server_token_a.toml",
+            server_a_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    let server_b = tokio::spawn(async move {
+        run_molehill_server(
+            "tests/for_tcp/multi_server_token_b.toml",
+            server_b_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+
+    wait_for_echo(TOKEN_SERVER_A_EXPOSED, Type::Tcp).await?;
+    wait_for_echo(TOKEN_SERVER_B_EXPOSED, Type::Tcp).await?;
+
+    client_shutdown_tx.send(true)?;
+    server_a_shutdown_tx.send(true)?;
+    server_b_shutdown_tx.send(true)?;
+    let _ = tokio::join!(client, server_a, server_b);
     Ok(())
 }
 
