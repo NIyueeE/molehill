@@ -786,6 +786,8 @@ fn drain_ready(
 /// The same, one datagram at a time.
 #[cfg(not(target_os = "linux"))]
 fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: SocketAddr) {
+    let mut datagrams = 0usize;
+    let mut bytes = 0usize;
     loop {
         let mut buf = [0u8; 65536];
         match socket.try_recv_from(&mut buf) {
@@ -793,6 +795,8 @@ fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: 
                 if from != peer {
                     continue;
                 }
+                datagrams += 1;
+                bytes += len;
                 let now = Instant::now();
                 shared.with(|conn| {
                     if let Err(refused) = conn.on_datagram(now, &buf[..len]) {
@@ -803,8 +807,12 @@ fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: 
                 shared.wake_writers();
                 shared.wake_streams();
             }
-            Err(_) => return,
+            Err(_) => break,
         }
+    }
+    // Once per drain, as the batched twin does once per batch.
+    if crate::transport::stats::enabled() && datagrams > 0 {
+        crate::transport::stats::received_run(datagrams, bytes);
     }
 }
 
@@ -861,11 +869,19 @@ async fn receive(
 async fn receive(
     socket: &UdpSocket,
     _batch: &mut (),
+    reads: &std::sync::atomic::AtomicU64,
     mut on_datagram: impl FnMut(std::net::SocketAddr, &[u8]),
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 65536];
     let (len, from) = socket.recv_from(&mut buf).await?;
     on_datagram(from, &buf[..len]);
+    // The same two books the batched path keeps, one datagram at a time: the
+    // per-pass receive instrument and the cadence line's read count. Without
+    // them a non-Linux host reads as one that receives nothing.
+    if crate::transport::stats::enabled() {
+        crate::transport::stats::received_run(1, len);
+    }
+    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -1555,6 +1571,7 @@ impl MhdLane {
     ///
     /// One round trip instead of two (see
     /// [`crate::transport::NoiseStream::handshake_carrying`]).
+    #[cfg(feature = "noise")]
     async fn open_channel_carrying(
         &self,
         payload: &[u8],
@@ -1570,7 +1587,6 @@ impl MhdLane {
         let plain: crate::transport::multiplex::CarrierStream =
             Box::new(StreamIo::new(Arc::clone(&self.shared), id));
         match &self.noise {
-            #[cfg(feature = "noise")]
             Some(config) => {
                 let keys = crate::transport::NoiseKeys::from_config(config)
                     .map_err(|_| crate::transport::multiplex::LaneError::Closed)?;
@@ -1581,8 +1597,24 @@ impl MhdLane {
                 self.remember_secret(id, wrapped.session_roots());
                 Ok((id, Box::new(wrapped), theirs))
             }
-            _ => Err(crate::transport::multiplex::LaneError::Closed),
+            None => Err(crate::transport::multiplex::LaneError::Closed),
         }
+    }
+
+    /// The same without the `noise` feature: there is no handshake to carry a
+    /// payload in, so no stream is opened and nothing is answered. `open_stream`
+    /// never gets here in such a build — its `carries` requires a Noise lane —
+    /// but the method has to exist for that one call site to type-check, and
+    /// refusing is what the plain lane does everywhere else.
+    #[cfg(not(feature = "noise"))]
+    async fn open_channel_carrying(
+        &self,
+        _payload: &[u8],
+    ) -> Result<
+        (u32, crate::transport::multiplex::CarrierStream, Vec<u8>),
+        crate::transport::multiplex::LaneError,
+    > {
+        Err(crate::transport::multiplex::LaneError::Closed)
     }
 
     /// Keep the lane's root material, the first time a handshake completes.
@@ -2038,11 +2070,17 @@ fn listener_socket_count() -> usize {
         .clamp(1, 4)
 }
 
-/// One non-blocking UDP socket bound with `SO_REUSEPORT`, so the kernel can spread
+/// One non-blocking UDP socket, sharing its port with the listener's other
+/// sockets where the platform has `SO_REUSEPORT`, so the kernel can spread
 /// arriving 4-tuples over several sockets instead of one.
 fn shared_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    // `SO_REUSEPORT` is a Unix option and `socket2` does not expose it on
+    // Windows, where the nearest thing (`SO_REUSEADDR`) would let another
+    // process take this port. Without it a second socket cannot bind, and
+    // `bind_listener_sockets` already reads that as "this host gets one socket".
+    #[cfg(unix)]
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -2053,8 +2091,9 @@ fn shared_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 }
 
 /// Bind the sockets this listener dispatches from: the first takes the port, the
-/// rest share it. Without `SO_REUSEPORT` the address cannot be bound twice and the
-/// fallback is one socket, which is what the carrier had before.
+/// rest share it. Without `SO_REUSEPORT` — on Windows, where the option does
+/// not exist — the address cannot be bound twice and the fallback is one socket,
+/// which is what the carrier had before.
 fn bind_listener_sockets(addr: SocketAddr) -> std::io::Result<Vec<Arc<UdpSocket>>> {
     let first = shared_socket(addr)?;
     let bound = first.local_addr()?;

@@ -1250,8 +1250,11 @@ async fn connect_direct_channel(args: &RunDataChannelArgs) -> Result<ClientStrea
         };
         #[cfg(feature = "noise")]
         let noise = args.noise.as_ref();
+        // Without `noise` the session has no keys to hand the lane. The type is
+        // spelled out because `None` alone leaves `cloned()` ambiguous between
+        // `Option<&T>` and `Option<&mut T>` (E0034).
         #[cfg(not(feature = "noise"))]
-        let noise = None;
+        let noise: Option<&NoiseConfig> = None;
         let lane_id = crate::transport::multiplex::next_tunnel_id();
         let attempt = tokio::time::timeout(MHD_ATTEMPT_BUDGET, async {
             let lane = crate::transport::mhd::MhdLane::dial(
@@ -2482,6 +2485,9 @@ async fn establish_one_mhd_tunnel(
     opts: &DataOpts,
     service_name: &str,
 ) -> Result<(std::sync::Arc<dyn PoolLane>, watch::Sender<bool>)> {
+    // The mhd arm reads `opts` only to take the service's Noise keys.
+    #[cfg(not(feature = "noise"))]
+    let _ = opts;
     #[cfg(feature = "noise")]
     let noise = opts.noise.clone();
     #[cfg(not(feature = "noise"))]
