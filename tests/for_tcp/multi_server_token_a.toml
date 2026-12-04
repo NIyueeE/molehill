@@ -7,7 +7,7 @@
 default_token = "default_token_if_not_specify"  # security-scan:allow fixture token, same value as the sibling fixtures
 
 [client.control]
-default_remote_addr = "127.0.0.1:2390"
+default_addr = "127.0.0.1:2390"
 
 [client.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

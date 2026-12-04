@@ -45,7 +45,7 @@
 2. 编写 `server.toml`:`[server]` 只需 `default_token` 和 `allow_ports`
    白名单，监听地址是 `[server.control].bind_addr`。
 3. 编写 `client.toml`:`[client]` 配置相同的 `default_token`,服务端地址是
-   `[client.control].default_remote_addr`,每个服务一个
+   `[client.control].default_addr`,每个服务一个
    `[client.services.<name>]`
    块:`local_addr`(你的服务监听的地址)和 `remote_bind_addr`(公网端点)。
 4. 先启动服务端,再启动客户端。两端都会持续运行;服务端不可达时客户端
@@ -58,7 +58,7 @@
 
 > **从 0.7.x 迁移**:客户端侧的键挪进了专用块,数据面也有了显式
 > 端点。旧 → 新:
-> `[client].remote_addr` → `[client.control].default_remote_addr`;
+> `[client].remote_addr` → `[client.control].default_addr`;
 > `[client].heartbeat_timeout` / `retry_interval` →
 > `[client.control].default_*`;
 > `[client].mux = false` → `[client.data].default_mode = "direct"`;
@@ -79,8 +79,8 @@
 > 可选,用 `[server.data].bind_addr`,默认复用控制监听);
 > `[server].heartbeat_interval` → `[server.control].heartbeat_interval`。
 > 0.8 客户端侧的默认块统一用 `default_` 前缀命名——`[client.control]`
-> (`default_remote_addr`、`default_heartbeat_timeout`、
-> `default_retry_interval`)与 `[client.data]`(`default_data_addr`、
+> (`default_addr`、`default_heartbeat_timeout`、
+> `default_retry_interval`)与 `[client.data]`(`default_addr`、
 > `tunnels`)——以便与
 > `[client.services.<name>]` 上的按服务覆盖键(`protocol`、`remote_addr`、
 > `token`、`retry_interval`、`transport`、
@@ -193,9 +193,19 @@
 | `[server.data].max_tunnels_per_client` | `[server.data].max_tunnels`:阀门现在是全局的;不设置由打开文件上限推导,0 = 不限 |
 | `[server.data].stripe_count` | 无需填写:一个访问者的组从一条通道起步,而且没有配置键决定它会长多宽 |
 
-### 迁移到 1.0.0:线协议与 carrier 的名字
+### 迁移到 1.0.0:线协议、carrier 的名字,以及两个地址键
 
-**没有任何配置键改变。** 数据面的键本来就把 carrier 抽象掉了,所以一份 0.11.2 的
+**两个客户端级的地址键去掉了重复表名的那个词。**
+`[client.control].default_remote_addr` 现在是 `[client.control].default_addr`,
+`[client.data].default_data_addr` 现在是 `[client.data].default_addr`;旧名字会被拒绝,
+并给出该写什么。除此之外它们没有任何变化,按服务的 `remote_addr` 与 `remote_bind_addr` 也不变。
+
+| 你现在有的是 | 该写成 |
+|---|---|
+| `[client.control].default_remote_addr` | `[client.control].default_addr` |
+| `[client.data].default_data_addr` | `[client.data].default_addr` |
+
+数据面的其他键本来就把 carrier 抽象掉了,所以除这两个键之外,一份 0.11.2 的
 `server.toml` / `client.toml` 原样就是 1.0.0 的配置。变的是线协议,以及围绕 carrier 的名字:
 
 | 你现在有的是 | 怎么做 |
@@ -265,12 +275,12 @@ flowchart TD
 default_token = "change-me" # 必填。必须与 `[server].default_token` 一致
 
 [client.control]
-default_remote_addr = "example.com:2333" # 必填。服务端地址
+default_addr = "example.com:2333" # 必填。服务端地址
 # default_heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,并作为该会话的致命错误结束(下限取决于服务端当时声明的节奏;否则会把健康的服务端判死);设为 0 禁用检测
 retry_backoff_max = 30 # 可选。重连退避的上限,而非固定间隔:延迟按 3 倍增长并带抖动,最高不超过该值(抖动会让单次睡眠最长达到该上限的两倍)。不设置 = 自适应:随着连续失败次数增长依次为 1、2、4、8、16、32、60 秒。设置该值会把每次故障的上限固定下来
 
 [client.data]
-# default_data_addr = "example.com:2343" # 可选。数据面端点;默认为服务的控制端点(设置了 `client.services.<name>.remote_addr` 时用该地址,否则用 `client.control.default_remote_addr`)。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
+# default_addr = "example.com:2343" # 可选。数据面端点;默认为服务的控制端点(设置了 `client.services.<name>.remote_addr` 时用该地址,否则用 `client.control.default_addr`)。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
 # tunnels = 4 # 可选。会话唯一隧道池的宽度:客户端为它承载的所有服务持有多少条载体连接。默认:4。必须 `>= 1`;大于 64 的值会被收敛到 64
 # 这里刻意**没有** carrier 键:数据面先试 mhd(特性 `mhd`),会话建立不起来时回退到 TCP,因为哪一种能用是网络的性质而不是部署的性质。透明声明还会在**运行中**搬动车道:每条车道都有独立度量(服务端向它投递了多少、该车道队列拒收了多少、客户端从它注入了多少),当所用 carrier 拒收的比例达到材料性门槛时,该车道会被换到另一条 carrier——对端停止往它放新流,两端都确认其中已无流后才退役,因此正在进行的流在原有车道上跑完、不会被重排。`MOLEHILL_DATA_CARRIER=tcp|mhd` 可以强制其一,用于需要把两条路径分开的测量或测试——它同时会关闭回退与自动搬移
 
@@ -287,7 +297,7 @@ local_addr = "127.0.0.1:1081" # 必填。需要被转发的本地服务地址;�
 remote_bind_addr = "0.0.0.0:8081" # 必填。该服务在服务端暴露的公网地址。必须被服务端的 `allow_ports` 覆盖
 retry_backoff_max = 30 # 可选。按服务的重连退避上限,语义与 `client.control.retry_backoff_max` 相同。默认:继承 `client.control.retry_backoff_max`,再回落到自适应默认值。上限属于会话唯一的重连循环,因此由发起该会话的服务决定(启动时是按名称排在最前且拨该端点的那个;热重载时是创建新会话的那个);之后加入的服务写的值不会改变已在运行的会话的上限
 token = "service-specific-token" # 可选。仅对本服务覆盖 `client.default_token`——例如对使用独立 token 的服务端做鉴权:该服务发起的控制会话就用它认证,因此写了不同 token 的服务会拥有自己的会话 # security-scan:allow documentation placeholder
-remote_addr = "server2.example.com:2333" # 可选。仅对本服务覆盖 `client.control.default_remote_addr`——它的控制通道(默认还包括数据面)拨向这个服务端。让同一个客户端可以把服务分散到多个 molehill 服务端
+remote_addr = "server2.example.com:2333" # 可选。仅对本服务覆盖 `client.control.default_addr`——它的控制通道(默认还包括数据面)拨向这个服务端。让同一个客户端可以把服务分散到多个 molehill 服务端
 
 [client.services.service2]
 protocol = "udp"
@@ -415,7 +425,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "change-me"
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -423,7 +433,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.data]
-default_data_addr = "server.example.com:2343"
+default_addr = "server.example.com:2343"
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
@@ -433,17 +443,17 @@ remote_bind_addr = "0.0.0.0:5202"
 服务端会在 `[server.data].bind_addr` 上再绑一个 TCP 监听,并在第一条 mhd 注册
 到达时打开该地址的 mhd UDP socket;这个端口要同时放行 **TCP 与 UDP**。带自己
 `remote_addr` 的服务会同时跟随该服务端的两个平面,客户端级的
-`default_data_addr` 不作用于它。
+`[client.data].default_addr` 不作用于它。
 
 **按服务覆盖。** `[client.data]` 存放会话级默认值。服务可以覆盖 `token`、
 `remote_addr`、`retry_backoff_max` 与自己的 `noise` 块;不能覆盖 `tunnels`,
-因为会话中的所有服务共用同一个池。`default_data_addr` 也不能按服务设置——
+因为会话中的所有服务共用同一个池。`[client.data].default_addr` 也不能按服务设置——
 数据面端点会跟随该服务自己的服务端(见下)。心跳不是按服务的旋钮:一条
 会话只有一个计时器,由服务端声明的节奏推导(见
 `[client.control].default_heartbeat_timeout`)。
 
 **多服务端。** 服务也可以覆盖服务端本身:`[client.services.<name>].remote_addr`
-为该服务的控制通道替换 `[client.control].default_remote_addr`,数据面默认
+为该服务的控制通道替换 `[client.control].default_addr`,数据面默认
 跟随(隧道拨同一个端点,因为服务端的数据监听默认就在控制地址上)。于是
 同一个客户端可以把服务分散到多个 molehill 服务端——每个区域就近的副本、
 按租户分服务端,或者逐个迁移服务的窗口期。每个服务端都必须用 token 认证
@@ -451,10 +461,10 @@ remote_bind_addr = "0.0.0.0:5202"
 每个服务端的 `allow_ports` 必须覆盖注册在它上面的服务,而客户端会按各个
 服务端声明的节奏分别推导该会话的心跳超时,因此节奏不同的服务端可以共存。
 数据面端点解析链是:服务自己的 `remote_addr` →
-`[client.data].default_data_addr` → `[client.control].default_remote_addr`
-——因此全局 `default_data_addr` 只作用于没有自己 `remote_addr` 的服务;某个
+`[client.data].default_addr` → `[client.control].default_addr`
+——因此全局 `[client.data].default_addr` 只作用于没有自己 `remote_addr` 的服务;某个
 服务端把数据监听放在独立端口(不同的 `[server.data].bind_addr`)时,需要
-在 `[client.data].default_data_addr` 里全局设置该地址,它会作用于所有跟随
+在 `[client.data].default_addr` 里全局设置该地址,它会作用于所有跟随
 客户端级端点的服务。
 
 线级设计——隧道升级、每流分帧与窗口,以及池化流为何需要 SYN 启动——
@@ -540,7 +550,7 @@ L3 车道遵循 `[transparent.noise].data_enable`,默认值为 `false`;每条认
 与池中一条流的实测对比见
 [基准测试](./benchmarks.zh.md#透明-l3-的线上开销问题验收-harness)。
 
-`[transparent.data]` 接受与 `[client.data]` 相同的键(`default_data_addr` 与
+`[transparent.data]` 接受与 `[client.data]` 相同的键(`default_addr` 与
 `tunnels`),另外还多一个 `lend`(默认 `true`):某条认领的空闲车道是否可以借给「流比车道多」的同级认领。`lend = false` 即把平分
 结果固定下来;这个机制值不值取决于路径的瓶颈在哪(见[基准页](./benchmarks.zh.md))。条数
 在这里的含义也不同:转发服务的 `tunnels` 是池的宽度,而认领的是一份连接预算,因为这里
@@ -621,7 +631,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "203.0.113.5:2333"
+default_addr = "203.0.113.5:2333"
 
 # 控制通道的密钥对 —— 必需
 [transparent.noise]
@@ -739,7 +749,7 @@ carrier、`mhd` 车道是否密封);还有两个用于安排诊断性的 carrier
 default_token = "服务端的-token" # security-scan:allow 文档占位
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -962,8 +972,8 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 | `Protocol version mismatched ... Please update` | 一端运行的是不说协议 v6.0 的 molehill(0.10 服务 v4,0.11.0 服务 v5.0,0.11.1 服务 v5.1、0.11.2 服务 v5.2),因此旧客户端或旧服务端都会得到它;请两端一起升级。 |
 | 客户端在服务端的 hello 始终不到达后以 `protocol v6.0` 停止 | 服务端早于本构建:它读到版本号、自己的版本检查失败并关闭该连接。请升级服务端。 |
 | 客户端出现 `Authentication failed` | 客户端与服务端的 `default_token` 不一致。 |
-| `Failed to connect to <addr>: Connection refused` | 服务端未运行、`client.control.default_remote_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
-| 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`client.control.default_remote_addr`、`client.services.<name>.remote_addr`、`client.data.default_data_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
+| `Failed to connect to <addr>: Connection refused` | 服务端未运行、`client.control.default_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
+| 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`client.control.default_addr`、`client.services.<name>.remote_addr`、`client.data.default_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
 | 反复出现 `Heartbeat timed out` | 网络路径丢弃了连接,或服务端卡住。配置值*低于*推导下限不会出现在这里——它在会话连接时就被拒绝。 |
 | Noise 握手失败 | 密钥对不匹配:每端都需要自己的私钥和对方的公钥。 |
 | 启动时拒绝 `[client.transport]` / `[server.transport]` | 线协议表已移动;改写 `[client.noise]` / `[server.noise]`(见上方迁移)。 |

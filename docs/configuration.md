@@ -49,14 +49,14 @@ A typical setup:
 
 1. Generate one X25519 keypair per host with `molehill --genkey` (see [Transport](./transport.md)).
 2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`.
-3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_remote_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
+3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
 4. Start the server first, then the client. Both run indefinitely; the client retries automatically while the server is unreachable.
 
 > **Migrating from ≤0.6**: delete the whole `[server.services.*]` section; move each service's `bind_addr` into the client's `remote_bind_addr`; replace per-service tokens with `default_token`; add `allow_ports` on the server. Both ends must be upgraded together (the protocol version changed).
 
 > **Migrating from 0.7.x**: the client keys moved into dedicated blocks and
 > the data plane gained an explicit endpoint. Old → new:
-> `[client].remote_addr` → `[client.control].default_remote_addr`;
+> `[client].remote_addr` → `[client.control].default_addr`;
 > `[client].heartbeat_timeout` / `retry_interval` →
 > `[client.control].default_*`;
 > `[client].mux = false` → `[client.data].default_mode = "direct"`;
@@ -79,9 +79,9 @@ A typical setup:
 > to the control listener);
 > `[server].heartbeat_interval` → `[server.control].heartbeat_interval`.
 > The 0.8 client-side blocks use `default_`-prefixed names for the
-> client-wide defaults — `[client.control]` (`default_remote_addr`,
+> client-wide defaults — `[client.control]` (`default_addr`,
 > `default_heartbeat_timeout`, `default_retry_interval`) and `[client.data]`
-> (`default_data_addr`, `tunnels`) — so they read
+> (`default_addr`, `tunnels`) — so they read
 > distinctly from the per-service overlay keys on
 > `[client.services.<name>]` (`protocol`, `remote_addr`, `token`,
 > `retry_interval`, `transport` (both removed in 0.11.2), `max_udp_workers`,
@@ -208,12 +208,22 @@ gone:
 | `[server.data].max_tunnels_per_client` | `[server.data].max_tunnels`: the valve is global now; unset derives it from the open-file limit and 0 is unlimited |
 | `[server.data].stripe_count` | Nothing: a visitor's group starts on one channel, and no configuration key sets how wide it becomes |
 
-### Migrating to 1.0.0: the wire, and the carrier's name
+### Migrating to 1.0.0: the wire, the carrier's name, and two address keys
 
-**No configuration key changes.** The data plane's keys were already
-carrier-neutral, so a 0.11.2 `server.toml` / `client.toml` is a 1.0.0
-configuration as it stands. What changed is the wire and the names around the
-carrier:
+**Two client-wide address keys lost the word that repeated their table.**
+`[client.control].default_remote_addr` is `[client.control].default_addr` and
+`[client.data].default_data_addr` is `[client.data].default_addr`; the old
+names are refused with the replacement named. Nothing else about them moved,
+and a per-service `remote_addr` or `remote_bind_addr` is unchanged.
+
+| What you have | What to write |
+|---|---|
+| `[client.control].default_remote_addr` | `[client.control].default_addr` |
+| `[client.data].default_data_addr` | `[client.data].default_addr` |
+
+The data plane's other keys were already carrier-neutral, so apart from those
+two a 0.11.2 `server.toml` / `client.toml` is a 1.0.0 configuration as it
+stands. What else changed is the wire and the names around the carrier:
 
 | What you have | What to do |
 |---|---|
@@ -288,12 +298,12 @@ Full configuration specification:
 default_token = "change-me" # Necessary. Must match `[server].default_token`
 
 [client.control]
-default_remote_addr = "example.com:2333" # Necessary. The address of the server
+default_addr = "example.com:2333" # Necessary. The address of the server
 # default_heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session — the floor follows the cadence the server declares at that moment (it would time out a healthy server); 0 disables the check
 retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow. Set a value to pin the cap for every outage
 
 [client.data]
-# default_data_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_remote_addr`). The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
+# default_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_addr`). The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
 # tunnels = 4 # Optional. The session's single pool width: how many carrier connections the client holds for every service it carries. Default: 4. Must be `>= 1`; values above 64 are clamped
 # The carrier is deliberately **not** a key here: the data plane tries mhd (feature `mhd`) and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
 
@@ -310,7 +320,7 @@ local_addr = "127.0.0.1:1081" # Necessary. The address of the local service that
 remote_bind_addr = "0.0.0.0:8081" # Necessary. The public address this service is exposed at on the server. Must be covered by the server's `allow_ports`
 retry_backoff_max = 30 # Optional. This service's cap of the reconnect backoff, with the same semantics as `client.control.retry_backoff_max`. Default: inherits `client.control.retry_backoff_max`, then the adaptive default. The cap belongs to the session's single reconnect loop, so the service that starts the session decides it (at startup, the first by name that dials the endpoint; on hot reload, the service that creates a new session); a later service's own value does not change a running session's cap
 token = "service-specific-token" # Optional. Override `client.default_token` for this service only — e.g. to authenticate against a server that has its own token: the control session this service starts authenticates with it, so a service that names another token gets a session of its own # security-scan:allow documentation placeholder
-remote_addr = "server2.example.com:2333" # Optional. Override `client.control.default_remote_addr` for this service only — its control channel (and, by default, its data plane) dials this server. Lets one client spread services across several molehill servers
+remote_addr = "server2.example.com:2333" # Optional. Override `client.control.default_addr` for this service only — its control channel (and, by default, its data plane) dials this server. Lets one client spread services across several molehill servers
 # [client.services.service1.noise] # Optional. Per-service KK overrides: public_key and private_key (to dial another server with its own pair) and data_enable (to make this service data channels plain). Unset fields inherit [client.noise]
 
 [client.services.service2]
@@ -467,7 +477,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # Necessary. This s
 default_token = "change-me"
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -477,7 +487,7 @@ public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The ser
 data_enable = true # Optional. Encrypt this client data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.data]
-default_data_addr = "server.example.com:2343"
+default_addr = "server.example.com:2343"
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
@@ -487,12 +497,12 @@ remote_bind_addr = "0.0.0.0:5202"
 The server binds a second TCP listener on `[server.data].bind_addr` and opens
 the mhd UDP socket there on the first mhd registration; open **both** TCP and
 UDP on that port. A service with its own `remote_addr` follows that server for
-both planes, so the client-wide `default_data_addr` does not apply to it.
+both planes, so the client-wide `[client.data].default_addr` does not apply to it.
 
 **Per-service overrides.** `[client.data]` holds the session-wide defaults.
 A service may override `token`, `remote_addr`, `retry_backoff_max` and its
 `noise` block; it cannot override `tunnels`, because every service of the
-session draws on the same pool. `default_data_addr` cannot be overridden per
+session draws on the same pool. `[client.data].default_addr` cannot be overridden per
 service either — the data-plane endpoint follows the service's own server
 when it has one (see below). A service's heartbeat is not a per-service knob:
 one session carries one timer, derived from the cadence the server declares
@@ -500,7 +510,7 @@ one session carries one timer, derived from the cadence the server declares
 
 **Multiple servers.** A service can also override the server itself:
 `[client.services.<name>].remote_addr` replaces
-`[client.control].default_remote_addr` for that service's control channel,
+`[client.control].default_addr` for that service's control channel,
 and its data plane follows by default (tunnels dial the same endpoint,
 since the server's data listener defaults to its control address). One
 client can therefore spread its services across several molehill servers —
@@ -512,8 +522,8 @@ must cover the services registered on it, and the client derives each
 session's heartbeat timeout from the cadence that server declares, so servers
 with different cadences coexist. The
 data-plane endpoint chain is: the service's own `remote_addr`, else
-`[client.data].default_data_addr`, else `[client.control].default_remote_addr`
-— so a global `default_data_addr` applies only to services without their own
+`[client.data].default_addr`, else `[client.control].default_addr`
+— so a global `[client.data].default_addr` applies only to services without their own
 `remote_addr`, and a server that runs its data listener on a separate port
 (a distinct `[server.data].bind_addr`) needs that address set globally,
 which then applies to every service that follows the client-wide endpoint.
@@ -650,7 +660,7 @@ sum of them. The measured comparison with a pooled stream is in
 [Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
 `[transparent.data]` takes the same keys as `[client.data]` —
-`default_data_addr` and `tunnels` — plus `lend`
+`default_addr` and `tunnels` — plus `lend`
 (default `true`), which is whether an idle lane of one claim may be lent to a
 sibling carrying more flows than lanes. `lend = false` holds the equal split
 static; the mechanism's worth depends on what limits the path
@@ -722,7 +732,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "203.0.113.5:2333"
+default_addr = "203.0.113.5:2333"
 
 # The control channel's key pair — required
 [transparent.noise]
@@ -842,7 +852,7 @@ ships no UI.
 default_token = "the-servers-token" # security-scan:allow documentation placeholder
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -1051,8 +1061,8 @@ the peer's public key beside your private key.
 | `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak protocol v6.0 (0.10 serves v4, 0.11.0 serves v5.0, 0.11.1 serves v5.1, 0.11.2 serves v5.2), so an older client *or* an older server gets this; upgrade both ends together. |
 | The client stops with `protocol v6.0` after a server's hello never arrives | The server is older than this build: it reads the version, fails its own check and closes that connection. Upgrade the server. |
 | `Authentication failed` on the client | `default_token` differs between client and server. |
-| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `client.control.default_remote_addr` port, or `server.control.bind_addr` not reachable. |
-| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `client.control.default_remote_addr`, `client.services.<name>.remote_addr`, `client.data.default_data_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
+| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `client.control.default_addr` port, or `server.control.bind_addr` not reachable. |
+| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `client.control.default_addr`, `client.services.<name>.remote_addr`, `client.data.default_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
 | Repeated `Heartbeat timed out` | The network path drops the connection, or the server stalls. A configured timeout *below* the derived floor does not appear here — it is refused when the session connects. |
 | Noise handshake fails | Keypairs do not match: each side needs its own private key and the other side's public key. |
 | `[client.transport]` / `[server.transport]` rejected at startup | The wire tables moved; write `[client.noise]` / `[server.noise]` (see the migration above). |

@@ -105,7 +105,7 @@ pub struct ClientServiceConfig {
     /// another token therefore gets a session of its own), and the service's
     /// registration proves it again.
     pub token: Option<MaskedString>,
-    /// Override `[client.control].default_remote_addr` for this service
+    /// Override `[client.control].default_addr` for this service
     /// only: the service's control channel (and, by default, its data
     /// plane) dials this server instead of the client-wide one.
     pub remote_addr: Option<String>,
@@ -381,7 +381,7 @@ pub struct StatusConfig {
 pub struct ClientControlConfig {
     /// Server address of the control channel, e.g. `"example.com:2333"`.
     /// Required.
-    pub default_remote_addr: String,
+    pub default_addr: String,
     /// Application-layer heartbeat timeout in seconds. Unset means *derive*
     /// it from the cadence the server declares in the session ack
     /// (`max(10 s, 2 × interval + 5 s)`); `0` disables the check. A value
@@ -412,9 +412,9 @@ pub struct ClientControlConfig {
 pub struct ClientDataConfig {
     /// Data-plane endpoint; defaults to the service's control endpoint
     /// (`[client.services.<name>].remote_addr` when set, else
-    /// `[client.control].default_remote_addr`). Applies to every service
+    /// `[client.control].default_addr`). Applies to every service
     /// that does not override `remote_addr` itself.
-    pub default_data_addr: Option<String>,
+    pub default_addr: Option<String>,
     /// The pool's width: how many carrier connections this session holds for
     /// every service it carries. Unset means the default
     /// ([`DEFAULT_MUX_TUNNELS`]). Must be `>= 1`; values above
@@ -528,22 +528,22 @@ impl ClientConfig {
             .clamp(1, usize::from(MAX_MUX_TUNNELS_CAP))
     }
 
-    /// Endpoint the data plane dials: `[client.data].default_data_addr`,
-    /// or the control channel's `default_remote_addr` when unset (a service
+    /// Endpoint the data plane dials: `[client.data].default_addr`,
+    /// or the control channel's `default_addr` when unset (a service
     /// with its own `remote_addr` uses that instead).
     #[cfg(feature = "multiplex")]
     pub fn data_addr(&self) -> &str {
         self.data
-            .default_data_addr
+            .default_addr
             .as_deref()
-            .unwrap_or(self.control.default_remote_addr.as_str())
+            .unwrap_or(self.control.default_addr.as_str())
     }
 
     /// Without the multiplex feature the data plane follows the control
     /// channel.
     #[cfg(not(feature = "multiplex"))]
     pub fn data_addr(&self) -> &str {
-        &self.control.default_remote_addr
+        &self.control.default_addr
     }
 }
 
@@ -900,6 +900,18 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
         "the key names a cap, not an interval: write this claim's `retry_backoff_max` \
          (unset = inherit `[transparent.control].retry_backoff_max`)",
     ),
+    (
+        "client.control.default_remote_addr",
+        "the next release",
+        "the table already says `control`: write `[client.control].default_addr`, the server \
+         address of the control channel",
+    ),
+    (
+        "client.data.default_data_addr",
+        "the next release",
+        "the table already says `data`: write `[client.data].default_addr`, the data-plane \
+         endpoint",
+    ),
 ];
 
 /// Refuse a config that still carries a key from [`REMOVED_KEYS`], naming
@@ -1052,6 +1064,16 @@ const UNRELEASED_KEYS: &[(&str, &str)] = &[
         "transparent.data.idle_timeout",
         "a claim's lanes are pinned: they are established when the claim starts and kept, so there \
          is no shrink clock to write; remove the key",
+    ),
+    (
+        "transparent.control.default_remote_addr",
+        "the table already says `control`: write `[transparent.control].default_addr`, the server \
+         address of the control channel",
+    ),
+    (
+        "transparent.data.default_data_addr",
+        "the table already says `data`: write `[transparent.data].default_addr`, the data-plane \
+         endpoint",
     ),
 ];
 
@@ -1314,18 +1336,15 @@ impl Config {
     }
 
     fn validate_client_config(client: &mut ClientConfig, model: ClientModel) -> Result<()> {
-        if client.control.default_remote_addr.is_empty() {
-            bail!(
-                "`{}.default_remote_addr` is required",
-                model.control_block()
-            );
+        if client.control.default_addr.is_empty() {
+            bail!("`{}.default_addr` is required", model.control_block());
         }
         // The port is required, e.g. "example.com:2333"
-        if client.control.default_remote_addr.rfind(':').is_none() {
+        if client.control.default_addr.rfind(':').is_none() {
             bail!(
-                "{}.default_remote_addr is missing the port: {}",
+                "{}.default_addr is missing the port: {}",
                 model.control_block(),
-                client.control.default_remote_addr
+                client.control.default_addr
             );
         }
 
@@ -1517,10 +1536,10 @@ impl Config {
         if data.tunnels == Some(0) {
             bail!("`{block}.tunnels` must be at least 1");
         }
-        if let Some(addr) = data.default_data_addr.as_deref()
+        if let Some(addr) = data.default_addr.as_deref()
             && addr.rfind(':').is_none()
         {
-            bail!("{block}.default_data_addr is missing the port: {addr}");
+            bail!("{block}.default_addr is missing the port: {addr}");
         }
         let _ = client;
         Ok(())
@@ -2034,7 +2053,7 @@ default_token = "t"
 tun = "utun0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.claims.web]
 remote_bind_addr = "10.99.0.1:8443"
@@ -2138,7 +2157,7 @@ tun = "molehill0"
     fn test_validate_client_config() -> Result<()> {
         let mut cfg = ClientConfig {
             control: ClientControlConfig {
-                default_remote_addr: "example.com:2333".into(),
+                default_addr: "example.com:2333".into(),
                 ..Default::default()
             },
             default_token: "123".into(),
@@ -2185,7 +2204,7 @@ tun = "molehill0"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 protocol = "udp"
@@ -2226,7 +2245,7 @@ udp_buffer_size = 65535
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.web]
 protocol = "tcp"
@@ -2269,7 +2288,7 @@ default_token = "t"
 tun = "{tun}"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.claims.web]
 remote_bind_addr = "10.0.0.1:8443"
@@ -2313,7 +2332,7 @@ tun = ""
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2418,7 +2437,7 @@ bind_addr = "0.0.0.0:2333"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.noise]
 pattern = "Noise_KKpsk0_25519_ChaChaPoly_BLAKE2s"
@@ -2444,7 +2463,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.noise]
 public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -2470,7 +2489,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2495,7 +2514,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2509,6 +2528,57 @@ health_check = { type = "http", interval = 5, timeout = 2, max_failed = 3 }
             err.contains("`client.services.*.health_check`") && err.contains("registered"),
             "the refusal must name the key and its replacement: {err}"
         );
+    }
+
+    /// The client-wide address keys lost the word that repeated their table.
+    /// The old names are refused with the new one, in both tables that had
+    /// them: a bare "unknown field" would leave a reader holding a file that
+    /// used to work and no idea what to write.
+    #[test]
+    fn a_renamed_client_wide_address_key_is_refused() {
+        let control = r#"
+[client]
+default_token = "t"
+
+[client.control]
+default_remote_addr = "example.com:2333"
+
+[client.services.test]
+local_addr = "127.0.0.1:80"
+remote_bind_addr = "0.0.0.0:6080"
+"#;
+        let err = format!("{:#}", Config::from_str(&with_noise(control)).unwrap_err());
+        assert!(
+            err.contains("`client.control.default_remote_addr`")
+                && err.contains("[client.control].default_addr"),
+            "the refusal must name the old key and the new one: {err}"
+        );
+
+        // The data table exists only with `multiplex`; without it the key is
+        // not even an unknown field.
+        #[cfg(feature = "multiplex")]
+        {
+            let data = r#"
+[client]
+default_token = "t"
+
+[client.control]
+default_addr = "example.com:2333"
+
+[client.data]
+default_data_addr = "example.com:2343"
+
+[client.services.test]
+local_addr = "127.0.0.1:80"
+remote_bind_addr = "0.0.0.0:6080"
+"#;
+            let err = format!("{:#}", Config::from_str(&with_noise(data)).unwrap_err());
+            assert!(
+                err.contains("`client.data.default_data_addr`")
+                    && err.contains("[client.data].default_addr"),
+                "the refusal must name the old key and the new one: {err}"
+            );
+        }
     }
 
     /// Every key the v0.10.0 surface removed is refused, wherever it lived, and
@@ -2526,7 +2596,7 @@ health_check = { type = "http", interval = 5, timeout = 2, max_failed = 3 }
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 default_retry_interval = 1
 
 "#,
@@ -2595,7 +2665,7 @@ bind_addr = "0.0.0.0:2333"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2617,7 +2687,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.data]
 tunnels = 6
@@ -2686,7 +2756,7 @@ remote_bind_addr = "0.0.0.0:6081"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.ssh]
 local_addr = "127.0.0.1:80"
@@ -2722,7 +2792,7 @@ data_enable = false
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.enc]
 local_addr = "127.0.0.1:80"
@@ -2752,7 +2822,7 @@ private_key = "SJEjSnPAXtkDx8oP0M5ksDypP8hc92/n1bvh+Wqpi3E="
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.enc]
 local_addr = "127.0.0.1:80"
@@ -2770,13 +2840,13 @@ public_key = "not-base64"
     #[test]
     fn test_per_service_remote_addr() {
         // A service can dial a different server than the client-wide
-        // `[client.control].default_remote_addr`.
+        // `[client.control].default_addr`.
         let config = r#"
 [client]
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.local]
 local_addr = "127.0.0.1:80"
@@ -2815,7 +2885,7 @@ remote_addr = "other.example.com:2444"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.data]
 tunnels = {tunnels}
@@ -2860,7 +2930,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.data]
 tunnels = {tunnels}

@@ -799,7 +799,7 @@ default_token = "bench"
 tun = "{TUN_CLI}"
 
 [transparent.control]
-default_remote_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
+default_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 
 [transparent.noise]
 public_key = "{NOISE_SERVER_PUBLIC}"
@@ -847,7 +847,7 @@ bind_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 default_token = "bench"
 
 [client.control]
-default_remote_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
+default_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 
 {noise_client_block(arm)}
 [client.data]{cap}

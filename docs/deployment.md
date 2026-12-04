@@ -33,7 +33,7 @@ A minimal client and server pair:
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -73,7 +73,7 @@ server (see [Transport](./transport.md)):
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -108,7 +108,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -148,7 +148,7 @@ molehill can determine the mode from the config when only one of
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -181,7 +181,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "127.0.0.1:2333"
+default_addr = "127.0.0.1:2333"
 
 
 [client.noise]
@@ -203,7 +203,7 @@ Forward a local iperf3 server over both TCP and UDP:
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -329,7 +329,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 # Required: the control channel is always Noise
 [transparent.noise]
@@ -551,7 +551,7 @@ default_token = "change-me"
 tun = "utun7"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 [transparent.noise]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
@@ -846,7 +846,7 @@ the server — `"2333:2333"` for the control channel and the TCP data plane,
 `"2333:2333/udp"` for the mhd data plane (the carrier the data plane tries
 first) and one entry per exposed service (e.g. `"5202:5202"`) —
 and point the client at the compose DNS name with
-`default_remote_addr = "molehill-server:2333"`.
+`default_addr = "molehill-server:2333"`.
 
 Podman Quadlet — a `.container` file turns the image into a systemd
 service (root: copy to `/etc/containers/systemd/`, `daemon-reload`,
@@ -905,7 +905,7 @@ are the limit.
 - The **server** must be reachable from the Internet: `server.control.bind_addr`, `server.data.bind_addr` (when set) and every registered `remote_bind_addr` need inbound access (open the ports in the firewall or port-forward them on the public server). Add the matching **UDP** port as well: the data plane tries mhd, so the mhd listener binds `server.data.bind_addr` — the control port by default — and TCP plus UDP coexist on that port number.
 - The **client** only needs outbound access to `server.control.bind_addr` (and the data endpoint when it differs; TCP, plus UDP for the mhd data plane); no inbound port is required behind the NAT.
 - Running in a container: the image runs as UID 1000 and cannot bind ports below 1024 — see [Container](#container) for the port and config-permission consequences.
-- `client.control.default_remote_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
+- `client.control.default_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
 
 ## Security
 

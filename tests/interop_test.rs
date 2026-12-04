@@ -222,7 +222,7 @@ fn client_config(control: u16, exposed: u16, backend: u16) -> String {
          default_token = \"{TOKEN}\"\n\
          \n\
          [client.control]\n\
-         default_remote_addr = \"127.0.0.1:{control}\"\n\
+         default_addr = \"127.0.0.1:{control}\"\n\
          \n\
          [client.noise]\n\
          public_key = \"{NOISE_SERVER_PUBLIC}\"\n\

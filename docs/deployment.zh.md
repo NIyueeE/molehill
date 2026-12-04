@@ -30,7 +30,7 @@
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -69,7 +69,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -104,7 +104,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -144,7 +144,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -177,7 +177,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "127.0.0.1:2333"
+default_addr = "127.0.0.1:2333"
 
 
 [client.noise]
@@ -199,7 +199,7 @@ remote_bind_addr = "0.0.0.0:5202"
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -311,7 +311,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 # 必需:控制通道始终使用 Noise
 [transparent.noise]
@@ -509,7 +509,7 @@ default_token = "change-me"
 tun = "utun7"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 [transparent.noise]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
@@ -778,7 +778,7 @@ services:
 TCP 数据面,`"2333:2333/udp"` 用于 mhd 数据面(数据面会优先尝试的 carrier),
 再加每个对外暴露的服务端口(如 `"5202:5202"`);
 客户端则通过 compose 的 DNS 名访问服务端,即
-`default_remote_addr = "molehill-server:2333"`。
+`default_addr = "molehill-server:2333"`。
 
 Podman Quadlet——`.container` 文件把镜像变成 systemd 服务(root:复制到
 `/etc/containers/systemd/`,`daemon-reload`,`systemctl enable --now
@@ -837,7 +837,7 @@ CPU 时,可以再往上调。
   也包括它;TCP,数据面的 mhd 还包括 UDP);NAT 后不需要任何入站端口。
 - 容器部署:镜像以 UID 1000 运行,无法绑定 1024 以下的端口——端口与配置
   文件权限的后果见[容器](#容器)。
-- `client.control.default_remote_addr` 必须与 `server.control.bind_addr` 使用相同的
+- `client.control.default_addr` 必须与 `server.control.bind_addr` 使用相同的
   端口,除非服务端改动了控制监听地址。
 
 ## 安全

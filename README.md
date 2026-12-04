@@ -210,7 +210,7 @@ Create `client.toml` and adapt it to your needs.
 default_token = "use_a_secret_that_only_you_know" # Must match the server's `default_token` # security-scan:allow documentation placeholder
 
 [client.control]
-default_remote_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
+default_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
 
 
 # The server's public key, from `molehill --genkey`

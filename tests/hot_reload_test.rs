@@ -201,7 +201,7 @@ fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)])
          default_token = \"hot_reload_token\"\n\
          \n\
          [client.control]\n\
-         default_remote_addr = \"127.0.0.1:{control}\"\n\
+         default_addr = \"127.0.0.1:{control}\"\n\
          \n\
          [client.noise]\n\
          public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\

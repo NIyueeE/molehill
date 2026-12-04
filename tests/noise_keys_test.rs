@@ -231,7 +231,7 @@ fn write_client(
              default_token = \"{TOKEN}\"\n\
              \n\
              [client.control]\n\
-             default_remote_addr = \"127.0.0.1:{control}\"\n\
+             default_addr = \"127.0.0.1:{control}\"\n\
              \n\
              [client.noise]\n\
              private_key = \"{private}\"\n\

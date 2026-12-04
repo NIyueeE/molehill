@@ -9,7 +9,7 @@ default_token = "t"
 tun = "molehill-test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.claims.web]
 remote_bind_addr = "10.99.0.1:8443"

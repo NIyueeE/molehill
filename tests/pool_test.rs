@@ -1114,7 +1114,7 @@ fn write_stats_pair(
              default_token = \"pool_stats_token\"\n\
              \n\
              [client.control]\n\
-             default_remote_addr = \"{control}\"\n\
+             default_addr = \"{control}\"\n\
              \n\
              [client.noise]\n\
              private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
@@ -1351,7 +1351,7 @@ fn write_handover_fixture(control_port: u16, exposed_port: u16) -> (String, Stri
              default_token = \"default_token_if_not_specify\"\n\
              \n\
              [client.control]\n\
-             default_remote_addr = \"{control}\"\n\
+             default_addr = \"{control}\"\n\
              \n\
              [client.noise]\n\
              private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\

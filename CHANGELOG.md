@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `[client.control].default_remote_addr` is `[client.control].default_addr` and
+  `[client.data].default_data_addr` is `[client.data].default_addr`: each key
+  lost the word that repeated its table. The old names are refused with the
+  replacement named; nothing else about them moved, and a per-service
+  `remote_addr` or `remote_bind_addr` is unchanged. A `[transparent]` block
+  takes the same two names under its own tables.
+
 ### Fixed
 
 - A transparent client whose default lane budget exceeds 1024 carrier

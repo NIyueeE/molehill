@@ -141,7 +141,7 @@ def write_configs(dirpath: Path, workers: int) -> tuple[Path, Path, int, int]:
         "[client]\n"
         'default_token = "udp-stress"\n\n'
         "[client.control]\n"
-        f'default_remote_addr = "127.0.0.1:{control}"\n\n'
+        f'default_addr = "127.0.0.1:{control}"\n\n'
         "[client.services.echo]\n"
         'protocol = "udp"\n'
         f'local_addr = "127.0.0.1:{backend}"\n'

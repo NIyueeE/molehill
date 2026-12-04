@@ -95,7 +95,7 @@ struct DataOpts {
     #[cfg(feature = "multiplex")]
     enabled: bool,
     /// Endpoint the data plane dials: the service's own `remote_addr` when
-    /// set, else `[client.data].default_data_addr`, else the control
+    /// set, else `[client.data].default_addr`, else the control
     /// channel's
     /// `remote_addr`.
     addr: String,
@@ -368,7 +368,7 @@ impl DataOpts {
     /// Resolve the data-plane knobs for one service: `[client.data]` is the
     /// session's pool, and the data endpoint follows the service's own server:
     /// its `remote_addr` override when set, else
-    /// `[client.data].default_data_addr` (or the client-wide control endpoint
+    /// `[client.data].default_addr` (or the client-wide control endpoint
     /// when that is unset either).
     fn for_service(c: &ClientConfig, s: &ClientServiceConfig) -> DataOpts {
         DataOpts {
@@ -610,7 +610,7 @@ impl LaneDrainState {
 /// a different one would be refused with every service on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
-    /// `[client.control].default_remote_addr`, or the service's own
+    /// `[client.control].default_addr`, or the service's own
     /// `remote_addr`.
     addr: String,
     /// The effective KK pair (the service's key overrides applied). The
@@ -778,7 +778,7 @@ impl Client {
     fn session_key(&self, cfg: &ClientServiceConfig) -> SessionKey {
         SessionKey {
             addr: cfg
-                .endpoint_with(&self.config.control.default_remote_addr)
+                .endpoint_with(&self.config.control.default_addr)
                 .to_owned(),
             noise: ClientTransport::noise_keys(&self.config, cfg),
             token: cfg
@@ -4676,7 +4676,7 @@ fn open_data_channel(
 /// [`SessionCmd`]s. A service never touches the socket: it hands over a
 /// [`ServiceSlot`] and is answered with service-tagged commands.
 struct ClientSession {
-    /// The endpoint this session dials (`[client.control].default_remote_addr`,
+    /// The endpoint this session dials (`[client.control].default_addr`,
     /// or a service's own `remote_addr`) — the session's identity in logs.
     remote_addr: String,
     /// The wire stack the session dials with, shared with the data plane of

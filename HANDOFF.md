@@ -110,6 +110,16 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > invisible to it and two sessions on one endpoint (different keys or tokens)
 > shadow each other. It is a real gap that this review's list did not carry;
 > closing it means sharing a live map with the listener.
+>
+> **Decision (2026-12-04): the client-wide address keys drop their table's
+> word; the per-service pair stays.** `[client.control].default_remote_addr` is
+> `default_addr` and `[client.data].default_data_addr` is `default_addr` (the
+> same two names under `[transparent]`). Merging a service's `remote_addr` with
+> its `remote_bind_addr` was considered and rejected: the first names the server
+> to dial (host + control port), the second the address the server binds
+> (interface + public port), and the host of the second is not a server —
+> `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
+> for the same reason the other nine keys use it.
 
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
