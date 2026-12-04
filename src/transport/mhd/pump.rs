@@ -759,16 +759,13 @@ fn drain_ready(
                 }
                 datagrams += 1;
                 bytes += data.len();
+                // A refusal is counted by `on_datagram` itself, under its own
+                // label: counting it again here made this path report two or
+                // three refusals for one datagram while the pump's main receive
+                // path reported one, so the same counter read differently
+                // depending on which read happened to take the packet.
                 shared.with(|conn| {
-                    if let Err(refused) = conn.on_datagram(now, data) {
-                        // The result used to be discarded here, so the one refusal
-                        // class that is not counted inside `on_datagram` — a
-                        // datagram this carrier cannot parse at all — was invisible.
-                        // It is the class that would explain a packet leaving one
-                        // socket, arriving at the other (posted equals received) and
-                        // never reaching a stream.
-                        crate::transport::stats::note_rejected(refused.label());
-                    }
+                    let _ = conn.on_datagram(now, data);
                 });
             }
             if crate::transport::stats::enabled() && datagrams > 0 {
@@ -799,9 +796,7 @@ fn drain_ready(socket: &UdpSocket, _batch: &mut (), shared: &Arc<Shared>, peer: 
                 bytes += len;
                 let now = Instant::now();
                 shared.with(|conn| {
-                    if let Err(refused) = conn.on_datagram(now, &buf[..len]) {
-                        crate::transport::stats::note_rejected(refused.label());
-                    }
+                    let _ = conn.on_datagram(now, &buf[..len]);
                 });
                 wake_touched(shared);
                 shared.wake_writers();
