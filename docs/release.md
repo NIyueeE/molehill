@@ -72,7 +72,8 @@ exactly one dated non-empty changelog section with an empty `[Unreleased]`,
 the committed bench results/chart, and
 the container job structure (GHCR job, image tags, `--help` smoke test),
 then prints an advisory checklist — CHANGELOG and docs audit, container
-build review, benchmark gate, deliberate-release confirmation — that only a
+build review, benchmark gate, a green CI run for the commit, deliberate-release
+confirmation — that only a
 human/agent review can clear. Bench assets are required at tag creation; on
 a re-push of a historical tag they degrade to a note (the ritual postdates
 older tags, and re-pushing one to fix a failed release must stay possible).

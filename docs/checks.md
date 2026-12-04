@@ -176,7 +176,7 @@ the heavy gates are not re-run on the tag.
 | 15 | exactly one dated `## [x.y.z] - YYYY-MM-DD` section in `CHANGELOG.md`, with prose in it and an empty `## [Unreleased]` | release notes single source |
 | 16 | `benches/records/results-bench-vX.Y.Z.json` + `assets/bench-vX.Y.Z.png` committed, **and the results file's recorded revision has no code change between it and the reviewed commit** | benchmark ritual deliverables, and numbers that describe the state being released (AGENTS.md §10, "prove provenance") |
 | 17 | `Containerfile` + release.yml GHCR job / image tags / `--help` smoke test | container build review (mechanical part) |
-| 18 | advisory checklist: CHANGELOG & docs audit, container review, benchmark gate, deliberate-release confirm | human/agent review items |
+| 18 | advisory checklist: CHANGELOG & docs audit, container review, benchmark gate, a green CI run for the commit, deliberate-release confirm | human/agent review items |
 
 Row 15's three rules are one extractor, `githooks/changelog-notes`, called by
 this review and by `release.yml` — the local verdict and the release cannot
