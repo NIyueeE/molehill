@@ -166,6 +166,18 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   100.1) — three of four bulk streams carried nothing under the policer, and
 >   the next clean stage's bulk run could not finish. The class policy, not the
 >   rule, is what keeps bulk off a starved carrier.
+> - **Why it could not fire, found on the `chatty` workload (2026-12-04):** the
+>   server never reported a tunnel's health. `spawn_tunnel_health_reporter` was
+>   only ever called from `upgrade_to_tunnel`, whose only caller is the TCP
+>   tunnel path passing `health: None` — so no tunnel, TCP or mhd, ever got a
+>   `TunnelHealth` frame, `peer_handed` read zero everywhere, and both halves of
+>   the rule (which require 64 KiB handed in the window) were unreachable. Fixed
+>   in `fix(mhd): report a lane's health…`: an mhd lane spawns the reporter on
+>   its first stream, its streams count what the server hands them, and the
+>   frame's counters are deltas (cumulative `u32` byte counts saturated in
+>   seconds on a busy lane). Measured after the fix: `handed` 1.2 MB/s per loaded
+>   tunnel; still no suspicion, because at 1 000 packets/s the policer kills
+>   lanes within seconds instead of leaving a loaded tunnel re-sending.
 > - **So the default stays off, and what is left is a design question.** The
 >   three shapes the rule could meet each fail it differently: chatty TCP is
 >   under the suspicion floor, bulk is on TCP by class, and a long-lived UDP

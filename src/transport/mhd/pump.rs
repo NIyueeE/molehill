@@ -1437,6 +1437,16 @@ impl MhdLane {
         self.id
     }
 
+    /// This lane's own ARQ counters, for the end that reports them to its peer.
+    ///
+    /// The accepting end is the only caller: a client's pool judges a tunnel on
+    /// both ends' counters together (a policed path destroys the *sender's*
+    /// datagrams, and on a downstream workload that sender is the server), so
+    /// the server has to be able to name its half.
+    pub(crate) fn health(&self) -> std::sync::Arc<crate::transport::health::SessionHealth> {
+        std::sync::Arc::clone(&self.shared.health)
+    }
+
     /// Dial a connection to a listening endpoint, without proving it accepted.
     ///
     /// A direct data channel uses this: its own hello is the proof, and paying

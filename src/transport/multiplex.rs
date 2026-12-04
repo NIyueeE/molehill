@@ -285,14 +285,14 @@ pub(crate) struct TunnelCounters {
     /// One session has an engine at each end, so a tunnel's real ARQ share is
     /// both ends' counters together: a path that polices UDP destroys the
     /// *sender's* datagrams, and on a downstream workload that sender is the
-    /// peer — measured at 22.9 % re-sent there against 0.04 % here. The
-    /// sequence is what makes a stale report (one that overtook a newer sample
-    /// in flight) ignorable.
+    /// peer — measured at 22.9 % re-sent there against 0.04 % here. Each report
+    /// is a **delta** since the peer's previous one, so a report that overtook
+    /// a newer one in flight still counts.
     peer: std::sync::Mutex<PeerHealth>,
 }
 
-/// The peer's last report for one tunnel: its counters and the report's
-/// sequence, or nothing until the first one arrives.
+/// The peer's totals for one tunnel, as its reports added up, or nothing until
+/// the first one arrives.
 #[derive(Debug, Default, Clone, Copy)]
 struct PeerHealth {
     counters: Option<(u64, u64)>,
@@ -301,7 +301,6 @@ struct PeerHealth {
     /// denominator is this, so the pair says what fraction of what was offered
     /// actually arrived — the distinction the ARQ share could not make.
     handed: u64,
-    seq: Option<u8>,
 }
 
 impl TunnelCounters {
@@ -363,23 +362,24 @@ impl TunnelCounters {
         ))
     }
 
-    /// Record the peer's report for this tunnel, ignoring one that arrives out
-    /// of order: the sequence is cumulative per tunnel connection, so an older
-    /// sample must not overwrite a newer one.
-    pub(crate) fn note_peer_health(&self, counters: (u64, u64), handed: u64, seq: u8) {
+    /// Add the peer's report for this tunnel to this end's totals.
+    ///
+    /// The three numbers are **deltas** since the peer's previous report: the
+    /// frame's fields are 32 bits wide, and a cumulative byte count saturates
+    /// them in seconds on a busy lane (4 GiB at 1 Gbit/s is 34 s), after which
+    /// every window reads zero and a rule that divides by them goes blind. Added
+    /// to 64-bit totals, a report that arrives out of order still counts, which
+    /// is why the frame's sequence is not consulted.
+    pub(crate) fn note_peer_health(&self, counters: (u64, u64), handed: u64, _seq: u8) {
         let Ok(mut peer) = self.peer.lock() else {
             return;
         };
-        let newer = peer.seq.is_none_or(|last| {
-            // `wrapping_sub` in `u8` space: a sequence that wrapped is still
-            // newer than the one before it, and one from two lives ago is not.
-            seq.wrapping_sub(last) != 0 && seq.wrapping_sub(last) < 128
-        });
-        if newer {
-            peer.counters = Some(counters);
-            peer.handed = handed;
-            peer.seq = Some(seq);
-        }
+        let (out, resent) = peer.counters.unwrap_or((0, 0));
+        peer.counters = Some((
+            out.saturating_add(counters.0),
+            resent.saturating_add(counters.1),
+        ));
+        peer.handed = peer.handed.saturating_add(handed);
     }
 
     fn load(&self) -> TunnelLoad {
@@ -4540,7 +4540,7 @@ mod tests {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health((100_000, 1_000), handed, seq);
             }
         };
         window(7 << 20, 8 << 20);
@@ -4667,7 +4667,7 @@ mod tests {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health((100_000, 1_000), handed, seq);
             }
         };
         window(7 << 20, 8 << 20);
@@ -4796,7 +4796,7 @@ mod tests {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health((100_000, 1_000), handed, seq);
             }
         };
         window(7 << 20, 8 << 20);

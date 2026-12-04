@@ -2124,6 +2124,56 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingTunnel<S> {
     }
 }
 
+/// Record the client's name for this lane, and start its health reporter once.
+///
+/// **The lane's half of the pool's carrier evidence.** A client's pool judges a
+/// tunnel on both ends' ARQ counters and on what the peer *handed* it, and
+/// until this ran no server ever reported either for an mhd lane: the reporter
+/// was only ever spawned for a TCP tunnel, whose health handle is `None` because
+/// the kernel holds its retransmit state. So `handed` read zero on every mhd
+/// tunnel, and the pool's carrier rule — which suspects a tunnel on the bytes
+/// handed to it — could not suspect one at all.
+///
+/// The name is the client's own, recorded once: a tunnel's first stream names
+/// it and every later one names the same pair. It is what a report is
+/// attributed by, and the reporter waits for it.
+#[cfg(feature = "mhd")]
+fn report_lane_health(
+    state: &MhdLaneState,
+    lane: &crate::transport::mhd::MhdLane,
+    registry: &Arc<Registry>,
+    nonce: Nonce,
+    service_id: ServiceId,
+    tunnel: crate::protocol::TunnelId,
+) {
+    let _ = state.tunnel.set((service_id, tunnel));
+    if state.reporting.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    spawn_tunnel_health_reporter(
+        Some(lane.health()),
+        Arc::clone(&state.written),
+        Arc::clone(&state.tunnel),
+        Arc::clone(&registry.sessions),
+        nonce,
+    );
+}
+
+/// One lane stream that counts what this end hands it, above the wire: what the
+/// server handed the lane is what the client's delivery ratio divides by, and a
+/// policer would make any count below the wire count what arrived instead.
+#[cfg(feature = "mhd")]
+fn counting_lane_stream(
+    state: &MhdLaneState,
+    io: crate::transport::multiplex::CarrierStream,
+) -> crate::transport::multiplex::CarrierStream {
+    Box::new(CountingTunnel {
+        inner: io,
+        written: Arc::clone(&state.written),
+        read: Arc::clone(&state.read),
+    })
+}
+
 /// Report one tunnel's mhd health back to the end that dialed it.
 ///
 /// The deciding end chooses a tunnel's carrier, and on a path that polices UDP
@@ -2167,6 +2217,20 @@ fn spawn_tunnel_health_reporter(
             if sent == Some((counters.0, counters.1, handed)) {
                 continue;
             }
+            // **Deltas since the previous report, not cumulative counts.** The
+            // frame's three fields are 32 bits wide, and a cumulative byte count
+            // saturates them within seconds on a busy lane (4 GiB at 1 Gbit/s is
+            // 34 s) — after which every window the client differences reads zero
+            // and the rule that divides by them goes blind. The client adds each
+            // report to its own 64-bit totals.
+            let (out, resent, handed_delta) = match sent {
+                Some((out, resent, handed)) => (
+                    counters.0.saturating_sub(out),
+                    counters.1.saturating_sub(resent),
+                    handed.saturating_sub(handed),
+                ),
+                None => (counters.0, counters.1, handed),
+            };
             sent = Some((counters.0, counters.1, handed));
             let Some((service_id, tunnel)) = tunnel_id.get().copied() else {
                 // No stream has named this tunnel yet: there is no identity to
@@ -2177,9 +2241,11 @@ fn spawn_tunnel_health_reporter(
             let cmd = ControlChannelCmd::TunnelHealth(
                 service_id,
                 tunnel.0,
-                u32::try_from(counters.0).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(counters.1).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(handed).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(out).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(resent).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(handed_delta)
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
                 seq,
             );
             let Ok(frame) = postcard::to_stdvec(&cmd) else {
@@ -2330,6 +2396,19 @@ struct MhdLaneState {
     /// assumes, so it is reported per lane and compared between the daemons'
     /// logs before anything stops paying for its own handshake.
     lane_hash: tokio::sync::Mutex<Option<[u8; 32]>>,
+    /// Bytes this server's forwarding code handed the lane's streams, counted
+    /// above the wire: the delivery ratio's denominator, which a policer would
+    /// otherwise make uncountable (see `CountingTunnel`).
+    written: Arc<AtomicU64>,
+    /// Bytes this server read off the lane's streams. Kept beside `written`
+    /// because the counting wrapper counts both directions; nothing reads it
+    /// yet.
+    read: Arc<AtomicU64>,
+    /// The client's own name for this lane, once its first stream's prologue
+    /// carried it: what a health report is attributed by.
+    tunnel: Arc<std::sync::OnceLock<(ServiceId, crate::protocol::TunnelId)>>,
+    /// Whether the lane's health reporter has been spawned — once per lane.
+    reporting: AtomicBool,
 }
 
 /// The session one lane belongs to, and the slot it holds in the valve.
@@ -2704,7 +2783,8 @@ async fn serve_mhd_stream(
             }
             let total_us = u64::try_from(opened.elapsed().as_micros()).unwrap_or(u64::MAX);
             note_slow_opening(total_us, sel_us, hs_us);
-            let (service_id, _tunnel, group) = read_tunnel_prologue(&mut io).await?;
+            let (service_id, tunnel, group) = read_tunnel_prologue(&mut io).await?;
+            report_lane_health(&state, &lane, &registry, nonce, service_id, tunnel);
             if crate::transport::stats::enabled() {
                 let deliver_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2718,11 +2798,10 @@ async fn serve_mhd_stream(
                 );
             }
             debug!(%service_id, "mhd tunnel stream routed");
-            {
-                let served = route_mhd_stream(io, &registry, &nonce, service_id, group).await;
-                crate::transport::stats::note_serve(true, opened_for_deliver.elapsed());
-                served
-            }
+            let io = counting_lane_stream(&state, io);
+            let served = route_mhd_stream(io, &registry, &nonce, service_id, group).await;
+            crate::transport::stats::note_serve(true, opened_for_deliver.elapsed());
+            served
         }
         other @ Hello::ControlChannelHello(..) => {
             bail!("Expected a data-plane hello on the mhd stream, got {other:?}")

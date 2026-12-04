@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bench can produce the one traffic shape the pool's carrier rule is
+  written for. A timeline's churn series takes a payload (`churn_size`, default
+  64 B), the `udp_starved` condition polices UDP to 1 000 packets/s, and the
+  `chatty` profile pairs them: 200 connections a second of 8 KiB under that
+  policer, no bulk spine, clean stages either side. Every other profile's
+  conversational traffic is ~7 KiB/s — three orders of magnitude under the rule's
+  suspicion floor — so before this the rule could not act on anything the model
+  ran.
+
 - The bench records which carrier carried each cell. A staged or capacity
   cell's evidence now carries `carrier`: the endpoint's carrier at both edges
   of its window, the L4 pool's size per carrier, and the fallback, switch,
@@ -30,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes the same two names under its own tables.
 
 ### Fixed
+
+- The server reports an mhd lane's health to the end that dialed it. A client's
+  pool judges a tunnel on both ends' ARQ counters and on the bytes the peer
+  handed it, and no server ever sent either for an mhd lane: the reporter was
+  only ever started for a TCP tunnel, whose handle is `None` because the kernel
+  holds its retransmit state. So `handed` read zero on every tunnel, and the
+  pool's carrier rule — which suspects a tunnel on the bytes handed to it —
+  could not suspect one at all. The report's three counters are deltas since
+  the previous report now: the frame's fields are 32 bits wide, and a cumulative
+  byte count saturated them within seconds on a busy lane, after which every
+  window read zero.
 
 - A carrier fallback and a carrier switch are each reported once at `INFO`,
   whatever the other did first. They shared one notice, so the first switch
