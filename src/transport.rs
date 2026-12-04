@@ -118,10 +118,14 @@ pub(crate) mod stats;
 #[cfg(all(feature = "mhd", any(feature = "client", feature = "server")))]
 pub(crate) mod mhd;
 
-/// The portable half of an outbound datagram batch: the batch's shape, which
-/// every platform shares, as opposed to the syscall that sends it. Gated with
-/// `mhd` and not with the platform, because the non-Linux send path uses it.
-#[cfg(all(feature = "mhd", any(feature = "client", feature = "server")))]
+/// The shape of an outbound datagram batch, as opposed to the syscall that
+/// sends it. Linux-only with that syscall: the non-Linux send path posts
+/// `(offset, length)` pairs of its own and reads nothing here.
+#[cfg(all(
+    target_os = "linux",
+    feature = "mhd",
+    any(feature = "client", feature = "server")
+))]
 pub(crate) mod dgram;
 
 // Batch UDP datagram IO (recvmmsg/sendmmsg) for the mhd carrier on Linux.

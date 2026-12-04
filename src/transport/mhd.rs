@@ -64,6 +64,8 @@ pub(crate) mod wire;
 /// packet carries one, and every data packet does. The batching layer stages a
 /// header separately from its payload and needs the width to reserve, which is
 /// why the value is stated here rather than reconstructed at the call site.
+/// Read by that layer only (`dgram`, `udp_batch`), so it is Linux-only with it.
+#[cfg(target_os = "linux")]
 pub(crate) const MHD_OVERHEAD: usize = wire::HEAD + wire::ACK;
 
 pub(crate) use pump::{MhdLane, MhdListener};

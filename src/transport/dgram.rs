@@ -1,19 +1,16 @@
-//! One outbound datagram batch, described portably.
+//! One outbound datagram batch, described for the batched syscalls.
 //!
 //! The *shape* of a batch — a reusable staging buffer plus one [`Span`] per
-//! datagram — is shared by every platform, because the engine emits datagrams
-//! the same way everywhere and the pump consumes them the same way. Only the
-//! syscall differs: Linux hands the spans to `sendmmsg` as scatter-gather
-//! iovecs (so a [`Span::Split`] payload travels by reference and is never
-//! copied), and every other platform reassembles a split datagram into one
-//! buffer and sends it with a plain `send_to` (paying one copy, byte-identical
-//! on the wire).
+//! datagram — is what `sendmmsg` takes: a contiguous span of the staging
+//! buffer, or a [`Span::Split`] whose payload travels by reference as a second
+//! iovec and is never copied.
 //!
-//! This module exists so that a platform without `sendmmsg` can still compile
-//! the surrounding code: these items used to live in `udp_batch.rs`, which is
-//! `#![cfg(target_os = "linux")]`, so the non-Linux send arm referred to types
-//! that did not exist there — a macOS/Windows build failure that only CI could
-//! see, since the fallback itself was already written.
+//! Linux-only, like the syscalls that read it. The non-Linux send path posts
+//! `(offset, length)` pairs straight from the pump's staging and uses none of
+//! this. The module is separate from `udp_batch.rs` for a historical reason
+//! only: these types were moved out of it while the non-Linux fallback still
+//! referred to them, and a platform without `sendmmsg` could not compile them
+//! where they were.
 
 use bytes::Bytes;
 
@@ -21,9 +18,6 @@ use crate::transport::mhd::MHD_OVERHEAD;
 
 /// Datagrams per syscall. 32 × ~1.5 KiB ≈ 48 KiB per wake; far below
 /// `UIO_MAXIOV`, and a whole burst fits in one call.
-///
-/// Portable on purpose: it also bounds the non-Linux batch, where it is the
-/// number of plain `send_to` calls a batch may cost.
 pub const BATCH: usize = 64;
 
 /// Either a contiguous span of the batch's staging buffer, or a staged
