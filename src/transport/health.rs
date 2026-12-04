@@ -40,11 +40,15 @@ pub struct SessionHealth {
 
 impl SessionHealth {
     /// A fresh pair of counters, shared with the engine that will bump them.
+    // `allow`, not `expect`: the multiplex tests construct one too, so a test
+    // build without `mhd` uses this and the expectation would be unfulfilled.
     #[cfg_attr(
         not(feature = "mhd"),
-        expect(
+        allow(
             dead_code,
-            reason = "only the mhd carrier constructs a session's counters"
+            reason = "only the mhd carrier constructs a session's counters in \
+                      production; `expect` would be unfulfilled in a test \
+                      build without `mhd`, where the multiplex tests build one"
         )
     )]
     pub fn new() -> std::sync::Arc<Self> {
