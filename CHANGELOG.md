@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A carrier fallback and a carrier switch are each reported once at `INFO`,
+  whatever the other did first. They shared one notice, so the first switch
+  after a fallback — or the first fallback after a switch — was a `DEBUG` line,
+  and a release run's `udp_blocked@tunnel` fallback went unrecorded that way.
+
+- A pool's mhd dial tells the endpoint's carrier choice when it *succeeds*, the
+  way it already told it when it failed. Only a pool's first establishment
+  reported that, so an endpoint that had fallen back stayed on TCP in its state
+  and its logs while mhd tunnels carried beside it.
+
 - A transparent client whose default lane budget exceeds 1024 carrier
   connections is refused when the config loads. The ceiling was checked only
   against a written `[transparent.data].tunnels`, so a client with more than

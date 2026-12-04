@@ -104,8 +104,18 @@ pub struct CarrierChoice {
     /// fallback and a quality switch are different decisions about the same
     /// endpoint and must not spend each other's permission.
     switch_allowed_at_ms: AtomicU64,
-    /// The endpoint's notice: the first fallback at `INFO`, the rest at `DEBUG`.
-    notice: RepeatNotice,
+    /// The endpoint's fallback notice: the first fallback at `INFO`, the rest at
+    /// `DEBUG`.
+    fallback_notice: RepeatNotice,
+    /// The endpoint's switch notice: the first deliberate switch at `INFO`, the
+    /// rest at `DEBUG`.
+    ///
+    /// Its own, not the fallback's: a fallback and a switch are different news
+    /// about the same endpoint, and sharing one notice made whichever came
+    /// second a `DEBUG` line — which is how a release run's `udp_blocked@tunnel`
+    /// fallback went unrecorded after an earlier quality switch had used the
+    /// notice up.
+    switch_notice: RepeatNotice,
     /// How many times this endpoint's carrier has moved, by either path.
     ///
     /// A claim reads it to tell a **cold start** — nothing has moved yet, and a
@@ -136,7 +146,8 @@ impl CarrierChoice {
             chosen: AtomicU8::new(first_carrier() as u8),
             retry_at_ms: AtomicU64::new(0),
             switch_allowed_at_ms: AtomicU64::new(0),
-            notice: RepeatNotice::new(),
+            fallback_notice: RepeatNotice::new(),
+            switch_notice: RepeatNotice::new(),
             switches: AtomicU32::new(0),
         })
     }
@@ -215,7 +226,7 @@ impl CarrierChoice {
             .saturating_add(u64::try_from(MHD_RETRY_COOLDOWN.as_millis()).unwrap_or(u64::MAX));
         self.retry_at_ms.store(until, Ordering::Relaxed);
         let endpoint = &self.endpoint;
-        self.notice.report(
+        self.fallback_notice.report(
             || {
                 tracing::info!(
                     "mhd could not be established to {endpoint} ({why}); using TCP for it and \
@@ -304,7 +315,7 @@ impl CarrierChoice {
             Carrier::Tcp => "mhd",
         };
         let to = carrier.as_str();
-        self.notice.report(
+        self.switch_notice.report(
             || {
                 tracing::info!(
                     "Data carrier for {endpoint} switched from {from} to {to} ({why}); it will be                      held for {SWITCH_COOLDOWN:?} before another switch. Further switches for this                      endpoint are logged at debug level."
@@ -556,5 +567,81 @@ mod tests {
             .store(now_ms().saturating_sub(1), Ordering::Relaxed);
         choice.reached_mhd();
         assert_eq!(choice.carrier(), Carrier::Mhd);
+    }
+
+    /// A fallback and a switch are different news about one endpoint, and each
+    /// is reported once at `INFO` whatever the other did first.
+    ///
+    /// The defect this pins: both used one notice, so the first switch after a
+    /// fallback — or the first fallback after a switch — was a `DEBUG` line. A
+    /// release run's `udp_blocked@tunnel` fallback went unrecorded that way,
+    /// after an earlier quality switch had used the notice up.
+    #[cfg(feature = "mhd")]
+    #[test]
+    fn a_fallback_and_a_switch_each_report_once_at_info() {
+        use std::sync::{Arc, Mutex};
+
+        /// The subscriber's writer: every formatted line, kept for the assertions.
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let choice = CarrierChoice::new("data.example:2343");
+            assert!(
+                choice.on_mhd_failure("first"),
+                "an unforced failure falls back"
+            );
+            assert!(choice.on_mhd_failure("second"));
+            // The endpoint is on TCP now, so the other carrier is mhd — and no
+            // switch has been made yet, so no cooldown refuses it.
+            assert!(
+                choice.prefer(Carrier::Mhd, "measured"),
+                "the first switch is allowed"
+            );
+        });
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            text.matches("mhd could not be established").count(),
+            1,
+            "the first fallback is INFO and the second is not: {text}"
+        );
+        assert_eq!(
+            text.matches("switched from").count(),
+            1,
+            "the first switch is INFO even after a fallback: {text}"
+        );
     }
 }

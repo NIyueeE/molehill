@@ -2419,6 +2419,14 @@ async fn tunnel_dialer(
                     // and every other pool, lane and future session that
                     // dials that endpoint keeps paying for the attempt.
                     choice.on_mhd_failure(e);
+                } else {
+                    // The symmetric half, and the one a fallback needs: a
+                    // tunnel that *did* come up on mhd says the path carries
+                    // UDP again. Only the pool's first establishment reported
+                    // that, so an endpoint that had fallen back stayed on TCP
+                    // — in its state and in its logs — while mhd tunnels
+                    // carried beside it.
+                    choice.reached_mhd();
                 }
                 result
             })

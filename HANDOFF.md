@@ -140,6 +140,15 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   during visitor-side `rtt100`, gave a drain up after 30 s, was rebuilt
 >   24 minutes later and returned to mhd on a reachability event, and its
 >   `udp_blocked@tunnel` fallback printed no INFO line at all.
+> - **Fixed with it:** the fallback and the switch no longer share one
+>   `RepeatNotice`, and a pool's mhd dial reports success to the endpoint's
+>   choice the way its failures already did.
+> - **Open, and why the pool's carrier rule stays off until it is measured:**
+>   after a fallback a pinned L4 pool repairs on the carrier the endpoint
+>   chose, so the 60 s re-probe the carrier module documents happens when a
+>   pool is *established*, not when it is repaired; and a quality switch is
+>   undone by the next reachability event after its 120 s hold. Both are
+>   strategy changes and wait for the A/B.
 
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
