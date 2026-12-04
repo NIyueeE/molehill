@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::LazyLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::config::ServiceType;
 
@@ -783,6 +783,10 @@ async fn read_udp_header<T: AsyncRead + Unpin>(reader: &mut T, hdr_len: u8) -> R
         .with_context(|| "Failed to deserialize UdpHeader")
 }
 
+/// A peer sending more than the service's buffer holds is a condition that
+/// repeats per datagram, so it is said once and then left at `debug`.
+static OVERSIZED_UDP: crate::logging::RepeatNotice = crate::logging::RepeatNotice::new();
+
 /// Drain the payload of an oversized datagram so that the stream framing stays
 /// in sync, then report the packet as dropped.
 async fn skip_oversized_payload<T: AsyncRead + Unpin>(
@@ -790,7 +794,10 @@ async fn skip_oversized_payload<T: AsyncRead + Unpin>(
     len: u16,
     from: SocketAddr,
 ) -> Result<()> {
-    warn!("Dropping oversized UDP packet from {from}, {len} bytes");
+    OVERSIZED_UDP.report(
+        || warn!("Dropping oversized UDP packet from {from}, {len} bytes"),
+        || debug!("Dropping oversized UDP packet from {from}, {len} bytes"),
+    );
     // Bounded by `u16::MAX`, so this cannot grow unreasonably.
     let mut sink = vec![0u8; len as usize];
     // Note: tokio's `read_exact` resolves to `io::Result<usize>` (bytes read)
