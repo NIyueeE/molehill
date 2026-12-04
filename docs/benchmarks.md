@@ -647,11 +647,11 @@ together with the `carrier` rows below.
 `udp_throttled` polices UDP to 10 000 packets/s, which is above what a
 conversational load emits — the staged timeline's own series are 64-byte pings,
 about 7 KiB/s — so a policed stage never makes the datagram carrier *lose*.
-`udp_starved` polices it to 2 000 packets/s, and the `chatty` profile pairs it
+`udp_starved` polices it to 1 250 packets/s, and the `chatty` profile pairs it
 with a churn series that has volume: 200 connections a second of 8 KiB each
 (`churn_size`, a timeline parameter whose default is the ping's 64 B), no bulk
 spine, bracketed by clean stages. That load offers about 2 600 datagrams a
-second per direction, so the policer takes a quarter of them: the shape the
+second per direction, so the policer takes a fifth of them: the shape the
 pool's own carrier rule is written for — it suspects a tunnel on the bytes
 handed to it and on the share it re-sends, and judges a probe on what new
 streams carry — and the shape no other profile produces. `chatty-lossy` is the

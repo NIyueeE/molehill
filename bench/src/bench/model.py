@@ -913,15 +913,17 @@ CONDITIONS: dict[str, Condition] = {
     ),
     "udp_starved": Condition(
         "udp_starved",
-        "a path that polices UDP to two thousand packets a second: under what "
-        "the `chatty` profile's load offers (measured at about 2 600 per "
-        "direction), so the datagram carrier loses a quarter of what it sends "
-        "and pays its ARQ for it while the kernel carrier is untouched. The "
-        "`udp_throttled` ceiling (10 000/s) is above what a conversational load "
-        "emits, which is why that condition never arms the pool's carrier rule; "
-        "1 000/s was tried first and kills the lanes within seconds, which is "
-        "the fallback's subject rather than the rule's",
-        udp_limit=2_000,
+        "a path that polices UDP to 1 250 packets a second: under what the "
+        "`chatty` profile's load offers (measured at about 1 600 per direction "
+        "on the tunnel leg), so the datagram carrier loses a fifth of what it "
+        "sends and pays its ARQ for it while the kernel carrier is untouched. "
+        "The `udp_throttled` ceiling (10 000/s) is above what a conversational "
+        "load emits, which is why that condition never arms the pool's carrier "
+        "rule; 1 000/s kills the lanes within seconds (the fallback's subject) "
+        "and 1 500/s and 2 000/s do not bite at all. The rate is one the "
+        "`limit` match can express exactly: it counts in 100 Hz ticks, so a "
+        "written 1 500/s is 1 666/s on the wire and a written 1 400/s is 1 428/s",
+        udp_limit=1_250,
     ),
     "udp_blocked": Condition(
         "udp_blocked",

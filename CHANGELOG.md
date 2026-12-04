@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The bench can produce the one traffic shape the pool's carrier rule is
   written for. A timeline's churn series takes a payload (`churn_size`, default
-  64 B), the `udp_starved` condition polices UDP to 2 000 packets/s, and the
+  64 B), the `udp_starved` condition polices UDP to 1 250 packets/s, and the
   `chatty` profile pairs them: 200 connections a second of 8 KiB under that
   policer, no bulk spine, clean stages either side; `chatty-lossy` is the same
   load on a 5 %-loss tunnel leg. Every other profile's conversational traffic
