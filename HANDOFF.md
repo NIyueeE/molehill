@@ -67,6 +67,13 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > predicate and compiling — and linting — on Linux is the local proxy, and it
 > is what showed that those arms did not satisfy this repository's lint set
 > until the read buffer moved into the pump's `Batch`.
+>
+> **Repository settings (2026-12-04).** Secret scanning and push protection
+> were already on. Dependabot alerts and security updates are on now, and
+> `main` carries a minimal ruleset: force-push and deletion blocked, repository
+> admins may bypass. Secret-scanning validity checks could not be enabled —
+> the API accepts the request and leaves the setting off, which is how this
+> plan reports a feature it does not carry.
 
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
@@ -666,9 +673,10 @@ Read `AGENTS.md` first for the rules; read this for the state.
   replacing the python bench project with `cargo-script` once it is stable,
   and QUIC (implemented and measured, parked in the `archive/transport-test`
   tag; revisit only for a UDP-only path or multi-stream loss isolation).
-- **Repository settings are a human's to make**: branch protection for `main`
-  and the release secrets. Nothing in this repository can enable them; they are
-  the last release item outside the tree.
+- **Repository settings are a human's to make**: the release secrets, and
+  anything beyond `main`'s minimal ruleset (force-push and deletion blocked,
+  repository admins may bypass; enabled 2026-12-04). Nothing in this
+  repository can enable them.
 
 > **§4.529 (the striping width's growth had no consumer, so it is gone).**
 > `StripePlan::note_stall` ran on every stall, took a mutex-free CAS pair, stored a new target and logged "striping target

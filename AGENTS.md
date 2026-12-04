@@ -289,13 +289,13 @@ Details: [docs/release.md](docs/release.md).
   stops there. A push that only deletes branches is not ambiguous either: it
   carries no commits, so pre-push stops after classification (deleting a `v*`
   tag still takes the full chain). Deleting a classifier restores the full chain, which is the safe
-  direction. `main`
-  is not branch-protected today — the
-  `full check chain` check and the no-force-push rule are enforced by
-  convention (CI red on main is the top priority; the one sanctioned
-  exception to history rules: a coordinated history rebuild, explicitly
-  requested and backed up first). Enabling branch protection is a repo
-  settings change for a human to make.
+  direction. `main` carries a
+  ruleset that blocks force-push and deletion; repository admins may bypass
+  it, which is what the one sanctioned exception to history rules needs (a
+  coordinated history rebuild, explicitly requested and backed up first).
+  The `full check chain` check is still enforced by convention (CI red on
+  main is the top priority). Anything further — required reviews, required
+  checks — is a repo settings change for a human to make.
 - Formatting: `just fmt` (Rust) and `just py-fmt` (python bench project)
   auto-fix; `just check` rehearses the whole chain before committing.
 - Dependencies: add or remove them only through cargo — `cargo add` (add
@@ -305,7 +305,8 @@ Details: [docs/release.md](docs/release.md).
   same step, avoiding hand-written specs that drift from the lock or trip the
   dependency gates.
 - Maintenance: Dependabot opens weekly updates for GitHub Actions and cargo
-  dependencies; they merge only with CI green.
+  dependencies, and security updates for vulnerable dependencies; they merge
+  only with CI green.
 - Security reports go through GitHub's private vulnerability reporting
   (SECURITY.md), never public issues.
 
