@@ -738,11 +738,11 @@ impl ClientModel {
 /// A removed key is not left to `deny_unknown_fields`: that says *what* is
 /// wrong but not what to do about it, and a config whose owner believes a
 /// behaviour is still configured is worse off than one that fails to start.
-/// For one release the key is therefore accepted and warned about; the entry is
-/// then deleted, and `deny_unknown_fields` rejects it from that release on.
-/// Paths are `client.services.*.health_check`-shaped, `*` matching any table
-/// key. The advice names the replacement the reader has to write, so the
-/// warning is an upgrade instruction rather than a complaint.
+/// The key is therefore refused by name, with the replacement the reader has
+/// to write, before the strict parse runs — one start, one message, every
+/// offending key listed. Paths are `client.services.*.health_check`-shaped,
+/// `*` matching any table key. The advice names the replacement, so the
+/// refusal is an upgrade instruction rather than a complaint.
 const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.data.default_count",
@@ -910,7 +910,7 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
 /// with a bare "unknown field", which tells an operator *that* something is
 /// wrong without telling them what to write. One start, one message: an
 /// operator fixing the file has to run the binary once, not once per key.
-fn reject_removed_keys(doc: &mut toml::Value) -> Result<()> {
+fn reject_removed_keys(doc: &toml::Value) -> Result<()> {
     let mut found: Vec<String> = Vec::new();
     for (pattern, version, advice) in REMOVED_KEYS {
         let segments: Vec<&str> = pattern.split('.').collect();
@@ -1107,11 +1107,11 @@ impl Config {
     /// Parse and validate a config document. Crate-visible because the model
     /// modules' own tests go through it: it is the only thing that validates.
     pub(crate) fn from_str(s: &str) -> Result<Config> {
-        // Parse to a document first: a removed key has to be seen (and taken
-        // out) before the strict struct parse, which rejects unknown fields.
-        let mut doc: toml::Value =
-            toml::from_str(s).with_context(|| "Failed to parse the config")?;
-        reject_removed_keys(&mut doc)?;
+        // Parse to a document first: a removed key has to be seen before the
+        // strict struct parse, which rejects unknown fields with a bare
+        // message that names neither the replacement nor every offender.
+        let doc: toml::Value = toml::from_str(s).with_context(|| "Failed to parse the config")?;
+        reject_removed_keys(&doc)?;
         reject_moved_tables(&doc)?;
         reject_unreleased_keys(&doc)?;
         let mut config: Config =
@@ -2566,8 +2566,8 @@ bind_addr = "0.0.0.0:2333"
 
     #[test]
     fn test_a_config_without_removed_keys_is_untouched() {
-        // The strip must not report (or remove) anything from a current config
-        // — otherwise every reload would log a warning that is not true.
+        // The refusal must not fire on a current config — otherwise a file that
+        // carries nothing removed would not start.
         let config = r#"
 [client]
 default_token = "t"
@@ -2579,8 +2579,8 @@ default_remote_addr = "example.com:2333"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:6080"
 "#;
-        let mut doc: toml::Value = toml::from_str(config).unwrap();
-        reject_removed_keys(&mut doc).expect("a current config must pass untouched");
+        let doc: toml::Value = toml::from_str(config).unwrap();
+        reject_removed_keys(&doc).expect("a current config must pass untouched");
         assert!(Config::from_str(&with_noise(config)).is_ok());
     }
 
