@@ -660,6 +660,8 @@ impl Drop for StreamLease {
         }
         self.counters.note_held(self.charged_at.elapsed());
         if let Some(pool) = self.pool.upgrade() {
+            pool.done_streams
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // **What a small channel proves.** A channel that never reached the
             // bulk mark and ended below the small mark is one exchange: it is the
             // evidence that this service is conversational, and it is the only
@@ -1122,6 +1124,28 @@ struct PoolShared {
     /// ([`CARRIER_DEATH_RULE_ENV`], read at creation).
     #[cfg(feature = "client")]
     death_rule_enabled: bool,
+    /// Whether the rate rule runs for this pool
+    /// ([`CARRIER_RATE_RULE_ENV`], read at creation).
+    #[cfg(feature = "client")]
+    rate_rule_enabled: bool,
+    /// The rate rule's own bookkeeping: how many streams the pool had finished
+    /// at the last window, the window rates behind it, and the streak.
+    #[cfg(feature = "client")]
+    rate: std::sync::Mutex<RateState>,
+    /// Maintenance ticks, so the rate is judged once per window rather than
+    /// once per tick.
+    #[cfg(feature = "client")]
+    rate_tick: std::sync::atomic::AtomicU32,
+    /// Streams this pool has finished, **cumulative and pool-level**.
+    ///
+    /// Not the sum of the tunnels' own counters: those are per tunnel, so a
+    /// tunnel that dies and is replaced restarts at zero and the pool's total
+    /// goes *backwards* — measured on the `udp_shaped` policer, where the rate
+    /// rule read every window as zero on a path that was losing eight tunnels
+    /// (`HANDOFF.md`, "the rate rule"). A pool-level counter cannot be reset by
+    /// a repair.
+    #[cfg(feature = "client")]
+    done_streams: std::sync::atomic::AtomicU64,
     /// Whether this pool's carrier rule runs at all, read from the
     /// environment **at pool creation** (the hatch's pattern): a test builds
     /// the rule on without touching process state.
@@ -1639,6 +1663,14 @@ impl TunnelPool {
             deaths: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "client")]
             death_rule_enabled: carrier_death_rule_enabled(),
+            #[cfg(feature = "client")]
+            rate_rule_enabled: carrier_rate_rule_enabled(),
+            #[cfg(feature = "client")]
+            rate: std::sync::Mutex::new(RateState::default()),
+            #[cfg(feature = "client")]
+            rate_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            done_streams: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "client")]
             rule_enabled,
             #[cfg(feature = "client")]
@@ -3468,6 +3500,109 @@ impl TunnelPool {
             .clear();
     }
 
+    /// Judge the carrier on **how many streams it finishes**: the one signal
+    /// both carriers produce (see [`CARRIER_RATE_DEGRADED_PCT`]).
+    ///
+    /// mhd's own counters describe mhd; a TCP tunnel's retransmits stay in the
+    /// kernel; the least-loaded placement equalises carried bytes, so a pool's
+    /// per-tunnel bytes cannot say which carrier is better. What both carriers
+    /// do report is the streams they finished — and on the `udp_shaped` policer
+    /// that figure separates them cleanly (234.7 a second clean against 176.0
+    /// under the policer for mhd, 234.8 against 235.0 for TCP).
+    ///
+    /// The comparison is against this pool's **own** recent best, not against
+    /// the other carrier, because a pool rides one carrier: the other carrier's
+    /// rate is not available to compare with at the moment the decision has to
+    /// be made.
+    #[cfg(feature = "client")]
+    fn carrier_rate_step(&self) {
+        if !self.inner.shared.rate_rule_enabled {
+            return;
+        }
+        if self.inner.shared.carrier != Carrier::Mhd
+            || crate::transport::carrier::forced_carrier().is_some()
+        {
+            return;
+        }
+        let tick = self
+            .inner
+            .shared
+            .rate_tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if !tick.is_multiple_of(CARRIER_RULE_WINDOW_TICKS) {
+            return;
+        }
+        // The pool's own cumulative total, not its tunnels' sum: a repair
+        // resets a tunnel's counter, and that made every window on a path that
+        // loses tunnels read as zero.
+        let finished = self
+            .inner
+            .shared
+            .done_streams
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let verdict = {
+            let mut rate = self
+                .inner
+                .shared
+                .rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let window = finished.saturating_sub(rate.finished);
+            rate.finished = finished;
+            if window < CARRIER_RATE_MIN_PER_WINDOW {
+                // Too few completions to judge: neither the baseline nor the
+                // streak moves, because a quiet second says nothing about the
+                // carrier.
+                return;
+            }
+            rate.recent.push_back(window);
+            while rate.recent.len() > CARRIER_RATE_BASELINE_WINDOWS {
+                rate.recent.pop_front();
+            }
+            let best = rate.recent.iter().copied().max().unwrap_or(window);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a window's stream count is far below 2^53"
+            )]
+            let floor = best as f64 * CARRIER_RATE_DEGRADED_PCT / 100.0;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a window's stream count is far below 2^53"
+            )]
+            let losing = (window as f64) < floor;
+            if !losing {
+                rate.streak = 0;
+                return;
+            }
+            rate.streak += 1;
+            if rate.streak < CARRIER_RATE_CONFIRM {
+                return;
+            }
+            rate.streak = 0;
+            Some((window, best))
+        };
+        let Some((window, best)) = verdict else {
+            return;
+        };
+        let Some(choice) = self.inner.shared.carrier_choice.as_deref() else {
+            return;
+        };
+        let why = format!(
+            "it finished {window} streams in a window against its own {best} a moment before"
+        );
+        if choice.prefer(Carrier::Tcp, &why) {
+            // The baseline belonged to the carrier that was losing.
+            self.inner
+                .shared
+                .rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recent
+                .clear();
+        }
+    }
+
     /// The maintenance tick, in repair form.
     ///
     /// A pinned pool has exactly one thing to reconcile: how many tunnels it
@@ -3486,6 +3621,8 @@ impl TunnelPool {
         self.reap_dead();
         #[cfg(feature = "client")]
         self.carrier_death_step();
+        #[cfg(feature = "client")]
+        self.carrier_rate_step();
         // **One pool-size change per tick.** A convergence step is a trim and a
         // dial, and doing both in the same tick makes the pool bounce between two
         // sizes while the split moves — visible in `size` against `count` and
@@ -3992,6 +4129,20 @@ const CARRIER_RULE_SUSPICION_SHARE_PCT: f64 = 4.0;
 /// prove traffic was routed, far below anything worth calling a rate.
 const CARRIER_RULE_PROBE_MIN_BYTES_PER_S: f64 = 8_192.0;
 
+/// What the rate rule remembers between windows.
+///
+/// `finished` is the pool's *cumulative* finished-stream count at the last
+/// window (the per-tunnel counters are monotonic, and the pool's total is their
+/// sum), `recent` the window rates that make the baseline, and `streak` the
+/// consecutive windows the floor has held.
+#[cfg(feature = "client")]
+#[derive(Debug, Default)]
+struct RateState {
+    finished: u64,
+    recent: std::collections::VecDeque<u64>,
+    streak: u32,
+}
+
 /// How many tunnels must die **while carrying traffic** inside one
 /// [`CARRIER_DEATH_WINDOW`] before the pool reads it as the carrier's own
 /// failure rather than one connection's bad luck.
@@ -4046,6 +4197,46 @@ fn carrier_death_rule_enabled() -> bool {
         std::env::var(CARRIER_DEATH_RULE_ENV).as_deref(),
         Ok("0" | "false" | "off" | "no")
     )
+}
+
+/// The rate rule's switch: `MOLEHILL_TUNNEL_RATE_RULE=1` turns it on.
+///
+/// **Off by default.** It is the first candidate built on the one signal that is
+/// comparable across both carriers — how many streams each finished per second —
+/// and until it has an A/B that shows it beating the death rule beside it, it is
+/// a measurement arm rather than a policy.
+const CARRIER_RATE_RULE_ENV: &str = "MOLEHILL_TUNNEL_RATE_RULE";
+
+/// How many windows of finished-stream rates make the baseline the rule
+/// compares against.
+///
+/// Half a minute: long enough to hold a clean stage's own rate while a
+/// condition bites, short enough that a path which improves for good is not
+/// judged against a rate it cannot reach any more.
+const CARRIER_RATE_BASELINE_WINDOWS: usize = 30;
+
+/// The share of its own recent best below which a carrier is losing, in percent.
+///
+/// Measured, and stated before the run it was tested on: the `udp_shaped`
+/// policer costs the datagram carrier a quarter of its completions (234.7
+/// streams a second clean, 176.0 under the policer), and the kernel carrier,
+/// which the policer does not touch, does not move (234.8 against 235.0). A
+/// fifth off is a loss no steady path produces.
+const CARRIER_RATE_DEGRADED_PCT: f64 = 80.0;
+
+/// How many consecutive windows the floor must hold before the move.
+const CARRIER_RATE_CONFIRM: u32 = 3;
+
+/// The least a window may finish and still be judged, in streams.
+///
+/// A handful of completions a second is noise: one long-lived flow starting or
+/// ending moves it by more than the floor does.
+const CARRIER_RATE_MIN_PER_WINDOW: u64 = 20;
+
+/// Whether the rate rule runs for this pool, read **at pool creation**.
+#[cfg(feature = "client")]
+fn carrier_rate_rule_enabled() -> bool {
+    std::env::var(CARRIER_RATE_RULE_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
 /// The rule's switch: `MOLEHILL_TUNNEL_CARRIER_RULE=1` turns it on for the
@@ -4845,7 +5036,61 @@ mod tests {
         assert_eq!(choice.carrier(), Carrier::Tcp, "a burst is still a verdict");
     }
 
-    /// The death rule is refused where it cannot apply: a pool already on TCP    /// The death rule is refused where it cannot apply: a pool already on TCP
+    /// The rate rule: a carrier that starts finishing materially fewer streams
+    /// than it did a moment ago is losing, and the pool leaves it — the one
+    /// signal both carriers produce, since mhd's counters describe mhd and a TCP
+    /// tunnel's retransmits stay in the kernel.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+    )]
+    async fn a_carrier_that_finishes_fewer_streams_loses_the_endpoint() {
+        // SAFETY: single-threaded test process; read at this pool's creation
+        // (below), before any other pool in the suite is built.
+        unsafe {
+            std::env::set_var("MOLEHILL_TUNNEL_RATE_RULE", "1");
+        }
+        let choice = crate::transport::carrier::CarrierChoice::new("rate-test:1");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        // One window of completions, recorded the way `StreamLease::drop` does:
+        // the pool's own counter, which a repair cannot reset.
+        let finish = |count: u64| {
+            pool.inner
+                .shared
+                .done_streams
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        };
+        let window = || {
+            for _ in 0..CARRIER_RULE_WINDOW_TICKS {
+                pool.carrier_rate_step();
+            }
+        };
+        // Two steady windows: 100 completions a window across the pool.
+        for _ in 0..2 {
+            finish(100);
+            window();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "a steady rate moves nothing"
+        );
+
+        // Then half the rate, for as many windows as the rule confirms over.
+        for _ in 0..CARRIER_RATE_CONFIRM {
+            finish(50);
+            window();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "half the streams a second is a carrier that is losing"
+        );
+    }
+
+    /// The death rule is refused where it cannot apply: a pool already on TCP
     /// has no other carrier to try (and the rule is one-sided by construction),
     /// so a burst of deaths must not spend the switch cooldown on nothing.
     #[cfg(all(feature = "mhd", feature = "client"))]

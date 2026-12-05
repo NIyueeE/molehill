@@ -168,6 +168,28 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **The rate rule: the instrument detects, the scheduler loses (2026-12-05).**
+> The first scheduler built on the new instrument — `MOLEHILL_TUNNEL_RATE_RULE`,
+> off by default — compares a pool's finished-streams-per-window against its own
+> recent best (a fifth below, three windows running, moves the endpoint to TCP).
+> A/B on `chatty-shaped`, two runs an arm:
+> | arm | policed stage, `churn_per_s` |
+> |---|---|
+> | death rule on (default) | **215.00, 214.98** |
+> | both rules off | 163.65, 187.67 |
+> | rate rule on, death rule off | 170.20, 188.07 |
+> It **fires** — `switched from mhd to tcp (it finished 123 streams in a window
+> against its own 235 a moment before)` — and it still loses the stage, because
+> its verdict needs three windows of rate while a death is immediate evidence;
+> the pool spends those seconds dying and repairing (18 and 4 mhd handshakes,
+> against 0 for the death rule). So it stays a measurement arm.
+> **One real bug came out of the A/B**, which is the reason to run arms rather
+> than argue: the rate was first read as the sum of the tunnels' own counters,
+> and those are per tunnel — a repair resets one, the pool's total goes
+> backwards, and on a path losing eight tunnels every window read as zero. The
+> counter is pool-level now (`PoolShared::done_streams`), so a repair cannot
+> reset it.
+
 > **The stream-outcome instrument: the rate works, the latency does not
 > (2026-12-05).** Answering "is the carrier good enough" needed an instrument
 > both carriers can produce, because mhd's counters describe only mhd, a TCP
