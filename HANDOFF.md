@@ -242,6 +242,29 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   ten simulated seconds, and **delivers more than half** — no stall. So the
 >   mhd ARQ is not where this is, at least not under the conditions the harness
 >   can express, and four hypotheses have now been wrong.
+> - **Found and fixed: the rebuild that never happened.** `move_and_rebuild`
+>   switched the endpoint's carrier and then asked `hopeless()` for the claim to
+>   rebuild; `hopeless` additionally requires `LANE_RESTART_AFTER` **dial
+>   attempts**, and a lane that is alive-but-silent never makes one — it does not
+>   fail to dial, it stops answering. The switch therefore went out and the
+>   claim's data plane was never rebuilt: dead for the rest of the stage, which is
+>   exactly what the 120 s of silence showed. A carrier move now authorises the
+>   rebuild itself (the one-rebuild-per-move guard still applies, so it cannot
+>   loop). Measured on `l3-stall`:
+>   | stage | before | after |
+>   |---|---|---|
+>   | `loss5@tunnel` | 0.0001 Gbit/s | **0.0241** |
+>   | `udp_throttled@tunnel` | 1.79 | **7.89** (clean 4.77) |
+>   | clean | 4.75-4.77 | 4.77 |
+>   The client now logs `every lane is fed and silent; moving the endpoint to Tcp
+>   (true) and rebuilding` at **+0.2 s** and `Service 1: data plane rebuilt` at
+>   **+0.7 s**.
+> - **A second stall is still there.** From **+92 s** of the same stage a lane
+>   stalls with the same signature the first one had (`unsent_ms` climbing 431 →
+>   34 020, `unacked_ms=0`, `credit_blocked=false`), so the rebuild fix is real
+>   and the underlying stall is a separate defect that the stage now reaches
+>   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
+>   is not green yet.
 > - **Where that points next: the claim, not the carrier.** The `l3` arm is
 >   L3-specific — the same `loss5@tunnel` cell carried throughput on the L4 arm,
 >   which the gate would otherwise have flagged too — and the client's only line

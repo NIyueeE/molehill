@@ -4229,7 +4229,27 @@ impl LanePool {
         );
         #[cfg(not(feature = "multiplex"))]
         let switched = false;
-        if let Some(service) = self.hopeless(&endpoint) {
+        // **The switch is the reason to rebuild, so it is also the permission.**
+        // `hopeless` additionally requires `LANE_RESTART_AFTER` dial attempts,
+        // and a lane that is alive but silent never makes one — it does not fail
+        // to dial, it just stops answering. Measured on the `l3` cell at 5 %
+        // loss: the carrier moved to TCP here, no rebuild followed, and the claim
+        // was dead for the remaining 80 s of the stage (`HANDOFF.md`, "the l3
+        // stall"). The one-rebuild-per-carrier-move guard below still applies, so
+        // this cannot loop: the second call finds the carrier already moved and
+        // `prefer_for_lane` answers false.
+        let service = self.hopeless(&endpoint).or_else(|| {
+            if !switched {
+                return None;
+            }
+            let claims = self.claims.lock().ok()?;
+            let entry = claims.get(&endpoint)?;
+            if self.started.elapsed() < LANE_REBUILD_GRACE {
+                return None;
+            }
+            Some(entry.args.service_id)
+        });
+        if let Some(service) = service {
             warn!(
                 "Claim {endpoint}: every lane is fed and silent; moving the endpoint to \
                  {other:?} ({switched}) and rebuilding the claim's data plane"
