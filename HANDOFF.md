@@ -273,11 +273,21 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   | molehill (L4) | 0.382 | 1 048 ms |
 >   | l3 | **None** | 1 025 ms |
 >   So the *path* carries 1.22 Gbit/s at this condition — a quarter of the clean
->   stage's 4.7 — and the L4 arm gets 31 % of that, while the L3 arm gets
->   2-5 % (0.02-0.06 in this session's runs) when it produces a number at all.
->   Two separate facts: **L3 is 6-20x below L4 on the same path** (a product
->   gap), and the gate's red is not a threshold — it is that the probe produced
->   **no sample**.
+>   stage's 47.4 — and the L4 arm gets 31 % of it, while the L3 arm produced
+>   **no sample at all**. **A correction to an earlier claim in this entry**: "L3
+>   is 6-20x below L4" came from comparing this session's `l3` runs against the
+>   *record's* L4 number, which is a cross-run comparison (AGENTS §10 forbids
+>   exactly that). The record's own comparable cells give the real ratio:
+>   | cell | control | L4 | L3 | L3/L4 |
+>   |---|---|---|---|---|
+>   | `clean` | 47.41 | 8.62 | 5.22 | **0.61** |
+>   | `loss1@tunnel` | 15.72 | 6.19 | 2.72 | **0.44** |
+>   | `rate100_shallow@tunnel` | 0.094 | 0.093 | 0.088 | **0.95** |
+>   | `loss5@tunnel` | 1.22 | 0.382 | — | no sample |
+>   | `udp_throttled@tunnel` | 63.61 | 11.21 | — | no sample |
+>   So L3 runs at **0.44-0.95 of L4** where both have a sample — up to 2.3x
+>   slower, not an order of magnitude — and the real defect is the two cells
+>   with **no sample at all**.
 > - **And the stall is intermittent, not deterministic**: one run of the same
 >   profile carried 0.0207 Gbit/s with **no stall line at all** in either
 >   daemon's log, so a low number here is not the same event as the deadlock.
