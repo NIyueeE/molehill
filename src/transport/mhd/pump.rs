@@ -576,6 +576,10 @@ fn log_stall(shared: &Arc<Shared>) {
     // again"). Both were already computed for the worst stream; only the line
     // did not say them.
     let buffer_left = shared.with(|conn| conn.buffer_left());
+    // **Why nothing was built.** A stall line says bytes are waiting; only this
+    // says which admission refused them, which is the difference between "the
+    // peer's credit is spent" and "there was nothing this pass could send".
+    let none_reason = shared.with(|conn| conn.none_reason());
     // **The lane, because a stall line without one cannot be paired with the other
     // end.** Reading these fields beside a window line from a *different* lane is
     // exactly the mistake that made "this end receives nothing" look true for a
@@ -607,6 +611,7 @@ fn log_stall(shared: &Arc<Shared>) {
         worst_tracked = stall.worst.map_or(0, |w| w.tracked),
         worst_covering_number = stall.worst.map_or(0, |w| w.covering_number),
         buffer_left,
+        none_reason,
         // The two ends' frontiers side by side: what this end tells the peer,
         // and the numbers this end is still waiting for. A flight number more
         // than 64 below the peer's `largest` can never be named again, which is

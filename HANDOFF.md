@@ -265,6 +265,22 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   and the underlying stall is a separate defect that the stage now reaches
 >   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
 >   is not green yet.
+> - **The cell's real shape, against the control.** The v1.0.0 record's own
+>   `loss5@tunnel` row for every arm:
+>   | arm | `throughput_gbps` | p99 RTT |
+>   |---|---|---|
+>   | control (no tool) | **1.2204** | 1 457 ms |
+>   | molehill (L4) | 0.382 | 1 048 ms |
+>   | l3 | **None** | 1 025 ms |
+>   So the *path* carries 1.22 Gbit/s at this condition — a quarter of the clean
+>   stage's 4.7 — and the L4 arm gets 31 % of that, while the L3 arm gets
+>   2-5 % (0.02-0.06 in this session's runs) when it produces a number at all.
+>   Two separate facts: **L3 is 6-20x below L4 on the same path** (a product
+>   gap), and the gate's red is not a threshold — it is that the probe produced
+>   **no sample**.
+> - **And the stall is intermittent, not deterministic**: one run of the same
+>   profile carried 0.0207 Gbit/s with **no stall line at all** in either
+>   daemon's log, so a low number here is not the same event as the deadlock.
 > - **Two attempts at that guard, both regressions, both reverted.**
 >   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
 >      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is

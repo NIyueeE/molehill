@@ -3691,6 +3691,16 @@ impl Conn {
         out
     }
 
+    /// Why the last pass built no packet, for the stall line.
+    ///
+    /// `build_packet` already records this per attempt (`none_reason`) and folds
+    /// it into a process-wide distribution; a single string beside the stall is
+    /// what says whether "bytes waiting" was refused by credit, by the window, by
+    /// a frame that does not fit, or by having nothing to send at all.
+    pub(crate) fn none_reason(&self) -> &'static str {
+        self.none_reason.unwrap_or("-")
+    }
+
     /// How much of the writer's buffer ceiling is left, for the stall line.
     ///
     /// Zero is what refuses a write once the peer's acknowledgement stops
