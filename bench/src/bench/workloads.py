@@ -1814,6 +1814,20 @@ INSTRUMENT_FAILURES = (
     "control socket has closed unexpectedly",
     "the server is busy running",
     "exit -9: no output",
+    # **The client's own result channel dying.** iperf3 exits 1 with
+    # `"error": "unable to receive results: "` when the connection carrying its
+    # *results* is gone, whatever the data path did; the v1.0.0 record's
+    # `l3 / loss5@tunnel` cell is exactly that, and its raw stdout shows the
+    # transfer's own intervals ending at `bytes: 0` (`HANDOFF.md`, "the l3
+    # stall").
+    "unable to receive results",
+    # **The harness clock, not the path.** The bound is twice the hold plus a
+    # margin, so a run that reaches it was still transferring when the client was
+    # killed — the v1.0.0 record's other `l3` cell
+    # (`client timed out after 286s (harness bound, …)`). A genuine stall fails
+    # both attempts and still stands as a failure: `retried_after` keeps the
+    # first reason on the cell.
+    "harness bound",
 )
 
 

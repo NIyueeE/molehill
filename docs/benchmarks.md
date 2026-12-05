@@ -864,8 +864,15 @@ is drained again; a **scenario** whose every cell failed that way is measured a
 second time after a restart, which is what covers the single-cell scenarios where
 a scenario is one cell. Either way the sample carries `retried_after` with the
 first attempt's reason, so the gate still sees that the cell was lost once, and a
-second failure stands as a failure. Every other reason is reported as it happens,
-with no second attempt.
+second failure stands as a failure.
+
+**Which failures count as the instrument's** is a list, and it grew by two after
+the v1.0.0 record: `iperf3` exiting with `unable to receive results` — its own
+result channel gone, whatever the data path did — and the harness clock reaching
+its bound with the client still transferring. Both were `l3` cells that declared
+a bulk spine and carried no sample, and neither was retried by the older list,
+which is why the record has them as absences rather than as one lost attempt.
+Every other reason is still reported as it happens, with no second attempt.
 
 **The capacity ramp also retries once when its first level ran out of the harness's
 clock.** `capacity` asks what a tool can carry, not how fast it recovers, so a first
