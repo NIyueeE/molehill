@@ -41,8 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The pool leaves a carrier whose tunnels keep dying under traffic. Two tunnels
-  lost while carrying traffic inside 30 s move the endpoint's carrier decision
-  to TCP, so the next repair dials the other carrier instead of re-dialing one
+  lost while carrying traffic inside 30 s — or three inside two minutes, which
+  is the same verdict for a path that degrades at one tunnel every forty
+  seconds instead of collapsing — move the endpoint's carrier decision to TCP, so the next repair dials the other carrier instead of re-dialing one
   that is killing its own tunnels — no probe and no handover, because the
   tunnels it convicts are already gone. It is on by default and
   `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the product's four-tunnel pool

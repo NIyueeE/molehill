@@ -168,6 +168,35 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **The carrier decision already survives reconnects; a drift threshold is
+> unit-tested, not measured (2026-12-05).** Two follow-ups were planned against
+> the "it only knows mhd is broken, not that TCP is better" gap.
+> - **Persistence was not needed.** `CarrierChoice` lives on `ClientSession`,
+>   whose `drive()` reconnects inside a `loop` around `self.run()` — so a dropped
+>   control session keeps everything learned. Only a process restart loses it,
+>   and that costs one bounded 2 s attempt. A disk cache would add path,
+>   permission and staleness risk for a cost a daemon does not pay; it was not
+>   built.
+> - **A drift threshold was added and could not be exercised.** Three deaths in
+>   two minutes is the same verdict as two in thirty, for a path that loses one
+>   tunnel every forty seconds. Replaying every policed run measured so far
+>   through both windows (trailing, as the code counts them) shows the burst
+>   firing first in six of eight stages and at the same instant in the other
+>   two: on this bench the deaths arrive in bursts, so **the drift branch has
+>   never fired in a run**. It is unit-tested
+>   (`a_carrier_that_kills_one_tunnel_every_forty_seconds_loses_the_endpoint`)
+>   and it is honest to say it covers a shape the model cannot currently
+>   produce, not one it has measured.
+> - **The real blocker for "TCP is better" is that TCP's quality is invisible.**
+>   The client sees mhd's re-sent share, delivery ratio and tunnel deaths because
+>   the ARQ and the session are ours; a TCP tunnel's retransmits stay in the
+>   kernel. The only cross-carrier comparison the product can make is **carried
+>   bytes per tunnel**, which is why the probe has to hand a tunnel over and why
+>   least-loaded placement cannot substitute for it (placement equalises bytes,
+>   which destroys the signal). A continuous comparison therefore needs a new
+>   instrument — an end-to-end outcome per carrier, at the service level — not a
+>   cheaper probe.
+
 > **A port free for TCP is not free for UDP (2026-12-05).** The Windows leg of
 > CI failed `a_generated_keypair_carries_traffic`: the server bound its control
 > port for TCP and then mhd's data listener on the *same* number for UDP died

@@ -3426,26 +3426,36 @@ impl TunnelPool {
         {
             return;
         }
-        let deaths = {
+        let (burst, drift) = {
             let mut deaths = self
                 .inner
                 .shared
                 .deaths
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            deaths.retain(|at| at.elapsed() <= CARRIER_DEATH_WINDOW);
-            deaths.len()
+            // The longer window keeps the shorter one's evidence: a burst is a
+            // subset of a drift, and pruning to thirty seconds first would make
+            // the two-minute count unable to see its own first death.
+            deaths.retain(|at| at.elapsed() <= CARRIER_DEATH_DRIFT_WINDOW);
+            let burst = deaths
+                .iter()
+                .filter(|at| at.elapsed() <= CARRIER_DEATH_WINDOW)
+                .count();
+            (burst, deaths.len())
         };
-        if deaths < CARRIER_DEATH_THRESHOLD {
+        // A burst is the carrier failing outright; a drift is the same verdict
+        // at a rate a path that works never reaches.
+        let (deaths, window) = if burst >= CARRIER_DEATH_THRESHOLD {
+            (burst, CARRIER_DEATH_WINDOW)
+        } else if drift >= CARRIER_DEATH_DRIFT {
+            (drift, CARRIER_DEATH_DRIFT_WINDOW)
+        } else {
             return;
-        }
+        };
         let Some(choice) = self.inner.shared.carrier_choice.as_deref() else {
             return;
         };
-        let why = format!(
-            "{deaths} of its tunnels died while carrying traffic within \
-             {CARRIER_DEATH_WINDOW:?}"
-        );
+        let why = format!("{deaths} of its tunnels died while carrying traffic within {window:?}");
         // `prefer` refuses inside the switch cooldown and when the choice has
         // already moved; both are answers, so the window is closed either way —
         // keeping the deaths would only make every later tick ask again.
@@ -3994,13 +4004,30 @@ const CARRIER_RULE_PROBE_MIN_BYTES_PER_S: f64 = 8_192.0;
 /// kills them is a path mhd cannot work on.
 const CARRIER_DEATH_THRESHOLD: usize = 2;
 
-/// The window the deaths are counted over, and how long a carrier is given to
-/// stop killing them before the count is judged.
+/// The window the burst is counted over: [`CARRIER_DEATH_THRESHOLD`] deaths
+/// inside it, and the pool leaves the carrier.
 ///
 /// Thirty seconds: long enough that one recovery (a server restart, a dial
 /// storm) does not read as a path property, short enough that a pool under a
 /// policer is not left re-dialing a losing carrier for a stage.
 const CARRIER_DEATH_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many deaths inside [`CARRIER_DEATH_DRIFT_WINDOW`] are a *drift* rather
+/// than a burst — the same verdict, reached from the other side.
+///
+/// The measurement that picked the burst was a policer: tunnels died two and
+/// four at a time. Real paths degrade more gently than that, and a pool that
+/// loses one tunnel every forty seconds is never going to see two inside
+/// thirty — it would re-dial a losing carrier for as long as the condition
+/// lasts, which is exactly the failure the burst threshold exists to stop.
+/// Three inside two minutes is one every forty seconds: already far above the
+/// rate a healthy path loses a tunnel at (measured: zero on both the clean and
+/// the 5 %-loss timelines), and slow enough that a single restart cannot reach
+/// it.
+const CARRIER_DEATH_DRIFT: usize = 3;
+
+/// The window the drift is counted over (see [`CARRIER_DEATH_DRIFT`]).
+const CARRIER_DEATH_DRIFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The death rule's switch: `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it **off**.
 ///
@@ -4771,7 +4798,54 @@ mod tests {
         drop(streams);
     }
 
-    /// The death rule is refused where it cannot apply: a pool already on TCP
+    /// A path that loses a tunnel every forty seconds never shows a burst, and
+    /// the drift threshold is what catches it: three deaths inside two minutes
+    /// is the same verdict as two inside thirty, reached from the other side.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_carrier_that_kills_one_tunnel_every_forty_seconds_loses_the_endpoint() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:3");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        let now = std::time::Instant::now();
+        let age = |secs: u64| {
+            now.checked_sub(std::time::Duration::from_secs(secs))
+                .expect("the test clock starts far from the monotonic origin")
+        };
+        let record = |deaths: &[std::time::Instant]| {
+            let mut slot = pool.inner.shared.deaths.lock().unwrap();
+            slot.clear();
+            slot.extend_from_slice(deaths);
+        };
+
+        // Two, a minute apart: inside the drift window, outside the burst, and
+        // below the drift count.
+        record(&[age(60), age(20)]);
+        pool.carrier_death_step();
+        assert_eq!(choice.carrier(), Carrier::Mhd, "two deaths are not a drift");
+
+        // The third, forty seconds after the first: the verdict.
+        record(&[age(80), age(40), age(0)]);
+        pool.carrier_death_step();
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "one tunnel lost every forty seconds is a path that cannot carry mhd"
+        );
+
+        // And a burst still answers on its own, without needing the third.
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:4");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        pool.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap()
+            .extend([age(1), age(0)]);
+        pool.carrier_death_step();
+        assert_eq!(choice.carrier(), Carrier::Tcp, "a burst is still a verdict");
+    }
+
+    /// The death rule is refused where it cannot apply: a pool already on TCP    /// The death rule is refused where it cannot apply: a pool already on TCP
     /// has no other carrier to try (and the rule is one-sided by construction),
     /// so a burst of deaths must not spend the switch cooldown on nothing.
     #[cfg(all(feature = "mhd", feature = "client"))]
