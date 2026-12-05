@@ -305,6 +305,28 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   written for. Reverted in `0f33819`. Five single-arm runs had suggested
 >   0.0056-0.0636 with no way to tell signal from scatter; the A/B settled it in
 >   one run, which is the method working as §10 intends.
+> - **The noise floor of `l3-stall`, measured as an A/A, and what it means for
+>   every number in this entry.** `9608aa0` (the reverted HEAD) and `29458e7`
+>   are the *same behaviour*, so two repetitions of `--binary-b` between them are
+>   an A/A pair — the run's own noise floor, which §10's `--aa` exists to
+>   establish:
+>   | run | arm | clean | `loss5@tunnel` | `udp_throttled` | clean#2 |
+>   |---|---|---|---|---|---|
+>   | 1 | l3 | 4.389 | 0.0162 | 11.55 | 10.77 |
+>   | 1 | l3~b | 4.589 | 0.0301 | 10.94 | 21.18 |
+>   | 2 | l3 | 4.769 | 0.0064 | 19.27 | 20.97 |
+>   | 2 | l3~b | 3.862 | 0.0040 | 16.45 | 18.75 |
+>   Across four samples of one behaviour: clean 1.2x, **`loss5@tunnel` 7.5x**,
+>   `udp_throttled` 1.8x, clean#2 2.0x.
+>   **Consequence, and it invalidates a habit this entry fell into**: this profile
+>   cannot rank throughput at n=1 — a 7.5x spread inside one behaviour is larger
+>   than any change measured here. It answers a **categorical** question only:
+>   did the cell produce a sample, and did the lane stall. Goal (1) therefore has
+>   to be stated that way — the *rate* of no-sample/stall over N repetitions —
+>   and every throughput figure in this entry that came from a single run of this
+>   profile is context, not evidence.
+>   Note also that `clean#2` differs ~2x between arms of the same run, which says
+>   the previous stage's residual state carries into the next one.
 > - **Two attempts at that guard, both regressions, both reverted.**
 >   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
 >      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is
