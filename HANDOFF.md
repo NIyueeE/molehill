@@ -168,6 +168,19 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **A port free for TCP is not free for UDP (2026-12-05).** The Windows leg of
+> CI failed `a_generated_keypair_carries_traffic`: the server bound its control
+> port for TCP and then mhd's data listener on the *same* number for UDP died
+> with `WSAEACCES` ("an attempt was made to access a socket in a way forbidden
+> by its access permissions"), so the service was never registered and the ping
+> timed out. Windows reserves whole ranges of UDP ports for Hyper-V/WinNAT, and
+> the test suite's helpers asked the OS for a TCP port alone. `tests/common`'s
+> `ports` module asks for both protocols now and holds both until the caller
+> drops them; the four copies of the old helper are gone. The product side of
+> the same fact — an operator whose control port lands in a Windows excluded
+> range cannot run mhd on it — reports it as a registration failure, which is
+> what it is.
+
 > **A stranded leg is repeated, not excused (2026-12-05).** GitHub's arm64
 > macOS pool cancelled every queued job through US business hours on 2026-12-04
 > — about ten attempts, each ending with no runner and zero steps, so the job

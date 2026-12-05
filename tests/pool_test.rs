@@ -78,20 +78,6 @@ const VALVE_LOAD: usize = 8;
 // scenario fail, and the file can say exactly what it measured.
 const STATS_BACKEND: &str = POOL_BACKEND_A;
 
-/// Free localhost ports, asked of the OS and **held**: the listeners stay alive
-/// for as long as the caller keeps them, so a second reservation cannot take
-/// the same port back between the two binary runs of the scenario.
-fn free_ports<const N: usize>() -> ([u16; N], Vec<std::net::TcpListener>) {
-    let mut ports = [0u16; N];
-    let mut held = Vec::with_capacity(N);
-    for slot in &mut ports {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        *slot = l.local_addr().unwrap().port();
-        held.push(l);
-    }
-    (ports, held)
-}
-
 fn init() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -1148,7 +1134,7 @@ async fn run_binary_pair(
 ) -> Result<(String, String)> {
     use std::process::{Command, Stdio};
 
-    let ([control_port, exposed_port], held) = free_ports::<2>();
+    let ([control_port, exposed_port], held) = common::ports::reserve::<2>();
     let control = format!("127.0.0.1:{control_port}");
     let exposed = format!("127.0.0.1:{exposed_port}");
     let pool_key = format!("session:{control}");
@@ -1481,7 +1467,7 @@ async fn a_live_pool_hands_a_tunnel_over_without_dropping_its_flows() -> Result<
     // other scenarios, and a pool outliving one of them would make this
     // scenario's pool lookup ambiguous (`live_pools()` is process-wide). Its
     // own control and exposed ports make the key unambiguous.
-    let (ports, held_ports) = free_ports::<2>();
+    let (ports, held_ports) = common::ports::reserve::<2>();
     let (control, exposed, fixture) = write_handover_fixture(ports[0], ports[1]);
 
     #[expect(

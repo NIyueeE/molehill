@@ -159,12 +159,13 @@ fn skip(test: &str) -> Option<PathBuf> {
     }
 }
 
+// The shared helpers: the port below is one of them.
+mod common;
+
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Both protocols: the config that names this port binds UDP on the same
+    // number for the carrier (`tests/common/mod.rs`, `ports`).
+    common::ports::free()
 }
 
 /// A TCP echo backend: the far end of the forwarded path, in-process.
