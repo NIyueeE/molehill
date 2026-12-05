@@ -716,7 +716,18 @@ impl Recovery {
     }
 
     fn arm(&mut self, now: Instant, opening_lost: bool) {
-        if self.live == 0 {
+        // **A lost record still needs the timer.** `live` counts the records
+        // nothing has declared lost yet, so a flight whose every record *was*
+        // declared lost reads as `live == 0` — and disarming there left those
+        // records with nothing that could ever look at them again. Their ranges
+        // had been queued for repair at the declaration; a repair the path then
+        // dropped again became another lost record, and once the live count hit
+        // zero this branch stopped the only clock that could re-declare it. The
+        // peer kept waiting for the hole, the writer stayed refused on its
+        // buffer ceiling (`buffered` moves only on an acknowledgement), and the
+        // lane died of silence 20 s later (measured: `l3` bulk at 5 % loss,
+        // 0.0001 Gbit/s against 4.22 clean — HANDOFF.md, "the l3 stall").
+        if self.live == 0 && self.lost.is_empty() {
             self.timer = None;
             return;
         }
@@ -754,7 +765,13 @@ impl Recovery {
         // expired (a reader parked seven seconds on one missing byte with
         // `retransmits` at 1). A packet with no range has nothing to re-send, so its
         // age must not drive the timer — letting it did cost `churn-16` its median.
-        let base = self.oldest_data_time().unwrap_or(now);
+        // A lost record is the other thing that can still need a firing: it is
+        // what a late acknowledgement lands on, and its range is what a repair
+        // re-sends. `live == 0` with records still in the table therefore arms
+        // from the oldest of them.
+        let base = self
+            .oldest_data_time()
+            .unwrap_or_else(|| self.lost.first().map_or(now, |&(at, _)| at));
         self.timer = Some(base + rto);
     }
 
@@ -912,6 +929,21 @@ impl Recovery {
         self.timer = None;
         self.reap(now);
         if self.live == 0 {
+            // **A firing with nothing live is not evidence of silence.** Every
+            // record is already declared lost, so there is nothing to re-send
+            // and nothing unanswered: the firing exists to let the reaper drop
+            // records past their hold, and counting it towards `DEAD_LINK`
+            // would kill a lane whose peer is merely waiting for a hole — which
+            // is what the first version of this clock did (both `l3` tunnel
+            // stages lost their sample outright). The hold is the schedule, and
+            // the timer stays armed for the reaper while any record is left.
+            self.silent = 0;
+            self.silent_since = None;
+            self.timer = if self.lost.is_empty() {
+                None
+            } else {
+                Some(now + LOST_HOLD)
+            };
             return (Expiry::Loss, Vec::new());
         }
         self.silent += 1;
@@ -1073,7 +1105,52 @@ mod tests {
     use super::*;
     use crate::transport::mhd::wire::ReceivedRun;
 
-    /// The small-in-flight counter is what replaced a scan of the whole table on
+    /// A flight whose every record was declared lost still needs a clock.
+    ///
+    /// `live` counts the records nothing has declared lost, so one loss on a
+    /// one-record flight reads as `live == 0`. Until this test existed, that
+    /// disarmed the timer and the lost record was never looked at again: the
+    /// range it covered had been queued for repair, a repair the path dropped
+    /// again was declared lost into the same state, and nothing re-declared it.
+    /// The peer waits for the hole for ever, the writer stays refused on its
+    /// buffer ceiling, and the lane ends on the dead-link rule twenty seconds
+    /// later (the `l3` bulk cell at 5 % loss).
+    #[test]
+    fn a_flight_of_lost_records_keeps_its_timer() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        recovery.on_sent(
+            start,
+            1,
+            Some(SentRange {
+                stream: 3,
+                offset: 0,
+                len: 1200,
+                fin: false,
+            }),
+            false,
+            false,
+            false,
+        );
+        assert!(recovery.poll_timeout().is_some(), "a sent record arms");
+
+        // Past the reordering allowance and past the timer: the record is
+        // declared lost, which is the state every record of a stalled flight
+        // reaches.
+        let later = start + MAX_RTO + Duration::from_secs(1);
+        let (_expiry, lost) = recovery.on_timeout(later);
+        assert_eq!(lost.len(), 1, "the record is handed back for repair");
+        assert_eq!(recovery.in_flight(), 0, "nothing is live any more");
+
+        // The clock that could look at it again must still be armed.
+        let timer = recovery.poll_timeout().unwrap();
+        assert!(
+            timer >= later,
+            "the timer is armed from the oldest lost record, not in the past"
+        );
+    }
+
+    /// The small-in-flight counter is what replaced a scan of the whole table on    /// The small-in-flight counter is what replaced a scan of the whole table on
     /// every send (9.4 % of the carrier's cycles, §4.508). It has to
     /// agree with that scan after every kind of change a record can see: a send,
     /// a retirement, and a loss.
