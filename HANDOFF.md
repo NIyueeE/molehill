@@ -206,10 +206,28 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   scheduled means the one mechanism that could re-open the hole is idle.
 >   **Ruled out by reading:** the parked writer does register its waker
 >   (`lane.rs:538`), and `wake_writers` has eight call sites in `pump.rs`, so
->   this is not a lost wakeup on the write side. **Next:** a unit test that
->   drives one hole with no traffic and asserts the timer still fires — the
->   state machine reproduces this faster than the bench does
->   (`conn::tests`, `recovery::tests`).
+>   this is not a lost wakeup on the write side.
+> - **Three attempts, none of which fixed it (AGENTS §9 — stopping to ask).**
+>   1. `arm()` disarmed the timer whenever `live == 0`, which is the state every
+>      record of a stalled flight reaches once declared lost: the clock that
+>      could re-declare a repair lost stopped. It now keeps a clock while any
+>      record is left, armed from the oldest lost one, and a firing that can
+>      only reach already-lost records no longer counts towards `DEAD_LINK` —
+>      the first version did count it, and the dead-link rule then killed the
+>      lane outright on *both* tunnel stages. Pinned by
+>      `a_flight_of_lost_records_keeps_its_timer`; the mhd suite (133) passes.
+>   2. **The stall is unchanged**: `l3-stall` still reads 0.0001 Gbit/s at
+>      `loss5@tunnel` (clean 4.57), so that was a real but different defect.
+>   3. The remaining suspect is the **buffer ceiling**, not the recovery table:
+>      `held = MAX_BUFFERED - buffered` reaches zero, and `buffered` moves only
+>      when an acknowledgement advances the stream's frontier — so a peer parked
+>      on a hole freezes the writer for ever. Why no repair fills that hole is
+>      still unexplained.
+> - **What the next run needs:** the stall line should print
+>   `covering(stream, recv_below)` — `recovery.covering` exists for exactly this
+>   question ("a frontier with no record under it can never move again") — plus
+>   the stream's `buffered`. Without those two numbers the search is a guess
+>   between the send buffer and the recovery table.
 > - **`udp_throttled@tunnel` did not reproduce as a stall**: 1.27-1.84 Gbit/s in
 >   the diagnosis runs against 4.22 clean, no lane deaths, one mid-frame claim
 >   channel failure. The record's 286 s timeout there is not yet explained by
