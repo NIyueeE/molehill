@@ -265,6 +265,22 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   and the underlying stall is a separate defect that the stage now reaches
 >   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
 >   is not green yet.
+> - **The second stall, named from the fields (no extra run needed).** One stall
+>   line from the same stage carries everything:
+>   `worst_repair_at=90775 worst_repair_len=1341 worst_repairs_pending=1` — a
+>   repair **is queued** — against `flight_oldest=0 flight_newest=0` (nothing in
+>   flight, so it was never sent), `worst_covering=0 worst_tracked=0` (no record
+>   covers the frontier), `buffer_left=33541022` (the buffer ceiling is not it)
+>   and `credit_blocked=false`.
+> - **And the two rules that wedge it**, straight from the code:
+>   `Repair` never reaches the wire, and the rescue that exists for exactly this
+>   state refuses to fire — `repair_stalled_prefixes` returns early on
+>   `if state.send.has_repair() { continue; }`, on the documented assumption that
+>   "a stream whose repair queue is not empty has another path covering it".
+>   Here that assumption is false: the queue is not empty **and** nothing is
+>   sending it, so the stream is covered by neither. The rescue should ask
+>   whether the queued repair has actually gone out within a round trip, not
+>   merely whether one is queued.
 > - **Where that points next: the claim, not the carrier.** The `l3` arm is
 >   L3-specific — the same `loss5@tunnel` cell carried throughput on the L4 arm,
 >   which the gate would otherwise have flagged too — and the client's only line
