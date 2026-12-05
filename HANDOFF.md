@@ -291,6 +291,20 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > - **And the stall is intermittent, not deterministic**: one run of the same
 >   profile carried 0.0207 Gbit/s with **no stall line at all** in either
 >   daemon's log, so a low number here is not the same event as the deadlock.
+> - **A third attempt, settled by a within-run A/B and reverted.** The rescue now
+>   asked the **connection** whether it was making progress (consecutive
+>   `poll_transmit` passes that built no packet) instead of asking the queue
+>   whether it moved — which is what made the first two attempts regress, since a
+>   repair waiting behind fresh data does not move either. `--binary-b 29458e7`,
+>   one `l3-stall` run, both arms in the same run:
+>   | arm | clean | `loss5@tunnel` | `udp_throttled` | clean#2 |
+>   |---|---|---|---|---|
+>   | with `idle_builds` | 4.565 | **no sample** | 11.10 | 20.71 |
+>   | without it | 4.452 | 0.0097 | 17.82 | 3.21 |
+>   One stage better, two worse, one level — and no sample on the cell it was
+>   written for. Reverted in `0f33819`. Five single-arm runs had suggested
+>   0.0056-0.0636 with no way to tell signal from scatter; the A/B settled it in
+>   one run, which is the method working as §10 intends.
 > - **Two attempts at that guard, both regressions, both reverted.**
 >   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
 >      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is
