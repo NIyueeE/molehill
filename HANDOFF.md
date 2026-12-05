@@ -168,6 +168,42 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
+> The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
+> throughput. Reproduced in a focused profile rather than argued from a
+> two-day-old record (`l3-stall`: clean 30 s, `loss5@tunnel` 120 s,
+> `udp_throttled@tunnel` 120 s, clean 30 s; 441 s a run):
+> - **`loss5@tunnel` carries 0.0001 Gbit/s against 4.22 clean**, and the wire
+>   confirms it — 1.7 MB across the stage against 16.9 GB in the clean one. The
+>   v1.0.0 record's `iperf3 error: unable to receive results:` is the same stall
+>   seen from iperf3's side.
+> - The chain, from both ends' logs of one run:
+>   1. `+1.2 s` **client**: `mhd reader parked with bytes held stream=1 held=148
+>      hole=Some((59045, 59045, 1, Some(59243)))` — the reader is waiting for one
+>      missing range and holds the bytes behind it.
+>   2. `+1.6 s` onwards **server**: 1 006 `mhd stream writer parked`, 1 001
+>      `mhd stream writer was …`, 252 `mhd stalled: bytes waiting` — the sender
+>      has data and nowhere to put it.
+>   3. `+20 s` and `+30 s` **server**: `mhd lane declared dead: the peer has been
+>      silent id=… silent_ms=20006` (then 20 007) — the lanes are ended by
+>      `DEAD_AFTER` (20 s), not by the retransmission count, because **both ends
+>      went completely quiet**.
+>   4. `+36.9 s` **client**: `Data carrier … switched from mhd to tcp (every lane
+>      of this claim is fed and none of them hears back)` — and the stage still
+>      does not recover: clean#2 after it reads 2.10 against 4.69 for the clean
+>      stage before.
+> - **So the defect is not the loss, it is what one loss does**: a hole parks the
+>   reader, the writer stalls behind the same flow-control window, neither side
+>   sends, and the retransmission that would fill the hole never reaches the
+>   path. The `mhd` timer should fire on its own schedule regardless of the
+>   stream's window — that is the code to read next (`conn.rs`'s stream writer
+>   against `recovery.rs`'s timer), and a fix needs a unit test that reproduces
+>   "one hole, no traffic, timer must still fire".
+> - **`udp_throttled@tunnel` did not reproduce as a stall**: 1.27-1.84 Gbit/s in
+>   the diagnosis runs against 4.22 clean, no lane deaths, one mid-frame claim
+>   channel failure. The record's 286 s timeout there is not yet explained by
+>   this chain.
+
 > **The rate rule: the instrument detects, the scheduler loses (2026-12-05).**
 > The first scheduler built on the new instrument — `MOLEHILL_TUNNEL_RATE_RULE`,
 > off by default — compares a pool's finished-streams-per-window against its own

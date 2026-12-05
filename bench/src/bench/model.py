@@ -1102,6 +1102,18 @@ TIMELINES: dict[str, tuple] = {
         ("udp_blocked", 120.0, "tunnel"),
         ("clean", 150.0),
     ),
+    # **A diagnosis of the l3 arm under a policed tunnel leg.** The release
+    # sweep's `udp_throttled@tunnel` cell ended with the subject's claim channel
+    # dead mid-frame at +20 s and no line for the remaining four and a half
+    # minutes, and its bulk probe produced no throughput at all (HANDOFF.md,
+    # "the l3 stall"). Bracketed and short, so the stall can be reproduced in
+    # minutes instead of a four-hour sweep.
+    "l3-stall": (
+        ("clean", 30.0),
+        ("loss5", 120.0, "tunnel"),
+        ("udp_throttled", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
     # The drift axis: fewer conditions, longer holds.
     "soak": (
         ("clean", 180.0),
@@ -2270,6 +2282,19 @@ PROFILES |= {
         "budget_s": 900.0,
         "aa": False,
         "params": {"timeline": {"timeline": "vislegs"}},
+    },
+    "l3-stall": {
+        "what": (
+            "the transparent client under a policed tunnel leg, alone: does its "
+            "claim keep a data channel, or stall until the stage ends?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-stall"}},
     },
     "sweep": {
         # The product's own two architectures first, then the reference tools.
