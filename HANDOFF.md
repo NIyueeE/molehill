@@ -316,8 +316,14 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   | 1 | l3~b | 4.589 | 0.0301 | 10.94 | 21.18 |
 >   | 2 | l3 | 4.769 | 0.0064 | 19.27 | 20.97 |
 >   | 2 | l3~b | 3.862 | 0.0040 | 16.45 | 18.75 |
->   Across four samples of one behaviour: clean 1.2x, **`loss5@tunnel` 7.5x**,
->   `udp_throttled` 1.8x, clean#2 2.0x.
+>   A third repetition (`rep3`: `l3` 3.792 / 0.0075 / 19.73 / 20.44,
+>   `l3~b` 4.775 / 0.0163 / 16.92 / 17.69) makes it six samples of one
+>   behaviour: clean **1.26x**, **`loss5@tunnel` 7.5x**,
+>   `udp_throttled` **1.80x**, clean#2 **1.97x**.
+>   **And all six produced a number**: no `None` at `loss5@tunnel` in any of the
+>   six, so with these binaries the no-sample outcome did not occur at n=6 — the
+>   categorical question goal (1) needs is therefore measurable, and its baseline
+>   starts at 0/6 rather than at "sometimes".
 >   **Consequence, and it invalidates a habit this entry fell into**: this profile
 >   cannot rank throughput at n=1 — a 7.5x spread inside one behaviour is larger
 >   than any change measured here. It answers a **categorical** question only:
