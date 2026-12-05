@@ -205,7 +205,12 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > timed out. Windows reserves whole ranges of UDP ports for Hyper-V/WinNAT, and
 > the test suite's helpers asked the OS for a TCP port alone. `tests/common`'s
 > `ports` module asks for both protocols now and holds both until the caller
-> drops them; the four copies of the old helper are gone. The product side of
+> drops them; the four copies of the old helper are gone. **The order is the
+> fix, not the check**: asking TCP for an ephemeral port and then binding UDP on
+> it failed 64 candidates in a row on that runner — the TCP ephemeral range and
+> the UDP-excluded range overlap almost entirely there — so the number now comes
+> from the *UDP* allocator (which skips the excluded ranges) and TCP is asked
+> for the same one afterwards. The product side of
 > the same fact — an operator whose control port lands in a Windows excluded
 > range cannot run mhd on it — reports it as a registration failure, which is
 > what it is.

@@ -87,11 +87,21 @@ pub mod ports {
         for slot in &mut ports {
             let mut chosen = None;
             for _ in 0..ATTEMPTS {
-                let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = tcp.local_addr().unwrap().port();
-                // Holding both is what makes the answer true: the caller's
-                // config names this number for TCP *and* for the carrier.
-                if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                // **UDP first, and it is not a detail.** Windows excludes whole
+                // ranges of ports for UDP (Hyper-V/WinNAT), and its *UDP*
+                // allocator is the one that knows to skip them; asking TCP for
+                // an ephemeral port and then binding UDP on it lands inside an
+                // excluded range every time on such a host (measured: 64
+                // candidates in a row refused on the `windows-latest` runner,
+                // 2026-12-05). Taking the number from the UDP allocator and then
+                // asking TCP for the same one inverts that: the excluded range
+                // is never offered, and a TCP collision is the rare case the
+                // retry is for.
+                let Ok(udp) = std::net::UdpSocket::bind("127.0.0.1:0") else {
+                    continue;
+                };
+                let port = udp.local_addr().unwrap().port();
+                if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
                     chosen = Some((port, tcp, udp));
                     break;
                 }
