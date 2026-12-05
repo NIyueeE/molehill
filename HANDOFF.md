@@ -232,6 +232,25 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   were free; `worst_covering=1`, `worst_tracked=1` — the frozen frontier has a
 >   record under it; `worst_repairs_pending=0`, `worst_repair_at=0` — nothing is
 >   queued to re-send; `worst_stream_unsent=24938` and `unsent_ms` climbing.
+> - **The age gate is ruled out too, in milliseconds instead of bench minutes.**
+>   The hypothesis was that `Conn::write`'s fourth bound (`oldest_data_age >=
+>   current_rto`) refuses a writer on a long-haul path whose RTT estimate sits
+>   near the floor. The module's own `Link` harness can set the delay, so the
+>   question cost a unit test rather than a run:
+>   `a_bulk_stream_keeps_moving_across_a_lossy_long_haul_path` drives a 256 KiB
+>   bulk stream over 650 ms each way with one datagram in twenty dropped, steps
+>   ten simulated seconds, and **delivers more than half** — no stall. So the
+>   mhd ARQ is not where this is, at least not under the conditions the harness
+>   can express, and four hypotheses have now been wrong.
+> - **Where that points next: the claim, not the carrier.** The `l3` arm is
+>   L3-specific — the same `loss5@tunnel` cell carried throughput on the L4 arm,
+>   which the gate would otherwise have flagged too — and the client's only line
+>   in the stalled stage is the *lane policy* switching carrier ("every lane of
+>   this claim is fed and none of them hears back") with **no lane creation, no
+>   lane end and no lending in the whole 120 s**. After it switched it did not
+>   recover either. That is the claim's lane bookkeeping (`transparent` +
+>   `Lane allocator`), not mhd's recovery table, and it is where the next
+>   instrument belongs.
 > - **And a correction to the pairing**: the client's parked reader waits at
 >   `offset=59045`, while the stalling writer's lane has `base=10543885640` —
 >   **two different lanes**. Every earlier reading that treated the parked reader

@@ -7081,7 +7081,49 @@ mod tests {
         );
     }
 
-    /// A range that arrives twice is counted as a duplicate, not as delivery.
+    /// A bulk stream on a lossy **long-haul** path: the round trip is what the
+    /// `l3` cell measured (1.35 s p99) rather than the 10 ms this harness
+    /// defaults to.
+    ///
+    /// The existing loss test runs at the default delay, where every packet is
+    /// younger than `MIN_RTO` for the whole of its life. On a long-haul path it
+    /// is not: `Conn::write` refuses once `oldest_data_age >= current_rto`, and
+    /// if the estimator sits near its floor while the path is a second and a
+    /// third, the writer is refused for most of every round trip. That is the
+    /// shape of the `l3` stall (0.0001 Gbit/s, `credit_blocked=false`, buffer
+    /// free, a record still covering the frontier), and this test is how it is
+    /// asked cheaply instead of six bench minutes at a time.
+    #[test]
+    fn a_bulk_stream_keeps_moving_across_a_lossy_long_haul_path() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        // 650 ms each way: the round trip the `l3` loss5 cell measured.
+        link.delay = Duration::from_millis(650);
+        let stream = link.a.open();
+        let bytes = payload(256 * 1024);
+        let mut written = 0;
+        let mut got = 0usize;
+        // Ten simulated seconds, stepped at a tenth of a second, one datagram in
+        // twenty dropped in each direction.
+        for step in 0..100u64 {
+            let now = start + Duration::from_millis(step * 100);
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 20);
+            got += take(&mut link.b, stream.id).len();
+        }
+        let ledger = link.a.take_ledger();
+        assert!(
+            got > bytes.len() / 2,
+            "a bulk stream keeps moving across a lossy long-haul path: {got} of {} delivered, {ledger}",
+            bytes.len()
+        );
+    }
+
+    /// A range that arrives twice is counted as a duplicate, not as delivery.    /// A range that arrives twice is counted as a duplicate, not as delivery.
     ///
     /// The counter exists for §4.183's question: whether the carrier's 70–90 %
     /// duplicate share on a lossy path is re-sending bytes the peer already holds.
