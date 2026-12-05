@@ -58,10 +58,17 @@ pub mod ports {
 
     /// How many candidates one slot may try before giving up.
     ///
-    /// Only an excluded range needs the retry, and an excluded range is a
-    /// slice of the ephemeral space rather than all of it — a handful of
-    /// attempts is plenty, and the bound keeps a broken platform from spinning.
-    const ATTEMPTS: usize = 64;
+    /// Two things spend attempts. An **excluded range** (Windows reserves whole
+    /// slices of the ephemeral space for Hyper-V/WinNAT) never yields a usable
+    /// number, and the UDP allocator skips it — that is what the UDP-first order
+    /// is for. A **live collision** does: a test's own connections take ports
+    /// from the same pool as their source, so the number we just reserved for
+    /// TCP can be gone by the time we bind it. Measured on the `windows-latest`
+    /// runner: 64 was enough for most tests and not for the busiest ones
+    /// (2 of 11 failed), which is a collision rate rather than an exclusion —
+    /// so the bound is high enough that a burst cannot starve it, and low
+    /// enough that a platform giving nothing usable still fails quickly.
+    const ATTEMPTS: usize = 2048;
 
     /// One reserved port: its TCP listener and its UDP socket, both held, so
     /// nothing else can take the number while the caller writes its config.
