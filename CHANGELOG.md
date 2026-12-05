@@ -45,7 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to TCP, so the next repair dials the other carrier instead of re-dialing one
   that is killing its own tunnels — no probe and no handover, because the
   tunnels it convicts are already gone. It is on by default and
-  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. Measured on a two-tunnel pool
+  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the product's four-tunnel pool
+  under a policer light enough to leave the tunnels alive (`chatty-shaped`,
+  1 428 packets/s at 215 connections/s) it carried 215.00 and 214.98
+  connections/s — the load generator's ceiling, 0.02 apart — against 163.65 and
+  187.67 with it off. Measured on a two-tunnel pool
   under the chatty workload's policer: 199.9 connections/s in the policed stage
   with the rule against 138.7-157.8 without, 1-2 tunnels lost against 7-10, and
   12 mhd handshakes spent re-dialing a dying carrier in the runs without it. It

@@ -925,6 +925,16 @@ CONDITIONS: dict[str, Condition] = {
         "written 1 500/s is 1 666/s on the wire and a written 1 400/s is 1 428/s",
         udp_limit=1_250,
     ),
+    "udp_shaped": Condition(
+        "udp_shaped",
+        "a path that polices UDP to 1 400 packets a second (1 428 on the wire): "
+        "between the rate that kills the datagram carrier's sessions (`udp_starved`, "
+        "1 250) and the one that does not bite (`udp_starved`'s own note, 1 500 = "
+        "1 666). The question it asks is the one the death rule cannot answer: a "
+        "carrier that keeps its tunnels *and* keeps delivering, but carries "
+        "materially less than the one the policer does not touch",
+        udp_limit=1_400,
+    ),
     "udp_blocked": Condition(
         "udp_blocked",
         "a path that drops UDP: the data plane's first carrier cannot be "
@@ -1053,6 +1063,15 @@ TIMELINES: dict[str, tuple] = {
     "chatty-lossy": (
         ("clean", 60.0),
         ("loss5", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load under a policer light enough that it may not kill a tunnel:
+    # the regime where the carrier that matters is decided by *carried bytes*
+    # rather than by whether the carrier survives, which is what the quality
+    # rule's probe compares and what no other profile produces.
+    "chatty-shaped": (
+        ("clean", 60.0),
+        ("udp_shaped", 120.0, "tunnel"),
         ("clean", 60.0),
     ),
     "vislegs": (
@@ -2196,6 +2215,30 @@ PROFILES |= {
                 # subject of another profile).
                 "streams": 0,
                 "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-shaped": {
+        "what": (
+            "the chatty load under a policer light enough to leave the datagram "
+            "carrier's tunnels alive: does a carrier that keeps delivering but "
+            "carries less lose the endpoint on measured evidence?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-shaped",
+                "streams": 0,
+                # Slightly hotter than `chatty` so the 1 428/s policer takes
+                # about a fifth of the datagrams instead of an eighth: the
+                # region between "mhd does not notice" and "mhd loses its
+                # tunnels", if that region is reachable at all.
+                "churn_per_s": 215,
                 "churn_size": 8192,
             }
         },

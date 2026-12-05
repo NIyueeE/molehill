@@ -668,6 +668,41 @@ Each cell's evidence carries `carrier`, so a run says which carrier the endpoint
 was on at both edges of the stage and which fallback, probe and move events the
 client logged inside it.
 
+### The policer light enough to leave the tunnels alive
+
+`udp_shaped` polices UDP to 1 400 packets/s (1 428 on the wire), and
+`chatty-shaped` runs the same conversational load against it at 215 connections
+a second. That is the band between `udp_starved` — where the datagram carrier's
+sessions die — and the 1 666/s rate it never notices, and it is the band where
+the two carrier decisions can be told apart, because the stage loses about a
+fifth of its datagrams without the carrier failing outright. Three arms, on the
+product's own pool width:
+
+| arm | `churn_per_s`, policed stage | tunnels lost | mhd handshakes | carrier |
+|---|---|---|---|---|
+| both rules off | 163.65, 187.67 | 4, 4 | 5, 8 | stayed on `mhd` |
+| the death rule (default) | **215.00, 214.98** | 1, 1 | 0, 0 | moved to `tcp` |
+| the quality rule, death rule off | 196.97 | 5 | 5 | moved to `tcp` |
+
+215 is what the profile offers, so the death rule recovers the whole stage — its
+two runs sit 0.02 apart while the arm without it sits 24 apart, at 76-87 % of the
+ceiling — and without it the pool spends the stage re-dialing the carrier that is
+losing the datagrams. The quality rule does act here — one probe, one move, one
+switch — and recovers a third of the gap, because its verdict needs a re-sent
+share over a window and a probe to compare, while the deaths are already
+evidence. That is why it stays off by default: measured against the mechanism
+beside it, it is the slower half of the same decision.
+
+The runs are separate rather than arms of one run (the switches are environment
+variables, not arm settings), which is why the within-arm spread is quoted
+beside each arm.
+
+```sh
+sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_TUNNEL_DEATH_RULE=0 MOLEHILL_TUNNEL_CARRIER_RULE=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_TUNNEL_DEATH_RULE=0 sudo -n just bench run --profile chatty-shaped --arms molehill
+```
+
 ### A pool narrow enough for a death to cost
 
 `l4-mux2` pins the pool at two tunnels, and that is the width where the carrier

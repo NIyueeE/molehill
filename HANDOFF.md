@@ -141,7 +141,21 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   that dies breaks the lane, the repair's dial fails, and the fallback takes
 >   it. On the default four-tunnel pool the rule is therefore a formalisation
 >   of the fallback, not a gain.
-> - **Its target shape is a narrow pool, and there the difference is the whole
+> - **The band between "no bite" and "the carrier dies" is where both decisions
+>   show up, and the death rule takes all of it** (`chatty-shaped`: a 1 428/s
+>   policer at 215 connections/s, the product's four-tunnel pool): with the death
+>   rule the policed stage carried **215.00 and 214.98** — the profile's own
+>   ceiling, 0.02 apart — losing 1 tunnel and spending 0 mhd handshakes; with the
+>   rules off it carried **163.65 and 187.67** (24 apart), losing 4 tunnels and
+>   re-dialing 5-8 times. The **quality rule**, given the same stage with the
+>   death rule off, carried **196.97**: it does act (one probe, one move, one
+>   switch) and recovers a third of the gap, and it does it later because its
+>   verdict needs a re-sent share over a window plus a probe to compare while the
+>   deaths are already evidence. Two consequences: the death rule's default-on is
+>   now measured at the *product's* width, not only on a narrow pool, and the
+>   quality rule's niche is real but dominated — it stays off, and if it is ever
+>   to earn its default it has to be earlier, not merely correct.
+> - **Its other target shape is a narrow pool, and there the difference is the whole
 >   stage** (`l4-mux2`, two tunnels, `chatty`, two runs an arm, separate runs
 >   because the switch is an environment variable): with the rule on the policed
 >   stage carried **199.92 and 199.92** connections/s — the load generator's own
