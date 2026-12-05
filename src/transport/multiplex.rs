@@ -660,6 +660,10 @@ impl Drop for StreamLease {
         }
         self.counters.note_held(self.charged_at.elapsed());
         if let Some(pool) = self.pool.upgrade() {
+            // Client-only: the field feeds the rate rule, and a build without
+            // the client side does not have one (`feature powerset` caught this
+            // as an unconditional field access).
+            #[cfg(feature = "client")]
             pool.done_streams
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // **What a small channel proves.** A channel that never reached the
