@@ -38,6 +38,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `remote_addr` or `remote_bind_addr` is unchanged. A `[transparent]` block
   takes the same two names under its own tables.
 
+### Added
+
+- The pool leaves a carrier whose tunnels keep dying under traffic. Two tunnels
+  lost while carrying traffic inside 30 s move the endpoint's carrier decision
+  to TCP, so the next repair dials the other carrier instead of re-dialing one
+  that is killing its own tunnels — no probe and no handover, because the
+  tunnels it convicts are already gone. It is on by default and
+  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. Measured: it never fires on a
+  lossy path (0 tunnel deaths on the 5 %-loss stage while mhd stayed the better
+  carrier), and on a UDP-policed path it switches inside the same second the
+  fallback would, without waiting for a dial to fail.
+
 ### Fixed
 
 - The pool's carrier rule acts on a losing verdict without probing first. A

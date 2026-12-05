@@ -121,6 +121,32 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
 > for the same reason the other nine keys use it.
 
+> **The death rule: the one carrier verdict that measures cleanly
+> (2026-12-05).** Counting tunnels that die *while carrying traffic* separates
+> the two classes on this workload better than anything else tried: over the
+> `chatty` timelines the policed stage lost 2-13 tunnels and the 5 %-loss stage
+> lost **none**, with the clean stages either side also at zero. Two such deaths
+> inside 30 s move the endpoint's decision to TCP
+> (`CARRIER_DEATH_THRESHOLD`/`CARRIER_DEATH_WINDOW`), no probe and no handover
+> — the tunnels are gone, so the next repair just dials the other carrier. On by
+> default; `MOLEHILL_TUNNEL_DEATH_RULE=0` is the arm switch.
+> What the measurement says, including the part that is not a win:
+> - **lossy (`chatty-lossy`), rule on**: 0 deaths, no switch, mhd kept — the
+>   safety property, two runs.
+> - **policed (`chatty`), rule on vs off**: both reach TCP, and the stage
+>   carried 199.9 connections/s in both. The rule switched at +12.5 s into the
+>   stage with **0** mhd handshakes and no fallback line; with the rule off the
+>   fallback fired at +10.3 s after 2 handshakes. Same instant, within run
+>   variance — **because the fallback's trigger is the same death**: a tunnel
+>   that dies breaks the lane, the repair's dial fails, and the fallback takes
+>   it. So on this timeline the rule is a formalisation, not a gain.
+> - The shape it is actually for — repairs that keep *succeeding* on a path that
+>   keeps killing tunnels, where the fallback never fires — did occur
+>   (`chatty-diag`: 13 deaths, 21 handshakes, no fallback in 120 s, stage at
+>   99.8/s against 149.7/s when the fallback did fire), but that run had the
+>   byte-counter predicate wrong, so **the fix's benefit there is unmeasured**.
+>   Measuring it needs a policer that kills tunnels without blocking handshakes.
+
 > **A stranded leg is repeated, not excused (2026-12-05).** GitHub's arm64
 > macOS pool cancelled every queued job through US business hours on 2026-12-04
 > — about ten attempts, each ending with no runner and zero steps, so the job

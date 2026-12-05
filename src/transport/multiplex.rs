@@ -1114,6 +1114,14 @@ struct PoolShared {
     /// [`CARRIER_RULE_WINDOW_TICKS`] rather than once per tick.
     #[cfg(feature = "client")]
     rule_tick: std::sync::atomic::AtomicU32,
+    /// When this pool's tunnels died **while carrying traffic**, for as long as
+    /// they are judged ([`CARRIER_DEATH_WINDOW`]).
+    #[cfg(feature = "client")]
+    deaths: std::sync::Mutex<Vec<std::time::Instant>>,
+    /// Whether the death rule runs for this pool
+    /// ([`CARRIER_DEATH_RULE_ENV`], read at creation).
+    #[cfg(feature = "client")]
+    death_rule_enabled: bool,
     /// Whether this pool's carrier rule runs at all, read from the
     /// environment **at pool creation** (the hatch's pattern): a test builds
     /// the rule on without touching process state.
@@ -1627,6 +1635,10 @@ impl TunnelPool {
             probe: std::sync::Mutex::new(ProbeState::default()),
             #[cfg(feature = "client")]
             rule_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            deaths: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "client")]
+            death_rule_enabled: carrier_death_rule_enabled(),
             #[cfg(feature = "client")]
             rule_enabled,
             #[cfg(feature = "client")]
@@ -3312,24 +3324,51 @@ impl TunnelPool {
     /// carrying — and D14's dial hold is released, because a death is the event
     /// that makes a retry meaningful.
     fn reap_dead(&self) -> bool {
-        let (from, to) = {
+        let (from, to, died_carrying) = {
             let mut state = self.inner.state.lock();
             if state.entries.iter().all(|e| e.tunnel.is_alive()) {
                 return false;
             }
             let from = state.entries.len();
+            let mut died_carrying = 0usize;
             let mut index = 0;
             while index < state.entries.len() {
                 if state.entries[index].tunnel.is_alive() {
                     index += 1;
                 } else {
+                    // A death while it was *carrying* is evidence about the
+                    // path; one that never moved a byte is a connection that
+                    // went away before it was asked to do anything. **Both
+                    // counters, not the stream count**: a stream that breaks
+                    // with its tunnel is dropped by its caller, so by the time
+                    // the tick reaps the corpse the slot count is usually back
+                    // to zero — measured, the first version of this rule read
+                    // 13 deaths as zero and never fired (HANDOFF.md, "the
+                    // carrier-policy validation").
+                    let counters = state.entries[index].tunnel.counters();
+                    let relaxed = std::sync::atomic::Ordering::Relaxed;
+                    if counters.delivered.load(relaxed) > 0 || counters.written.load(relaxed) > 0 {
+                        died_carrying += 1;
+                    }
                     // Dropping the entry drops the driver's shutdown sender:
                     // whatever the task was still doing ends here.
                     state.entries.remove(index);
                 }
             }
-            (from, state.entries.len())
+            (from, state.entries.len(), died_carrying)
         };
+        #[cfg(feature = "client")]
+        if died_carrying > 0 && self.inner.shared.death_rule_enabled {
+            let mut deaths = self
+                .inner
+                .shared
+                .deaths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for _ in 0..died_carrying {
+                deaths.push(std::time::Instant::now());
+            }
+        }
         self.release_growth_hold();
         if to < from {
             self.inner
@@ -3357,6 +3396,68 @@ impl TunnelPool {
         true
     }
 
+    /// Judge the tunnels that died carrying traffic: a carrier whose tunnels
+    /// keep dying under a load it accepted is the wrong carrier **for this
+    /// path**, and the pool leaves it.
+    ///
+    /// This is the one part of the carrier policy that needs no volume, no
+    /// window of peer reports and no probe: a death is a fact the pool already
+    /// records, and the measurement says it separates the two classes cleanly
+    /// — 2-6 deaths per stage on the policed path, none at all on the 5 %-loss
+    /// path or on the clean path either side
+    /// ([`CARRIER_DEATH_THRESHOLD`]). It is also what the *fallback* would
+    /// eventually do — every repair dials the carrier the endpoint chose — but
+    /// the fallback waits for a dial to fail, and the service is broken for as
+    /// long as that takes. Moving the choice here means the repair that follows
+    /// the next death dials the other carrier.
+    ///
+    /// **It costs no handover.** The tunnels it convicts are already gone, so
+    /// there is nothing to drain and nothing to probe: the next dial simply
+    /// rides the other carrier.
+    #[cfg(feature = "client")]
+    fn carrier_death_step(&self) {
+        if !self.inner.shared.death_rule_enabled {
+            return;
+        }
+        // One-sided by construction: the pool rides mhd (a TCP pool has no
+        // other carrier to try), and a forced carrier is the run's answer.
+        if self.inner.shared.carrier != Carrier::Mhd
+            || crate::transport::carrier::forced_carrier().is_some()
+        {
+            return;
+        }
+        let deaths = {
+            let mut deaths = self
+                .inner
+                .shared
+                .deaths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            deaths.retain(|at| at.elapsed() <= CARRIER_DEATH_WINDOW);
+            deaths.len()
+        };
+        if deaths < CARRIER_DEATH_THRESHOLD {
+            return;
+        }
+        let Some(choice) = self.inner.shared.carrier_choice.as_deref() else {
+            return;
+        };
+        let why = format!(
+            "{deaths} of its tunnels died while carrying traffic within \
+             {CARRIER_DEATH_WINDOW:?}"
+        );
+        // `prefer` refuses inside the switch cooldown and when the choice has
+        // already moved; both are answers, so the window is closed either way —
+        // keeping the deaths would only make every later tick ask again.
+        choice.prefer(Carrier::Tcp, &why);
+        self.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// The maintenance tick, in repair form.
     ///
     /// A pinned pool has exactly one thing to reconcile: how many tunnels it
@@ -3373,6 +3474,8 @@ impl TunnelPool {
         #[cfg(feature = "client")]
         self.carrier_rule_step();
         self.reap_dead();
+        #[cfg(feature = "client")]
+        self.carrier_death_step();
         // **One pool-size change per tick.** A convergence step is a trim and a
         // dial, and doing both in the same tick makes the pool bounce between two
         // sizes while the split moves — visible in `size` against `count` and
@@ -3878,6 +3981,45 @@ const CARRIER_RULE_SUSPICION_SHARE_PCT: f64 = 4.0;
 /// evidence. Half the window's share floor, rounded to the byte — enough to
 /// prove traffic was routed, far below anything worth calling a rate.
 const CARRIER_RULE_PROBE_MIN_BYTES_PER_S: f64 = 8_192.0;
+
+/// How many tunnels must die **while carrying traffic** inside one
+/// [`CARRIER_DEATH_WINDOW`] before the pool reads it as the carrier's own
+/// failure rather than one connection's bad luck.
+///
+/// Two, and the measurement is what picks it: on the `chatty` workload the
+/// policed path lost 2-6 tunnels per stage in every run, while the 5 %-loss path
+/// lost **none** in either run and the clean path either side lost none
+/// (`benches/records`, HANDOFF.md "the carrier-policy validation"). A lossy path
+/// is where mhd is the carrier to *keep*, and it keeps its tunnels; a path that
+/// kills them is a path mhd cannot work on.
+const CARRIER_DEATH_THRESHOLD: usize = 2;
+
+/// The window the deaths are counted over, and how long a carrier is given to
+/// stop killing them before the count is judged.
+///
+/// Thirty seconds: long enough that one recovery (a server restart, a dial
+/// storm) does not read as a path property, short enough that a pool under a
+/// policer is not left re-dialing a losing carrier for a stage.
+const CARRIER_DEATH_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The death rule's switch: `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it **off**.
+///
+/// On by default, unlike the quality rule beside it, because it needs no volume
+/// and no window of traffic to be right about what it sees: a tunnel that dies
+/// while it carries traffic is dead, and a path that does that twice in thirty
+/// seconds is a path to leave. The switch is for a measurement arm and for an
+/// operator whose path has a cause this rule cannot know.
+const CARRIER_DEATH_RULE_ENV: &str = "MOLEHILL_TUNNEL_DEATH_RULE";
+
+/// Whether the death rule runs for this pool, read **at pool creation** (the
+/// rule beside it reads its own switch the same way).
+#[cfg(feature = "client")]
+fn carrier_death_rule_enabled() -> bool {
+    !matches!(
+        std::env::var(CARRIER_DEATH_RULE_ENV).as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
 
 /// The rule's switch: `MOLEHILL_TUNNEL_CARRIER_RULE=1` turns it on for the
 /// process. **Off by default**, deliberately, and the first wiring run is
@@ -4562,6 +4704,98 @@ mod tests {
         // A tunnel that joined between the samples has no window.
         let joined = vec![(9, (100, 0, 1, MIB))];
         assert_eq!(carrier_rule_verdict(&before, &joined), None);
+    }
+
+    /// Two tunnels dying **under traffic** inside one window is the carrier
+    /// failing on this path, and the pool leaves it — no probe, no handover,
+    /// no peer report: the tunnels are already gone, so the next repair simply
+    /// dials the other carrier. One death is not a verdict (a server restart,
+    /// one connection's bad luck).
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn tunnels_dying_under_traffic_move_the_endpoint_off_the_carrier() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:1");
+        let (pool, servers, _rxs) = killable_pool(2, 2, &choice);
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
+        }
+        assert_eq!(choice.carrier(), Carrier::Mhd);
+        // Payload stands in as counters: the rule reads the byte counters, and a
+        // tunnel that never carried anything is not evidence about the path.
+        {
+            let state = pool.inner.state.lock();
+            for entry in &state.entries {
+                entry
+                    .tunnel
+                    .counters()
+                    .delivered
+                    .fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        // One death while carrying: below the threshold, and the pool stays.
+        servers[0].abort();
+        for _ in 0..200 {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            pool.inner.shared.deaths.lock().unwrap().len(),
+            1,
+            "the death was recorded as one that happened under traffic"
+        );
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "one death is not a path property"
+        );
+
+        // The second one, while the survivors are carrying: the carrier is the
+        // problem.
+        servers[1].abort();
+        let both = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < both && choice.carrier() == Carrier::Mhd {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "two tunnels died under traffic within the window: the pool leaves mhd"
+        );
+        drop(streams);
+    }
+
+    /// The death rule is refused where it cannot apply: a pool already on TCP
+    /// has no other carrier to try (and the rule is one-sided by construction),
+    /// so a burst of deaths must not spend the switch cooldown on nothing.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_tcp_pool_does_not_convict_itself_of_a_carrier_it_does_not_ride() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:2");
+        // Move the endpoint to TCP first, then build the pool that rides it.
+        assert!(choice.prefer(Carrier::Tcp, "test: the endpoint is already on tcp"));
+        let (pool, _rxs) = duplex_pool_on(Carrier::Tcp, 2, 2);
+        pool.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap()
+            .extend([std::time::Instant::now(); CARRIER_DEATH_THRESHOLD]);
+        for _ in 0..10 {
+            pool.carrier_death_step();
+        }
+        assert_eq!(choice.carrier(), Carrier::Tcp);
+        assert_eq!(
+            pool.inner.shared.deaths.lock().unwrap().len(),
+            CARRIER_DEATH_THRESHOLD,
+            "a pool that cannot act keeps the evidence instead of spending it"
+        );
     }
 
     /// The degraded verdict: a tunnel that is both re-sending and delivering
@@ -5515,6 +5749,52 @@ mod tests {
         }
         let pool = TunnelPool::new(carrier, "test".to_owned(), tunnels, count);
         (pool, rxs)
+    }
+
+    /// The mhd pool whose tunnels the test can take down: each one's server
+    /// task is kept, so a death happens the way a path makes it happen rather
+    /// than by editing the entries behind the pool's back.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    fn killable_pool(
+        n: usize,
+        count: usize,
+        choice: &std::sync::Arc<crate::transport::carrier::CarrierChoice>,
+    ) -> (
+        TunnelPool,
+        Vec<tokio::task::JoinHandle<()>>,
+        Vec<mpsc::Receiver<MuxStream>>,
+    ) {
+        let mut tunnels = Vec::new();
+        let mut servers = Vec::new();
+        let mut rxs = Vec::new();
+        for _ in 0..n {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (tx, rx) = mpsc::channel(8);
+            servers.push(tokio::spawn(run_server_tunnel(server_io, mux_config(), tx)));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            std::mem::forget(shutdown_tx);
+            tunnels.push((
+                as_lane(ClientTunnel::start_with_health(
+                    client_io,
+                    Some(crate::transport::health::SessionHealth::new()),
+                    mux_config(),
+                    shutdown_rx,
+                )),
+                tokio::sync::watch::channel(false).0,
+            ));
+            rxs.push(rx);
+        }
+        let pool = TunnelPool::with_choice(
+            Carrier::Mhd,
+            "test".to_owned(),
+            tunnels,
+            count,
+            None,
+            std::sync::Arc::new(|| Carrier::Mhd),
+            std::sync::Arc::new(PinRegistry::new()),
+            Some(std::sync::Arc::clone(choice)),
+        );
+        (pool, servers, rxs)
     }
 
     /// The duplex pool with a live `CarrierChoice` installed, so a probe's
