@@ -265,6 +265,17 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   and the underlying stall is a separate defect that the stage now reaches
 >   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
 >   is not green yet.
+> - **Two attempts at that guard, both regressions, both reverted.**
+>   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
+>      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is
+>      not a stall.
+>   2. "The queue head has advanced" (`repair_head` + `STALL_REPAIR_STALE_POLLS`,
+>      64 polls): worse — `loss5@tunnel` produced **no sample at all**,
+>      `client timed out after 286s (harness bound)`, which is *the v1.0.0
+>      record's own signature* for the other cell. So that failure mode is
+>      reproducible, and a rescue that fires without the queue's permission turns
+>      the stall into a total one.
+>   Both were reverted before commit; the tree is at `99dd80c`.
 > - **The obvious fix for it is a regression, measured and reverted.** The rescue
 >   guard now says "another path covers this" whenever a repair is *queued*;
 >   the natural change is to require that a repair went out within a round trip,
