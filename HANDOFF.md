@@ -140,10 +140,14 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > that ran and failed is still one red run with its own log; it is never
 > retried. In the release the same pair feeds an `every artifact built` gate
 > that the three publishing jobs depend on, so a partial build publishes
-> nothing. The retry path only executes when the pool strands a job, which is
-> why it is documented rather than demonstrated: the anchor, the `needs`
-> outcome names and the gate expression are validated by parsing both workflows,
-> and the first real stranding is what exercises them end to end.
+> nothing. What is verified: `d78520e`'s CI ran green with the new shape
+> (21 jobs, the arm64 leg through the composite action including the suite and
+> the smoke test, and `macos-arm64-retry` correctly *skipped* because the first
+> attempt succeeded); actionlint reports nothing new on either workflow; and the
+> release gate's shell was run against every combination of matrix/macOS/retry
+> results. What is not: the retry *firing*, which needs a stranding, and
+> `release.yml` executing at all, which needs a tag — both stay until they
+> happen.
 
 > **The carrier-policy validation, started 2026-12-04.** The harness half:
 >
