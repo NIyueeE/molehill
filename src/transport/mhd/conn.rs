@@ -123,24 +123,6 @@ pub(crate) const ABANDON_HOLD: Duration = Duration::from_secs(30);
 /// duplicate stream fast enough to hang a 32 KiB unit test.
 const STALL_REPAIR_ATTEMPTS: u8 = 5;
 
-/// How many **consecutive empty passes** make a queued repair "stuck" rather
-/// than "waiting its turn".
-///
-/// The rescue's guard is `has_repair()`: a queued repair normally means the loss
-/// path is already covering the stream. It can also mean the queue is stuck and
-/// nothing will ever send it — the `l3` cell's second stall
-/// (`repairs_pending=1`, `flight_oldest=0`, `covering=0`). Two earlier answers
-/// asked the *queue* whether it was moving (by `repair_at`, then by the head
-/// offset) and both were regressions, because a repair **waiting behind fresh
-/// data** is also not moving — while the connection is perfectly busy.
-///
-/// The discriminator is therefore the connection's own progress, not the queue's:
-/// a pass that builds **no packet at all** is a lane with nothing on the wire,
-/// and eight of those in a row with a repair still queued cannot be a queue
-/// taking its turn. Eight is far longer than any scheduling hiccup on a lane that
-/// is being polled and far shorter than a stalled stream's patience.
-const STALL_REPAIR_IDLE_POLLS: u8 = 8;
-
 /// How far below the inbound frontier an unknown stream id may still be accepted.
 ///
 /// A stream is opened by the peer naming it, and the peer allocates ids from
@@ -1018,9 +1000,6 @@ pub(crate) struct Conn {
     /// more mean passes ran and chose not to serve this lane, which is a
     /// scheduling question in this end's own loop rather than a wake-up one.
     idle_passes: u32,
-    /// Consecutive `poll_transmit` passes that built no packet at all, for the
-    /// stalled-prefix rescue (see [`STALL_REPAIR_IDLE_POLLS`]).
-    idle_builds: u8,
     /// When a stall line was last written, so one long stall costs one line a
     /// second rather than one per pass.
     stall_logged_at: Option<Instant>,
@@ -1387,7 +1366,6 @@ impl Conn {
             unsent_at: None,
             idle_queued: None,
             idle_passes: 0,
-            idle_builds: 0,
             stall_logged_at: None,
             last_refusal: None,
             table_logged_at: std::cell::Cell::new(None),
@@ -2130,8 +2108,6 @@ impl Conn {
         let Some(rtt) = self.recovery.smoothed_rtt() else {
             return;
         };
-        // Copied before the loop borrows the streams.
-        let idle = self.idle_builds >= STALL_REPAIR_IDLE_POLLS;
         for state in self.streams.values_mut() {
             if state.reset.is_some() {
                 state.prefix_at = None;
@@ -2163,7 +2139,7 @@ impl Conn {
             // fired a hundred-odd times a second on a 5 %-loss lane — its counter
             // in the window line said so — which is a duplicate stream, not a
             // rescue.
-            if state.send.has_repair() && !idle {
+            if state.send.has_repair() {
                 continue;
             }
             // Something else is already re-sending this stream: the loss path
@@ -2206,11 +2182,6 @@ impl Conn {
             self.idle_passes = self.idle_passes.saturating_add(1);
         }
         let packet = self.build_packet(now, out);
-        if self.built == before {
-            self.idle_builds = self.idle_builds.saturating_add(1);
-        } else {
-            self.idle_builds = 0;
-        }
         if self.built > before {
             let number = self.recovery.last_number();
             self.note_first_posted(number);
