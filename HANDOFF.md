@@ -195,10 +195,21 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > - **So the defect is not the loss, it is what one loss does**: a hole parks the
 >   reader, the writer stalls behind the same flow-control window, neither side
 >   sends, and the retransmission that would fill the hole never reaches the
->   path. The `mhd` timer should fire on its own schedule regardless of the
->   stream's window — that is the code to read next (`conn.rs`'s stream writer
->   against `recovery.rs`'s timer), and a fix needs a unit test that reproduces
->   "one hole, no traffic, timer must still fire".
+>   path.
+> - **What the stall reporter says, and what it rules out.** Its own fields from
+>   the server, 100 s into the stall: `unsent_ms=100163`,
+>   `worst_stream_unsent=13410`, `credit_blocked=false`, `unacked_ms=0`,
+>   `worst_repair_at=0`, `worst_repair_len=0`, with the *receiver* holding a gap
+>   (`recv_below=14572`, `recv_largest=33950`). Unsent bytes and no credit
+>   block means the writer is not waiting on the peer's window; nothing
+>   unacknowledged means the timer has no record to expire; and no repair
+>   scheduled means the one mechanism that could re-open the hole is idle.
+>   **Ruled out by reading:** the parked writer does register its waker
+>   (`lane.rs:538`), and `wake_writers` has eight call sites in `pump.rs`, so
+>   this is not a lost wakeup on the write side. **Next:** a unit test that
+>   drives one hole with no traffic and asserts the timer still fires — the
+>   state machine reproduces this faster than the bench does
+>   (`conn::tests`, `recovery::tests`).
 > - **`udp_throttled@tunnel` did not reproduce as a stall**: 1.27-1.84 Gbit/s in
 >   the diagnosis runs against 4.22 clean, no lane deaths, one mid-frame claim
 >   channel failure. The record's 286 s timeout there is not yet explained by
