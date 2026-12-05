@@ -265,6 +265,25 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   and the underlying stall is a separate defect that the stage now reaches
 >   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
 >   is not green yet.
+> - **The obvious fix for it is a regression, measured and reverted.** The rescue
+>   guard now says "another path covers this" whenever a repair is *queued*;
+>   the natural change is to require that a repair went out within a round trip,
+>   which is what `state.repair_at` holds. Tried it: the **clean stage fell from
+>   4.77 to 0.99 Gbit/s** — a repair that is merely waiting its turn behind fresh
+>   data is not a stall, and the rescue then queues a second copy of it. Reverted
+>   uncommitted; the stall is still the thing to fix, and the guard needs to
+>   distinguish "queued and about to go" from "queued and never sends", which
+>   `repair_at` alone cannot.
+> - **The later stages reading *above* the clean stage is not an artifact**, and
+>   it is worth stating because it looks like one: `udp_throttled` polices only
+>   UDP, so a claim that has moved to TCP (which the rebuild fix now lets it do)
+>   is on an unpoliced path and measured **18.0 Gbit/s** against the clean
+>   stage's 4.5 on mhd — loopback's own rate. iperf3's meta agrees
+>   (`exit=0`, `wall_s=122.01` for `secs=120.0`). The same comparison is why
+>   `udp_throttled` kept "not reproducing as a stall": after the fix the claim
+>   leaves mhd inside the stage.
+> - **`loss5@tunnel` is still 70-190x short** (0.024-0.064 Gbit/s against 4.5-4.8
+>   clean), so that cell is the one still open.
 > - **The second stall, named from the fields (no extra run needed).** One stall
 >   line from the same stage carries everything:
 >   `worst_repair_at=90775 worst_repair_len=1341 worst_repairs_pending=1` — a
