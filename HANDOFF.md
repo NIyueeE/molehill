@@ -223,11 +223,23 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >      when an acknowledgement advances the stream's frontier — so a peer parked
 >      on a hole freezes the writer for ever. Why no repair fills that hole is
 >      still unexplained.
-> - **What the next run needs:** the stall line should print
->   `covering(stream, recv_below)` — `recovery.covering` exists for exactly this
->   question ("a frontier with no record under it can never move again") — plus
->   the stream's `buffered`. Without those two numbers the search is a guess
->   between the send buffer and the recovery table.
+> - **The two numbers, printed, and what they rule out.** `log_stall` now carries
+>   `buffer_left`, `worst_base`, `worst_handed_over`, `worst_covering`,
+>   `worst_tracked`, `worst_covering_number`, `worst_repaired` and
+>   `worst_repairs_pending` (all of them were already computed on
+>   `WorstStream`; only the line omitted them). From the stall:
+>   `buffer_left=33529494` — **the buffer ceiling is not the cause**, 33 MB of it
+>   were free; `worst_covering=1`, `worst_tracked=1` — the frozen frontier has a
+>   record under it; `worst_repairs_pending=0`, `worst_repair_at=0` — nothing is
+>   queued to re-send; `worst_stream_unsent=24938` and `unsent_ms` climbing.
+> - **And a correction to the pairing**: the client's parked reader waits at
+>   `offset=59045`, while the stalling writer's lane has `base=10543885640` —
+>   **two different lanes**. Every earlier reading that treated the parked reader
+>   and the stalled writer as two ends of one lane was wrong. The next
+>   instrument is per lane, not per connection: for the lane that carries the
+>   bulk stream, print the writer's base against the *peer's* frontier for the
+>   same stream, so "the peer waits for bytes this end has already retired" and
+>   "the peer waits for bytes this end never sent" are no longer the same line.
 > - **`udp_throttled@tunnel` did not reproduce as a stall**: 1.27-1.84 Gbit/s in
 >   the diagnosis runs against 4.22 clean, no lane deaths, one mid-frame claim
 >   channel failure. The record's 286 s timeout there is not yet explained by

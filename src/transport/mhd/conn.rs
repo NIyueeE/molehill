@@ -3691,6 +3691,15 @@ impl Conn {
         out
     }
 
+    /// How much of the writer's buffer ceiling is left, for the stall line.
+    ///
+    /// Zero is what refuses a write once the peer's acknowledgement stops
+    /// advancing a stream's frontier: the ceiling exists so a hole cannot grow
+    /// the buffer without bound, and the line has to say when it is the reason.
+    pub(crate) fn buffer_left(&self) -> u64 {
+        MAX_BUFFERED.saturating_sub(self.buffered)
+    }
+
     /// Whether the last refusal was the peer's credit (see [`Conn::write`]).
     /// The streams a receive batch touched, and forget them.
     ///

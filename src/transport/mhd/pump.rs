@@ -569,6 +569,13 @@ fn log_stall(shared: &Arc<Shared>) {
         return;
     };
     let credit_blocked = shared.with(|conn| conn.credit_blocked());
+    // **The two numbers the search for the l3 stall was blind without**: how
+    // much of the writer's ceiling is left, and whether the frozen frontier has
+    // a recovery record under it at all (`recovery.covering` exists for exactly
+    // that question — "a frontier with no record under it can never move
+    // again"). Both were already computed for the worst stream; only the line
+    // did not say them.
+    let buffer_left = shared.with(|conn| conn.buffer_left());
     // **The lane, because a stall line without one cannot be paired with the other
     // end.** Reading these fields beside a window line from a *different* lane is
     // exactly the mistake that made "this end receives nothing" look true for a
@@ -591,6 +598,15 @@ fn log_stall(shared: &Arc<Shared>) {
         worst_stream_reset = stall.worst.is_some_and(|w| w.reset),
         worst_repair_at = stall.worst.and_then(|w| w.repair).map_or(0, |(at, _)| at),
         worst_repair_len = stall.worst.and_then(|w| w.repair).map_or(0, |(_, len)| len),
+        worst_repaired = stall.worst.map_or(0, |w| w.repairs_sent),
+        worst_repairs_pending = stall.worst.map_or(0, |w| w.repairs_pending),
+        worst_base = stall.worst.map_or(0, |w| w.base),
+        worst_handed_over = stall.worst.map_or(0, |w| w.handed_over),
+        // Whether the frozen frontier can still be named by any record.
+        worst_covering = stall.worst.map_or(0, |w| w.covering),
+        worst_tracked = stall.worst.map_or(0, |w| w.tracked),
+        worst_covering_number = stall.worst.map_or(0, |w| w.covering_number),
+        buffer_left,
         // The two ends' frontiers side by side: what this end tells the peer,
         // and the numbers this end is still waiting for. A flight number more
         // than 64 below the peer's `largest` can never be named again, which is
