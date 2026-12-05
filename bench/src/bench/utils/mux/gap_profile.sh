@@ -133,7 +133,7 @@ cat >"$LOG/client.toml" <<TOML
 default_token = "profile-only" # security-scan:allow loopback profiling fixture
 
 [client.control]
-default_remote_addr = "127.0.0.1:$CONTROL_PORT"
+default_addr = "127.0.0.1:$CONTROL_PORT"
 
 [client.data]
 tunnels = $TUNNELS
@@ -150,7 +150,7 @@ PIDS+=("$!")
 SRV_PID=$!
 PIDS+=("$SRV_PID")
 # TCP forced: this profile prices the multiplexer's per-byte cost, and the data
-# plane tries KCP first by default.
+# plane tries mhd first by default.
 MOLEHILL_DATA_CARRIER=tcp "$BINARY" --client "$LOG/client.toml" >"$LOG/client.log" 2>&1 &
 CLI_PID=$!
 PIDS+=("$CLI_PID")

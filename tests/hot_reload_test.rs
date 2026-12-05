@@ -70,20 +70,6 @@ fn init() {
         .try_init();
 }
 
-/// Free localhost ports, asked of the OS and **held**: the listeners stay
-/// alive until the caller drops them, so the config file can name ports
-/// nothing else can take in between.
-fn free_ports<const N: usize>() -> ([u16; N], Vec<std::net::TcpListener>) {
-    let mut ports = [0u16; N];
-    let mut held = Vec::with_capacity(N);
-    for slot in &mut ports {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        *slot = l.local_addr().unwrap().port();
-        held.push(l);
-    }
-    (ports, held)
-}
-
 /// A backend that answers every request with one fixed reply, so a probe can
 /// say *which* backend a service is wired to.
 async fn fixed_reply_server(listener: TcpListener, reply: &'static [u8]) {
@@ -201,7 +187,7 @@ fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)])
          default_token = \"hot_reload_token\"\n\
          \n\
          [client.control]\n\
-         default_remote_addr = \"127.0.0.1:{control}\"\n\
+         default_addr = \"127.0.0.1:{control}\"\n\
          \n\
          [client.noise]\n\
          public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
@@ -263,7 +249,7 @@ impl Running {
 /// and the two exposed ports come from the OS, and `alpha` is the only service
 /// in the initial file.
 async fn start_pair() -> Result<Running> {
-    let ([control, alpha, beta], held) = free_ports::<3>();
+    let ([control, alpha, beta], held) = common::ports::reserve::<3>();
     let backend_a = start_backend(ALPHA_REPLY).await?;
     let backend_b = start_backend(BETA_REPLY).await?;
 

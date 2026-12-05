@@ -39,8 +39,8 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::time;
 use tracing::{Instrument, Span, debug, error, info, info_span, instrument, warn};
 
-#[cfg(feature = "kcp")]
-use crate::transport::kcp::KcpAcceptor;
+#[cfg(feature = "mhd")]
+use crate::transport::mhd::MhdListener;
 
 type Nonce = protocol::Digest; // Also called `session_key`
 
@@ -95,12 +95,28 @@ const CHAN_SIZE: usize = 2048; // The capacity of various chans
 /// the accept loop, which stalls the whole service (see `serve_tcp_visitor`).
 const PAIR_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long a gather waits before re-asking after a **refused** channel.
+///
+/// A refusal is the pool saying it has nothing now, so the retry must not be
+/// instantaneous: a saturated pool would be asked again and again, and every
+/// attempt parks a channel (§4.469). Two orders of magnitude under
+/// the budget it replaced, which is the part that mattered.
+const PAIR_RETRY_GRACE: Duration = Duration::from_millis(50);
+
 /// How many `PAIR_WAIT_BUDGET` waits one visitor gets before it is shed.
 ///
-/// Five tries is 25 s of patience for a visitor whose service is under
-/// pressure, after which the connection is closed — a failed request, reported
-/// at DEBUG, instead of a hang the operator cannot attribute.
-const PAIR_ATTEMPTS: usize = 5;
+/// **Two tries is 10 s**, and it is a latency bound rather than a patience one.
+/// Five tries was 25 s, which is longer than any client in front of this proxy
+/// will wait: a browser gives up around thirty seconds, but a visitor that is
+/// shed at 25 s has already held a queue slot, a socket and the operator's
+/// attention for the whole of it, and the answer it gets is a close either way.
+/// The wait exists to cover a *legitimate* slow open — a pool that has to dial a
+/// tunnel, which the client bounds at 15 s — so two budgets cover 10 s of that
+/// and the second one is the retry that re-asks for the channels the first one
+/// wanted. Beyond that the service is not coming back inside this connection's
+/// useful life, and shedding early frees the accept loop for the visitor behind
+/// it.
+const PAIR_ATTEMPTS: usize = 2;
 const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake
 
 /// Runtime description of a service, as registered by a client.
@@ -149,6 +165,27 @@ pub async fn run_server(
     Ok(())
 }
 
+/// One frame waiting for the session's writer, stamped when it was queued.
+///
+/// The stamp is what separates "the writer never ran" from "the command never
+/// went out": every producer's `send` on the unbounded queue succeeds, so a
+/// command that reaches the client late is late in this queue or late on the
+/// wire.
+#[derive(Debug)]
+struct QueuedFrame {
+    at: std::time::Instant,
+    frame: Vec<u8>,
+}
+
+impl QueuedFrame {
+    fn new(frame: Vec<u8>) -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            frame,
+        }
+    }
+}
+
 /// One v4 control session: the services registered on it, beside the session's
 /// single writer and its shutdown signal.
 struct SessionHandle {
@@ -159,7 +196,7 @@ struct SessionHandle {
     /// The session's one and only writer: every service's commands are queued
     /// here as framed bytes, and a single task drains the queue into the
     /// socket. A session carries N services, so no service may write directly.
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_tx: mpsc::UnboundedSender<QueuedFrame>,
     /// Ends the session task. The registry entry holds the sender, so removing
     /// the entry (or dropping the session) stops the session.
     shutdown: broadcast::Sender<bool>,
@@ -169,7 +206,7 @@ impl SessionHandle {
     /// A session with no services yet: the v4 handshake publishes this before
     /// it serves anything, and the tests build the same shape.
     fn new(
-        write_tx: mpsc::UnboundedSender<Vec<u8>>,
+        write_tx: mpsc::UnboundedSender<QueuedFrame>,
         shutdown: broadcast::Sender<bool>,
     ) -> SessionHandle {
         SessionHandle {
@@ -492,7 +529,7 @@ async fn upgrade_conn(
 
 /// Everything the accept paths need, shared across the server's listener
 /// tasks: the TCP transport (bind/accept/hints), the optional Noise keys,
-/// the lazily-bound KCP listener state and the shutdown broadcast for
+/// the lazily-bound mhd listener state and the shutdown broadcast for
 /// tasks spawned after startup.
 struct ServerShared {
     tcp: Arc<TcpTransport>,
@@ -503,65 +540,74 @@ struct ServerShared {
     stripes: Arc<crate::stripe::StripePlan>,
     #[cfg(feature = "noise")]
     noise_keys: Option<NoiseKeys>,
-    #[cfg(feature = "kcp")]
-    kcp: Arc<KcpListenerState>,
-    #[cfg(feature = "kcp")]
+    #[cfg(feature = "mhd")]
+    mhd: Arc<MhdListenerState>,
+    #[cfg(feature = "mhd")]
     shutdown_tx: broadcast::Sender<bool>,
 }
 
-/// Shared state for the lazily-bound KCP listener: bound on the first
-/// registration that declares the `kcp` carrier (client-first), once per
+/// Shared state for the lazily-bound mhd listener: bound on the first
+/// registration that declares the `mhd` carrier (client-first), once per
 /// server process.
 ///
-/// The acceptor is held **weakly** here, and the listener task holds the only
-/// strong reference: the UDP socket must close when the server stops, and a KCP
-/// *session* outlives the accept loop (it keeps this shared state to reach the
-/// registry and the valve). A strong reference here would therefore keep the
-/// data port bound for as long as any session drained — which, in-process, is
+/// The listener is held **weakly** here, and the listener task holds the only
+/// strong reference: the UDP sockets must close when the server stops, and a mhd
+/// *connection* outlives the accept loop (it keeps this shared state to reach
+/// the registry and the valve). A strong reference here would therefore keep the
+/// data port bound for as long as any lane drained — which, in-process, is
 /// how a restarted server ends up refused with "address already in use".
-#[cfg(feature = "kcp")]
-struct KcpListenerState {
-    acceptor: tokio::sync::Mutex<Option<std::sync::Weak<KcpAcceptor>>>,
+#[cfg(feature = "mhd")]
+struct MhdListenerState {
+    listener: tokio::sync::Mutex<Option<std::sync::Weak<tokio::sync::Mutex<MhdListener>>>>,
 }
 
-#[cfg(feature = "kcp")]
-impl Default for KcpListenerState {
+#[cfg(feature = "mhd")]
+impl Default for MhdListenerState {
     fn default() -> Self {
         Self {
-            acceptor: tokio::sync::Mutex::new(None),
+            listener: tokio::sync::Mutex::new(None),
         }
     }
 }
 
-/// Ensure the KCP UDP listener is bound — once, on the first registration
-/// that declares the `kcp` carrier. A bind failure is a precise
+/// Ensure the mhd UDP listener is bound — once, on the first registration
+/// that declares the `mhd` carrier. A bind failure is a precise
 /// registration rejection, not a startup failure: servers that never see a
-/// KCP client never open the UDP socket (client-first, no config-side
+/// mhd client never open the UDP socket (client-first, no config-side
 /// carrier opt-in).
-#[cfg(feature = "kcp")]
-async fn ensure_kcp_listener(
+#[cfg(feature = "mhd")]
+async fn ensure_mhd_listener(
     shared: Arc<ServerShared>,
     registry: Arc<Registry>,
     server_config: Arc<ServerConfig>,
 ) -> Result<()> {
-    let mut guard = shared.kcp.acceptor.lock().await;
+    let mut guard = shared.mhd.listener.lock().await;
     if guard.as_ref().is_some_and(|weak| weak.strong_count() > 0) {
         return Ok(());
     }
-    let acceptor = KcpAcceptor::bind(server_config.data_bind_addr())
+    let addr = tokio::net::lookup_host(server_config.data_bind_addr())
         .await
-        .with_context(|| "Failed to bind the KCP data listener")?;
-    let bound = acceptor.local_addr().with_context(|| {
-        format!(
-            "Failed to read the KCP tunnel socket address at {}",
-            server_config.data_bind_addr()
-        )
-    })?;
-    info!("Listening for KCP tunnels at {bound}");
-    let acceptor = Arc::new(acceptor);
-    *guard = Some(Arc::downgrade(&acceptor));
-    tokio::spawn(run_kcp_listener(
-        acceptor,
+        .with_context(|| {
+            format!(
+                "Failed to resolve the mhd data listener address {}",
+                server_config.data_bind_addr()
+            )
+        })?
+        .next()
+        .ok_or_else(|| {
+            anyhow!(
+                "The mhd data listener address {} resolved to nothing",
+                server_config.data_bind_addr()
+            )
+        })?;
+    let listener = MhdListener::bind(addr)
+        .with_context(|| format!("Failed to bind the mhd data listener at {addr}"))?;
+    let bound = listener.local_addr();
+    info!("Listening for mhd tunnels at {bound}");
+    let listener = Arc::new(tokio::sync::Mutex::new(listener));
+    *guard = Some(Arc::downgrade(&listener));
+    tokio::spawn(run_mhd_listener(
+        listener,
         Arc::clone(&registry),
         Arc::clone(&shared),
         shared.shutdown_tx.subscribe(),
@@ -577,7 +623,7 @@ struct Server {
 
     // Live registrations: v3 control channels and v4 sessions (see `Registry`)
     registry: Arc<Registry>,
-    // TCP transport + Noise keys + lazy KCP listener + shutdown broadcast
+    // TCP transport + Noise keys + lazy mhd listener + shutdown broadcast
     // (see `ServerShared`).
     shared: Arc<ServerShared>,
 }
@@ -590,8 +636,8 @@ impl Server {
         let tcp = Arc::new(TcpTransport::new(
             &crate::config::TransportConfig::default(),
         )?);
-        #[cfg(feature = "kcp")]
-        let kcp = Arc::new(KcpListenerState::default());
+        #[cfg(feature = "mhd")]
+        let mhd = Arc::new(MhdListenerState::default());
         #[cfg(feature = "noise")]
         let noise_keys = Some(NoiseKeys::from_config(&config.noise)?);
         let max_tunnels = config.max_tunnels();
@@ -603,9 +649,9 @@ impl Server {
             )),
             #[cfg(feature = "noise")]
             noise_keys,
-            #[cfg(feature = "kcp")]
-            kcp,
-            #[cfg(feature = "kcp")]
+            #[cfg(feature = "mhd")]
+            mhd,
+            #[cfg(feature = "mhd")]
             shutdown_tx: broadcast::channel(1).0,
         });
         Ok(Server {
@@ -658,8 +704,8 @@ impl Server {
                     shutdown_rx.resubscribe(),
                 ));
             }
-            // The KCP UDP listener is bound lazily: the first registration
-            // that declares the `kcp` carrier triggers it (client-first —
+            // The mhd UDP listener is bound lazily: the first registration
+            // that declares the `mhd` carrier triggers it (client-first —
             // the server does not pre-declare carriers in its config).
         }
 
@@ -688,12 +734,12 @@ impl Server {
         // session handle closes its control connection, which is how the
         // client learns to reconnect.
         self.registry.sessions.write().await.clear();
-        // The KCP listener task subscribed to this broadcast when the first
-        // `kcp` registration bound it (the TCP accept loops watch the caller's
+        // The mhd listener task subscribed to this broadcast when the first
+        // `mhd` registration bound it (the TCP accept loops watch the caller's
         // own receiver instead), so without the signal its socket stays bound
         // for the life of the process — and a server restarted in its place
         // cannot bind that port again.
-        #[cfg(feature = "kcp")]
+        #[cfg(feature = "mhd")]
         let _ = self.shared.shutdown_tx.send(true);
 
         info!("Shutdown");
@@ -827,8 +873,8 @@ async fn handle_connection(
             // A direct data channel names its service right after the hello;
             // a transparent lane names itself beside it (see
             // `read_channel_prologue`).
-            let service_id = read_stream_prologue(&mut conn).await?;
-            do_v4_data_channel(tcp_data_channel(conn), registry, nonce, service_id).await?;
+            let (service_id, group) = read_stream_prologue(&mut conn).await?;
+            do_v4_data_channel(tcp_data_channel(conn), registry, nonce, service_id, group).await?;
         }
         #[cfg(feature = "multiplex")]
         Hello::DataChannelTunnelHello(_, nonce) => {
@@ -904,13 +950,13 @@ async fn register_service(
     reg: &ServiceRegistration,
     server_config: &Arc<ServerConfig>,
     #[cfg_attr(
-        not(feature = "kcp"),
-        allow(unused_variables, reason = "only read by the kcp carrier-check arm")
+        not(feature = "mhd"),
+        expect(unused_variables, reason = "only read by the mhd carrier-check arm")
     )]
     shared: &Arc<ServerShared>,
     #[cfg_attr(
-        not(feature = "kcp"),
-        allow(unused_variables, reason = "only read by the kcp carrier-check arm")
+        not(feature = "mhd"),
+        expect(unused_variables, reason = "only read by the mhd carrier-check arm")
     )]
     registry: &Arc<Registry>,
 ) -> Result<Registration> {
@@ -943,16 +989,16 @@ async fn register_service(
     // Client-declared carrier: the server opens the corresponding
     // listener on first use (client-first — no config-side opt-in), and a
     // failure is a precise rejection, like `allow_ports`.
-    if reg.carrier == Carrier::Kcp {
-        #[cfg(feature = "kcp")]
-        let result = ensure_kcp_listener(
+    if reg.carrier == Carrier::Mhd {
+        #[cfg(feature = "mhd")]
+        let result = ensure_mhd_listener(
             Arc::clone(shared),
             Arc::clone(registry),
             Arc::clone(server_config),
         )
         .await;
-        #[cfg(not(feature = "kcp"))]
-        let result: Result<()> = Err(anyhow!("This server was built without the `kcp` feature"));
+        #[cfg(not(feature = "mhd"))]
+        let result: Result<()> = Err(anyhow!("This server was built without the `mhd` feature"));
         if let Err(e) = result {
             let reason = format!("{e:#}");
             warn!(service = %reg.name, "Registration failed: {reason}");
@@ -1080,6 +1126,43 @@ async fn register_service(
     }
 }
 
+/// The session's single writer: one task drains the queue into the socket.
+///
+/// It is a task of its own because a session carries N services and no service
+/// may touch the socket. Each frame carries the instant it was queued, so a
+/// command that reaches the client late can be told apart from one that was late
+/// on the wire: every producer's `send` on the unbounded queue succeeds, so the
+/// only waits are this task not running and the wire itself.
+fn spawn_session_writer<W>(
+    wr: W,
+    mut write_rx: mpsc::UnboundedReceiver<QueuedFrame>,
+) -> tokio::task::JoinHandle<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(
+        async move {
+            let mut wr = wr;
+            while let Some(queued) = write_rx.recv().await {
+                let waited = queued.at.elapsed();
+                if waited >= std::time::Duration::from_millis(100) {
+                    debug!(
+                        queued_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                        behind = write_rx.len(),
+                        "control frame waited for the session writer"
+                    );
+                }
+                if let Err(e) = write_and_flush(&mut wr, &queued.frame).await {
+                    // The client is gone; the session's reader ends with it.
+                    debug!("Failed to write a session command: {e:#}");
+                    break;
+                }
+            }
+        }
+        .instrument(Span::current()),
+    )
+}
+
 /// The v4 control session: authenticate once for the endpoint, then serve N
 /// service registrations over the one connection.
 ///
@@ -1150,22 +1233,10 @@ async fn do_session_handshake(
     // Split *after* the socket options are set: these two halves are the
     // session's single reader (below) and its single writer (the task).
     let (mut rd, wr) = tokio::io::split(conn);
-    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (write_tx, write_rx) = mpsc::unbounded_channel::<QueuedFrame>();
     let (shutdown_tx, _) = broadcast::channel::<bool>(1);
 
-    let mut writer = tokio::spawn(
-        async move {
-            let mut wr = wr;
-            while let Some(frame) = write_rx.recv().await {
-                if let Err(e) = write_and_flush(&mut wr, &frame).await {
-                    // The client is gone; the reader below ends with it.
-                    debug!("Failed to write a session command: {e:#}");
-                    break;
-                }
-            }
-        }
-        .instrument(Span::current()),
-    );
+    let mut writer = spawn_session_writer(wr, write_rx);
 
     // Publish the session before serving it: a data channel for one of its
     // services may arrive while this reader is still registering them. The
@@ -1185,6 +1256,7 @@ async fn do_session_handshake(
         registry: Arc::clone(&registry),
         server_config: Arc::clone(&server_config),
         shared: Arc::clone(&shared),
+        queues: std::sync::Mutex::new(HashMap::new()),
     };
     let heartbeat = postcard::to_stdvec(&ControlChannelCmd::HeartBeat)?;
 
@@ -1196,7 +1268,7 @@ async fn do_session_handshake(
                 }
             }
             () = time::sleep(Duration::from_secs(heartbeat_interval)), if heartbeat_interval != 0 => {
-                if heartbeat_tx.send(heartbeat.clone()).is_err() {
+                if heartbeat_tx.send(QueuedFrame::new(heartbeat.clone())).is_err() {
                     break anyhow!("The session writer is gone");
                 }
             }
@@ -1234,7 +1306,7 @@ async fn do_session_handshake(
 /// policy: what each command does, and which failure is the session's end.
 async fn handle_session_cmd(
     ctx: &SessionCtx,
-    writer: &mpsc::UnboundedSender<Vec<u8>>,
+    writer: &mpsc::UnboundedSender<QueuedFrame>,
     cmd: Result<SessionCmd>,
 ) -> Result<Option<anyhow::Error>> {
     match cmd {
@@ -1259,6 +1331,17 @@ async fn handle_session_cmd(
                 return Ok(Some(anyhow!("The session writer is gone")));
             }
         }
+        // A refusal is the one thing a gather can learn without waiting for the
+        // budget: the group can never complete, so the pairing that is waiting
+        // for it is told at once rather than five seconds from now
+        // (§4.460).
+        Ok(SessionCmd::ChannelRefused(id, group)) => {
+            if let Ok(queues) = ctx.queues.lock()
+                && let Some(queue) = queues.get(&id)
+            {
+                queue.refuse(u32::from_be_bytes(group));
+            }
+        }
         Err(e) => return Ok(Some(e)),
     }
     Ok(None)
@@ -1271,13 +1354,15 @@ async fn handle_session_cmd(
 /// lane.
 async fn answer_lane_drain(
     ctx: &SessionCtx,
-    writer: &mpsc::UnboundedSender<Vec<u8>>,
+    writer: &mpsc::UnboundedSender<QueuedFrame>,
     service_id: ServiceId,
     lane: [u8; 4],
     drain: bool,
 ) -> Result<bool> {
     let ack = ctx.lane_drain(service_id, lane, drain).await;
-    let sent = writer.send(postcard::to_stdvec(&ack)?).is_ok();
+    let sent = writer
+        .send(QueuedFrame::new(postcard::to_stdvec(&ack)?))
+        .is_ok();
     if sent {
         // A lane's retirement is a lifecycle event, not one connection's
         // business: the operator sees the same fact the client does (once per
@@ -1293,6 +1378,9 @@ async fn answer_lane_drain(
 /// One v4 session's registration path: the session it belongs to, plus the
 /// server-side policy every registration is checked against.
 struct SessionCtx {
+    /// Each registered service's data-channel queue, so a `ChannelRefused` can
+    /// reach the pairing waiting on that group (§4.460).
+    queues: std::sync::Mutex<HashMap<ServiceId, std::sync::Arc<ChannelQueue<DataChannel>>>>,
     nonce: Nonce,
     /// The session credential — the server's default token bound to the nonce.
     /// The server owns no per-service token table, so this is also the only
@@ -1305,7 +1393,7 @@ struct SessionCtx {
 
 impl SessionCtx {
     /// The session's one writer, for as long as the session is registered.
-    async fn write_tx(&self) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
+    async fn write_tx(&self) -> Result<mpsc::UnboundedSender<QueuedFrame>> {
         self.registry
             .sessions
             .read()
@@ -1401,7 +1489,7 @@ impl SessionCtx {
         write_register_result(&mut frame, ack).await?;
         self.write_tx()
             .await?
-            .send(frame)
+            .send(QueuedFrame::new(frame))
             .map_err(|_| anyhow!("The control session is gone"))
     }
 
@@ -1451,7 +1539,17 @@ impl SessionCtx {
         // The verdict precedes any command for this service: everything the
         // per-service task queues goes through the same writer, so answering
         // first keeps `Ok` ahead of the first `CreateDataChannelFor`.
-        self.send_ack(&Ack::Ok).await?;
+        //
+        // A transparent claim is the exception in *where its handle is
+        // published*, not in command order: it has no public listener and sends
+        // no request until a client-opened lane arrives, and that lane is opened
+        // only after this verdict. Publish the handle first so a lane that races
+        // the acknowledgement finds a live queue instead of being closed as an
+        // unknown service (the post-block `early eof` storm).
+        let transparent = matches!(&bound, BoundEndpoint::Transparent);
+        if !transparent {
+            self.send_ack(&Ack::Ok).await?;
+        }
 
         // A claim's lanes are charged to the session's valve as they arrive
         // (see `LaneValve`). The counter is cloned here, so the transparent
@@ -1490,8 +1588,14 @@ impl SessionCtx {
             // The session ended while this registration was being served.
             return Ok(());
         };
+        if let Ok(mut queues) = self.queues.lock() {
+            queues.insert(service_id, std::sync::Arc::clone(handle.channels()));
+        }
         session.services.insert(service_id, handle);
         drop(guard);
+        if transparent {
+            self.send_ack(&Ack::Ok).await?;
+        }
         info!(service = %service.name, "Control channel established");
         Ok(())
     }
@@ -1521,20 +1625,20 @@ impl SessionCtx {
 /// One end of a forwarded connection, as handed to the connection pool.
 ///
 /// With the `multiplex` feature a data channel is a plain transport stream
-/// (no-mux mode), one yamux stream of the client's tunnel, or — with the `kcp`
-/// carrier — a KCP session that *is* the channel.
+/// (no-mux mode), one yamux stream of the client's tunnel, or — with the `mhd`
+/// carrier — an mhd session that *is* the channel.
 #[cfg(not(feature = "multiplex"))]
 type DataChannel = ServerStream;
 
 #[cfg(feature = "multiplex")]
 enum DataChannel {
     Raw(ServerStream),
-    /// A direct channel over KCP: no yamux above it, the session's own byte
-    /// stream is the channel. With the data plane's shape derived from the
-    /// service type, this is a transparent claim's lane: a KCP carrier with no
-    /// multiplexer over it.
-    #[cfg(feature = "kcp")]
-    RawKcp(crate::transport::kcp::KcpTunnelStream),
+    /// A direct channel over mhd: no yamux above it, one stream of the
+    /// carrier's own connection *is* the channel. With the data plane's shape
+    /// derived from the service type, this is also a transparent claim's lane:
+    /// an mhd carrier with no multiplexer over it.
+    #[cfg(feature = "mhd")]
+    RawMhd(crate::transport::multiplex::CarrierStream),
     Mux(crate::transport::MuxStream),
 }
 
@@ -1558,8 +1662,8 @@ impl tokio::io::AsyncRead for DataChannel {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             DataChannel::Raw(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            #[cfg(feature = "kcp")]
-            DataChannel::RawKcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "mhd")]
+            DataChannel::RawMhd(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             DataChannel::Mux(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -1574,8 +1678,8 @@ impl tokio::io::AsyncWrite for DataChannel {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match &mut *self {
             DataChannel::Raw(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            #[cfg(feature = "kcp")]
-            DataChannel::RawKcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "mhd")]
+            DataChannel::RawMhd(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             DataChannel::Mux(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -1585,8 +1689,8 @@ impl tokio::io::AsyncWrite for DataChannel {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             DataChannel::Raw(s) => std::pin::Pin::new(s).poll_flush(cx),
-            #[cfg(feature = "kcp")]
-            DataChannel::RawKcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "mhd")]
+            DataChannel::RawMhd(s) => std::pin::Pin::new(s).poll_flush(cx),
             DataChannel::Mux(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
@@ -1596,8 +1700,8 @@ impl tokio::io::AsyncWrite for DataChannel {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             DataChannel::Raw(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            #[cfg(feature = "kcp")]
-            DataChannel::RawKcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "mhd")]
+            DataChannel::RawMhd(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             DataChannel::Mux(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -1609,7 +1713,7 @@ impl tokio::io::AsyncWrite for DataChannel {
 /// client never registered) is dropped here; the session — and every other
 /// service on it — is untouched.
 ///
-/// The carrier decides how the channel was dialed (TCP, or a KCP session when
+/// The carrier decides how the channel was dialed (TCP, or an mhd session when
 /// the client declared that carrier for a direct service), not what happens
 /// here: once the prologue is read, every direct channel is one byte stream
 /// handed to the service's pool.
@@ -1618,6 +1722,7 @@ async fn do_v4_data_channel(
     registry: Arc<Registry>,
     nonce: Nonce,
     service_id: ServiceId,
+    group: u32,
 ) -> Result<()> {
     debug!("Handshaking a data channel");
 
@@ -1628,9 +1733,9 @@ async fn do_v4_data_channel(
 
     handle
         .data_channel
-        .send(conn)
+        .deliver(group, conn)
         .await
-        .map_err(|_| anyhow!("Data channel for a stale control session"))?;
+        .map_err(|()| anyhow!("Data channel for a stale control session"))?;
     Ok(())
 }
 
@@ -1753,7 +1858,7 @@ async fn reserve_tunnel(registry: &Registry, nonce: &Nonce, cap: usize) -> Tunne
 /// and not a framed `RegisterRejected`: its payload would be misread as the
 /// ack itself. The client's tunnel dial reports the variant
 /// (`the server refused the multiplexed data tunnel: ...`), and the `debug!`
-/// at the TCP and KCP call sites names the cap.
+/// at the TCP and mhd call sites names the cap.
 #[cfg(feature = "multiplex")]
 async fn refuse_tunnel<S>(conn: &mut S) -> Result<()>
 where
@@ -1820,7 +1925,7 @@ struct TunnelOwner {
 /// there), then run the yamux session and bridge every inbound stream — each
 /// one a requested data channel — into the owning service's pool.
 ///
-/// Generic over the stream type so TCP tunnels and KCP tunnels (arm 2) share
+/// Generic over the stream type so TCP tunnels and mhd tunnels (arm 2) share
 /// one implementation.
 ///
 /// `session` is what a v4 tunnel holds for its whole life — its reservation in
@@ -1910,7 +2015,15 @@ where
     );
     tokio::spawn(async move {
         while let Some(mut stream) = bridge_rx.recv().await {
-            let Some(queue) = route_tunnel_stream(
+            // This loop is per tunnel and it reads each stream's prologue in
+            // turn, so one stream whose prologue bytes are late blocks every
+            // later stream on the same tunnel. At four lanes and ~1 000 streams
+            // a second each, a single 15 ms stall delays about fifteen
+            // arrivals — a heavy tail over a tight median, which is the shape
+            // the pairing's distribution has. Timed before it is changed, so
+            // the change has something to move.
+            let asked = Instant::now();
+            let Some((queue, group)) = route_tunnel_stream(
                 &mut stream,
                 &owner.sessions,
                 &owner.nonce,
@@ -1923,7 +2036,24 @@ where
                 // tunnel or the session.
                 continue;
             };
-            if queue.send(DataChannel::Mux(stream)).await.is_err() {
+            let read_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+            // The channel goes to the pairing that named its group, so a
+            // visitor's own channel is not handed to another visitor. A group
+            // whose pairing has gone falls back to the shared queue.
+            let handing = Instant::now();
+            crate::transport::stats::note_pooled_channel();
+            let delivered = queue.deliver(group, DataChannel::Mux(stream)).await;
+            let handed_us = u64::try_from(handing.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let total_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if total_us >= 5_000 && crate::transport::stats::enabled() {
+                info!(
+                    read_us,
+                    handed_us,
+                    total_us,
+                    "mhd tunnel stream took long to route: prologue read and hand-off"
+                );
+            }
+            if delivered.is_err() {
                 break;
             }
         }
@@ -1994,7 +2124,82 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingTunnel<S> {
     }
 }
 
-/// Report one tunnel's KCP health back to the end that dialed it.
+/// Record the client's name for this lane, and start its health reporter once.
+///
+/// **The lane's half of the pool's carrier evidence.** A client's pool judges a
+/// tunnel on both ends' ARQ counters and on what the peer *handed* it, and
+/// until this ran no server ever reported either for an mhd lane: the reporter
+/// was only ever spawned for a TCP tunnel, whose health handle is `None` because
+/// the kernel holds its retransmit state. So `handed` read zero on every mhd
+/// tunnel, and the pool's carrier rule — which suspects a tunnel on the bytes
+/// handed to it — could not suspect one at all.
+///
+/// The name is the client's own, recorded once: a tunnel's first stream names
+/// it and every later one names the same pair. It is what a report is
+/// attributed by, and the reporter waits for it.
+#[cfg(feature = "mhd")]
+fn report_lane_health(
+    state: &MhdLaneState,
+    lane: &crate::transport::mhd::MhdLane,
+    registry: &Arc<Registry>,
+    nonce: Nonce,
+    service_id: ServiceId,
+    tunnel: crate::protocol::TunnelId,
+) {
+    let _ = state.tunnel.set((service_id, tunnel));
+    if state.reporting.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    spawn_tunnel_health_reporter(
+        Some(lane.health()),
+        Arc::clone(&state.written),
+        Arc::clone(&state.tunnel),
+        Arc::clone(&registry.sessions),
+        nonce,
+    );
+}
+
+/// One lane stream that counts what this end hands it, above the wire: what the
+/// server handed the lane is what the client's delivery ratio divides by, and a
+/// policer would make any count below the wire count what arrived instead.
+#[cfg(feature = "mhd")]
+fn counting_lane_stream(
+    state: &MhdLaneState,
+    io: crate::transport::multiplex::CarrierStream,
+) -> crate::transport::multiplex::CarrierStream {
+    Box::new(CountingTunnel {
+        inner: io,
+        written: Arc::clone(&state.written),
+        read: Arc::clone(&state.read),
+    })
+}
+
+/// What one health report carries: the change since the previous one.
+///
+/// **Deltas, not cumulative counts.** The frame's three fields are 32 bits
+/// wide, and a cumulative byte count saturates them within seconds on a busy
+/// lane (4 GiB at 1 Gbit/s is 34 s) — after which every window the client
+/// differences reads zero and the rule that divides by them goes blind. The
+/// client adds each report to its own 64-bit totals, so a report that arrives
+/// out of order still counts. The first report has no previous one and carries
+/// the totals as they stand.
+#[cfg(feature = "multiplex")]
+fn report_delta(
+    previous: Option<(u64, u64, u64)>,
+    counters: (u64, u64),
+    handed: u64,
+) -> (u64, u64, u64) {
+    match previous {
+        Some((prev_out, prev_resent, prev_handed)) => (
+            counters.0.saturating_sub(prev_out),
+            counters.1.saturating_sub(prev_resent),
+            handed.saturating_sub(prev_handed),
+        ),
+        None => (counters.0, counters.1, handed),
+    }
+}
+
+/// Report one tunnel's mhd health back to the end that dialed it.
 ///
 /// The deciding end chooses a tunnel's carrier, and on a path that polices UDP
 /// the evidence it needs is here: the packets this server sends into a policed
@@ -2037,6 +2242,7 @@ fn spawn_tunnel_health_reporter(
             if sent == Some((counters.0, counters.1, handed)) {
                 continue;
             }
+            let (out, resent, handed_delta) = report_delta(sent, counters, handed);
             sent = Some((counters.0, counters.1, handed));
             let Some((service_id, tunnel)) = tunnel_id.get().copied() else {
                 // No stream has named this tunnel yet: there is no identity to
@@ -2047,9 +2253,11 @@ fn spawn_tunnel_health_reporter(
             let cmd = ControlChannelCmd::TunnelHealth(
                 service_id,
                 tunnel.0,
-                u32::try_from(counters.0).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(counters.1).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(handed).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(out).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(resent).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(handed_delta)
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
                 seq,
             );
             let Ok(frame) = postcard::to_stdvec(&cmd) else {
@@ -2079,7 +2287,7 @@ fn spawn_tunnel_health_reporter(
                     "Reporting a tunnel's session health to its dialing end"
                 );
             }
-            if write_tx.send(frame).is_err() {
+            if write_tx.send(QueuedFrame::new(frame)).is_err() {
                 return;
             }
         }
@@ -2110,11 +2318,11 @@ async fn route_tunnel_stream<S>(
         )
     )]
     tunnel_id: &std::sync::OnceLock<(ServiceId, crate::protocol::TunnelId)>,
-) -> Option<mpsc::Sender<DataChannel>>
+) -> Option<(std::sync::Arc<ChannelQueue<DataChannel>>, u32)>
 where
     S: AsyncRead + Unpin,
 {
-    let Ok((service_id, tunnel)) = read_tunnel_prologue(stream).await else {
+    let Ok((service_id, tunnel, group)) = read_tunnel_prologue(stream).await else {
         // The stream ended before naming a service (a client that opened it
         // and hung up): nothing to route it to.
         debug!("Dropped a tunnel stream with no prologue");
@@ -2139,94 +2347,301 @@ where
         report_tunnel_violation(service_id, "no such service on this session");
         return None;
     };
-    Some(queue)
+    Some((queue, group))
 }
 
-/// Accept KCP sessions (arm 2 of the transport comparison) and serve whatever
-/// the hello on them turns out to be.
+/// Accept mhd lanes and serve every stream they carry.
 ///
-/// One listener serves both data-plane shapes, exactly as the TCP data
-/// listener does: a **tunnel** hello opens a yamux session (the `multiplex`
-/// mode), a **data channel** hello is a direct channel whose carrier happens to
-/// be KCP. Which one it is, is the client's own declaration — the same
-/// `carrier` it registered the service with — so nothing here needs a
-/// configuration of its own.
-#[cfg(all(feature = "kcp", feature = "multiplex"))]
-async fn run_kcp_listener(
-    acceptor: Arc<KcpAcceptor>,
+/// One **lane** is one carrier connection: the client's pool holds several, and
+/// each carries as many streams as visitors need. A stream is opened by the
+/// client and prepared exactly like a TCP data channel — transport selector,
+/// optional Noise handshake, hello — so the crypto and the service routing keep
+/// their per-channel meaning; everything below that is the carrier's own
+/// multiplexing, with no yamux between the visitor and the wire.
+///
+/// A **tunnel** stream (a pool lane) reserves the lane's slot on its first
+/// hello; a **data channel** stream is a direct channel and takes no slot,
+/// exactly as the old single-session mhd path did.
+#[cfg(feature = "mhd")]
+async fn run_mhd_listener(
+    listener: Arc<tokio::sync::Mutex<MhdListener>>,
     registry: Arc<Registry>,
     shared: Arc<ServerShared>,
     mut shutdown_rx: broadcast::Receiver<bool>,
     max_tunnels: usize,
 ) {
     loop {
-        tokio::select! {
-            _ = shutdown_rx.recv() => break,
-            session = acceptor.accept() => {
-                let Some(session) = session else { break };
-                let peer = session.peer;
-                let registry = registry.clone();
-                let shared = Arc::clone(&shared);
-                tokio::spawn(
-                    async move {
-                        if let Err(e) = handle_kcp_session(
-                            session,
-                            registry,
-                            shared,
-                            max_tunnels,
-                        )
-                        .await
-                        {
-                            debug!("KCP tunnel session ended: {e:#}");
-                        }
-                    }
-                    .instrument(info_span!("kcp_tunnel", %peer)),
-                );
+        let accepted = {
+            let mut guard = listener.lock().await;
+            tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                lane = guard.accept() => lane,
             }
-        }
+        };
+        let Some(lane) = accepted else { break };
+        let id = lane.id();
+        let registry = Arc::clone(&registry);
+        let shared = Arc::clone(&shared);
+        tokio::spawn(
+            async move {
+                serve_mhd_lane(lane, registry, shared, max_tunnels).await;
+            }
+            .instrument(info_span!("mhd_lane", id)),
+        );
     }
-    debug!("KCP tunnel listener stopped");
+    // Close every admitted connection, so no lane's sender keeps a listening
+    // socket bound after this server stops (and a restarted server cannot share
+    // the port with a connection table nobody reads).
+    listener.lock().await.close_all();
+    debug!("mhd listener stopped");
 }
 
-/// Open one accepted KCP session (transport selector, optional Noise
-/// handshake), read the hello, and hand it to the path its variant names.
-#[cfg(all(feature = "kcp", feature = "multiplex"))]
-async fn handle_kcp_session(
-    mut session: crate::transport::kcp::AcceptedSession,
+/// What one lane's streams share: the session its first tunnel hello named.
+#[cfg(feature = "mhd")]
+#[derive(Default)]
+struct MhdLaneState {
+    registered: tokio::sync::Mutex<Option<MhdLaneRegistration>>,
+    /// The handshake hash this lane's first stream ended on.
+    ///
+    /// Recorded, not yet used: the root a per-stream key would be derived from.
+    /// The two ends agree on it only if the transcript is what the design
+    /// assumes, so it is reported per lane and compared between the daemons'
+    /// logs before anything stops paying for its own handshake.
+    lane_hash: tokio::sync::Mutex<Option<[u8; 32]>>,
+    /// Bytes this server's forwarding code handed the lane's streams, counted
+    /// above the wire: the delivery ratio's denominator, which a policer would
+    /// otherwise make uncountable (see `CountingTunnel`).
+    written: Arc<AtomicU64>,
+    /// Bytes this server read off the lane's streams. Kept beside `written`
+    /// because the counting wrapper counts both directions; nothing reads it
+    /// yet.
+    read: Arc<AtomicU64>,
+    /// The client's own name for this lane, once its first stream's prologue
+    /// carried it: what a health report is attributed by.
+    tunnel: Arc<std::sync::OnceLock<(ServiceId, crate::protocol::TunnelId)>>,
+    /// Whether the lane's health reporter has been spawned — once per lane.
+    reporting: AtomicBool,
+}
+
+/// The session one lane belongs to, and the slot it holds in the valve.
+///
+/// The guard lives here for the lane's whole life: a lane that the operator's
+/// `[server.data].max_tunnels` already counted must not release its slot until
+/// the connection ends.
+#[cfg(feature = "mhd")]
+struct MhdLaneRegistration {
+    nonce: Nonce,
+    _session: SessionTunnel,
+}
+
+/// Serve one accepted lane: accept its streams until the connection ends.
+#[cfg(feature = "mhd")]
+async fn serve_mhd_lane(
+    lane: Arc<crate::transport::mhd::MhdLane>,
     registry: Arc<Registry>,
     shared: Arc<ServerShared>,
     max_tunnels: usize,
-) -> Result<()> {
-    use crate::transport::kcp::KcpTunnelStream;
+) {
+    let state = Arc::new(MhdLaneState::default());
+    while let Some(stream) = lane.wait_stream().await {
+        let registry = Arc::clone(&registry);
+        let shared = Arc::clone(&shared);
+        let state = Arc::clone(&state);
+        let lane = Arc::clone(&lane);
+        let handed_at = std::time::Instant::now();
+        tokio::spawn(async move {
+            // **From the accept to this task running.** `accept_p50` says the queue
+            // is six microseconds, so if a fresh visitor's unexplained milliseconds
+            // are here, this is where they are: the spawn itself.
+            crate::transport::stats::note_spawn(handed_at.elapsed());
+            if let Err(e) =
+                serve_mhd_stream(stream, lane, state, registry, shared, max_tunnels).await
+            {
+                // A stream that ends early is one visitor's channel, or a
+                // probing peer: DEBUG, never the lane's death.
+                debug!("mhd stream ended: {e:#}");
+            }
+        });
+    }
+    debug!("mhd lane ended");
+}
 
-    // Bound the crypto + hello phase: an unresponsive or bogus peer must not
-    // park a session task forever (the same role HANDSHAKE_TIMEOUT plays on
-    // the TCP accept path).
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT * 2);
+/// Wrap one accepted mhd stream in its transport, answering the stream, the
+/// handshake's own cost in microseconds, and what the handshake's opening
+/// message carried.
+///
+/// The last answer is what makes an opening **one round trip instead of two**:
+/// when the lane's slot this server already holds, the client's hello rides the
+/// handshake's opening message and this end's acknowledgement rides the reply,
+/// so the whole open is one flight. A lane's *first* stream cannot — the slot has
+/// to be reserved before it can be answered — so it replies with an empty
+/// payload and the hello arrives as the next record, exactly as it always did.
+/// The two shapes are told apart by the payload's presence, so neither end has
+/// to agree in advance and a disagreement is a fallback rather than a deadlock.
+/// One accepted `mhd` stream, wrapped, before its hello has been read.
+///
+/// A struct rather than a tuple because it grew to five facts and the caller has
+/// to keep them apart: two of them decide whether an acknowledgement is still
+/// owed, and one of them is a claim the peer made that this end may have to
+/// refuse.
+#[cfg(feature = "mhd")]
+struct WrappedStream {
+    /// The stream, in whatever transport wraps it.
+    io: crate::transport::multiplex::CarrierStream,
+    /// How long the handshake took, in microseconds.
+    hs_us: u64,
+    /// The hello the handshake's reply carried, when it carried one.
+    carried: Option<Vec<u8>>,
+    /// Whether the acknowledgement already rode the handshake's reply.
+    ack_sent: bool,
+    /// Whether this stream claimed its lane was already registered, and therefore
+    /// owed no acknowledgement (`REGISTERED_SELECTOR`).
+    claimed_registered: bool,
+}
 
-    // v3 transport selector on the KCP byte stream, same rule as TCP: the
-    // client announces plain or Noise, and the server honors it (the crypto
-    // stack follows the connection, not a config-side type agreement).
-    let selector = tokio::time::timeout(deadline, session.stream.read_u8())
-        .await
-        .with_context(|| "KCP transport selector timed out")??;
-    let mut io = match selector {
-        PLAIN_SELECTOR => KcpTunnelStream::Plain(session.stream),
+#[cfg(feature = "mhd")]
+async fn wrap_mhd_stream(
+    stream: crate::transport::mhd::lane::StreamIo,
+    shared: &Arc<ServerShared>,
+    state: &MhdLaneState,
+    deadline: Duration,
+    sel_us: u64,
+    opened: std::time::Instant,
+) -> Result<WrappedStream> {
+    // Captured before the stream is consumed: it is the identity that pairs this
+    // end's handshake hash with the peer's in a log.
+    let stream_id = stream.stream_id();
+    // Taken before the handle is boxed: the connection it belongs to is where the
+    // lane's root has to land, and the trait object cannot be asked for it.
+    let connection = stream.connection();
+    // The id before the trait object hides it: a selector timeout carries none, so
+    // this is the only way to join a stuck channel to the packet that created it.
+    let stream_id_now = stream.stream_id();
+    let mut stream: crate::transport::multiplex::CarrierStream = Box::new(stream);
+    let mut carried: Option<Vec<u8>> = None;
+    // Whether the handshake's reply already carried the lane's acknowledgement,
+    // which is what the one-flight shape does. The caller must not send it twice.
+    let mut ack_sent = false;
+    // Whether the peer said on the wire that its lane is already registered. This
+    // end does not infer it from its own state: an inference would have each end
+    // waiting for the other when the two disagreed (`REGISTERED_SELECTOR`).
+    let mut claimed_registered = false;
+    // **Which stream this task is reading, before it reads.** A selector timeout is
+    // the only line a stuck channel leaves, and it carries no id, so it cannot be
+    // joined to the packet that created the stream (`HANDOFF-archive.md` §4.339). This can.
+    if crate::transport::stats::enabled() {
+        tracing::debug!(stream = stream_id_now, "mhd accept: reading the selector");
+    }
+    let selector = tokio::time::timeout(deadline, stream.read_u8()).await;
+    if selector.is_err() && crate::transport::stats::enabled() {
+        // **The stuck channel, named where it gives up.** The timeout's own line
+        // carries no id, so it could not be joined to the packet that created the
+        // stream or to the line that retired it -- and those three are the whole
+        // question (`HANDOFF-archive.md` §4.342).
+        tracing::debug!(
+            stream = stream_id_now,
+            "mhd accept: selector deadline reached"
+        );
+    }
+    let io: crate::transport::multiplex::CarrierStream = match selector
+        .with_context(|| "mhd transport selector timed out")??
+    {
+        // `PLAIN` is followed by the hello in the clear. `DERIVED` is a sealed
+        // stream: its connection already unsealed this selector and every later
+        // packet with the same key, so there is no handshake and nothing carried
+        // — the hello follows as the next record.
+        PLAIN_SELECTOR | crate::protocol::DERIVED_SELECTOR => stream,
+        // The same shape as `PLAIN`, plus a claim: this lane registered already,
+        // so the hello it names needs no acknowledgement. The caller decides what
+        // to do with the claim — honour it, or refuse the stream.
+        //
+        // **The sealed claim is the same claim.** `DERIVED_REGISTERED_SELECTOR` says
+        // the lane's root proved the session and the lane's first stream proved the
+        // registration, so a later sealed stream has nothing new to hear back either.
+        // Without it the sealed path waited for an acknowledgement the plain path had
+        // already stopped waiting for, at one round trip per channel open
+        // (`HANDOFF-archive.md` §4.303).
+        crate::protocol::REGISTERED_SELECTOR | crate::protocol::DERIVED_REGISTERED_SELECTOR => {
+            claimed_registered = true;
+            stream
+        }
         NOISE_SELECTOR => {
             #[cfg(feature = "noise")]
             {
                 let keys = shared.noise_keys.as_ref().ok_or_else(|| {
                     anyhow!("Client requested Noise, but the server has no Noise keys")
                 })?;
-                KcpTunnelStream::Noise(Box::new(
-                    tokio::time::timeout(deadline, keys.wrap_responder(session.stream))
-                        .await
-                        .with_context(|| "KCP session noise handshake timed out")??,
-                ))
+                // Read the lane's registration once, synchronously: the closure
+                // below cannot await, and the reservation it would need is the
+                // one thing that forces the two-flight shape.
+                let (slot_held, nonce_of) = {
+                    let guard = state.registered.lock().await;
+                    (guard.is_some(), guard.as_ref().map(|held| held.nonce))
+                };
+                let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sent = std::sync::Arc::clone(&answered);
+                let (wrapped, theirs) = tokio::time::timeout(
+                    deadline,
+                    keys.wrap_responder_carrying(stream, |payload| {
+                        // A hello in the opening message, on a lane whose slot is
+                        // held: answer it in the reply. Anything else — an empty
+                        // payload, or a first stream that still has to reserve —
+                        // is answered with nothing, and the caller reads the hello
+                        // as a record.
+                        if payload.is_empty() || !slot_held {
+                            return Vec::new();
+                        }
+                        match postcard::from_bytes::<crate::protocol::Hello>(payload) {
+                            Ok(crate::protocol::Hello::DataChannelTunnelHello(_, nonce))
+                                if nonce_of == Some(nonce) =>
+                            {
+                                sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                                postcard::to_stdvec(&crate::protocol::Ack::Ok).unwrap_or_default()
+                            }
+                            // A different session, or a hello this shape does not
+                            // carry: the caller's own read of the hello (or its
+                            // parse of this payload) refuses it with the reason.
+                            _ => Vec::new(),
+                        }
+                    }),
+                )
+                .await
+                .with_context(|| "mhd stream noise handshake timed out")??;
+                // What this handshake contributes to the lane's root: its secret
+                // split and the transcript both ends ended on. The two halves
+                // travel together because neither alone is a root — the split is
+                // what an observer cannot compute, the transcript is what binds
+                // the keys to *this* handshake.
+                let secret = wrapped.session_roots();
+                // Pinned to the lane's first stream: see `remember_secret` on the
+                // client for why "the first handshake I saw" is not good enough.
+                let first = stream_id == 1;
+                // The lane now has a root. Set **before** this stream's
+                // acknowledgement goes out, which is what makes the client's view
+                // safe: it only seals a stream after it has been acknowledged, and
+                // by then this end holds the same root. That ordering is the whole
+                // reason the one-flight shape cannot carry a lane's *first* hello.
+                if first && crate::transport::mhd::sealing_enabled() {
+                    connection.set_lane_secret(&secret);
+                }
+                let mut slot = state.lane_hash.lock().await;
+                if slot.is_none() {
+                    *slot = Some(secret.1);
+                    info!(
+                        stream = stream_id,
+                        transcript = %hex::encode(&secret.1[..4]),
+                        "mhd lane handshake completed"
+                    );
+                }
+                if !theirs.is_empty() {
+                    carried = Some(theirs);
+                }
+                ack_sent = answered.load(std::sync::atomic::Ordering::Relaxed);
+                Box::new(wrapped)
             }
             #[cfg(not(feature = "noise"))]
             {
-                let _ = (session, shared);
+                let _ = (stream, shared);
                 bail!(
                     "Client requested Noise, but this binary was built without the `noise` feature"
                 )
@@ -2234,77 +2649,264 @@ async fn handle_kcp_session(
         }
         other => bail!("Unknown transport selector {other:#04x}"),
     };
-
-    // The hello names the shape: a tunnel (multiplex mode, yamux above this
-    // stream) or a direct data channel (the session *is* the channel).
-    let (_version, hello) = tokio::time::timeout(deadline, read_hello(&mut io))
-        .await
-        .with_context(|| "KCP hello timed out")??;
-    match hello {
-        Hello::DataChannelHello(_, nonce) => {
-            let service_id = read_stream_prologue(&mut io).await?;
-            do_v4_data_channel(DataChannel::RawKcp(io), registry, nonce, service_id).await
-        }
-        Hello::DataChannelTunnelHello(_, nonce) => {
-            let owner = tunnel_owner(&registry, nonce, "KCP").await?;
-            serve_kcp_tunnel(io, owner, nonce, registry, max_tunnels).await
-        }
-        other @ Hello::ControlChannelHello(..) => {
-            bail!("Expected a data-plane hello on the KCP session, got {other:?}")
-        }
-    }
+    let hs_us = u64::try_from(opened.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(sel_us);
+    Ok(WrappedStream {
+        io,
+        hs_us,
+        carried,
+        ack_sent,
+        claimed_registered,
+    })
 }
 
-/// Reserve the tunnel's slot on its session and run the shared upgrade.
+/// Prepare and route one stream the peer opened.
 ///
-/// A KCP tunnel is one of the client's multiplexed tunnels and takes a slot
-/// exactly like a TCP one: the valve must not be bypassable by choosing the
-/// other carrier. Shared by the TCP and KCP accept paths so the two cannot
-/// disagree about the cap.
-#[cfg(all(feature = "kcp", feature = "multiplex"))]
-async fn serve_kcp_tunnel(
-    mut io: crate::transport::kcp::KcpTunnelStream,
-    owner: TunnelOwner,
-    nonce: Nonce,
+/// The opening is the same three acts a TCP data channel performs; the only
+/// difference is that the bytes arrive on a fresh stream of an existing
+/// connection rather than on a fresh socket.
+#[cfg(feature = "mhd")]
+async fn serve_mhd_stream(
+    stream: crate::transport::mhd::lane::StreamIo,
+    lane: Arc<crate::transport::mhd::MhdLane>,
+    state: Arc<MhdLaneState>,
     registry: Arc<Registry>,
+    shared: Arc<ServerShared>,
     max_tunnels: usize,
 ) -> Result<()> {
-    let session = match reserve_tunnel(&registry, &nonce, max_tunnels).await {
-        TunnelSlot::Held(slot) => Some(slot),
-        TunnelSlot::NoSession => bail!("KCP tunnel hello carried an incorrect nonce"),
-        TunnelSlot::OverCap { held } => {
-            debug!(
-                "Refused a KCP data tunnel for session {}: it already \
-                 holds {held} tunnel(s), and `[server.data].max_tunnels` is \
-                 {max_tunnels}",
-                hex::encode(nonce)
-            );
-            refuse_tunnel(&mut io).await?;
-            return Ok(());
-        }
-    };
+    use crate::transport::multiplex::PoolLane;
 
-    let health = io.health();
-    upgrade_to_tunnel(io, owner, session, Some(health)).await
+    // Where a stream's opening went, in microseconds from this task's start.
+    // Read only when the whole opening was late (see the line below), because a
+    // clock read per phase is what makes a healthy open cost nothing.
+    let opened = std::time::Instant::now();
+    // The same instant in wall-clock terms, so this end's stamps can be joined with
+    // the client's for the same group (see the pairing's four-stamp check).
+    let opened_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+
+    // Bound the crypto + hello phase: an unresponsive or bogus peer must not
+    // park this stream's task forever (the same role HANDSHAKE_TIMEOUT plays on
+    // the TCP accept path).
+    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT * 2);
+    let sel_us = u64::try_from(opened.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let WrappedStream {
+        io,
+        hs_us,
+        carried,
+        ack_sent,
+        claimed_registered,
+    } = wrap_mhd_stream(stream, &shared, &state, deadline, sel_us, opened).await?;
+    let mut io = io;
+    // The hello, either from the opening message or as the next record. Both
+    // shapes go through the same reader, so the version check and the decode
+    // cannot differ between them.
+    let (_version, hello) = match carried {
+        Some(bytes) => read_hello(&mut &bytes[..])
+            .await
+            .with_context(|| "mhd hello did not decode")?,
+        None => tokio::time::timeout(deadline, read_hello(&mut io))
+            .await
+            .with_context(|| "mhd hello timed out")??,
+    };
+    // **This end's share of a fresh visitor's wait.** `opened` is the task's
+    // start, so this is the selector, the handshake and the hello together; the
+    // deliver stamp below adds the prologue and the delivery to a pairing.
+    crate::transport::stats::note_serve(false, opened.elapsed());
+    let opened_for_deliver = opened;
+    match hello {
+        Hello::DataChannelHello(_, nonce) => {
+            let (service_id, group) = read_stream_prologue(&mut io).await?;
+            do_v4_data_channel(DataChannel::RawMhd(io), registry, nonce, service_id, group).await
+        }
+        Hello::DataChannelTunnelHello(_, nonce) => {
+            // Reserve the lane's slot once. Every later stream of the same lane
+            // names the same session; a different one is a client mistake or a
+            // hijack attempt, and either way it is refused.
+            let mut registered = state.registered.lock().await;
+            if let Some(existing) = registered.as_ref() {
+                if existing.nonce != nonce {
+                    bail!("mhd lane carried streams for two different sessions");
+                }
+            } else {
+                // **Every lane reserves, not only a rebuilt one.** The reservation used
+                // to happen on the rebuild path alone (`claimed_registered` with no
+                // registration here), so a lane's **first** establishment never charged
+                // `[server.data].max_tunnels` — measured with the valve at one: a
+                // TCP tunnel plus an mhd lane, and the pool reporting two tunnels while
+                // the valve had refused nothing at all (§4.496).
+                // **The peer says the lane is registered; this end holds none.**
+                // That happens when a lane was rebuilt — a repair, a restart of the
+                // session's lane — while the client's claim, derived from its own
+                // lane root, outlived the registration here. Refusing the stream
+                // made the pool rebuild forever and the visitor wait out the
+                // pairing budget (§4.380: 43 pairings expired with `gathered=0` on
+                // an arm that accepted 14 547 channels), so this end registers from
+                // the stream's own prologue instead: the claim carries no
+                // acknowledgement to wait for, and everything the registration
+                // needs is in the hello this stream already delivered.
+                if claimed_registered {
+                    debug!(
+                        "An mhd stream claimed a registered lane with no registration here; \
+                         registering it from the stream's own prologue (session {})",
+                        hex::encode(nonce)
+                    );
+                }
+                match reserve_tunnel(&registry, &nonce, max_tunnels).await {
+                    TunnelSlot::Held(session) => {
+                        *registered = Some(MhdLaneRegistration {
+                            nonce,
+                            _session: session,
+                        });
+                    }
+                    TunnelSlot::NoSession => {
+                        bail!("mhd tunnel hello carried an incorrect nonce");
+                    }
+                    TunnelSlot::OverCap { held } => {
+                        drop(registered);
+                        debug!(
+                            "Refused an mhd lane for session {}: it already holds {held} \
+                             tunnel(s), and `[server.data].max_tunnels` is {max_tunnels}",
+                            hex::encode(nonce)
+                        );
+                        refuse_tunnel(&mut io).await?;
+                        PoolLane::mark_dead(&*lane);
+                        return Ok(());
+                    }
+                }
+            }
+            drop(registered);
+            // The client's open waits for this before it names its service —
+            // unless the handshake's reply already carried it, which is what the
+            // one-flight shape does: the hello rode the opening message, so the
+            // answer rode the reply. Writing it twice would leave a stray record
+            // the client reads as its first bytes of service data.
+            //
+            // **And unless the client said it was already registered.** Then the
+            // fact this acknowledgement proves was proved by the lane's first
+            // stream, and the visitor's first byte stops waiting for it. Writing it
+            // anyway is the failure this phase exists to remove: the client is not
+            // reading, so the byte becomes the head of the prologue it *is*
+            // reading, and the stream dies with a garbled service id.
+            if !ack_sent && !claimed_registered {
+                write_and_flush(&mut io, &postcard::to_stdvec(&Ack::Ok)?).await?;
+            }
+            let total_us = u64::try_from(opened.elapsed().as_micros()).unwrap_or(u64::MAX);
+            note_slow_opening(total_us, sel_us, hs_us);
+            let (service_id, tunnel, group) = read_tunnel_prologue(&mut io).await?;
+            report_lane_health(&state, &lane, &registry, nonce, service_id, tunnel);
+            if crate::transport::stats::enabled() {
+                let deliver_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                tracing::info!(
+                    group,
+                    opened_ms,
+                    deliver_ms,
+                    task_us = u64::try_from(opened.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    "mhd stream delivered"
+                );
+            }
+            debug!(%service_id, "mhd tunnel stream routed");
+            let io = counting_lane_stream(&state, io);
+            let served = route_mhd_stream(io, &registry, &nonce, service_id, group).await;
+            crate::transport::stats::note_serve(true, opened_for_deliver.elapsed());
+            served
+        }
+        other @ Hello::ControlChannelHello(..) => {
+            bail!("Expected a data-plane hello on the mhd stream, got {other:?}")
+        }
+    }
 }
 
-/// Resolve the session a validated tunnel hello names.
+/// Report one mhd stream opening when it was slow, split into its three waits.
 ///
-/// A tunnel names its session only; every stream inside it names its own
-/// service (see [`TunnelOwner`]). `arm` is the carrier's name, so a stale nonce
-/// says which listener saw it.
-///
-/// The KCP listener is the only caller: the TCP path builds its owner inline
-/// (it has no arm name to report).
-#[cfg(all(feature = "multiplex", feature = "kcp"))]
-async fn tunnel_owner(registry: &Registry, nonce: Nonce, arm: &str) -> Result<TunnelOwner> {
-    if !registry.sessions.read().await.contains_key(&nonce) {
-        bail!("{arm} tunnel hello carried an incorrect nonce");
+/// A hundred milliseconds is fifty times the round trip a healthy path here
+/// measures: past it the opening is a stall. With the carrier's stats switch on,
+/// the bar drops to five milliseconds and the line is an `info`: a stream
+/// opening on the session's own read loop is the arrival path's whole cost, and
+/// a measured pairing p99 of fourteen milliseconds is invisible to a 100 ms bar.
+/// Five milliseconds still leaves most opens unlogged, which is what keeps the
+/// line readable.
+#[cfg(feature = "mhd")]
+fn note_slow_opening(total_us: u64, sel_us: u64, hs_us: u64) {
+    let hello_us = total_us.saturating_sub(sel_us).saturating_sub(hs_us);
+    if crate::transport::stats::enabled() && total_us >= 5_000 {
+        info!(
+            sel_us,
+            hs_us,
+            hello_us,
+            total_us,
+            "mhd slow stream opening on the server: selector, handshake and hello"
+        );
+    } else if total_us >= 100_000 {
+        debug!(
+            sel_us,
+            hs_us,
+            hello_us,
+            total_us,
+            "mhd slow stream opening on the server: selector, handshake and hello"
+        );
     }
-    Ok(TunnelOwner {
-        sessions: Arc::clone(&registry.sessions),
-        nonce,
-    })
+}
+
+/// Hand a prepared tunnel stream to the service its prologue named.
+///
+/// A stream naming a service this session does not know is dropped here, never
+/// the lane or the session: the visitor loses one request, not every other
+/// visitor on the same lane.
+#[cfg(feature = "mhd")]
+async fn route_mhd_stream(
+    io: crate::transport::multiplex::CarrierStream,
+    registry: &Registry,
+    nonce: &Nonce,
+    service_id: ServiceId,
+    group: u32,
+) -> Result<()> {
+    let queue = registry
+        .sessions
+        .read()
+        .await
+        .get(nonce)
+        .and_then(|session| session.services.get(&service_id))
+        .map(|handle| handle.data_channel.clone());
+    let Some(queue) = queue else {
+        report_tunnel_violation(service_id, "no such service on this session");
+        return Ok(());
+    };
+    // The last leg of a visitor's wait, and the one no other instrument sees: a
+    // channel that is opened and then sits in a full queue is a visitor waiting
+    // for a channel that already exists. A hundred milliseconds is fifty times a
+    // healthy pairing, so anything past it is worth one line.
+    let queued = std::time::Instant::now();
+    crate::transport::stats::note_direct_channel();
+    // The group the client named: this is the path an `mhd` lane actually takes
+    // for a visitor's channel, so it is the one where a channel must reach the
+    // pairing that asked for it instead of waking every waiter.
+    let sent = queue.deliver(group, DataChannel::RawMhd(io)).await;
+    let waited = queued.elapsed();
+    // **The group this channel names, whether or not anyone was waiting for it.**
+    // Groups whose pairing expires log no `delivered` and no `taken`, so the break is
+    // somewhere at or before this call; this line is the only one that carries the
+    // number the client sent (`HANDOFF.md` §0).
+    if crate::transport::stats::enabled() {
+        debug!(
+            group,
+            service = %service_id,
+            delivered = sent.is_ok(),
+            "mhd data channel reached delivery"
+        );
+    }
+    if waited >= std::time::Duration::from_millis(100) {
+        debug!(
+            service = %service_id,
+            waited_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            "mhd data channel waited for the pairing queue"
+        );
+    }
+    sent.map_err(|()| anyhow!("Data channel for a stale control session"))
 }
 
 /// A live control channel, kept alive by holding the three channel
@@ -2320,13 +2922,19 @@ pub struct ControlChannelHandle {
     endpoint: SocketAddr,
     // Shutdown the control channel by dropping it
     shutdown: broadcast::Sender<bool>,
-    data_channel: mpsc::Sender<DataChannel>,
+    data_channel: std::sync::Arc<ChannelQueue<DataChannel>>,
     // Keeps the data-channel request channel alive for as long as the handle
     // exists: the control channel loop exits when every sender is gone.
     data_ch_req: mpsc::UnboundedSender<DataChannelRequest>,
 }
 
 impl ControlChannelHandle {
+    /// This service's data-channel queue, so a session-level command that
+    /// concerns one group can reach the pairing that is waiting for it.
+    fn channels(&self) -> &std::sync::Arc<ChannelQueue<DataChannel>> {
+        &self.data_channel
+    }
+
     /// Tear this service's control path down now: the pool task stops and its
     /// public port is released.
     ///
@@ -2334,7 +2942,7 @@ impl ControlChannelHandle {
     /// but a live multiplex tunnel's bridge task holds a *clone* of the handle
     /// for as long as that tunnel lives. A takeover or a `Deregister` that only
     /// dropped the registry's copy would therefore leave the old pool holding
-    /// the public port until the tunnel died (observed: a KCP tunnel outlives
+    /// the public port until the tunnel died (observed: an mhd tunnel outlives
     /// its client by tens of seconds, and the re-registration that follows is
     /// rejected with "Port N is already in use"). Sending on the shutdown
     /// broadcast makes the teardown independent of whoever still holds a clone.
@@ -2481,7 +3089,7 @@ enum DataChannelRequest {
 enum ControlSink {
     Session {
         service_id: ServiceId,
-        write_tx: mpsc::UnboundedSender<Vec<u8>>,
+        write_tx: mpsc::UnboundedSender<QueuedFrame>,
     },
 }
 
@@ -2491,7 +3099,7 @@ impl ControlSink {
     fn send(&self, data: &[u8]) -> Result<()> {
         match self {
             ControlSink::Session { write_tx, .. } => write_tx
-                .send(data.to_vec())
+                .send(QueuedFrame::new(data.to_vec()))
                 .map_err(|_| anyhow!("The control session is gone")),
         }
     }
@@ -2541,7 +3149,14 @@ impl ControlChannelHandle {
         let (shutdown_tx, shutdown_rx) = broadcast::channel::<bool>(1);
 
         // Store data channels
-        let (data_ch_tx, data_ch_rx) = mpsc::channel(CHAN_SIZE * 2);
+        let data_channels: std::sync::Arc<ChannelQueue<DataChannel>> =
+            ChannelQueue::pair(CHAN_SIZE * 2);
+        // One clone per task that moves it: an `async move` captures by move even
+        // when the body only borrows it through `Arc::clone`, so a single binding
+        // cannot serve three spawns.
+        let channels_udp = std::sync::Arc::clone(&data_channels);
+        let channels_l3 = std::sync::Arc::clone(&data_channels);
+        let channels_direct = std::sync::Arc::clone(&data_channels);
 
         // Store data channel creation requests
         let (data_ch_req_tx, data_ch_req_rx) = mpsc::unbounded_channel();
@@ -2600,7 +3215,7 @@ impl ControlChannelHandle {
                         if let Err(e) = run_tcp_connection_pool::<DataChannel>(
                             listener,
                             sock_opts,
-                            data_ch_rx,
+                            channels_direct,
                             data_ch_req_tx,
                             shutdown_rx_clone,
                             control_task,
@@ -2627,7 +3242,7 @@ impl ControlChannelHandle {
                         if let Err(e) = run_udp_connection_pool::<DataChannel>(
                             Arc::new(socket),
                             buffer_size,
-                            data_ch_rx,
+                            channels_udp,
                             data_ch_req_tx,
                             shutdown_rx_clone,
                             control_task,
@@ -2647,7 +3262,7 @@ impl ControlChannelHandle {
             // operator's TUN, and this task moves them to and from the tunnel.
             BoundEndpoint::Transparent => spawn_transparent_service(
                 service,
-                data_ch_rx,
+                channels_l3,
                 data_ch_req_tx.clone(),
                 shutdown_rx_clone,
                 control_task,
@@ -2659,7 +3274,7 @@ impl ControlChannelHandle {
         ControlChannelHandle {
             endpoint: service.bind_addr,
             shutdown: shutdown_tx,
-            data_channel: data_ch_tx,
+            data_channel: std::sync::Arc::clone(&data_channels),
             data_ch_req: data_ch_req_tx,
         }
     }
@@ -2859,7 +3474,7 @@ impl MemberSupervisor {
               same fields into one struct"
 )]
 async fn run_transparent_service<C>(
-    mut data_ch_rx: mpsc::Receiver<C>,
+    data_ch_rx: SharedChannels<C>,
     data_ch_req_tx: mpsc::UnboundedSender<DataChannelRequest>,
     tun: String,
     endpoint: SocketAddr,
@@ -2905,13 +3520,19 @@ where
 
     loop {
         tokio::select! {
-            channel = data_ch_rx.recv() => {
+            channel = data_ch_rx.take() => {
                 // The lane the client named rides with the channel: the hub
                 // attributes its counters to that connection, so the end that
                 // decides can be told about the lane that actually carried the
                 // traffic (a slot index is this end's own bookkeeping and is
                 // reused by a replacement).
-                let Some(mut channel) = channel else {
+                // The key the queue carried with this channel is the lane the
+                // client named in the prologue's second half — the dispatcher read
+                // those four bytes as a "group" before this end knew the service
+                // was a claim, and they mean the same thing to both codecs. Reading
+                // them again, as this used to, waited for four bytes the client had
+                // no reason to write twice: every L3 claim died as "named no lane".
+                let Some((named_group, mut channel)) = channel else {
                     return Ok(());
                 };
                 // The lane the client named rides in the prologue's second
@@ -2922,13 +3543,9 @@ where
                 // parsed as frames, and a lane nobody can attribute is exactly
                 // what this is here to end.
                 #[cfg(mh_l3_server)]
-                let named_lane = match crate::protocol::read_lane_half(&mut channel).await {
-                    Ok(lane) => Some(lane),
-                    Err(e) => {
-                        debug!("Transparent channel for {endpoint} named no lane: {e:#}");
-                        continue;
-                    }
-                };
+                let named_lane = Some(crate::protocol::LaneId::new(named_group));
+                #[cfg(not(mh_l3_server))]
+                let _ = named_group;
                 #[cfg(not(mh_l3_server))]
                 let named_lane = None;
                 // The operator's valve counts these lanes too: a claim's channel
@@ -3013,7 +3630,7 @@ where
 )]
 fn spawn_transparent_service(
     service: &RegisteredService,
-    data_ch_rx: mpsc::Receiver<DataChannel>,
+    data_ch_rx: SharedChannels<DataChannel>,
     data_ch_req_tx: mpsc::UnboundedSender<DataChannelRequest>,
     shutdown_rx: broadcast::Receiver<bool>,
     control_task: tokio::task::JoinHandle<()>,
@@ -3027,7 +3644,7 @@ fn spawn_transparent_service(
         let wire = service.wire_format;
         tokio::spawn(
             async move {
-                if let Err(e) = run_transparent_service(
+                let result = run_transparent_service(
                     data_ch_rx,
                     data_ch_req_tx,
                     tun,
@@ -3037,10 +3654,33 @@ fn spawn_transparent_service(
                     control_task,
                     transparent,
                 )
-                .await
-                {
-                    error!("{:#}", e);
-                    report_pool_death(&pool_died_tx);
+                .await;
+                match result {
+                    Ok(()) => {
+                        // A claim's task that returns leaves the service
+                        // **registered with no data path**: its packets arrive on
+                        // the operator's TUN and nothing moves them. That is how
+                        // a re-registration replaces the channel queue, and
+                        // nothing else notices — the client's next lane opens, the
+                        // dispatcher hands it to a queue nobody reads, and the
+                        // client reads `early eof` for ever while both services
+                        // look healthy from the control session (`HANDOFF.md` §4
+                        // I: a claim carried nothing for twenty minutes in the
+                        // first bench-standard record).
+                        //
+                        // So a clean stop is reported like a failure: the
+                        // service's control path ends and the client re-registers
+                        // it, which builds a fresh claim with a live queue.
+                        warn!(
+                            "the transparent claim at {endpoint} stopped serving while the service \
+                             is still registered; telling the session to re-register it"
+                        );
+                        report_pool_death(&pool_died_tx);
+                    }
+                    Err(e) => {
+                        error!("{:#}", e);
+                        report_pool_death(&pool_died_tx);
+                    }
                 }
             }
             .instrument(Span::current()),
@@ -3124,6 +3764,22 @@ impl ControlChannel {
                                     &striped
                                 }
                             };
+                            // The arrival's first hop, stamped on the wall clock
+                            // so it can be joined to the client's own line for
+                            // the same group (see `stats::epoch_us`).
+                            if crate::transport::stats::enabled() {
+                                let group = match &request {
+                                    DataChannelRequest::Stripe { group, .. } => {
+                                        u32::from_be_bytes(*group)
+                                    }
+                                    _ => 0,
+                                };
+                                debug!(
+                                    group,
+                                    at_us = crate::transport::stats::epoch_us(),
+                                    "channel request sent to the client"
+                                );
+                            }
                             if let Err(e) = self.sink.send(framed) {
                                 // The client is gone: one session's end. Its
                                 // own log says why.
@@ -3197,25 +3853,335 @@ const MAX_CONCURRENT_VISITORS: usize = 128;
 /// A channel is interchangeable between the service's visitors — the queue
 /// belongs to one service and every channel on it carries that service's
 /// prologue — so the mutex serializes only the *take*, never the wait.
-type SharedChannels<C> = std::sync::Arc<tokio::sync::Mutex<mpsc::Receiver<C>>>;
+type SharedChannels<C> = std::sync::Arc<ChannelQueue<C>>;
 
-/// Take one data channel from the shared queue, or `None` when the pool's
-/// channel source ended (the control channel did).
+/// Record how long this pairing waited between the notify and its own poll.
 ///
-/// The guard is dropped with the future, so a pairing that loses the race to its
-/// own timeout budget releases the queue for the other visitors.
-async fn take_channel<C>(rx: &SharedChannels<C>) -> Option<C>
-where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    rx.lock().await.recv().await
+/// Zero-ish means the wake reached the runtime and the task was scheduled at
+/// once; milliseconds mean the task was woken and **not polled**, which is a
+/// scheduler interval no phase timer can see.
+fn note_resume() {
+    if let Some(age) = crate::transport::stats::wake_age() {
+        crate::transport::stats::note_resume(age);
+    }
+}
+
+/// One service's queue of data channels, shared by every visitor pairing.
+///
+/// The mutex guards **the take only**, never the wait. That distinction is the
+/// whole type: a pairing that held it across `recv().await` made every other
+/// visitor queue behind it on the mutex, so a service served its visitors strictly
+/// one at a time and each one that found the queue empty waited out its own
+/// `PAIR_WAIT_BUDGET` before the next could even look. That is the serial queue
+/// measured as this carrier's latency tail: a visitor's own bytes sitting unread in
+/// its socket for seven seconds because its pairing had not started
+/// (`HANDOFF.md`, "the forwarding loop names the stage").
+///
+/// So a take is a `try_recv` under a short lock, and the wait is a `Notify` the
+/// producer raises after every push. The notification is registered *before* the
+/// second look, which is what keeps a push landing between them from being lost.
+pub(crate) struct ChannelQueue<C> {
+    /// The producer's half, held here so a push cannot be separated from its
+    /// wake-up: a `send` without a `wake` leaves every waiting pairing asleep.
+    tx: mpsc::Sender<(u32, C)>,
+    /// The shared pool, each channel beside the key it arrived with.
+    ///
+    /// The key is the group a striped pairing names, and for a transparent
+    /// claim's lane it is the **lane id** — the same four bytes the prologue's
+    /// second half carries. It rides with the channel because the claim path
+    /// used to read it off the wire a second time, which cannot work: the
+    /// dispatcher had already consumed the prologue, so the claim's channel
+    /// blocked on a read the client had no reason to repeat and every L3 claim
+    /// died as "named no lane" (HANDOFF.md).
+    rx: std::sync::Mutex<mpsc::Receiver<(u32, C)>>,
+    ready: tokio::sync::Notify,
+    /// Pairings waiting for the channel their **own** group opened.
+    ///
+    /// The shared queue above is a pool of interchangeable channels: a visitor
+    /// takes whichever is at the head, so with sixteen opens in flight its own
+    /// channel can be delivered to another visitor and the waits add up. That
+    /// is the measured tail — a pairing p99 of 20.1 ms beside a worst channel
+    /// open of 7.6 ms in the same second, and a pairing *median* below the
+    /// open's. A group that registers here gets the channel that named it, and
+    /// the shared queue keeps serving plain visitors and any channel whose group
+    /// has already gone.
+    groups: std::sync::Mutex<HashMap<u32, mpsc::Sender<C>>>,
+    /// Groups whose last channel open was refused by the client.
+    ///
+    /// A refusal is the one thing a gather can learn **without waiting**: a
+    /// channel that never arrives looks exactly like a slow one, so the pairing
+    /// had to sit out its whole budget (§4.460). A group in here can
+    /// never complete, so the pairing sheds its visitor at once.
+    refused: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// Wakes the pairings waiting on `refused`: `notify_waiters` rather than one,
+    /// for the same reason `ready` uses it — each waiter re-reads the set.
+    refused_ready: tokio::sync::Notify,
+}
+
+impl<C> ChannelQueue<C> {
+    /// A queue of the given capacity, both ends owned by one handle.
+    fn pair(capacity: usize) -> std::sync::Arc<Self> {
+        let (tx, rx) = mpsc::channel(capacity);
+        std::sync::Arc::new(Self {
+            tx,
+            rx: std::sync::Mutex::new(rx),
+            ready: tokio::sync::Notify::new(),
+            groups: std::sync::Mutex::new(HashMap::new()),
+            refused: std::sync::Mutex::new(std::collections::HashSet::new()),
+            refused_ready: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Record that a group's channel was refused, and wake the pairing for it.
+    fn refuse(&self, group: u32) {
+        if let Ok(mut refused) = self.refused.lock() {
+            refused.insert(group);
+        }
+        self.refused_ready.notify_waiters();
+    }
+
+    /// Wait until this group is known to be unbuildable, then forget it.
+    ///
+    /// The registration happens **before** the re-check so a refusal that lands
+    /// between the two is seen rather than missed — the same ordering `ready`
+    /// relies on.
+    async fn refused(&self, group: u32) {
+        loop {
+            let notified = self.refused_ready.notified();
+            if self.take_refused(group) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Whether this group was refused, clearing the mark.
+    fn take_refused(&self, group: u32) -> bool {
+        self.refused
+            .lock()
+            .is_ok_and(|mut refused| refused.remove(&group))
+    }
+
+    /// Hand a channel over, and wake every pairing waiting for one.
+    ///
+    /// `notify_waiters` rather than `notify_one`: each waiter re-reads the queue,
+    /// so the wake-up is a hint that the state changed, not a hand-off of one item.
+    async fn push(&self, group: u32, channel: C) -> Result<(), ()> {
+        self.tx.send((group, channel)).await.map_err(|_| ())?;
+        // Stamped here as well as in the claim path: on an `mhd` lane a visitor's
+        // channel is a direct stream and arrives through this one, so a window
+        // that only saw the other path measured nothing at all.
+        crate::transport::stats::note_wake();
+        self.ready.notify_waiters();
+        Ok(())
+    }
+
+    /// Hand a channel to the pairing that named its group, or to the shared
+    /// queue when that pairing is gone.
+    ///
+    /// Only the multiplexed tunnel path names a group: a direct channel and a
+    /// transparent lane have no stripe request behind them.
+    ///
+    /// The delivery is a one-slot channel per group: a `send` succeeds only if
+    /// the pairing is still waiting, so a channel whose visitor gave up falls
+    /// through to the shared queue instead of being dropped — a channel is a
+    /// scarce resource and the next visitor can use it.
+    async fn deliver(&self, group: u32, channel: C) -> Result<(), ()> {
+        if group != 0 {
+            let waiter = self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&group);
+            if let Some(waiter) = waiter {
+                match waiter.try_send(channel) {
+                    Ok(()) => {
+                        crate::transport::stats::note_claimed();
+                        crate::transport::stats::note_wake();
+                        // **When the channel became available to its pairing.** The
+                        // send wakes the one task waiting on this group, so the
+                        // distance from here to that task's own take is the wake-up
+                        // itself — the interval the pairing's `wait_us` has left over
+                        // once the open and this end's setup are removed.
+                        if crate::transport::stats::enabled() {
+                            let deliver_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            tracing::info!(group, deliver_ms, "mhd channel delivered");
+                        }
+                        // Deliberately **no** `notify_waiters` here. The send
+                        // itself wakes the one pairing that named this channel,
+                        // and waking the others would leave the thundering herd
+                        // in place: it was ten wakes per arrival even after the
+                        // delivery became targeted, because the blanket notify
+                        // still fired. The shared queue's waiters have nothing
+                        // to learn from a channel that was never theirs.
+                        return Ok(());
+                    }
+                    // Full: the pairing has not taken its last one yet. Closed:
+                    // it gave up. Both fall through to the shared queue.
+                    Err(mpsc::error::TrySendError::Full(channel)) => {
+                        return self.push(group, channel).await;
+                    }
+                    // The pairing that named this group has gone, so nobody is
+                    // waiting to read this channel. It is counted and given back
+                    // to the shared queue rather than dropped: a dropped channel
+                    // is a visitor whose receive window never opens, which is what
+                    // the release sweep's dead stages look like from the sender.
+                    Err(mpsc::error::TrySendError::Closed(channel)) => {
+                        crate::transport::stats::note_dead_group();
+                        return self.push(group, channel).await;
+                    }
+                }
+            }
+        }
+        crate::transport::stats::note_shared();
+        self.push(group, channel).await
+    }
+
+    /// Whether no channel can arrive any more: the producer side is gone.
+    ///
+    /// The queue owns both ends, so this is the honest form of a receiver's own
+    /// `is_closed` — a property of the producer, not of a handle someone kept.
+    #[cfg(all(test, feature = "multiplex"))]
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Lock, look, unlock. `Err` means the producer side is gone, so no channel
+    /// can arrive again.
+    fn try_take(&self) -> Result<Option<(u32, C)>, ()> {
+        let mut rx = self
+            .rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match rx.try_recv() {
+            Ok(channel) => Ok(Some(channel)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(()),
+        }
+    }
+
+    /// Take one channel for `group`: its own first, then the shared pool.
+    ///
+    /// The shared look comes second on purpose. A channel hand-off is a scarce
+    /// resource, and a pairing that can be served by one already in the pool
+    /// should be — that is the fast path this queue has always had. What is new
+    /// is that when the pool is empty the pairing waits for **its own** channel
+    /// instead of for whichever one happens to arrive next, so a visitor whose
+    /// channel is slow no longer has it delivered to somebody else and then
+    /// waits behind that visitor's.
+    /// Note that a pairing has taken its channel, from **any** exit of `take_for`.
+    ///
+    /// The three exits are a claim hit, a shared-queue hit and the `select!` arm that
+    /// waits on the claim; stamping only one of them is how this file twice concluded
+    /// the pairing never took its own channel.
+    fn note_taken(group: u32) {
+        if !crate::transport::stats::enabled() {
+            return;
+        }
+        let take_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        tracing::info!(group, take_ms, "mhd channel taken");
+    }
+
+    async fn take_for(&self, group: u32) -> Option<C> {
+        // Registered before the first look, so a delivery landing between the
+        // look and the wait is not lost.
+        let mut claim = if group == 0 {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel::<C>(1);
+            self.groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(group, tx);
+            Some(rx)
+        };
+        loop {
+            if let Some(rx) = claim.as_mut()
+                && let Ok(channel) = rx.try_recv()
+            {
+                Self::note_taken(group);
+                self.unclaim(group);
+                return Some(channel);
+            }
+            match self.try_take() {
+                Ok(Some((_, channel))) => {
+                    Self::note_taken(group);
+                    self.unclaim(group);
+                    return Some(channel);
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.unclaim(group);
+                    return None;
+                }
+            }
+            crate::transport::stats::note_park();
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Between the enable and the await there is still no gap: the
+            // registration happens in `enable`, and both producers notify after
+            // their push.
+            if claim.is_some() {
+                let rx = claim.as_mut()?;
+                tokio::select! {
+                    item = rx.recv() => {
+                        note_resume();
+                        if item.is_some() {
+                            Self::note_taken(group);
+                        }
+                        self.unclaim(group);
+                        // `None` here means the claim was withdrawn by a
+                        // delivery that could not hand the channel over; the
+                        // shared queue is then the only source left, and losing
+                        // this pairing would drop a visitor for nothing.
+                        return item.or_else(|| None);
+                    }
+                    () = notified => note_resume(),
+                }
+            } else {
+                notified.await;
+                note_resume();
+            }
+        }
+    }
+
+    /// Withdraw a claim: the pairing gave up, so its group must not keep a slot.
+    fn unclaim(&self, group: u32) {
+        if group == 0 {
+            return;
+        }
+        self.groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+    }
+
+    /// Take one channel, waiting for as long as the caller's own budget decides.
+    async fn take(&self) -> Option<(u32, C)> {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_take() {
+                Ok(Some(channel)) => return Some(channel),
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+            notified.await;
+        }
+    }
 }
 
 #[instrument(skip_all)]
 async fn run_tcp_connection_pool<C>(
     l: TcpListener,
     sock_opts: SocketOpts,
-    data_ch_rx: mpsc::Receiver<C>,
+    data_ch_rx: SharedChannels<C>,
     data_ch_req_tx: mpsc::UnboundedSender<DataChannelRequest>,
     mut shutdown_rx: broadcast::Receiver<bool>,
     mut control_task: tokio::task::JoinHandle<()>,
@@ -3231,19 +4197,39 @@ where
     let mut backoff = backoff_builder.build();
     let listen_notice = RepeatNotice::new();
 
-    let data_ch_rx: SharedChannels<C> = std::sync::Arc::new(tokio::sync::Mutex::new(data_ch_rx));
-    // A striped gather is atomic by construction: K channels consumed by one
-    // visitor, all or none. Concurrent unstriped pairings take channels one by
-    // one from the shared queue and cannot interfere with each other, but a
-    // gather in flight must not steal the channel a waiting unstriped visitor
-    // was promised — so the striped path holds this lock for the whole group.
     let stripe_gather = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let arrival = std::sync::Arc::new(ArrivalStats::default());
     let pool = VisitorPool {
         data_ch_rx,
         data_ch_req_tx: data_ch_req_tx.clone(),
         stripe_gather,
         plan,
+        arrival: std::sync::Arc::clone(&arrival),
     };
+    // One line a second while the switch is on, which is the cadence the main
+    // stats line already uses. Ten seconds was chosen for a staged run's
+    // 150-second stage and is wrong for everything else: `churn-16` is a
+    // five-second cell, so a ten-second window never closed and the line never
+    // appeared — an instrument coarser than the thing it measures, which is the
+    // fourth time this cycle has made that mistake. A second's samples are
+    // enough to read a distribution, and one line a second is one line a second.
+    // The task ends with the pool.
+    {
+        let arrival = std::sync::Arc::clone(&arrival);
+        let mut shutdown = shutdown_rx.resubscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.recv() => return,
+                    () = time::sleep(Duration::from_secs(1)) => {
+                        if crate::transport::stats::enabled() {
+                            report_arrivals(&arrival);
+                        }
+                    }
+                }
+            }
+        });
+    }
     let visitor_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VISITORS));
     // The control task's liveness as a shareable signal. A `JoinHandle` cannot
     // be cloned and polling one from several tasks is not allowed, so one
@@ -3309,6 +4295,17 @@ where
                 }
                     Some(Ok((incoming, addr))) => {
                         listen_notice.clear();
+                        // The visitor's clock starts here, before anything this
+                        // end does: every later stamp is measured from the
+                        // kernel handing us the socket, which is the only
+                        // instant both ends agree on for "the visitor arrived".
+                        let arrival = Arrival {
+                            accepted_at: std::time::Instant::now(),
+                            stats: std::sync::Arc::clone(&arrival),
+                            first_byte_at: std::sync::Arc::new(
+                                std::sync::Mutex::new(None),
+                            ),
+                        };
                         debug!("New visitor from {}", addr);
                         // The visitor socket gets the same latency-friendly
                         // defaults as the rest of the forwarding path.
@@ -3318,9 +4315,12 @@ where
                             serve_tcp_visitor(
                                 incoming,
                                 pool.clone(),
-                                shutdown_rx.resubscribe(),
-                                control_alive_rx.clone(),
+                                Stops {
+                                    shutdown: shutdown_rx.resubscribe(),
+                                    control: control_alive_rx.clone(),
+                                },
                                 permit,
+                                arrival,
                             )
                             .instrument(Span::current()),
                         );
@@ -3343,11 +4343,15 @@ struct VisitorPool<C> {
     /// How to ask the client for one more (or K more) data channels, named as
     /// a group when they are a visitor's stripes.
     data_ch_req_tx: mpsc::UnboundedSender<DataChannelRequest>,
-    /// Held for the whole gather, so a striped group's K channels stay atomic.
+    /// Held for the whole pairing only when the start width is above one — a
+    /// test or a measurement, never production (see `serve_tcp_visitor`).
     stripe_gather: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// The server-wide stripe plan: the target this visitor's group is sized
-    /// to, and the plan whose backpressure signal grows it.
+    /// The server-wide stripe plan. Retained for the growth step's policy
+    /// constants; a visitor's width no longer comes from it (see
+    /// `serve_tcp_visitor`).
     plan: Arc<crate::stripe::StripePlan>,
+    /// Each visitor's arrival split, for the periodic summary.
+    arrival: std::sync::Arc<ArrivalStats>,
 }
 
 impl<C> Clone for VisitorPool<C> {
@@ -3357,8 +4361,261 @@ impl<C> Clone for VisitorPool<C> {
             data_ch_req_tx: self.data_ch_req_tx.clone(),
             stripe_gather: std::sync::Arc::clone(&self.stripe_gather),
             plan: Arc::clone(&self.plan),
+            arrival: std::sync::Arc::clone(&self.arrival),
         }
     }
+}
+
+/// The visitor's read half, stamped so "its first byte was late" splits into
+/// the two waits behind it.
+///
+/// A visitor's arrival is stamped at `accept` and its channel pairing when the
+/// group starts; the third stamp is the first read that returns bytes. The
+/// three answer different questions: `accept → paired` is the pool having no
+/// channel ready, and `paired → first byte` is either a forwarding loop that
+/// did not get scheduled or a backend that did not answer. A single
+/// `setup_p99_ms` in a bench run says a visitor was slow; this says which of
+/// the three it was, on the same connection.
+///
+/// Off unless `MOLEHILL_MHD_STATS=1` (the carrier's own stats switch), so a
+/// healthy run never reads a clock for it.
+struct FirstByte<R> {
+    inner: R,
+    arrival: Arrival,
+    paired_at: std::time::Instant,
+    logged: bool,
+    polled: bool,
+}
+
+impl<R> FirstByte<R> {
+    const fn new(inner: R, arrival: Arrival, paired_at: std::time::Instant) -> Self {
+        Self {
+            inner,
+            arrival,
+            paired_at,
+            logged: false,
+            polled: false,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstByte<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.polled {
+            self.polled = true;
+            crate::transport::stats::note_visitor_polled();
+        }
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.logged
+            && matches!(poll, std::task::Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+        {
+            crate::transport::stats::note_visitor_fed();
+        }
+        if !self.logged
+            && matches!(poll, std::task::Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+        {
+            self.logged = true;
+            if crate::transport::stats::enabled() {
+                let now = std::time::Instant::now();
+                let setup = now.duration_since(self.arrival.accepted_at);
+                let after_pairing = now.duration_since(self.paired_at);
+                let paired = setup.saturating_sub(after_pairing);
+                self.arrival.stats.note(
+                    u32::try_from(paired.as_micros()).unwrap_or(u32::MAX),
+                    u32::try_from(after_pairing.as_micros()).unwrap_or(u32::MAX),
+                );
+                // The far end of the echo's round trip: the write half reads this
+                // to close the interval `EchoStamp` measures.
+                *self
+                    .arrival
+                    .first_byte_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+                if after_pairing >= std::time::Duration::from_millis(100) {
+                    debug!(
+                        setup_us = u64::try_from(setup.as_micros()).unwrap_or(u64::MAX),
+                        paired_us = u64::try_from(paired.as_micros()).unwrap_or(u64::MAX),
+                        after_pairing_us =
+                            u64::try_from(after_pairing.as_micros()).unwrap_or(u64::MAX),
+                        "visitor's first byte was late: after pairing"
+                    );
+                }
+            }
+        }
+        poll
+    }
+}
+
+/// Times one visitor's echo: from the request byte the forwarding loop read to
+/// the first byte it wrote back to that same visitor.
+///
+/// The interval every other instrument in this file stops short of. `FirstByte`
+/// says when a request arrived and the group's send loop says when a frame left,
+/// but the visitor's own clock keeps running until the *reply* comes back through
+/// the client, the backend and the carrier — and a cell can read tens of
+/// milliseconds while every stage inside the arrival reads microseconds only if
+/// the time is in that return leg. Wrapping the write half is what puts a stamp
+/// on this side of it.
+struct EchoStamp<W> {
+    inner: W,
+    first_byte_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    logged: bool,
+}
+
+impl<W> EchoStamp<W> {
+    fn new(
+        inner: W,
+        first_byte_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    ) -> Self {
+        Self {
+            inner,
+            first_byte_at,
+            logged: false,
+        }
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for EchoStamp<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if !self.logged
+            && matches!(poll, std::task::Poll::Ready(Ok(n)) if n > 0)
+            && crate::transport::stats::enabled()
+        {
+            self.logged = true;
+            if let Some(at) = *self
+                .first_byte_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                crate::transport::stats::note_echo(at.elapsed());
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// What a visitor's arrival cost, split at its pairing, for the periodic line.
+///
+/// A single sample says only that one visitor was slow, and a threshold line
+/// cannot say where the mass is: the tail this exists to explain is twenty
+/// milliseconds, which no 100 ms threshold would ever print. So each visitor
+/// records two numbers — `accept → paired` (the pool had no channel) and
+/// `paired → first byte` (the forwarding loop or the backend did not answer) —
+/// and the pool prints their percentiles every ten seconds.
+///
+/// Only fed while `MOLEHILL_MHD_STATS=1` is set, so a default run pays nothing.
+/// The vector is bounded: a window that fills it drops the rest rather than
+/// growing without limit, and the count beside the percentiles says so.
+#[derive(Default)]
+struct ArrivalStats {
+    samples: std::sync::Mutex<Vec<(u32, u32)>>,
+}
+
+/// The most arrivals one reporting window keeps.
+const ARRIVAL_WINDOW_MAX: usize = 65_536;
+
+impl ArrivalStats {
+    fn note(&self, paired_us: u32, first_us: u32) {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if samples.len() < ARRIVAL_WINDOW_MAX {
+            samples.push((paired_us, first_us));
+        }
+    }
+
+    /// Take the window's samples and leave it empty.
+    fn drain(&self) -> Vec<(u32, u32)> {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *samples)
+    }
+}
+
+/// Print one window of arrival splits: both halves, three points each.
+///
+/// `p50` and `p99` rather than a mean on purpose: the question is whether the
+/// mass or the tail moved, and a mean answers neither.
+fn report_arrivals(stats: &ArrivalStats) {
+    let samples = stats.drain();
+    if samples.is_empty() {
+        return;
+    }
+    let mut paired: Vec<u32> = samples.iter().map(|(p, _)| *p).collect();
+    let mut first: Vec<u32> = samples.iter().map(|(_, f)| *f).collect();
+    paired.sort_unstable();
+    first.sort_unstable();
+    info!(
+        n = samples.len(),
+        paired_p50_us = crate::transport::stats::pct_us(&paired, 50, 100),
+        paired_p99_us = crate::transport::stats::pct_us(&paired, 99, 100),
+        paired_max_us = paired.last().copied().unwrap_or(0),
+        first_p50_us = crate::transport::stats::pct_us(&first, 50, 100),
+        first_p99_us = crate::transport::stats::pct_us(&first, 99, 100),
+        first_max_us = first.last().copied().unwrap_or(0),
+        "visitor arrival, split at the pairing"
+    );
+}
+
+/// One visitor's arrival: when the kernel handed over the socket, and where its
+/// split is recorded.
+///
+/// One value rather than two parameters because the pair travels together from
+/// the accept loop to the forwarding loop, and every hop in between already
+/// carries enough to be readable.
+#[derive(Clone)]
+struct Arrival {
+    accepted_at: std::time::Instant,
+    stats: std::sync::Arc<ArrivalStats>,
+    /// When this visitor's first request byte was read, once it has been.
+    ///
+    /// Shared with the visitor's *write* half so one arrival can be timed end to
+    /// end inside the server: from the byte the forwarding loop read to the byte
+    /// it wrote back. Everything else this file measures stops at one side of
+    /// that boundary — which is how a cell can report tens of milliseconds while
+    /// every stage inside the arrival reads microseconds.
+    first_byte_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+/// The two ways a pairing can stop before it forwards anything: the pool is
+/// shutting down, or the control session that owns its channels ended.
+///
+/// One value rather than two parameters because both are polled in the same
+/// `select!` and both end the visitor the same way — and because the pairing
+/// already carries the queue, the request sink, the plan and the visitor's own
+/// start stamp; a fourth handle would make the signature about bookkeeping.
+struct Stops {
+    shutdown: broadcast::Receiver<bool>,
+    control: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Pair one accepted visitor with its data channels and start the forward.
@@ -3372,20 +4629,28 @@ impl<C> Clone for VisitorPool<C> {
 async fn serve_tcp_visitor<C>(
     incoming: TcpStream,
     pool: VisitorPool<C>,
-    mut shutdown_rx: broadcast::Receiver<bool>,
-    mut control_alive: tokio::sync::watch::Receiver<bool>,
+    mut stops: Stops,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    arrival: Arrival,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // Every visitor is a stripe group; the target starts at one and grows
-    // when a group reports path backpressure, so a quiet path pays one
-    // channel and a busy one spreads.
-    let target = pool.plan.target();
-    // A multi-stripe gather is atomic: hold the group lock for the whole
-    // attempt so concurrent visitors cannot interleave their K channels. A
-    // one-channel group takes one item from the shared queue (already atomic)
-    // and must not serialize every visitor behind a slow peer.
+    // A visitor starts on **one** channel. The width a visitor needs is a
+    // property of its own traffic — a bulk transfer that parks its sender wants
+    // another channel, an interactive request never does — so it cannot be
+    // decided before the visitor's first byte, and a global target decided it
+    // for every visitor at once. Measured (2026-11-01, `churn-16`, one build):
+    // starting on four channels instead of one cost 8x the arrival latency with
+    // no bulk traffic in the run (`HANDOFF.md`, "the stripe width is the arrival
+    // tail"). The start width is the internal measurement override
+    // (`initial_stripes`), 1 in production.
+    let target = crate::stripe::initial_stripes();
+    crate::transport::stats::note_visitor_accepted();
+    // A multi-stripe start is atomic only for tests and measurements that ask
+    // for one: hold the group lock so two such pairings cannot interleave their
+    // K channels. Production's one-channel pairing takes one item from the
+    // shared queue (already atomic) and never touches the lock, so it cannot
+    // serialize visitors behind each other.
     let _gather = if target > 1 {
         Some(pool.stripe_gather.lock().await)
     } else {
@@ -3393,42 +4658,65 @@ async fn serve_tcp_visitor<C>(
     };
     // The boolean told the accept loop to stop; for one visitor both
     // outcomes are "nothing left to do here".
-    if let Err(e) = pair_striped_group(
+    // The outcome, per visitor, in the span that carries its address. Until this
+    // line existed a visitor could be accepted, wait, and be dropped without a
+    // single sentence naming it: the pairing logs a success and logs a failed
+    // attempt budget, and every other exit — the pool stopping, a channel that
+    // breaks mid-gather — was silent. That is the shape the bulk wedge has: four
+    // visitors with megabytes queued, no pairing failure in the log, no stall,
+    // no receive backlog on either side, and no send loop waiting on them.
+    let outcome = pair_striped_group(
         incoming,
         target,
         &pool.data_ch_rx,
         &pool.data_ch_req_tx,
         Arc::clone(&pool.plan),
-        &mut shutdown_rx,
-        &mut control_alive,
+        &mut stops,
+        arrival,
     )
-    .await
-    {
-        debug!("Striped pairing failed: {e:#}");
+    .await;
+    match &outcome {
+        Ok(started) => debug!(stop_pool = started, "visitor forwarding returned"),
+        Err(e) => debug!("Striped pairing failed: {e:#}"),
     }
+    crate::transport::stats::note_pairing_done();
 }
 
-/// Pair one visitor connection with a stripe group: gather `stripe_count`
-/// healthy data channels, announce each one as a stripe of the group, and
-/// spawn the group's forwarding.
+/// Pair one visitor connection with its data channels and start the group's
+/// forwarding.
 ///
-/// The caller holds the stripe-gather lock for the whole call, which is what
-/// keeps a gather atomic: concurrent unstriped pairings take channels one by
-/// one and cannot interfere with each other, but two gathers in flight would
-/// interleave their K channels and produce two broken groups.
+/// Called with a count of one: the visitor's width is decided by its own
+/// traffic later, not here (see `serve_tcp_visitor`). The multi-channel loop is
+/// kept because the same code pairs one channel either way, and a broken pooled
+/// channel still discards the attempt and retries under a fresh group id.
 ///
 /// The requests name the group (see [`DataChannelRequest::Stripe`]), so the
-/// client can place the K channels on K distinct tunnels. The index a request
-/// carries is the slot the stripe will take *when it arrives*: the gather
-/// labels channels in arrival order, and the client learns its real index from
-/// `StartForwardStripedTcp` — nothing about the pairing depends on a request's
-/// index coming back with it.
+/// client can place each channel on a tunnel the group does not already
+/// occupy. The index a request carries is the slot the stripe will take *when
+/// it arrives*: the pairing labels channels in arrival order, and the client
+/// learns its real index from `StartForwardStripedTcp` — nothing about the
+/// pairing depends on a request's index coming back with it.
 ///
-/// Returns `Ok(true)` when the control channel ended mid-gather (the pool must
-/// stop) and `Ok(false)` once the group is forwarding. A broken pooled
-/// channel discards the whole attempt — the client already parked the
-/// group's stripes, and a retry under a fresh group id is the only way to
-/// keep the indices consistent.
+/// The budget expired with nothing to pair: one line, with the attempt count.
+fn note_expired(
+    attempts: usize,
+    group: u32,
+    stripes: usize,
+    gathered: usize,
+    started: std::time::Instant,
+) {
+    debug!(
+        attempts,
+        group,
+        stripes,
+        gathered,
+        waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "pairing budget expired with no data channel"
+    );
+}
+
+/// Returns `Ok(true)` when the control channel ended mid-pairing (the pool must
+/// stop) and `Ok(false)` once the group is forwarding.
 ///
 /// Every way an attempt can end without forwarding **releases its group** on
 /// the client: the stripes parked there are channels the pool has already
@@ -3436,25 +4724,69 @@ async fn serve_tcp_visitor<C>(
 /// release is a request like any other (see
 /// [`DataChannelRequest::ReleaseGroup`]), so it travels the same ordered
 /// control sink the requests did.
+/// Note, in absolute epoch milliseconds, when a pairing's requests left for the
+/// client.
+///
+/// Absolute because the other end's stamps are: `client.got_ms - ask_ms` for the
+/// same group is the control hop, and the rest of the pairing's `wait_us` is the
+/// client's own open plus the channel's arrival. Its own function, above the
+/// `#[instrument]` attribute, because `pair_striped_group` is at its line budget
+/// and an attribute has to stay attached to the function it describes.
+fn note_pairing_request(group: u32) {
+    if !crate::transport::stats::enabled() {
+        return;
+    }
+    let ask_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    tracing::info!(group, ask_ms, "mhd pairing request");
+}
+
+/// Note the two waits a pairing's line used to print only as a five-millisecond
+/// tail (§4.19): the pairing's own wait for a channel, and the interval between
+/// the visitor's connection being accepted and the pairing beginning — the one
+/// interval on the release cell with no distribution behind it (§4.27).
+fn note_waits(
+    first_take_us: Option<u64>,
+    paired: std::time::Duration,
+    pairing_started: std::time::Instant,
+    accepted_at: std::time::Instant,
+) {
+    crate::transport::stats::note_pair_wait(first_take_us.unwrap_or_else(|| micros(paired)));
+    crate::transport::stats::note_accept_wait(micros(pairing_started.duration_since(accepted_at)));
+}
+
 #[instrument(skip_all, fields(stripes = stripe_count))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the gather loop is one algorithm: asking, waiting, parking and releasing a \n              stripe belong together, and the ask's line puts it one over the limit \n              (`HANDOFF.md` §0). Splitting it is a refactor for its own commit."
+)]
 async fn pair_striped_group<C>(
     incoming: TcpStream,
     stripe_count: usize,
     data_ch_rx: &SharedChannels<C>,
     data_ch_req_tx: &mpsc::UnboundedSender<DataChannelRequest>,
     plan: Arc<crate::stripe::StripePlan>,
-    shutdown_rx: &mut broadcast::Receiver<bool>,
-    control_alive: &mut tokio::sync::watch::Receiver<bool>,
+    stops: &mut Stops,
+    arrival: Arrival,
 ) -> Result<bool>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let stripes = u8::try_from(stripe_count).with_context(|| "stripe count exceeds u8")?;
+    // How long the visitor waited, whatever the outcome: the probe's p99 says a
+    // visitor was slow, and this says whether the wait was here.
+    let pairing_started = std::time::Instant::now();
     // Each iteration is one gather attempt under a fresh group id.
+    // **One group per visitor, not per attempt.** The group is the name this end's
+    // channel registry knows the waiter by, and a retry that took a new name could
+    // never receive a channel the previous attempt had already asked the client for:
+    // it arrived at a slot this end had just released and fell through to the shared
+    // queue (`HANDOFF.md` §0).
+    let group = GROUP_IDS.fetch_add(1, Ordering::Relaxed);
+    let group_bytes = group.to_be_bytes();
+    let cmds = stripe_cmds(group_bytes, stripes)?;
     'gather: loop {
-        let group = GROUP_IDS.fetch_add(1, Ordering::Relaxed);
-        let group_bytes = group.to_be_bytes();
-        let cmds = stripe_cmds(group_bytes, stripes)?;
         // One striped request per stripe, before the first wait: the
         // unstriped path asks for its channel this way, and a striped gather
         // that does not ask simply waits for channels nobody was told to
@@ -3462,6 +4794,8 @@ where
         // pre-open nothing, so the gather hung until the visitor's own
         // read timed out). A request the client refuses is answered with
         // nothing at all, which is why the wait below re-asks.
+        let asked = std::time::Instant::now();
+        debug!(group, stripes, "pairing asked for a data channel");
         for index in 0..stripes {
             if data_ch_req_tx
                 .send(stripe_request(group_bytes, index, stripes))
@@ -3470,21 +4804,78 @@ where
                 return Ok(true);
             }
         }
+        let enqueue_us = u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        note_pairing_request(group);
+        debug!(
+            group,
+            stripes,
+            send_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "asking the client for data channels"
+        );
         let mut gathered: Vec<C> = Vec::with_capacity(stripe_count);
         let mut attempts = 0usize;
+        // When the first channel came out of the queue: the boundary between "no
+        // channel existed yet" (request, client open, this end's arrival path) and
+        // "the command had to go out on one that did". One `paired_us` blamed the
+        // handshake for both — see the log site below.
+        let mut first_take_us: Option<u64> = None;
+        // While this visitor waits, its socket is **not read**: the kernel's
+        // receive buffer fills and the sender's window shuts, which is exactly what
+        // a stage that carries nothing looks like from the other end. The budget's
+        // own expiry line carries the group and the wait, because a timer here
+        // would keep a paused-time test's clock from ever advancing.
         loop {
             let next = tokio::select! {
-                _ = shutdown_rx.recv() => None,
-                _ = control_alive.changed() => None,
-                ch = take_channel(data_ch_rx) => ch,
+                _ = stops.shutdown.recv() => None,
+                _ = stops.control.changed() => None,
+                // A refused channel costs **this attempt**, not the visitor: it is
+                // the one failure the gather can see without waiting, so the retry a
+                // budget expiry pays five seconds for can start after a short grace
+                // (§4.460, §4.469).
+                () = data_ch_rx.refused(group) => {
+                    attempts += 1;
+                    debug!(
+                        group,
+                        attempts,
+                        gathered = gathered.len(),
+                        stripe_count,
+                        "a channel of this group was refused; retrying"
+                    );
+                    if attempts >= PAIR_ATTEMPTS {
+                        debug!("Refused {attempts} times; dropping the visitor");
+                        crate::transport::stats::note_pairing_unfed();
+                        data_ch_rx.unclaim(group);
+                        let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
+                        return Ok(false);
+                    }
+                    // The refusal says the pool had nothing **now**, not that it never
+                    // will: re-asking at once spins a saturated pool and leaves a
+                    // channel parked per attempt. Short next to the budget it replaces.
+                    time::sleep(PAIR_RETRY_GRACE).await;
+                    if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                ch = data_ch_rx.take_for(group) => ch,
                 () = time::sleep(PAIR_WAIT_BUDGET) => {
                     // Nothing arrived inside the budget. Only the channels this
                     // group still lacks are asked for again: the ones that
                     // arrived are paired already, and re-asking for those would
                     // open channels no visitor needs.
                     attempts += 1;
+                    // One line per budget that expired. A visitor whose first
+                    // request is answered a budget late pays this whole wait and
+                    // then succeeds on the retry, so the only symptom is a
+                    // latency the operator sees and the log, until this, did not.
+                    note_expired(attempts, group, stripe_count, gathered.len(), pairing_started);
                     if attempts >= PAIR_ATTEMPTS {
                         debug!("No data channel after {attempts} requests; dropping the visitor");
+                        crate::transport::stats::note_pairing_unfed();
+                        // The group is abandoned: a channel that names it must
+                        // fall through to the shared queue rather than be
+                        // delivered to a pairing that no longer exists.
+                        data_ch_rx.unclaim(group);
                         // The stripes that did arrive are parked on the client.
                         // Release the group before the visitor goes: its
                         // channels must come back to the pool now, not when the
@@ -3495,27 +4886,34 @@ where
                     // The stripes still missing are the slots from the next
                     // arrival on: the channels already gathered took the slots
                     // before them.
-                    let next = u8::try_from(gathered.len())
-                        .with_context(|| "stripe index exceeds u8")?
-                        .min(stripes);
-                    for index in next..stripes {
-                        if data_ch_req_tx
-                            .send(stripe_request(group_bytes, index, stripes))
-                            .is_err()
-                        {
-                            return Ok(true);
-                        }
+                    if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
+                        return Ok(true);
                     }
                     continue;
                 }
             };
             let Some(mut ch) = next else {
+                data_ch_rx.unclaim(group);
                 return Ok(true);
             };
-            if write_and_flush(&mut ch, &cmds[gathered.len()])
-                .await
-                .is_ok()
-            {
+            if first_take_us.is_none() {
+                first_take_us =
+                    Some(u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+            let wrote = write_and_flush(&mut ch, &cmds[gathered.len()]).await;
+            if let Err(error) = &wrote {
+                // **The one failure nothing logged.** A channel that is taken and then
+                // fails this five-byte write is released and the whole gather restarts
+                // under a new group id — which is why groups repeat, why `gathered=0`
+                // recurs and why a visitor waits two budgets (`HANDOFF.md` §0).
+                debug!(
+                    group,
+                    stripe = gathered.len(),
+                    %error,
+                    "mhd data channel took a stripe command and broke on it"
+                );
+            }
+            if wrote.is_ok() {
                 gathered.push(ch);
                 if gathered.len() == stripe_count {
                     break;
@@ -3525,20 +4923,118 @@ where
                 // stripes the client already parked for it, and gather a fresh
                 // one. The next iteration's own requests replace the channels
                 // that died with it, so nothing is re-asked here.
+                // The slot is **not** released here: the next attempt asks under the
+                // same group, and a channel already in flight must still land in it.
                 let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
                 drop(gathered);
                 continue 'gather;
             }
         }
-        debug!("Visitor paired with a {stripe_count}-stripe group {group}");
+        let paired = pairing_started.elapsed();
+        note_waits(first_take_us, paired, pairing_started, arrival.accepted_at);
+        report_pairing(&PairingFacts {
+            group,
+            stripes: usize::from(stripes),
+            attempts,
+            accept_us: micros(pairing_started.duration_since(arrival.accepted_at)),
+            enqueue_us,
+            first_take_us: first_take_us.unwrap_or_else(|| micros(paired)),
+            paired_us: micros(paired),
+        });
+        // Joined to the client's line for this group (see `stats::epoch_us`).
+        let at_us = crate::transport::stats::epoch_us();
+        debug!(
+            group,
+            stripe_count, at_us, "Visitor paired with a striped group"
+        );
+        let paired_at = std::time::Instant::now();
         let (read, write) = incoming.into_split();
         // The group reports its own stalls to the plan: a frame that sat
         // parked on the path longer than `STRIPE_BACKPRESSURE` and then moved
         // is this group telling the server that one more stripe would have
         // helped.
-        crate::stripe::spawn_group(read, write, gathered, Some(Arc::clone(&plan)));
+        // The layer's lines carry the pairing's group id: one story, not two.
+        let echo = EchoStamp::new(write, std::sync::Arc::clone(&arrival.first_byte_at));
+        crate::stripe::spawn_group_tagged(
+            FirstByte::new(read, arrival, paired_at),
+            echo,
+            gathered,
+            Some(Arc::clone(&plan)),
+            u64::from(group),
+        );
         return Ok(false);
     }
+}
+
+/// One `INFO` line for a visitor that waited too long for its data channels.
+///
+/// `wait_us` is the request, the client's open and this end's arrival path;
+/// `write_us` is the command going out on a channel that already existed.
+/// Splitting them is what keeps one number from blaming the handshake for a wait
+/// it never owned: on `churn-16` this cell read 1 587 pairings over five
+/// milliseconds against 176 slow client opens, so at least seven in eight of them
+/// were never the open.
+///
+/// `info!` at five milliseconds, like the two other slow-wait lines and behind
+/// the same stats switch: a line nobody captures cannot explain the gate that
+/// reports the SLO breach.
+/// One pairing's phases, as the line below reports them.
+struct PairingFacts {
+    group: u32,
+    stripes: usize,
+    attempts: usize,
+    accept_us: u64,
+    enqueue_us: u64,
+    first_take_us: u64,
+    paired_us: u64,
+}
+
+/// Report one pairing's wait, when it was long enough to matter.
+///
+/// Five milliseconds and the stats switch, exactly like `note_slow_opening`, because
+/// the two halves of one wait must be readable at the same scale: a twenty-millisecond
+/// tail on a two-and-a-half-millisecond median is invisible to a hundred-millisecond
+/// threshold, and that is how this cell's tail stayed unattributed through every
+/// instrument aimed at it.
+///
+/// Its own function because the caller is a hundred lines of gather logic that the lint
+/// counts, and this is the part that only reports.
+fn report_pairing(facts: &PairingFacts) {
+    if facts.paired_us < 5_000 || !crate::transport::stats::enabled() {
+        return;
+    }
+    note_slow_pairing(
+        facts.group,
+        u8::try_from(facts.stripes).unwrap_or(u8::MAX),
+        facts.attempts,
+        (
+            facts.accept_us,
+            facts.enqueue_us,
+            facts.first_take_us,
+            facts.paired_us,
+        ),
+    );
+}
+
+/// Microseconds, clamped: every timestamp in an arrival is a `Duration` that a
+/// debug build can be trusted not to overflow.
+fn micros(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn note_slow_pairing(group: u32, stripes: u8, attempts: usize, facts: (u64, u64, u64, u64)) {
+    let (accept_us, enqueue_us, wait_us, paired_us) = facts;
+    info!(
+        group,
+        stripes,
+        attempts,
+        accept_us,
+        enqueue_us,
+        wait_us,
+        write_us = paired_us.saturating_sub(wait_us),
+        paired_us,
+        "visitor waited for its data channels"
+    );
 }
 
 /// Group ids for striped visitor connections: wrapping is fine — a group is
@@ -3557,6 +5053,47 @@ fn stripe_request(group: [u8; 4], index: u8, count: u8) -> DataChannelRequest {
         index,
         count,
     }
+}
+
+/// Ask for the stripes a gather still lacks, from its next arrival on.
+///
+/// `Ok(true)` means the request sink is gone — the service's control channel
+/// ended — which the caller reports the same way a missing channel is reported.
+fn ask_missing(
+    data_ch_req_tx: &mpsc::UnboundedSender<DataChannelRequest>,
+    group: [u8; 4],
+    stripes: u8,
+    gathered: usize,
+) -> Result<bool> {
+    // **When the request left for the client.** Stamped in absolute epoch
+    // milliseconds so it can be joined with the client's own stamps for the same
+    // group: `client.got_ms - ask_ms` is the control hop, and
+    // `first_take_us - (that hop + the client's open)` is what is left of the
+    // pairing wait that no instrument has explained yet.
+    if crate::transport::stats::enabled() {
+        let ask_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        // `info!` and not `debug!`: the bench runs its subject at INFO, and a
+        // debug line here would never be seen (see `stats::enabled`).
+        tracing::info!(
+            group = u32::from_be_bytes(group),
+            ask_ms,
+            "mhd pairing request"
+        );
+    }
+    let next = u8::try_from(gathered)
+        .with_context(|| "stripe index exceeds u8")?
+        .min(stripes);
+    for index in next..stripes {
+        if data_ch_req_tx
+            .send(stripe_request(group, index, stripes))
+            .is_err()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The per-stripe `StartForwardStripedTcp` commands of one gather attempt,
@@ -3860,7 +5397,7 @@ fn retire_idle_udp_worker(
 async fn run_udp_connection_pool<C>(
     l: Arc<UdpSocket>,
     buffer_size: usize,
-    mut data_ch_rx: mpsc::Receiver<C>,
+    data_ch_rx: SharedChannels<C>,
     data_ch_req_tx: mpsc::UnboundedSender<DataChannelRequest>,
     mut shutdown_rx: broadcast::Receiver<bool>,
     mut control_task: tokio::task::JoinHandle<()>,
@@ -3936,8 +5473,8 @@ where
                 shutting_down.store(true, Ordering::Relaxed);
                 break;
             }
-            maybe_chan = data_ch_rx.recv() => {
-                let Some(mut conn) = maybe_chan else {
+            maybe_chan = data_ch_rx.take() => {
+                let Some((_, mut conn)) = maybe_chan else {
                     shutting_down.store(true, Ordering::Relaxed);
                     break;
                 };
@@ -4044,7 +5581,7 @@ pub(crate) fn udp_drop_stats() -> (u64, u64) {
 }
 
 /// Spawn the periodic UDP line, once per process, when
-/// `MOLEHILL_UDP_STATS` is set. Cumulative counters, like the KCP ones: a
+/// `MOLEHILL_UDP_STATS` is set. Cumulative counters, like the mhd ones: a
 /// reader that knows the window (or takes the first and last line of a run)
 /// gets a drop *rate*, which is the number a queue-depth decision needs.
 ///
@@ -4054,8 +5591,8 @@ pub(crate) fn udp_drop_stats() -> (u64, u64) {
 /// belong to this line rather than to a new one: they *are* the affinity
 /// table, cut by the channel each peer is pinned to.
 ///
-/// Deliberately independent of the KCP stats task: the default carrier is
-/// TCP, so a run can exercise the UDP path without any KCP session existing.
+/// Deliberately independent of the mhd stats task: the default carrier is
+/// TCP, so a run can exercise the UDP path without any mhd session existing.
 fn spawn_udp_stats() {
     if std::env::var_os("MOLEHILL_UDP_STATS").is_none() {
         return;
@@ -4272,6 +5809,24 @@ mod tests {
     /// A lane and a tunnel draw on the **same** session counter, which is what
     /// makes `[server.data].max_tunnels` a bound on the carrier
     /// connections one client holds rather than on one kind of them.
+    /// A health report carries the *change* since the previous one, in all
+    /// three counters. The first cut shadowed the previous `handed` with the
+    /// current one and reported zero bytes handed for ever — the pool's carrier
+    /// rule divides by that number, so the mistake read as "the rule never
+    /// fires" rather than as a bug in the reporter.
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn a_health_report_carries_the_change_since_the_last_one() {
+        assert_eq!(report_delta(None, (10, 2), 1_000), (10, 2, 1_000));
+        assert_eq!(
+            report_delta(Some((10, 2, 1_000)), (25, 7), 9_000),
+            (15, 5, 8_000)
+        );
+        // A counter that went backwards (a session replaced under the same
+        // handle) reports zero, never an underflow.
+        assert_eq!(report_delta(Some((25, 7, 9_000)), (3, 1), 4), (0, 0, 0));
+    }
+
     #[cfg(all(mh_l3_server, feature = "multiplex"))]
     // The module-level waiver cannot carry `expect_used`: this test is gated on
     // three cfgs, so most builds would leave the module's expectation
@@ -4420,22 +5975,87 @@ mod tests {
         assert!(table.contains_key(&peer(1000)));
     }
 
-    /// Build a session holding one service per id, and the queue receivers
+    /// The queue handles one session's services are served from.
+    /// A channel that names a group is delivered to *that* group's pairing.
+    ///
+    /// This is the defect the arrival's tail was made of: a channel used to go
+    /// to whichever pairing took one from the shared queue, so a visitor whose
+    /// own channel was slow had it handed to another visitor and then waited
+    /// behind that visitor's. The measured shape was a pairing p99 of 20.1 ms
+    /// beside a worst channel open of 7.6 ms in the same second, and a pairing
+    /// *median* below the open's — impossible unless channels were being
+    /// exchanged between visitors.
+    #[cfg(feature = "multiplex")]
+    #[tokio::test]
+    async fn a_channel_reaches_the_group_that_named_it() {
+        let queue: std::sync::Arc<ChannelQueue<DataChannel>> = ChannelQueue::pair(4);
+        // Two pairings wait at once, as sixteen concurrent arrivals do.
+        let a = {
+            let queue = std::sync::Arc::clone(&queue);
+            tokio::spawn(async move { queue.take_for(0xAAAA).await.map(|_| ()) })
+        };
+        let b = {
+            let queue = std::sync::Arc::clone(&queue);
+            tokio::spawn(async move { queue.take_for(0xBBBB).await.map(|_| ()) })
+        };
+        // Give both claims a chance to register before anything is delivered.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Group B's channel arrives first: it must go to B, not to A, which has
+        // been waiting longer.
+        assert!(
+            queue
+                .deliver(0xBBBB, probe_data_channel().await)
+                .await
+                .is_ok()
+        );
+        let Ok(Ok(b_took)) = tokio::time::timeout(std::time::Duration::from_millis(200), b).await
+        else {
+            unreachable!("the group that named the channel must be woken")
+        };
+        assert!(b_took.is_some(), "B's own channel must reach B");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), a)
+                .await
+                .is_err(),
+            "A must still be waiting: B's channel is not A's to take"
+        );
+    }
+
+    /// A channel whose group has given up still reaches a visitor.
+    ///
+    /// A channel is a scarce resource — the pool has charged it — so an
+    /// abandoned group must not swallow one. It falls through to the shared
+    /// queue, where the next plain visitor takes it.
+    #[cfg(feature = "multiplex")]
+    #[tokio::test]
+    async fn a_channel_for_an_abandoned_group_falls_through_to_the_queue() {
+        let queue: std::sync::Arc<ChannelQueue<DataChannel>> = ChannelQueue::pair(4);
+        assert!(
+            queue
+                .deliver(0xCCCC, probe_data_channel().await)
+                .await
+                .is_ok()
+        );
+        assert!(
+            queue.try_take().is_ok_and(|taken| taken.is_some()),
+            "a group nobody is waiting for must not hold the channel"
+        );
+    }
+
+    #[cfg(feature = "multiplex")]
+    type Queues = Vec<std::sync::Arc<ChannelQueue<DataChannel>>>;
+
+    /// Build a session holding one service per id, and the queue handles
     /// those services would be served from.
     #[cfg(feature = "multiplex")]
-    fn session_with_services(
-        nonce: Nonce,
-        ids: &[u32],
-    ) -> (
-        RwLock<SessionMap>,
-        Vec<mpsc::Receiver<DataChannel>>,
-        Vec<mpsc::Sender<DataChannel>>,
-    ) {
+    fn session_with_services(nonce: Nonce, ids: &[u32]) -> (RwLock<SessionMap>, Queues, Queues) {
         let mut services = HashMap::new();
         let mut receivers = Vec::new();
         let mut senders = Vec::new();
         for id in ids {
-            let (data_ch_tx, data_ch_rx) = mpsc::channel(4);
+            let queue: std::sync::Arc<ChannelQueue<DataChannel>> = ChannelQueue::pair(4);
             let (request_tx, _request_rx) = mpsc::unbounded_channel();
             let (shutdown_tx, _) = broadcast::channel(1);
             services.insert(
@@ -4443,12 +6063,12 @@ mod tests {
                 ControlChannelHandle {
                     endpoint: "127.0.0.1:0".parse().unwrap(),
                     shutdown: shutdown_tx,
-                    data_channel: data_ch_tx.clone(),
+                    data_channel: std::sync::Arc::clone(&queue),
                     data_ch_req: request_tx,
                 },
             );
-            receivers.push(data_ch_rx);
-            senders.push(data_ch_tx);
+            receivers.push(std::sync::Arc::clone(&queue));
+            senders.push(queue);
         }
         let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, _) = broadcast::channel(1);
@@ -4466,9 +6086,11 @@ mod tests {
     /// The prologue a stream of a multiplexed tunnel opens with: the service,
     /// then the tunnel it rides (see `write_tunnel_prologue`).
     async fn write_prologue(tx: &mut tokio::io::DuplexStream, id: u32) {
-        let mut buf = [0u8; 8];
+        let mut buf = [0u8; 12];
         buf[..4].copy_from_slice(&id.to_be_bytes());
-        buf[4..].copy_from_slice(&1u32.to_be_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_be_bytes());
+        // No group: a plain visitor's channel, which the shared queue serves.
+        buf[8..].copy_from_slice(&0u32.to_be_bytes());
         tx.write_all(&buf).await.unwrap();
         tx.flush().await.unwrap();
     }
@@ -4498,18 +6120,19 @@ mod tests {
     #[tokio::test]
     async fn tunnel_streams_route_by_their_prologue() {
         let nonce = [7u8; HASH_WIDTH_IN_BYTES];
-        let (sessions, mut queues, senders) = session_with_services(nonce, &[1, 2]);
+        let (sessions, queues, senders) = session_with_services(nonce, &[1, 2]);
         let queue_a = senders[0].clone();
         let queue_b = senders[1].clone();
 
         // A registered service's stream lands on *that* service's queue.
         let (mut tx, mut rx) = tokio::io::duplex(64);
         write_prologue(&mut tx, 1).await;
-        let routed = route_tunnel_stream(&mut rx, &sessions, &nonce, &std::sync::OnceLock::new())
-            .await
-            .expect("a registered service must route");
-        assert!(routed.same_channel(&queue_a));
-        assert!(!routed.same_channel(&queue_b));
+        let (routed, _group) =
+            route_tunnel_stream(&mut rx, &sessions, &nonce, &std::sync::OnceLock::new())
+                .await
+                .expect("a registered service must route");
+        assert!(std::sync::Arc::ptr_eq(&routed, &queue_a));
+        assert!(!std::sync::Arc::ptr_eq(&routed, &queue_b));
 
         // An unregistered id is dropped.
         let (mut tx, mut rx) = tokio::io::duplex(64);
@@ -4534,18 +6157,19 @@ mod tests {
         // streams of several services, each routed by its own prologue.
         let (mut tx, mut rx) = tokio::io::duplex(64);
         write_prologue(&mut tx, 2).await;
-        let routed = route_tunnel_stream(&mut rx, &sessions, &nonce, &std::sync::OnceLock::new())
-            .await
-            .expect("the sibling service must route too");
-        assert!(routed.same_channel(&queue_b));
-        assert!(!routed.same_channel(&queue_a));
+        let (routed, _group) =
+            route_tunnel_stream(&mut rx, &sessions, &nonce, &std::sync::OnceLock::new())
+                .await
+                .expect("the sibling service must route too");
+        assert!(std::sync::Arc::ptr_eq(&routed, &queue_b));
+        assert!(!std::sync::Arc::ptr_eq(&routed, &queue_a));
 
         // A stream that routed lands in *that* service's pool queue and in no
         // other, which is what the pool pairing later consumes.
-        routed.send(probe_data_channel().await).await.unwrap();
-        assert!(queues[1].try_recv().is_ok());
+        routed.push(0, probe_data_channel().await).await.unwrap();
+        assert!(queues[1].try_take().is_ok_and(|o| o.is_some()));
         assert!(
-            queues[0].try_recv().is_err(),
+            queues[0].try_take().is_ok_and(|o| o.is_none()),
             "the stream must not reach another service's queue"
         );
 
@@ -4734,12 +6358,14 @@ mod tests {
 
         // A channel queue nobody fills: this gather is the shape of a pool at
         // its ceiling, where the client has no channel to give.
-        let (_ch_tx, ch_rx) = mpsc::channel::<tokio::io::DuplexStream>(8);
-        let data_ch_rx: SharedChannels<tokio::io::DuplexStream> =
-            std::sync::Arc::new(tokio::sync::Mutex::new(ch_rx));
+        let data_ch_rx: SharedChannels<tokio::io::DuplexStream> = ChannelQueue::pair(8);
         let (req_tx, mut req_rx) = mpsc::unbounded_channel();
-        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
-        let (_alive_tx, mut alive_rx) = tokio::sync::watch::channel(true);
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (_alive_tx, alive_rx) = tokio::sync::watch::channel(true);
+        let mut stops = Stops {
+            shutdown: shutdown_rx.resubscribe(),
+            control: alive_rx,
+        };
 
         let session_over = pair_striped_group(
             incoming,
@@ -4747,8 +6373,12 @@ mod tests {
             &data_ch_rx,
             &req_tx,
             std::sync::Arc::new(crate::stripe::StripePlan::new(2)),
-            &mut shutdown_rx,
-            &mut alive_rx,
+            &mut stops,
+            Arrival {
+                accepted_at: std::time::Instant::now(),
+                stats: std::sync::Arc::new(ArrivalStats::default()),
+                first_byte_at: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
         )
         .await
         .unwrap();

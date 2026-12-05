@@ -22,27 +22,27 @@ For example, to build `molehill` with the `client` and `noise` feature:
 cargo build --release --no-default-features --features client,noise
 ```
 
-(Note that the default feature set is `server`, `client`, `noise`,
-`hot-reload`, `multiplex`, `kcp` and `transparent`; `transparent` needs a TUN
+The default feature set is `server`, `client`, `noise`,
+`hot-reload`, `multiplex`, `mhd` and `transparent`; `transparent` needs a TUN
 device — Linux and macOS run both ends, Windows can serve but not claim — and
 pulls the `tun-rs` dependency. `transparent` implies `carrier`, which owns the
-KCP/TCP choice, fallback and lane budget, and `noise`, because the control
+mhd/TCP choice, fallback and lane budget, and `noise`, because the control
 channel that carries its registration is always Noise. A claim's own traffic
 is one connection per lane and never yamux. `multiplex` also implies `carrier`
-for the tunnel pool, and `kcp` implies `multiplex` (a KCP tunnel is a mux
+for the tunnel pool, and `mhd` implies `multiplex` (an mhd tunnel is a mux
 tunnel).
-A Windows server also needs `wintun.dll` at runtime.)
+A Windows server also needs `wintun.dll` at runtime.
 
 The feature graph is additive:
 
-- `carrier` — the data-plane carrier choice and fallback (KCP where `kcp` is
+- `carrier` — the data-plane carrier choice and fallback (mhd where `mhd` is
   enabled, else TCP), independent of yamux. `multiplex` and `transparent` imply
   it; `transparent` also implies `noise` for its control channel.
 - `multiplex` — the yamux tunnel pool; implies `carrier`.
-- `kcp` — KCP-over-UDP tunnels; implies `multiplex`.
+- `mhd` — mhd-over-UDP tunnels; implies `multiplex`.
 
 Dependency features are scoped to the feature that uses them: `noise` enables
-`snow`, `chacha20poly1305`, `base64` and `pin-project`; `kcp` enables `log` and
+`snow`, `chacha20poly1305`, `base64` and `pin-project`; `mhd` enables `log` and
 `thiserror`; `client` enables the proxy and status dependencies; `multiplex`
 enables `parking_lot` and `nohash-hasher`. Tokio is built with only
 `rt-multi-thread`, `macros`, `net`, `io-util`, `sync`, `time`, `signal` and
@@ -51,10 +51,8 @@ enables `parking_lot` and `nohash-hasher`. Tokio is built with only
 Two names exist outside the default set:
 
 - `embedded` — the embedded-device release set: `server`, `client`,
-  `hot-reload` and `noise`, without `multiplex`, `kcp` or `transparent`;
+  `hot-reload` and `noise`, without `multiplex`, `mhd` or `transparent`;
   the release workflow builds it for the embedded targets.
-- `console` — tokio-console instrumentation; a debugging aid, disabled by
-  default, not for production.
 
 Every feature name in `[features]` is public API — `--features <name>` is
 valid for each — and the table is kept in sync with this page by the docs
@@ -81,7 +79,7 @@ executable.
 
 The `release` build profile optimizes for the program's running time, not the binary size.
 
-However, the `minimal` profile enables lots of optimization for the binary size to produce a much smaller binary.
+The `minimal` profile optimizes for binary size and produces a much smaller binary.
 
 For example, to build `molehill` with `client` feature with the `minimal` profile:
 

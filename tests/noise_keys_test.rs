@@ -67,17 +67,6 @@ fn init() {
         .try_init();
 }
 
-fn free_ports<const N: usize>() -> ([u16; N], Vec<std::net::TcpListener>) {
-    let mut ports = [0u16; N];
-    let mut held = Vec::with_capacity(N);
-    for slot in &mut ports {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        *slot = l.local_addr().unwrap().port();
-        held.push(l);
-    }
-    (ports, held)
-}
-
 /// A scratch directory of its own per scenario, so the binary-driven
 /// scenarios cannot see each other's config files.
 fn scratch_dir(name: &str) -> Result<PathBuf> {
@@ -231,7 +220,7 @@ fn write_client(
              default_token = \"{TOKEN}\"\n\
              \n\
              [client.control]\n\
-             default_remote_addr = \"127.0.0.1:{control}\"\n\
+             default_addr = \"127.0.0.1:{control}\"\n\
              \n\
              [client.noise]\n\
              private_key = \"{private}\"\n\
@@ -287,7 +276,7 @@ async fn a_generated_keypair_carries_traffic() -> Result<()> {
     let (client_priv, client_pub) =
         parse_genkey(&String::from_utf8_lossy(&run_genkey(None).stdout))?;
 
-    let ([control, exposed, backend], held) = free_ports::<3>();
+    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
     tokio::spawn(async move {
         if let Err(e) = common::tcp::pingpong_server(format!("127.0.0.1:{backend}")).await {
             panic!("Failed to run the pingpong server for testing: {e:?}");
@@ -420,7 +409,7 @@ async fn a_mismatched_keypair_says_the_handshake_failed() -> Result<()> {
     // the client's static key.
     let (_, other_pub) = parse_genkey(&String::from_utf8_lossy(&run_genkey(None).stdout))?;
 
-    let ([control, exposed, backend], held) = free_ports::<3>();
+    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
     tokio::spawn(async move {
         if let Err(e) = common::tcp::pingpong_server(format!("127.0.0.1:{backend}")).await {
             panic!("Failed to run the pingpong server for testing: {e:?}");

@@ -40,7 +40,7 @@ notes="$(printf '%s\n' "$content" | awk -v prefix="$prefix" '
   index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { insec = 1; next }
   insec && /^## / { exit }
   insec { print }')"
-if ! printf '%s\n' "$notes" | grep -qE '^[^#[:space:]]'; then
+if ! printf '%s\n' "$notes" | grep -E '^[^#[:space:]]' >/dev/null; then
   printf "the '## [%s]' section has no prose (headings only)\n" "$version" >&2
   exit 1
 fi
@@ -48,7 +48,7 @@ fi
 if printf '%s\n' "$content" | awk '
   /^## \[Unreleased\]/ { insec = 1; next }
   insec && /^## / { exit }
-  insec { print }' | grep -qE '^[^[:space:]]'; then
+  insec { print }' | grep -E '^[^[:space:]]' >/dev/null; then
   echo "'## [Unreleased]' still has content; move it into the dated section before tagging" >&2
   exit 1
 fi

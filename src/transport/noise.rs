@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use super::record::Role;
 use super::{AddrMaybeCached, NoiseStream, TcpTransport, Transport};
 use crate::common::owned_write::AsyncWriteOwned;
 use crate::config::{NoiseConfig, TransportConfig};
@@ -21,8 +22,8 @@ pub(crate) const NOISE_PATTERN: &str = "Noise_KK_25519_ChaChaPoly_BLAKE2s";
 
 /// Parsed KK key material: this host's private key and the peer's public key.
 ///
-/// Shared by the TCP transport (control and, when enabled, data) and the KCP
-/// tunnel path, where the same handshake rides on a KCP byte stream instead.
+/// Shared by the TCP transport (control and, when enabled, data) and the mhd
+/// tunnel path, where the same handshake rides on an mhd byte stream instead.
 #[derive(Clone)]
 pub(crate) struct NoiseKeys {
     params: NoiseParams,
@@ -74,7 +75,7 @@ impl NoiseKeys {
     {
         stream.write_all(&[crate::protocol::NOISE_SELECTOR]).await?;
         stream.flush().await?;
-        NoiseStream::handshake(stream, self.builder()?.build_initiator()?)
+        NoiseStream::handshake(stream, self.builder()?.build_initiator()?, Role::Initiator)
             .await
             .with_context(|| "Failed to do noise handshake")
     }
@@ -84,9 +85,59 @@ impl NoiseKeys {
     where
         S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
     {
-        NoiseStream::handshake(stream, self.builder()?.build_responder()?)
+        NoiseStream::handshake(stream, self.builder()?.build_responder()?, Role::Responder)
             .await
             .with_context(|| "Failed to do noise handshake")
+    }
+
+    /// The initiator's handshake carrying `payload` in its opening message,
+    /// answering the stream and the payload the reply carried.
+    ///
+    /// One round trip instead of two: see
+    /// [`NoiseStream::handshake_carrying`].
+    pub(crate) async fn wrap_initiator_carrying<S>(
+        &self,
+        mut stream: S,
+        payload: &[u8],
+    ) -> Result<(NoiseStream<S>, Vec<u8>)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
+    {
+        stream.write_all(&[crate::protocol::NOISE_SELECTOR]).await?;
+        stream.flush().await?;
+        let payload = payload.to_vec();
+        NoiseStream::handshake_carrying(
+            stream,
+            self.builder()?.build_initiator()?,
+            Role::Initiator,
+            move |_| payload,
+        )
+        .await
+        .with_context(|| "Failed to do noise handshake")
+    }
+
+    /// The responder's handshake, whose reply payload `produce` computes from
+    /// the payload the peer's opening message carried.
+    ///
+    /// One round trip instead of two: see
+    /// [`NoiseStream::handshake_carrying`].
+    pub(crate) async fn wrap_responder_carrying<S, F>(
+        &self,
+        stream: S,
+        produce: F,
+    ) -> Result<(NoiseStream<S>, Vec<u8>)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
+        NoiseStream::handshake_carrying(
+            stream,
+            self.builder()?.build_responder()?,
+            Role::Responder,
+            produce,
+        )
+        .await
+        .with_context(|| "Failed to do noise handshake")
     }
 }
 
@@ -117,9 +168,10 @@ impl NoiseTransport {
 impl Transport for NoiseTransport {
     type Acceptor = TcpListener;
     type RawStream = TcpStream;
-    // `snow` supplies the crypto: the ring-accelerated ChaChaPoly data path
-    // is used for the fixed KK handshake; `NoiseStream` wraps the stream in
-    // tokio IO with the u16-framed message format.
+    // `snow` runs the fixed KK handshake (its ChaChaPoly resolved to ring);
+    // the records that follow are sealed by `super::record`, and
+    // `NoiseStream` wraps the stream in tokio IO with the u16-framed record
+    // format.
     type Stream = super::NoiseStream<TcpStream>;
 
     fn new(config: &TransportConfig) -> Result<Self> {

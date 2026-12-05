@@ -104,6 +104,30 @@ def _read_first(paths: tuple) -> str:
     return ""
 
 
+def host_load() -> dict:
+    """The load average the run started under, one/five/fifteen minutes.
+
+    The container's `/proc/loadavg` is the *host's*, and the host is shared: on
+    this project's bench host it has been seen to swing between 1 and 87 inside
+    twenty minutes, which is enough to expire the harness's own five-second
+    preflight and to make a timing test fail in the chain and pass on its own.
+    A run taken in such a window is not evidence, so every run records the load
+    it was taken at and a reader can refuse one that was taken under a crowd.
+    Empty where the file does not exist, which is the same typed absence the
+    rest of this module uses.
+    """
+    try:
+        fields = Path("/proc/loadavg").read_text().split()
+    except OSError:
+        return {}
+    # one, five, fifteen: three fields, and anything shorter is a kernel this
+    # does not understand rather than a load of zero.
+    wanted = 3
+    if len(fields) < wanted:
+        return {}
+    return {"one": fields[0], "five": fields[1], "fifteen": fields[2]}
+
+
 def host_identity() -> dict:
     """The host this run happened on: a *stable* identity, not a name.
 
@@ -443,6 +467,10 @@ def host_calibration(reps: int = CALIBRATION_REPS) -> dict:
     }
 
 
+#: How many times the revision probe tries before it admits it cannot name the commit.
+REVISION_ATTEMPTS = 3
+
+
 def git_revision(exclude: Path | None = None, here: Path | None = None) -> tuple:
     """The revision this run came from, whether the tree is clean, and what is not.
 
@@ -473,20 +501,28 @@ def git_revision(exclude: Path | None = None, here: Path | None = None) -> tuple
     """
     here = Path(__file__).parent if here is None else Path(here)
     rev = "unknown"
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        r = subprocess.run(
-            # No `--broken`: in git 2.47 it appends `-dirty` to the *name*,
-            # which is the conflation this function exists to undo (the verdict
-            # is the second return value, and it excludes the run's own output).
-            [_git(), "describe", "--always"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-            cwd=here,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            rev = r.stdout.strip()
+    # **Tried more than once, because a cold cache is not a tarball.** The first
+    # probe after a host restart once came back `unknown` while every later one named
+    # the commit — and that run then had no usable provenance at all, which is the one
+    # thing a five-hour measurement cannot be short of (`HANDOFF.md` §4 I.1).
+    for attempt in range(REVISION_ATTEMPTS):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            # No `--broken`: in git 2.47 it appends `-dirty` to the *name*, which is
+            # the conflation this function exists to undo (the verdict is the second
+            # return value, and it excludes the run's own output).
+            r = subprocess.run(
+                [_git(), "describe", "--always"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+                cwd=here,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                rev = r.stdout.strip()
+                break
+        if attempt < REVISION_ATTEMPTS - 1:
+            time.sleep(0.5)
     clean = None
     dirty: list = []
     with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -501,7 +537,11 @@ def git_revision(exclude: Path | None = None, here: Path | None = None) -> tuple
             ).stdout.strip()
             or here
         )
-        args = [_git(), "status", "--porcelain", "--", "."]
+        # `--no-optional-locks` keeps `git status` from refreshing the index.
+        # The bench runs under `sudo`, so that refresh would be written by root
+        # and every later `git` command as the normal user would fail with
+        # `.git/index: Permission denied`. Measured, after a run.
+        args = [_git(), "--no-optional-locks", "status", "--porcelain", "--", "."]
         # `:(exclude)` pathspec: everything except the run's own output, stated
         # relative to the repository root the status is run from. A path
         # *outside* the repository cannot be excluded — git exits 128 with

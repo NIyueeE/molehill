@@ -1,10 +1,11 @@
-//! u16-framed Noise record stream over any tokio IO type.
+//! u16-framed record stream over any tokio IO type.
 //!
-//! One Noise transport-mode message per record: a `u16` payload length +
-//! ciphertext (+16-byte tag). Reads are record-oriented; writes encrypt one
-//! record per call. This is the record stream that used to be the
-//! `snowstorm` crate's `NoiseStream`, maintained in-repo since the snow 0.10
-//! upgrade and deliberately leaner than the upstream copy:
+//! One record per message: a `u16` payload length + ciphertext (+16-byte tag).
+//! Reads are record-oriented; writes encrypt one record per call. The cipher is
+//! [`super::record`]'s, keyed from the Noise KK handshake that this module runs
+//! first. This is the record stream that used to be the `snowstorm` crate's
+//! `NoiseStream`, maintained in-repo since the snow 0.10 upgrade and
+//! deliberately leaner than the upstream copy:
 //!
 //! - reads accumulate the length header **and** the ciphertext in one
 //!   buffer — one `poll_read` sweep per record instead of a separate
@@ -21,7 +22,7 @@
 //! - writes encrypt straight into the framing buffer behind the two-byte
 //!   header and address it by index — no per-record `set_len` dance, and no
 //!   `unsafe` anywhere in this module. A transport that takes owned records
-//!   (`AsyncWriteOwned`, KCP's writer channel) gets the record as one
+//!   (`AsyncWriteOwned`, mhd's writer channel) gets the record as one
 //!   `Bytes` instead, which removes the copy at its write boundary;
 //! - the setup path allocates almost nothing: the handshake runs on stack
 //!   buffers (its messages are bounded by the pattern's tokens, well under
@@ -45,20 +46,21 @@ use std::{
 };
 
 use pin_project::pin_project;
-use snow::{HandshakeState, TransportState};
+use snow::HandshakeState;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use bytes::{Bytes, BytesMut};
 
+use super::record::{LENGTH_FIELD, RecordCipher, Role, TAG};
 use crate::common::owned_write::AsyncWriteOwned;
 
-const TAG_LEN: usize = 16;
+const TAG_LEN: usize = TAG;
 /// Largest Noise message: the wire format carries a `u16` length.
 const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
 /// Bound for a *handshake* message (not a record): every pattern the
 /// config accepts stays far below this — see `handshake_with_verifier`.
 const MAX_HANDSHAKE_MESSAGE: usize = 1024;
-const LENGTH_FIELD_LEN: usize = std::mem::size_of::<u16>();
+const LENGTH_FIELD_LEN: usize = LENGTH_FIELD;
 /// Largest on-wire record: the length header plus a maximal ciphertext.
 const MAX_FRAME_LEN: usize = LENGTH_FIELD_LEN + MAX_MESSAGE_LEN;
 /// Sentinel for "the record's length header has not been decoded yet".
@@ -135,12 +137,17 @@ impl Drop for RecordBuffers {
     }
 }
 
-/// Errors the wrapper surfaces: the handshake or transport state machine
-/// failed, or the underlying IO failed.
+/// Errors the wrapper surfaces: the handshake failed, the record keys could not
+/// be derived from it, or the underlying IO failed.
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum NoiseStreamError {
     Snow(snow::Error),
+    /// The handshake finished but its key material would not expand into a
+    /// record key. Unreachable with a 32-byte HKDF extraction, and fatal rather
+    /// than a fallback: sealing under a key nobody derived is worse than
+    /// failing the session.
+    Derivation,
     Io(std::io::Error),
 }
 
@@ -160,6 +167,9 @@ impl std::fmt::Display for NoiseStreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Snow(e) => write!(f, "noise error: {e}"),
+            Self::Derivation => {
+                write!(f, "noise error: the handshake's keys did not derive")
+            }
             Self::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -184,21 +194,89 @@ enum ReadState {
 enum WriteState {
     Idle,
     /// The record `write[start..end]` is being written to
-    /// the inner stream; it carries `payload_len` plaintext bytes.
+    /// the inner stream; it carries `payload_len` plaintext bytes read from
+    /// `call`.
     WritingMessage {
         start: usize,
         end: usize,
         payload_len: usize,
+        call: Call,
     },
     /// An owned record in flight on a `TAKES_OWNED` transport: the
     /// transport has accepted `offset` bytes of `record` (header +
-    /// ciphertext), which carries `payload_len` plaintext bytes.
+    /// ciphertext), which carries `payload_len` plaintext bytes read from
+    /// `call`.
     WritingOwned {
         record: Bytes,
         offset: usize,
         payload_len: usize,
+        call: Call,
     },
     ShuttingDown,
+}
+
+/// Which caller buffer a record in flight was built from.
+///
+/// A write that could not finish left a record on the wire, and the caller may
+/// come back with a *different* buffer — the stripe multiplexer rotates a frame
+/// to another stream after a `Pending`, and a transport whose credit ran out
+/// makes that ordinary. Reporting the old plaintext length for the new buffer
+/// would claim bytes it never held (the stripe wrote 32778 committed bytes onto
+/// an 8202-byte frame and then sliced past its end). The address and length are
+/// the identity a resumed call has: the same slice, handed back after the wake
+/// it registered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Call {
+    at: usize,
+    len: usize,
+}
+
+impl Call {
+    fn of(buf: &[u8]) -> Self {
+        Self {
+            at: buf.as_ptr() as usize,
+            len: buf.len(),
+        }
+    }
+}
+
+/// Seal one record into a buffer of its own, for a transport that takes owned
+/// records.
+///
+/// The channel boundary copy disappears — the record buffer *is* the transport's
+/// buffer — and the only copy left on this path is the AEAD's own. `zeroed` pays
+/// one memset the encrypt immediately overwrites; the alternative (uninitialized
+/// memory handed to the cipher) is not worth an `unsafe` block here.
+fn seal_owned(
+    cipher: &mut RecordCipher,
+    buf: &[u8],
+    payload_len: usize,
+) -> Result<WriteState, std::io::Error> {
+    let mut record = BytesMut::zeroed(LENGTH_FIELD_LEN + payload_len + TAG_LEN);
+    let len = cipher.seal(&buf[..payload_len], &mut record)?;
+    record.truncate(len);
+    Ok(WriteState::WritingOwned {
+        record: record.freeze(),
+        offset: 0,
+        payload_len,
+        call: Call::of(buf),
+    })
+}
+
+/// Seal one record into the pooled framing buffer, for a transport that copies.
+fn seal_in_place(
+    cipher: &mut RecordCipher,
+    buffer: &mut [u8],
+    buf: &[u8],
+    payload_len: usize,
+) -> Result<WriteState, std::io::Error> {
+    let end = cipher.seal(&buf[..payload_len], buffer)?;
+    Ok(WriteState::WritingMessage {
+        start: 0,
+        end,
+        payload_len,
+        call: Call::of(buf),
+    })
 }
 
 #[pin_project]
@@ -207,7 +285,9 @@ pub struct NoiseStream<T> {
     #[pin]
     inner: T,
 
-    transport: TransportState,
+    /// The record layer: AES-256-GCM under keys derived from the handshake
+    /// below (see [`super::record`]).
+    cipher: RecordCipher,
     read_state: ReadState,
     write_state: WriteState,
     write_clean_waker: Option<Waker>,
@@ -224,6 +304,23 @@ pub struct NoiseStream<T> {
 
     /// Decrypt output of the current record: `payload_len` valid bytes.
     payload_len: usize,
+
+    /// The handshake hash this session ended on.
+    ///
+    /// Both ends compute the same value from the same transcript. On its own it
+    /// is **not** a secret — it is the digest of the messages both ends
+    /// exchanged — so it is only ever used as HKDF's salt, never as key
+    /// material: see [`Self::session_roots`].
+    handshake_hash: [u8; 32],
+
+    /// The handshake's two directional secret keys, as Noise split them.
+    ///
+    /// Taken from `dangerously_get_raw_split` the moment the handshake finished,
+    /// which is the same material `into_transport_mode` installs as the
+    /// transport keys. snow names the method "risky" because it exports key
+    /// material; that is precisely what a derivation root needs, and a lane's
+    /// per-stream keys are derived from here (`mhd::cipher::LaneRoot`).
+    split: [[u8; 32]; 2],
 }
 
 impl<T: Debug> Debug for NoiseStream<T> {
@@ -243,6 +340,26 @@ impl<T> NoiseStream<T> {
     pub fn get_inner(&self) -> &T {
         &self.inner
     }
+
+    /// The handshake hash both ends of this session ended on.
+    ///
+    /// The **salt** of a lane's root, never the root: it is public by
+    /// construction, and a key schedule built on it would give away the secrecy
+    /// the per-stream handshake used to provide. See [`Self::session_roots`].
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.handshake_hash
+    }
+
+    /// What a lane's stream keys are derived from: this handshake's secret split
+    /// and its transcript.
+    ///
+    /// The two travel together because neither alone is a root. The split is the
+    /// part an observer cannot compute; the transcript binds every derived key
+    /// to *this* handshake. `mhd::cipher::LaneRoot` mixes them, and a caller that
+    /// has no use for sealing simply does not ask.
+    pub fn session_roots(&self) -> ([[u8; 32]; 2], [u8; 32]) {
+        (self.split, self.handshake_hash)
+    }
 }
 
 impl<T> NoiseStream<T>
@@ -259,34 +376,110 @@ where
     ///
     /// Fails when the peer's frame is malformed or the handshake does not
     /// verify.
-    pub async fn handshake(
+    pub(crate) async fn handshake(
+        inner: T,
+        state: HandshakeState,
+        role: Role,
+    ) -> Result<Self, NoiseStreamError> {
+        // No payload either way: the caller that has something to say on the
+        // opening uses [`Self::handshake_carrying`].
+        let (stream, _theirs) =
+            Self::handshake_carrying(inner, state, role, |_| Vec::new()).await?;
+        Ok(stream)
+    }
+
+    /// Run the handshake with one application payload each way.
+    ///
+    /// `mine` is sent in this end's first handshake message; the payload the
+    /// peer's reply carried is returned beside the stream. That is what lets an
+    /// opening carry its hello in the same flight as the handshake's first
+    /// message and read the peer's answer in the reply — **one round trip
+    /// instead of two**. A channel open measured 2 648 µs, of which 829 µs was
+    /// the hello-and-acknowledgement flight alone, and every arrival pays it.
+    ///
+    /// `mine` is produced by a closure rather than passed as a slice because
+    /// the responder must answer *after* reading the peer's message: it reads
+    /// the initiator's hello, decides, and only then writes its reply. The
+    /// initiator calls the closure before anything is read, so it ignores the
+    /// empty argument.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the peer's frame is malformed, the handshake does not verify,
+    /// or the pattern asks for a second payload (KK writes exactly once each
+    /// way, so this is a guard rather than a reachable case).
+    pub(crate) async fn handshake_carrying<F>(
         mut inner: T,
         mut state: HandshakeState,
-    ) -> Result<Self, NoiseStreamError> {
+        role: Role,
+        produce: F,
+    ) -> Result<(Self, Vec<u8>), NoiseStreamError>
+    where
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
         let mut message = [0u8; MAX_HANDSHAKE_MESSAGE];
         let mut payload = [0u8; MAX_HANDSHAKE_MESSAGE];
         // Taken before the loop so a failed handshake returns the set to the
         // pool through its Drop.
         let bufs = RecordBuffers::take();
+        let mut theirs: Vec<u8> = Vec::new();
+        // The payload this end sends, produced once: the initiator produces it
+        // before its first write (nothing has been read yet), the responder
+        // after its first read. `Option` because the closure is `FnOnce` and
+        // the loop may reach the write act more than once on a longer pattern.
+        let mut produce = Some(produce);
         loop {
             if state.is_handshake_finished() {
-                let transport = state.into_transport_mode()?;
-                return Ok(Self {
-                    inner,
-                    transport,
-                    read_state: ReadState::ReadingRecord,
-                    write_state: WriteState::Idle,
-                    write_clean_waker: None,
-                    bufs,
-                    read_start: 0,
-                    read_filled: 0,
-                    read_expected: UNKNOWN_FRAME_LEN,
-                    payload_len: 0,
-                });
+                // `get_handshake_hash` answers the transcript's digest as a
+                // slice; it is 32 bytes for BLAKE2s and every pattern the
+                // configuration admits.
+                let mut handshake_hash = [0u8; 32];
+                handshake_hash.copy_from_slice(state.get_handshake_hash());
+                // The secret half of the handshake. `dangerously_get_raw_split`
+                // only *derives* — it installs nothing and does not advance the
+                // handshake — so this is the material a Noise transport mode
+                // would install, and the record layer derives its own keys from
+                // it (salted with the transcript above). snow answers it as a
+                // pair of keys; the array is what the derivations mix.
+                let (initiator, responder) = state.dangerously_get_raw_split();
+                let split = [initiator, responder];
+                let cipher = RecordCipher::from_handshake(&split, &handshake_hash, role)
+                    .ok_or(NoiseStreamError::Derivation)?;
+                return Ok((
+                    Self {
+                        inner,
+                        cipher,
+                        read_state: ReadState::ReadingRecord,
+                        write_state: WriteState::Idle,
+                        write_clean_waker: None,
+                        bufs,
+                        read_start: 0,
+                        read_filled: 0,
+                        read_expected: UNKNOWN_FRAME_LEN,
+                        payload_len: 0,
+                        handshake_hash,
+                        split,
+                    },
+                    theirs,
+                ));
             }
 
             if state.is_my_turn() {
-                let len = state.write_message(&[], &mut message)?;
+                // The closure is `FnOnce` and KK writes exactly once each way, so
+                // taking it here consumes it for good. What it produces is sent
+                // *and* answered: the initiator reads its reply's payload from
+                // the peer, and the responder's own answer is the payload it just
+                // produced — a caller that asked for one gets one back.
+                let produce = produce.take().ok_or_else(|| {
+                    NoiseStreamError::Io(std::io::Error::other(
+                        "the handshake pattern asked for a second payload",
+                    ))
+                })?;
+                let out = produce(&theirs);
+                if theirs.is_empty() {
+                    theirs = out.clone();
+                }
+                let len = state.write_message(&out, &mut message)?;
                 // The u16 length field is the wire format's own bound and
                 // snow rejects a larger message, so the conversion cannot
                 // fail; an impossible failure surfaces as a stream error
@@ -309,7 +502,9 @@ where
                     )));
                 }
                 inner.read_exact(&mut message[..len]).await?;
-                state.read_message(&message[..len], &mut payload)?;
+                let n = state.read_message(&message[..len], &mut payload)?;
+                theirs.clear();
+                theirs.extend_from_slice(&payload[..n]);
             }
         }
     }
@@ -327,7 +522,7 @@ where
         let this = self.project();
         let mut inner = this.inner;
         let state = this.write_state;
-        let transport = this.transport;
+        let cipher = this.cipher;
         let write_message_buffer = &mut this.bufs.write;
 
         loop {
@@ -338,67 +533,25 @@ where
                 WriteState::Idle => {
                     let payload_len = buf.len().min(MAX_MESSAGE_LEN - TAG_LEN);
                     if payload_len > 0 && T::TAKES_OWNED {
-                        // The owned-record path: encrypt into a fresh
-                        // buffer and hand the whole record to the
-                        // transport by ownership. The channel boundary
-                        // copy disappears — the record buffer *is* the
-                        // transport's buffer — and the only copy left on
-                        // this path is the AEAD's own. `zeroed` pays one
-                        // memset the encrypt immediately overwrites; the
-                        // alternative (uninitialized memory handed to the
-                        // cipher) is not worth an unsafe block here.
-                        let mut record = BytesMut::zeroed(LENGTH_FIELD_LEN + payload_len + TAG_LEN);
-                        let message_len = transport
-                            .write_message(&buf[..payload_len], &mut record[LENGTH_FIELD_LEN..])
-                            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-                        // `message_len` is bounded by MAX_MESSAGE_LEN
-                        // (u16::MAX); an impossible overrun is an error,
-                        // not a truncated record.
-                        let len = u16::try_from(message_len).map_err(|_| {
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "noise record length exceeds the u16 wire format",
-                            )
-                        })?;
-                        record[..LENGTH_FIELD_LEN].copy_from_slice(&len.to_le_bytes());
-                        record.truncate(LENGTH_FIELD_LEN + message_len);
-                        *state = WriteState::WritingOwned {
-                            record: record.freeze(),
-                            offset: 0,
-                            payload_len,
-                        };
+                        *state = seal_owned(cipher, buf, payload_len)?;
                         continue;
                     }
-                    let message_len = transport
-                        .write_message(
-                            &buf[..payload_len],
-                            &mut write_message_buffer[LENGTH_FIELD_LEN..],
-                        )
-                        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-                    // `message_len` is bounded by MAX_MESSAGE_LEN
-                    // (u16::MAX); an impossible overrun is an error, not
-                    // a truncated record.
-                    let len = u16::try_from(message_len).map_err(|_| {
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "noise record length exceeds the u16 wire format",
-                        )
-                    })?;
-                    write_message_buffer[..LENGTH_FIELD_LEN].copy_from_slice(&len.to_le_bytes());
-                    *state = WriteState::WritingMessage {
-                        start: 0,
-                        end: LENGTH_FIELD_LEN + message_len,
-                        payload_len,
-                    };
+                    *state = crate::transport::stats::around(
+                        crate::transport::stats::enabled(),
+                        &crate::transport::stats::PHASES.seal,
+                        || seal_in_place(cipher, write_message_buffer, buf, payload_len),
+                    )?;
                 }
                 WriteState::WritingMessage {
                     start,
                     end,
                     payload_len,
+                    call,
                 } => {
                     // Copy the small fields out so the state can be
                     // re-assigned below (the match holds a borrow of it).
                     let (start, end, payload_len) = (*start, *end, *payload_len);
+                    let call = *call;
                     let n = ready!(
                         Pin::new(&mut inner).poll_write(cx, &write_message_buffer[start..end])
                     )?;
@@ -409,22 +562,31 @@ where
                         if let Some(waker) = this.write_clean_waker.take() {
                             waker.wake();
                         }
-                        return Poll::Ready(Ok(payload_len));
+                        if call == Call::of(buf) {
+                            return Poll::Ready(Ok(payload_len));
+                        }
+                        // A different buffer than the one this record was built
+                        // from (see [`Call`]): the record is on the wire, and
+                        // this call has to serve the bytes it was given.
+                        continue;
                     }
                     *state = WriteState::WritingMessage {
                         start,
                         end,
                         payload_len,
+                        call,
                     };
                 }
                 WriteState::WritingOwned {
                     record,
                     offset,
                     payload_len,
+                    call,
                 } => {
                     // The `Bytes` handle clone is O(1); the copy ends the
                     // borrow of the state so it can be re-assigned below.
                     let (record, offset, payload_len) = (record.clone(), *offset, *payload_len);
+                    let call = *call;
                     let n = ready!(inner.as_mut().poll_write_owned(cx, record.slice(offset..)))?;
                     let offset = offset + n;
 
@@ -433,12 +595,16 @@ where
                         if let Some(waker) = this.write_clean_waker.take() {
                             waker.wake();
                         }
-                        return Poll::Ready(Ok(payload_len));
+                        if call == Call::of(buf) {
+                            return Poll::Ready(Ok(payload_len));
+                        }
+                        continue;
                     }
                     *state = WriteState::WritingOwned {
                         record,
                         offset,
                         payload_len,
+                        call,
                     };
                 }
             }
@@ -485,7 +651,7 @@ where
 
         let mut inner = this.inner;
         let state = this.read_state;
-        let transport = this.transport;
+        let cipher = this.cipher;
 
         loop {
             match *state {
@@ -528,55 +694,46 @@ where
                             LENGTH_FIELD_LEN + usize::from(u16::from_le_bytes(header));
                     }
 
-                    // The whole record is buffered: decrypt it straight from
-                    // the accumulation buffer.
+                    // The whole record is buffered: open it straight in the
+                    // accumulation buffer — ciphertext and tag are already
+                    // contiguous there, which is the layout `ring` wants — and
+                    // serve the plaintext that lands in place.
                     if *this.read_expected != UNKNOWN_FRAME_LEN
                         && *this.read_filled - *this.read_start >= *this.read_expected
                     {
                         let start = *this.read_start;
-                        let ciphertext = &this.bufs.scratch
-                            [start + LENGTH_FIELD_LEN..start + *this.read_expected];
-                        let plaintext_len = *this.read_expected - LENGTH_FIELD_LEN - TAG_LEN;
-                        *this.read_start += *this.read_expected;
+                        let record_len = *this.read_expected;
+                        *this.read_start += record_len;
                         *this.read_expected = UNKNOWN_FRAME_LEN;
 
-                        if plaintext_len > 0 && read_buf.remaining() >= plaintext_len {
-                            // The caller's buffer holds the whole record:
-                            // decrypt straight into it, no staging copy. The
-                            // plaintext length is known from the ciphertext
-                            // length (a fixed-size tag), so the output region
-                            // can be sized exactly — and
-                            // `initialize_unfilled_to` is a plain slice view
-                            // for the standard `ReadBuf::new` caller (the
-                            // region is already initialized) that only pays
-                            // a memset for `ReadBuf::uninit` callers.
-                            let out = read_buf.initialize_unfilled_to(plaintext_len);
-                            let n = transport
-                                .read_message(ciphertext, out)
-                                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-                            if n > 0 {
-                                read_buf.advance(n);
-                                return Poll::Ready(Ok(()));
-                            }
-                            // Zero plaintext from a non-empty record cannot
-                            // happen with an AEAD; consume and continue.
-                            continue;
+                        let opened = crate::transport::stats::around(
+                            crate::transport::stats::enabled(),
+                            &crate::transport::stats::PHASES.open,
+                            || cipher.open(&mut this.bufs.scratch[start..start + record_len]),
+                        )
+                        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+                        let plaintext = &this.bufs.scratch
+                            [start + LENGTH_FIELD_LEN..start + LENGTH_FIELD_LEN + opened];
+
+                        if opened > 0 && read_buf.remaining() >= opened {
+                            // The caller's buffer holds the whole record: hand
+                            // it the plaintext in one copy, with no staging
+                            // buffer involved.
+                            read_buf.put_slice(plaintext);
+                            return Poll::Ready(Ok(()));
                         }
 
                         // The caller's buffer is smaller than the record (or
-                        // the record is empty): stage the plaintext and
-                        // serve it progressively.
-                        let n = transport
-                            .read_message(ciphertext, &mut this.bufs.payload[..])
-                            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-                        *this.payload_len = n;
-                        if n > 0 {
+                        // the record is empty): stage the plaintext and serve
+                        // it progressively.
+                        if opened > 0 {
+                            this.bufs.payload[..opened].copy_from_slice(plaintext);
+                            *this.payload_len = opened;
                             *state = ReadState::ServingPayload { served: 0 };
-                            continue;
                         }
-                        // A zero-length record carries no bytes for the
-                        // caller: fall through to the next record instead
-                        // of surfacing an EOF-shaped empty read.
+                        // A zero-length record carries no bytes for the caller:
+                        // fall through to the next record instead of surfacing
+                        // an EOF-shaped empty read.
                         continue;
                     }
 
@@ -671,8 +828,8 @@ mod tests {
         let init = Builder::new(params.clone()).build_initiator().unwrap();
         let resp = Builder::new(params).build_responder().unwrap();
         let (c, s) = tokio::join!(
-            NoiseStream::handshake(a, init),
-            NoiseStream::handshake(b, resp)
+            NoiseStream::handshake(a, init, Role::Initiator),
+            NoiseStream::handshake(b, resp, Role::Responder)
         );
         (c.unwrap(), s.unwrap())
     }
@@ -686,10 +843,69 @@ mod tests {
         let init = Builder::new(params.clone()).build_initiator().unwrap();
         let resp = Builder::new(params).build_responder().unwrap();
         let (c, s) = tokio::join!(
-            NoiseStream::handshake(OwnedDuplex(a), init),
-            NoiseStream::handshake(OwnedDuplex(b), resp)
+            NoiseStream::handshake(OwnedDuplex(a), init, Role::Initiator),
+            NoiseStream::handshake(OwnedDuplex(b), resp, Role::Responder)
         );
         (c.unwrap(), s.unwrap())
+    }
+
+    /// Both ends of one session end on the **same** handshake hash.
+    ///
+    /// That is the whole premise of deriving a stream's key from the lane's
+    /// handshake instead of running a second handshake: the two sides must agree
+    /// on the root without another exchange. The test also pins the negative —
+    /// two sessions over the same keys do **not** share a hash — because a root
+    /// that repeats across sessions would make one lane's key derivable from
+    /// another's.
+    #[tokio::test]
+    async fn both_ends_agree_on_the_handshake_hash() {
+        let (c, s) = pair().await;
+        assert_eq!(
+            c.handshake_hash(),
+            s.handshake_hash(),
+            "the initiator and the responder must end on one transcript"
+        );
+        let (c2, _s2) = pair().await;
+        assert_ne!(
+            c.handshake_hash(),
+            c2.handshake_hash(),
+            "two sessions must not share a transcript: a repeated root would let one lane's streams be derived from another's"
+        );
+    }
+
+    /// The same, for the shape production uses: each side carries a payload.
+    ///
+    /// The payloads are part of the transcript, so an implementation that mixed
+    /// them differently on the two ends would still round-trip its own bytes and
+    /// still disagree on the root. This is the variant the lane runs.
+    #[tokio::test]
+    async fn both_ends_agree_with_a_payload_each_way() {
+        let (a, b) = duplex(1024 * 1024);
+        let params: snow::params::NoiseParams =
+            "Noise_NN_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+        let init = Builder::new(params.clone()).build_initiator().unwrap();
+        let resp = Builder::new(params).build_responder().unwrap();
+        let hello = b"hello-in-the-opening-message".to_vec();
+        let answer = b"acknowledgement-in-the-reply".to_vec();
+        let (c, s) = tokio::join!(
+            NoiseStream::handshake_carrying(a, init, Role::Initiator, |_| hello.clone()),
+            NoiseStream::handshake_carrying(b, resp, Role::Responder, |_| answer.clone()),
+        );
+        let (c, carried_by_client) = c.unwrap();
+        let (s, carried_by_server) = s.unwrap();
+        assert_eq!(
+            carried_by_client, answer,
+            "the initiator must read the responder's payload"
+        );
+        assert_eq!(
+            carried_by_server, hello,
+            "the responder must read the initiator's payload"
+        );
+        assert_eq!(
+            c.handshake_hash(),
+            s.handshake_hash(),
+            "a carried payload is part of the transcript; both ends must still agree"
+        );
     }
 
     #[tokio::test]
