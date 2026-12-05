@@ -765,6 +765,24 @@ POOL_ESTABLISHED = re.compile(
     r"pool-stats: tunnel pool established pool=(?P<pool>\S+) "
     r"carrier=\"(?P<carrier>\w+)\" tunnels=(?P<tunnels>\d+)"
 )
+#: The pool's once-a-second line, and the part of it that is an **end-to-end
+#: outcome per carrier**: `returned` streams ended inside that second and
+#: `held_mean_ms` / `held_max_ms` is how long they were held — a connection's own
+#: lifetime, measured by the product on the tunnel that carried it.
+#:
+#: This is the only quality signal that is comparable across the two carriers.
+#: mhd's re-sent share and delivery ratio come from its own ARQ, a TCP tunnel
+#: keeps its retransmits in the kernel, and carried bytes are equalised by the
+#: least-loaded placement — so "is the carrier good enough" can only be asked of
+#: what the streams themselves experienced.
+POOL_TIMELINE = re.compile(
+    r"pool-stats: tunnel pool timeline pool=(?P<pool>\S+) "
+    r"carrier=\"(?P<carrier>\w+)\".*? "
+    # The two millisecond fields arrive quoted: the daemon builds them with
+    # `format!("{:.1}", ..)`, and a `String` field is rendered as a quoted value.
+    r'returned=(?P<returned>\d+) held_mean_ms="?(?P<mean>[\d.]+)"? '
+    r'held_max_ms="?(?P<max>[\d.]+)"?'
+)
 POOL_RESIZED = re.compile(
     r"pool-stats: tunnel pool (?:repaired|reaped dead tunnels) pool=(?P<pool>\S+) "
     r"carrier=\"(?P<carrier>\w+)\" .*? from=(?P<from>\d+) to=(?P<to>\d+)"
@@ -812,6 +830,21 @@ def _apply(state: dict, after, pool, size: int) -> None:
         state["pools"][pool] = size
 
 
+def _outcome(
+    streams: dict, name: str, returned: int, mean_ms: float, max_ms: float
+) -> None:
+    """Add one second's stream outcomes to a carrier's total.
+
+    `returned` streams ended in that second; the product reports their *mean*
+    hold, so the total is `returned x mean` and the mean over the window is
+    derived from the two sums rather than from the per-second means.
+    """
+    slot = streams.setdefault(name, {"done": 0, "ms": 0.0, "max_ms": 0.0})
+    slot["done"] += returned
+    slot["ms"] += returned * mean_ms
+    slot["max_ms"] = max(slot["max_ms"], max_ms)
+
+
 def _count(counts: dict, log: list, kind: str, line: str) -> None:
     """Count one decision inside the window, and keep its line while there is room."""
     counts[kind] = counts.get(kind, 0) + 1
@@ -827,6 +860,7 @@ def _replay(paths: list[Path], since: float, until: float, first: str) -> tuple:
     """
     state: dict = {"carrier": first, "pools": {}}
     start: dict = {"carrier": first, "pools": {}}
+    streams: dict = {}
     counts: dict = {}
     log: list = []
     lines = 0
@@ -837,7 +871,8 @@ def _replay(paths: list[Path], since: float, until: float, first: str) -> tuple:
                 if stamp is None or stamp > until:
                     continue
                 kind, after, pool, size = _carrier_line(line)
-                if kind is None and pool is None:
+                timeline = POOL_TIMELINE.search(line)
+                if kind is None and pool is None and timeline is None:
                     continue
                 _apply(state, after, pool, size)
                 if stamp < since:
@@ -846,7 +881,15 @@ def _replay(paths: list[Path], since: float, until: float, first: str) -> tuple:
                 lines += 1
                 if kind is not None:
                     _count(counts, log, kind, line)
-    return start, state, counts, lines, log
+                if timeline is not None:
+                    _outcome(
+                        streams,
+                        timeline.group("carrier"),
+                        int(timeline.group("returned")),
+                        float(timeline.group("mean")),
+                        float(timeline.group("max")),
+                    )
+    return start, state, counts, lines, log, streams
 
 
 def carrier_events(paths: list[Path], since: float, until: float) -> dict:
@@ -868,9 +911,10 @@ def carrier_events(paths: list[Path], since: float, until: float) -> dict:
     Evidence, never a verdict: an empty event count is a cell where the product
     made no move, which is not the same as a cell nobody read.
     """
+    window_s = round(until - since, 2)
     forced = os.environ.get("MOLEHILL_DATA_CARRIER", "").strip().lower()
     first = "tcp" if forced == "tcp" else "mhd"
-    start, state, counts, lines, log = _replay(paths, since, until, first)
+    start, state, counts, lines, log, streams = _replay(paths, since, until, first)
     pools: dict = {}
     for (pool, name), end in sorted(state["pools"].items()):
         pools.setdefault(pool, {})[name] = {
@@ -878,9 +922,38 @@ def carrier_events(paths: list[Path], since: float, until: float) -> dict:
             "end": end,
         }
     return {
-        "window_s": round(until - since, 2),
+        "window_s": window_s,
         "lines": lines,
         "first_carrier": first,
+        # Per carrier, what the streams that rode it experienced: how many ended
+        # and how long they were held. The mean is over the whole window, so two
+        # carriers in one stage can be read side by side.
+        "stream_ms": {
+            name: {
+                "done": slot["done"],
+                # **The rate is the measurement; the hold time is not.** Measured
+                # on `chatty-shaped` with the carrier forced: mhd's streams per
+                # second fell 234.7 -> 176.0 under the policer while its mean
+                # hold time went 0.872 -> 0.819 ms, and TCP's rate did not move
+                # at all (234.8 -> 235.0). A datagram the policer drops is
+                # re-sent, so one connection does not get slower — fewer of them
+                # finish. Kept beside it because the harsher `udp_starved`
+                # policer *does* move the hold time (0.914 -> 2.039 ms, a 5.35 s
+                # worst case), so the two answer different questions
+                # (HANDOFF.md, "the stream outcome instrument").
+                "rate_s": (
+                    round(slot["done"] / window_s, 1)
+                    if slot["done"] and window_s > 0.0
+                    else None
+                ),
+                "mean_ms": (
+                    round(slot["ms"] / slot["done"], 3) if slot["done"] else None
+                ),
+                "max_ms": round(slot["max_ms"], 3),
+            }
+            for name, slot in sorted(streams.items())
+        }
+        or None,
         "endpoint_carrier": {"start": start["carrier"], "end": state["carrier"]},
         "pools": pools or None,
         "events": dict(sorted(counts.items())),

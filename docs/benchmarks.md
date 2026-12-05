@@ -666,7 +666,45 @@ sudo -n just bench run --profile chatty-lossy --arms control,molehill
 
 Each cell's evidence carries `carrier`, so a run says which carrier the endpoint
 was on at both edges of the stage and which fallback, probe and move events the
-client logged inside it.
+client logged inside it. Its `stream_ms` is the one signal that is comparable
+across the two carriers — how many streams each carrier finished per second, and
+how long it held them (see below).
+
+### An instrument that measures the carrier, and one that does not
+
+"Is the carrier good enough" cannot be read from mhd's own counters: its re-sent
+share and delivery ratio describe the datagram carrier only, a TCP tunnel keeps
+its retransmits in the kernel, and the pool's least-loaded placement equalises
+carried bytes by construction. The pool's own line has the one measurement both
+carriers can produce — how many streams finished, and how long they were held —
+and it is now part of every cell's `carrier` evidence as `stream_ms`.
+
+Forcing one carrier per run on `chatty-shaped` says which half of it works:
+
+| forced carrier | stage | streams/s | mean hold | worst hold |
+|---|---|---|---|---|
+| `mhd` | clean | 234.7 | 0.872 ms | 24.5 ms |
+| `mhd` | `udp_shaped` | **176.0** | 0.819 ms | 24.7 ms |
+| `mhd` | clean again | 216.4 | 0.810 ms | 2.0 ms |
+| `tcp` | clean | 234.8 | 0.712 ms | 1.6 ms |
+| `tcp` | `udp_shaped` | 235.0 | 0.737 ms | 9.4 ms |
+| `tcp` | clean again | 235.0 | 0.722 ms | 1.7 ms |
+
+**The rate separates the carriers; the hold time does not.** Under the policer
+mhd finishes 25 % fewer streams a second while its mean hold time does not rise
+at all — a dropped datagram is re-sent, so one connection does not get slower,
+fewer of them finish — and TCP, which the policer does not touch, does not move
+on either. The harsher `udp_starved` policer moves the hold time as well
+(0.914 → 2.039 ms, worst case 5.35 s, measured on the diagnostic run), so the two
+answer different questions and both are kept.
+
+```sh
+MOLEHILL_DATA_CARRIER=mhd MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_DATA_CARRIER=tcp MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+```
+
+The pool's once-a-second line is behind `MOLEHILL_POOL_STATS`, which is why the
+two runs above set it.
 
 ### The policer light enough to leave the tunnels alive
 

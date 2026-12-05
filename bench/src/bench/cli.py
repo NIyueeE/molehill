@@ -1985,6 +1985,20 @@ def _check_carrier_evidence(c: Checker) -> None:
             "10.10.0.254:2400; using it",
         ),
         stamp_line(
+            "2026-12-03T09:29:00.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=10 held_mean_ms="2.5" ',
+            'held_max_ms="12.0"',
+        ),
+        stamp_line(
+            "2026-12-03T09:29:01.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=30 held_mean_ms="4.5" ',
+            'held_max_ms="20.0"',
+        ),
+        stamp_line(
             "2026-12-03T09:40:00.000000Z  INFO  mhd lane handshake completed lane=9"
         ),
     ]
@@ -2017,7 +2031,30 @@ def _check_carrier_evidence(c: Checker) -> None:
     c.equal(
         "carrier: a line after the window is not counted",
         evidence["lines"],
-        4,
+        6,
+    )
+    # The end-to-end outcome per carrier: the window's streams and how long they
+    # were held, weighted by their count rather than by the per-second means.
+    c.equal(
+        "carrier: streams that ended are summed per carrier",
+        evidence["stream_ms"]["mhd"]["done"],
+        40,
+    )
+    c.equal(
+        "carrier: the mean hold is weighted over the window",
+        evidence["stream_ms"]["mhd"]["mean_ms"],
+        round((10 * 2.5 + 30 * 4.5) / 40, 3),
+    )
+    c.equal(
+        "carrier: the longest hold is the window's own",
+        evidence["stream_ms"]["mhd"]["max_ms"],
+        20.0,
+    )
+    # 160 s of window, 40 streams: the rate is the measurement (see `carrier_events`).
+    c.equal(
+        "carrier: the completion rate is per second of the window",
+        evidence["stream_ms"]["mhd"]["rate_s"],
+        round(40 / 160.0, 1),
     )
     c.equal(
         "carrier: the pool's size is replayed to both window edges",

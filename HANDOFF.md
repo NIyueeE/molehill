@@ -168,6 +168,31 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **The stream-outcome instrument: the rate works, the latency does not
+> (2026-12-05).** Answering "is the carrier good enough" needed an instrument
+> both carriers can produce, because mhd's counters describe only mhd, a TCP
+> tunnel's retransmits stay in the kernel, and least-loaded placement equalises
+> carried bytes. The pool's once-a-second line already carried `returned` /
+> `held_mean_ms` / `held_max_ms` — how many streams ended and how long they were
+> held — and nothing read it; every cell's `carrier` evidence now carries it as
+> `stream_ms`, with the rate derived per second of the window.
+> Validated by forcing one carrier per run on `chatty-shaped` (1 428/s policer,
+> 215 connections/s):
+> - **mhd**: 234.7 streams/s clean, **176.0** under the policer, 216.4 in the
+>   clean stage after it. TCP: 234.8, **235.0**, 235.0 — the policer does not
+>   touch it.
+> - **The hold time does not see it**: mhd's mean went 0.872 → **0.819** ms under
+>   the same policer. A dropped datagram is re-sent, so a connection is not
+>   slower — fewer finish. On the harsher `udp_starved` policer the mean *does*
+>   move (0.914 → 2.039 ms, worst 5.35 s), so the two answer different questions.
+> - **The scheduler does not use it yet, and cannot use it this way.** A pool
+>   rides one carrier, so there is no second carrier's rate to compare against;
+>   what the rate makes possible is a **self-baseline** (this endpoint's own best
+>   rate, remembered across a switch) or a cross-carrier memory. Either is a
+>   scheduling change that needs its own A/B, which is the next step.
+> - `MOLEHILL_POOL_STATS=1` is required for the line, so the two runs that
+>   produce these numbers set it.
+
 > **The carrier decision already survives reconnects; a drift threshold is
 > unit-tested, not measured (2026-12-05).** Two follow-ups were planned against
 > the "it only knows mhd is broken, not that TCP is better" gap.

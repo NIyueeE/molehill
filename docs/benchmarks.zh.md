@@ -534,7 +534,38 @@ sudo -n just bench run --profile chatty-lossy --arms control,molehill
 ```
 
 每个格子的证据都带 `carrier`,所以一次运行会说明该阶段两端端点各在哪个载体上,以及
-客户端在阶段内记录了哪些回退、探测与迁移事件。
+客户端在阶段内记录了哪些回退、探测与迁移事件。它的 `stream_ms` 是唯一能跨两个载体比较的
+信号——每种载体每秒完成多少条流、以及把它们持有了多久(见下)。
+
+### 一个能测出载体的仪器,和一个测不出的
+
+"这个载体够不够好"不能从 mhd 自己的计数器读:mhd 的重传占比和交付率只描述数据报载体,
+TCP 隧道的重传留在内核里,而 pool 的最少负载放置本身就会把"每条隧道承载的字节"抹平。
+pool 自己那行里有一个两种载体都能产生的量——完成了多少条流、各自持有了多久——它现在进入
+每个格子的 `carrier` 证据,字段名 `stream_ms`。
+
+每次运行强制一种载体、跑 `chatty-shaped`,就能看出它哪一半work:
+
+| 强制载体 | 阶段 | 流/秒 | 平均持有 | 最坏持有 |
+|---|---|---|---|---|
+| `mhd` | clean | 234.7 | 0.872 ms | 24.5 ms |
+| `mhd` | `udp_shaped` | **176.0** | 0.819 ms | 24.7 ms |
+| `mhd` | 再 clean | 216.4 | 0.810 ms | 2.0 ms |
+| `tcp` | clean | 234.8 | 0.712 ms | 1.6 ms |
+| `tcp` | `udp_shaped` | 235.0 | 0.737 ms | 9.4 ms |
+| `tcp` | 再 clean | 235.0 | 0.722 ms | 1.7 ms |
+
+**完成速率能分开两种载体,持有时间不能。** 限速下 mhd 每秒完成的流少了 25%,而平均持有
+时间一点没升——被丢掉的数据报会被重发,所以单条连接没变慢,是完成的条数变少——而不受限速
+影响的 TCP 两个量都没动。更狠的 `udp_starved` 限速器则连持有时间也会推上去(0.914 →
+2.039 ms,最坏 5.35 s,诊断运行实测),所以两者回答的是不同问题,都保留。
+
+```sh
+MOLEHILL_DATA_CARRIER=mhd MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_DATA_CARRIER=tcp MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+```
+
+pool 那条每秒一行在 `MOLEHILL_POOL_STATS` 后面,所以上面两次运行都设了它。
 
 ### 轻到隧不死、但确实在丢的限速器
 
