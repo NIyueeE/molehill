@@ -121,19 +121,29 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
 > for the same reason the other nine keys use it.
 
-> **CI: macOS arm64 is a required cross-build plus a best-effort native run
-> (2026-12-05).** The arm64 macOS pool cancelled every queued job during US
-> business hours on 2026-12-04 — about ten attempts, each with no runner and no
-> step — while the Intel pool ran every time; off-peak a runner appeared within
-> minutes and the leg passed (21/21). `ci.yml` now builds
-> `aarch64-apple-darwin` on `macos-26-intel` as a hard gate (cross-compiled
-> against the same SDK) and runs the arm64 suite natively as
-> `continue-on-error`: a leg that never reached a runner is not a verdict, one
-> that runs and fails still fails visibly. The arm64 behaviour it no longer
-> gates is covered on both axes separately — arm64 runtime by the native
-> aarch64 musl leg, macOS runtime by the x86_64 leg. `release.yml` still builds
-> the arm64 artifact on an arm64 runner; changing that is a release decision
-> (AGENTS.md §5).
+> **A stranded leg is repeated, not excused (2026-12-05).** GitHub's arm64
+> macOS pool cancelled every queued job through US business hours on 2026-12-04
+> — about ten attempts, each ending with no runner and zero steps, so the job
+> never ran and nothing inside it could retry — while the Intel pool ran every
+> time; off-peak the same leg passed in minutes (21/21). Two designs were
+> rejected before the third: `continue-on-error` (it weakens a gate to hide a
+> platform problem) and cross-building on Intel instead (it stops testing on
+> arm64 hardware to avoid testing on arm64 hardware). What ships is the
+> mechanism the failure actually needs — **repeat the attempt that produced no
+> result**: the leg is its own job in `ci.yml` and `release.yml`, and a
+> `macos-arm64-retry` job runs when `needs.macos-arm64.result == 'cancelled'`,
+> and both attempts call one composite action
+> (`.github/actions/macos-arm64`) so the repeat cannot drift; a YAML anchor on
+> `steps` was the first attempt and actionlint rejects it ("steps section must
+> be sequence node but got alias node with an empty tag"), which a workflow
+> parser is free to do. A leg
+> that ran and failed is still one red run with its own log; it is never
+> retried. In the release the same pair feeds an `every artifact built` gate
+> that the three publishing jobs depend on, so a partial build publishes
+> nothing. The retry path only executes when the pool strands a job, which is
+> why it is documented rather than demonstrated: the anchor, the `needs`
+> outcome names and the gate expression are validated by parsing both workflows,
+> and the first real stranding is what exercises them end to end.
 
 > **The carrier-policy validation, started 2026-12-04.** The harness half:
 >
