@@ -307,9 +307,13 @@ jobs:
           echo "$SIZE" >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.target }}${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # A leg whose runner pool is capacity-limited can be cancelled before it
+    # reaches a runner; that is not a verdict, and the one leg this applies to
+    # says so in the matrix. Everything else stays a hard gate.
+    continue-on-error: ${{ matrix.best_effort || false }}
     if: ${{ !github.event.deleted }}
     strategy:
       # A failing platform must not cancel the others: with the default
@@ -335,14 +339,37 @@ jobs:
             test: true
           # One native runner per architecture: `cargo test --target` here
           # runs the binary it just built, not the host's.
-          - os: macos-26
-            exe: molehill
-            target: aarch64-apple-darwin
-            test: true
           - os: macos-26-intel
             exe: molehill
             target: x86_64-apple-darwin
             test: true
+          # **macOS arm64 is two legs.** The *build* is a hard gate and runs on
+          # the Intel runner, the pool this repository can always get:
+          # `cargo build --target aarch64-apple-darwin` cross-compiles against
+          # the same SDK, so "the arm64 artifact builds and links" no longer
+          # depends on arm64 runner capacity. The *native* run — the suite on
+          # arm64 hardware, which is the only place an arm64-only macOS
+          # behaviour could show — is best effort: GitHub cancels a queued job
+          # that no runner picks up within a few minutes, and the arm64 macOS
+          # pool did that on every attempt during US business hours on
+          # 2026-12-04 while the Intel pool ran every time. A leg that never
+          # reached a runner is not a verdict; one that runs and fails still
+          # fails visibly. `release.yml` still builds the arm64 artifact on an
+          # arm64 runner (AGENTS.md §5: that is a release decision).
+          - os: macos-26-intel
+            exe: molehill
+            target: aarch64-apple-darwin
+            test: false
+            native: false
+            label: " (cross)"
+          - os: macos-26
+            exe: molehill
+            target: aarch64-apple-darwin
+            test: true
+            native: true
+            best_effort: true
+            label: " (native, best effort)"
+            artifact: molehill-aarch64-apple-darwin-native
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -362,10 +389,12 @@ jobs:
       - name: Build
         run: cargo build --target ${{ matrix.target }}
 
+      # A cross-compiled binary cannot start on the host that built it.
       - name: Smoke test
+        if: matrix.native != false
         run: ./target/${{ matrix.target }}/debug/${{ matrix.exe }} --help
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: molehill-${{ matrix.target }}
+          name: ${{ matrix.artifact || format('molehill-{0}', matrix.target) }}
           path: target/${{ matrix.target }}/debug/${{ matrix.exe }}

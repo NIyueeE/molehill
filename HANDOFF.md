@@ -121,6 +121,20 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
 > for the same reason the other nine keys use it.
 
+> **CI: macOS arm64 is a required cross-build plus a best-effort native run
+> (2026-12-05).** The arm64 macOS pool cancelled every queued job during US
+> business hours on 2026-12-04 — about ten attempts, each with no runner and no
+> step — while the Intel pool ran every time; off-peak a runner appeared within
+> minutes and the leg passed (21/21). `ci.yml` now builds
+> `aarch64-apple-darwin` on `macos-26-intel` as a hard gate (cross-compiled
+> against the same SDK) and runs the arm64 suite natively as
+> `continue-on-error`: a leg that never reached a runner is not a verdict, one
+> that runs and fails still fails visibly. The arm64 behaviour it no longer
+> gates is covered on both axes separately — arm64 runtime by the native
+> aarch64 musl leg, macOS runtime by the x86_64 leg. `release.yml` still builds
+> the arm64 artifact on an arm64 runner; changing that is a release decision
+> (AGENTS.md §5).
+
 > **The carrier-policy validation, started 2026-12-04.** The harness half:
 >
 > - **A record could not say which carrier carried a cell.** A staged or
