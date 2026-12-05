@@ -291,6 +291,21 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > - **And the stall is intermittent, not deterministic**: one run of the same
 >   profile carried 0.0207 Gbit/s with **no stall line at all** in either
 >   daemon's log, so a low number here is not the same event as the deadlock.
+> - **Third attempt, on a different signal: the connection's own progress.** Both
+>   earlier answers asked the *queue* whether it was moving, and a repair waiting
+>   behind fresh data is not moving either — which is exactly why they were
+>   regressions. The discriminator implemented now is `Conn::idle_builds`: passes
+>   that built **no packet at all**, consecutive. The rescue fires only when the
+>   connection is idle *and* a repair is still queued, so a busy lane cannot be
+>   rescued into a storm (the anti-storm assertion in
+>   `five_percent_loss_on_a_fake_link_delivers_without_storming` still holds, and
+>   all 134 mhd tests pass).
+> - **Its effect is not measured yet, and saying otherwise would be the
+>   cross-run mistake again**: `loss5@tunnel` has read 0.0056, 0.0207, 0.0294,
+>   0.0241 and 0.0636 across this session's runs of the same profile, so a single
+>   run after the change proves nothing either way. The measurement that decides
+>   it is a **within-run A/B** — two binaries, `--binary-b`, one profile — and
+>   that is the next action, not another single-arm run.
 > - **Two attempts at that guard, both regressions, both reverted.**
 >   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
 >      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is
