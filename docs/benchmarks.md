@@ -650,7 +650,7 @@ about 7 KiB/s — so a policed stage never makes the datagram carrier *lose*.
 `udp_starved` polices it to 1 250 packets/s, and the `chatty` profile pairs it
 with a churn series that has volume: 200 connections a second of 8 KiB each
 (`churn_size`, a timeline parameter whose default is the ping's 64 B), no bulk
-spine, bracketed by clean stages. That load offers about 2 600 datagrams a
+spine, bracketed by clean stages. That load offers about 1 600 datagrams a
 second per direction, so the policer takes a fifth of them: the shape the
 pool's own carrier rule is written for — it suspects a tunnel on the bytes
 handed to it and on the share it re-sends, and judges a probe on what new
@@ -667,6 +667,33 @@ sudo -n just bench run --profile chatty-lossy --arms control,molehill
 Each cell's evidence carries `carrier`, so a run says which carrier the endpoint
 was on at both edges of the stage and which fallback, probe and move events the
 client logged inside it.
+
+### A pool narrow enough for a death to cost
+
+`l4-mux2` pins the pool at two tunnels, and that is the width where the carrier
+policy's failure modes separate. The same `chatty` timeline, two runs an arm:
+
+| arm | `churn_per_s`, policed stage | tunnels lost in it | mhd handshakes |
+|---|---|---|---|
+| the death rule on (default) | 199.92, 199.92 | 1, 2 | 0, 1 |
+| `MOLEHILL_TUNNEL_DEATH_RULE=0` | 138.68, 157.78 | 7, 10 | 12, 12 |
+
+The two arms do not overlap at all, and the one with the rule on is at the load
+generator's own ceiling: 200 connections a second is what the profile offers, and
+the arm without the rule never reaches it — 21 % lower at its best run and 31 %
+at its worst. Without the rule the pool re-dials the carrier that is killing it
+for the whole stage, because a **fallback needs a dial to fail** and every repair
+here succeeds; the arm with it moves the endpoint on the tunnels it has already
+lost. The comparison is across runs rather than inside one (the switch is an
+environment variable, not an arm), which is why the within-arm spread is quoted:
+0.00 for the arm with the rule, 19.10 for the arm without. On the four-tunnel
+pool (`--arms molehill`, the product default) the same rule is invisible —
+199.92 against 199.92 — because the surviving tunnels absorb the loss.
+
+```sh
+sudo -n just bench run --profile chatty --arms l4-mux2
+MOLEHILL_TUNNEL_DEATH_RULE=0 sudo -n just bench run --profile chatty --arms l4-mux2
+```
 
 ### A stage owns its condition
 

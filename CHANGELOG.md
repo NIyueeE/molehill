@@ -45,10 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to TCP, so the next repair dials the other carrier instead of re-dialing one
   that is killing its own tunnels — no probe and no handover, because the
   tunnels it convicts are already gone. It is on by default and
-  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. Measured: it never fires on a
-  lossy path (0 tunnel deaths on the 5 %-loss stage while mhd stayed the better
-  carrier), and on a UDP-policed path it switches inside the same second the
-  fallback would, without waiting for a dial to fail.
+  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. Measured on a two-tunnel pool
+  under the chatty workload's policer: 199.9 connections/s in the policed stage
+  with the rule against 138.7-157.8 without, 1-2 tunnels lost against 7-10, and
+  12 mhd handshakes spent re-dialing a dying carrier in the runs without it. It
+  never fires on a lossy path, where mhd is the carrier to keep.
 
 ### Fixed
 

@@ -130,7 +130,7 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > (`CARRIER_DEATH_THRESHOLD`/`CARRIER_DEATH_WINDOW`), no probe and no handover
 > — the tunnels are gone, so the next repair just dials the other carrier. On by
 > default; `MOLEHILL_TUNNEL_DEATH_RULE=0` is the arm switch.
-> What the measurement says, including the part that is not a win:
+> What the measurement says, including what it took to see it:
 > - **lossy (`chatty-lossy`), rule on**: 0 deaths, no switch, mhd kept — the
 >   safety property, two runs.
 > - **policed (`chatty`), rule on vs off**: both reach TCP, and the stage
@@ -139,13 +139,20 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   fallback fired at +10.3 s after 2 handshakes. Same instant, within run
 >   variance — **because the fallback's trigger is the same death**: a tunnel
 >   that dies breaks the lane, the repair's dial fails, and the fallback takes
->   it. So on this timeline the rule is a formalisation, not a gain.
-> - The shape it is actually for — repairs that keep *succeeding* on a path that
->   keeps killing tunnels, where the fallback never fires — did occur
->   (`chatty-diag`: 13 deaths, 21 handshakes, no fallback in 120 s, stage at
->   99.8/s against 149.7/s when the fallback did fire), but that run had the
->   byte-counter predicate wrong, so **the fix's benefit there is unmeasured**.
->   Measuring it needs a policer that kills tunnels without blocking handshakes.
+>   it. On the default four-tunnel pool the rule is therefore a formalisation
+>   of the fallback, not a gain.
+> - **Its target shape is a narrow pool, and there the difference is the whole
+>   stage** (`l4-mux2`, two tunnels, `chatty`, two runs an arm, separate runs
+>   because the switch is an environment variable): with the rule on the policed
+>   stage carried **199.92 and 199.92** connections/s — the load generator's own
+>   ceiling — losing 1 and 2 tunnels; with it off the same stage carried
+>   **138.68 and 157.78**, losing 7 and 10, and spending 12 mhd handshakes each
+>   run re-dialing the carrier that kept killing them. The arms do not overlap,
+>   the within-arm spread is 0.00 against 19.10, and the off arm never reaches
+>   the ceiling. The mechanism is the one the rule exists for: **the fallback
+>   needs a dial to fail**, and with two tunnels every repair kept succeeding on
+>   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
+>   which is why the earlier runs read as "ties with the fallback".
 
 > **A stranded leg is repeated, not excused (2026-12-05).** GitHub's arm64
 > macOS pool cancelled every queued job through US business hours on 2026-12-04
