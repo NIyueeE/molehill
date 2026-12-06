@@ -205,6 +205,32 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `l3-pair` is committed as a diagnostic profile; it answers both questions in
 > two runs of ~450 s each instead of a full schedule.
 
+> **The clean gap is parallelism, not per-byte efficiency (2026-12-06).** Three
+> paired measurements, each one a single run with both arms inside it:
+> | comparison | cell | ratio |
+> |---|---|---|
+> | L3 vs L4 with **4** tunnels | clean | **0.49 / 0.51** |
+> | L3 vs L4 with **2** tunnels (`l4-mux2`) | clean | **0.82** |
+> | L3 vs L4 with 2 tunnels | `loss1@tunnel` | **3.30** (L3 faster) |
+> And the per-lane L3 stats say why: with `MOLEHILL_L3_STATS=1` the bulk claim
+> (`10.99.0.1:2402`) carries its iperf3 flow over **two lanes** (members 0 and 1),
+> while the L4 pool spreads the same flow over four tunnels. Two against four,
+> then two against two: the ratio moves from 0.49 to 0.82 for the same code, so
+> the "L3 is half of L4" reading is about **how many carriers the claim gets**,
+> not about what the claim does with each byte. The residual 18 % is the
+> per-packet path (the L3 arm made 1.9 M syscalls against the L4 arm's 0.74 M for
+> half the bytes, and spent **19.2 s of CPU per Gbit against 29.1** — it is not
+> CPU-bound).
+> Two consequences for the objective:
+> - **Goal (3) is a lane-budget question**, not an architecture one: L3 carries
+>   about half of a four-tunnel L4 because it runs on two lanes. What to change is
+>   how many lanes a busy claim gets, and that is measurable with `l3-pair`
+>   (`--arms l4-mux2,l3` gives the two-tunnel control in the same run).
+> - **Goal (2) is gone and goal (1)'s premise with it**: at `loss1@tunnel` L3 is
+>   *faster* than either L4 shape (3.3x the two-tunnel one, 1.08-1.15x the
+>   four-tunnel one), so "pull 0.44 back" was chasing a number that is not a
+>   deficit at all.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
