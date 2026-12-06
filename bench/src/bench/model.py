@@ -1441,6 +1441,15 @@ ARM_CATALOG: dict = {
     # measured with `l4-mux2` in a single-flow scenario — the same shape, one
     # stream on one session, over a two-tunnel pool.
     "l3": Arm("l3", "l3"),
+    # **The lane budget, as a priced setting.** `l3` leaves `tunnels` out, so the
+    # budget is the claim count (five) and every claim holds one lane; a claim
+    # carrying more flows than it has lanes can then neither grow (the budget is
+    # spent) nor lend (a donor needs more than one lane to give one up). This arm
+    # writes a budget with room, so the pair is a measurement of that number and
+    # not of the architecture. Ten, not eight: the allocator divides the budget
+    # across the topology's five claims and `bench-selfcheck` refuses a budget
+    # that does not divide evenly (a remainder leaves a lane unallocated).
+    "l3-lanes10": Arm("l3-lanes10", "l3", pool_cap=10),
     # The lane axis: the carrier's budget, so a claim's inner flows can be spread
     # over several connections instead of one. A claim never multiplexes, so the
     # budget *is* the number of connections the claims hold — and it is the

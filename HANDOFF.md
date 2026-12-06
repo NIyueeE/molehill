@@ -231,6 +231,33 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   four-tunnel one), so "pull 0.44 back" was chasing a number that is not a
 >   deficit at all.
 
+> **The lane allocator spreads by flow count, so the claim carrying the load never
+> grows (2026-12-06).** Chasing the clean L3/L4 ratio produced this instead, and it
+> is the better finding:
+> - **A bigger budget changes nothing** (`l3-lanes10`, ten lanes so the allocator's
+>   divide-evenly rule holds, against the default five in one run): clean 4.686
+>   against 4.763, ratio **0.984**. An earlier 1.205 came from an invalid budget
+>   (8 does not divide by the five claims, and `bench-selfcheck` refuses it), so
+>   that number was never evidence.
+> - **The reason is visible per lane** (`MOLEHILL_L3_STATS=1`, same run): the bulk
+>   claim `10.99.0.1:2402`, which carries iperf3's three flows and the whole
+>   throughput of the cell, holds **members 0 and 1 only**, while
+>   `10.99.0.1:2401` — carrying up to 279 *small* flows — holds **members 0-4**.
+> - **And the code says why**: `lanes::plan` picks the claim with the largest
+>   `shortfall()`, which is *flows minus lanes*. A claim with 279 flows and 5 lanes
+>   has a shortfall of 274; the bulk claim with 3 flows and 2 lanes has 1. The
+>   small-flow claim therefore wins every round, whatever the budget is, and the
+>   claim that is actually carrying gigabytes is capped at two lanes.
+> - **That is the L3/L4 gap**: L4's pool places by **least loaded bytes**, so it
+>   follows the load; the lane allocator places by **flow count**, so it follows
+>   the chatter. `l4-mux2` matching L3 at 0.82 was a coincidence of two tunnels
+>   against two lanes, not a like-for-like.
+> The fix candidate is therefore in `lanes::plan`'s ranking: weigh demand (bytes
+> offered, or the refusal the module already records in `LaneEvidence`) rather
+> than flow count alone. It has to be measured with `--arms l3,l3-lanes10` (a
+> within-run pair) plus the per-lane stats, because the budget alone is now shown
+> not to move the number.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
