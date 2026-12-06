@@ -168,6 +168,36 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
 >   which is why the earlier runs read as "ties with the fallback".
 
+> **The L3-versus-L4 ratio, measured in one run: the `loss1` gap does not
+> reproduce (2026-12-06).** The record's L3/L4 = 0.44 at `loss1@tunnel` is a ratio
+> across two arms of a four-hour run, so a diagnostic profile `l3-pair`
+> (`clean` 30 s, `loss1@tunnel` 120 s, `clean` 30 s; arms `molehill` and `l3` in
+> one short run) was added to ask the same question reproducibly.
+> | run | cell | L4 | L3 | L3/L4 |
+> |---|---|---|---|---|
+> | 1 | clean | 9.077 | 4.471 | **0.49** |
+> | 1 | `loss1@tunnel` | 6.182 | 7.114 | **1.15** |
+> | 2 | clean | 9.052 | — | no sample |
+> | 2 | `loss1@tunnel` | 6.265 | — | no sample |
+> Two things follow, and the first changes the objective:
+> - **The `loss1@tunnel` gap is not there**: L3 carried 15 % *more* than L4 in the
+>   one run where both sampled. Goal (2) ("pull 0.44 back to L4") rests on a
+>   number that does not reproduce, so before chasing it the record's 0.44 has to
+>   be explained — the likeliest explanation is the record's arm order.
+> - **The `clean` gap does reproduce** (0.49 here, 0.61 in the record): L3 carries
+>   about half of L4 with no impairment at all. That is the one stable L3 defect
+>   in the record, and it is goal (3) — which this makes the first thing to work
+>   on, not the third.
+> - **And the L3 arm can lose a whole run**: run 2 produced no sample in *either*
+>   of its stages while the L4 arm's two were fine, and the `clean` stage's own
+>   `iperf3` **exited 0** (`wall_s` 32.02 for `secs` 30.0) with no
+>   `gbps_received_own_window` in its JSON, while the `loss1` stage left no
+>   artifact at all. So "L3 produced no sample" is also an **instrument** outcome
+>   for this arm, not only a carrier one — which is the categorical question goal
+>   (1) has to be written against.
+> `l3-pair` is committed as a diagnostic profile; it answers both questions in
+> two runs of ~450 s each instead of a full schedule.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a

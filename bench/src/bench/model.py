@@ -1114,6 +1114,15 @@ TIMELINES: dict[str, tuple] = {
         ("udp_throttled", 120.0, "tunnel"),
         ("clean", 30.0),
     ),
+    # **The L3-versus-L4 pair, in one run.** The release record has L3 at 0.44 of
+    # L4 at `loss1@tunnel`, but that ratio is across two arms of one run; a
+    # diagnostic that puts both arms in one short run is what makes it
+    # reproducible without the four-hour schedule.
+    "l3-pair": (
+        ("clean", 30.0),
+        ("loss1", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
     # The drift axis: fewer conditions, longer holds.
     "soak": (
         ("clean", 180.0),
@@ -2282,6 +2291,19 @@ PROFILES |= {
         "budget_s": 900.0,
         "aa": False,
         "params": {"timeline": {"timeline": "vislegs"}},
+    },
+    "l3-pair": {
+        "what": (
+            "the transparent client beside the forwarding one on the same lossy "
+            "tunnel leg: where the L3/L4 ratio comes from, in one short run"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "arms": ("molehill", "l3"),
+        "params": {"timeline": {"timeline": "l3-pair"}},
     },
     "l3-stall": {
         "what": (
