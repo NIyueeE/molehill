@@ -9,13 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The data plane starts on the **kernel carrier**. A forwarding service and a
-  transparent claim both dial TCP first and move an endpoint to mhd when a probe
-  measures mhd carrying materially more per lane; measured as a pair inside one
-  run, the kernel carrier carries 1.8× what mhd does on a clean path for 0.7× the
-  CPU, and the two are level on the interactive tail. Nothing changes in a
-  configuration — the carrier was never a key — and `MOLEHILL_DATA_CARRIER` still
-  forces either one apart.
 - The bench can produce the one traffic shape the pool's carrier rule is
   written for. A timeline's churn series takes a payload (`churn_size`, default
   64 B), the `udp_starved` condition polices UDP to 1 250 packets/s, and the

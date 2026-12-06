@@ -531,34 +531,6 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   the thing: a claim cannot be given more lanes than its visitor's flows have
 >   bytes in flight for.
 
-> **B, priced: four lanes a claim is safe on this tree and still not worth it
-> (2026-12-06).** The reason `DEFAULT_CLAIM_LANES` is two was a measurement that
-> no longer holds. Re-run as two arms of one `capacity` ramp (two lanes against
-> four, two rounds each, one binary, one topology):
->
-> | arm | capacity | interactive p99, levels L1→L8 | throughput per level |
-> |---|---|---|---|
-> | 2 lanes | **8/8** (ramp ceiling) | 1.42, 3.99, 2.60, 3.52, 1.50, 1.73, 3.31, 2.44 | 2.3, 6.7, 7.1, 9.2, 4.1, 5.4, 11.3, 6.8 |
-> | 4 lanes | **8/8** | 3.09, 1.57, 1.42, 1.85, 1.61, 2.31, 2.05, 2.45 | 2.2, 4.2, 5.3, 5.2, 5.8, 5.8, 6.2, 6.7 |
->
-> `slo_broken` is **0 at every level in both arms**, and the four-lane arm's p99
-> is the *lower* of the two on average. So the 271–560 ms tail and the 8 → 3
-> stream collapse that chose two lanes were real on the tree that measured them
-> and are not a property of four lanes as such — recovery, pacing and lane
-> sealing have all changed since. What separates the arms now is not speed: four
-> lanes read **flat** (5.2–6.7) where two lanes ride transients to 9–15 and fall
-> back to 4, so four lanes buys stability, not throughput, at twice the lanes
-> (a socket and 0.5–0.8 MiB per claim, on both ends). Two stays the default; the
-> constant's own comment now says this instead of the superseded table.
->
-> **And the "fast state" is not a state.** The four-fold spread between a
-> profile's first clean stage and its last (3.3 against 6.98 here, 5.22 against
-> 14.73 in the `p3330` record) is a **backlog draining**: the last stage's iperf3
-> reads 20–25 Gbit/s for four seconds and then 4.9 for the rest, which is the
-> queue the lossy stage left behind emptying, not a regime the path can be put
-> into. No thread was ever the cap, so nothing is being throttled after the
-> burst — the stage average simply carries four fast seconds.
-
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
@@ -2327,77 +2299,33 @@ the tool on the first run that sees one.
 **Pass**: a run with `wedge_count > 0` whose silences carry large `late_ms` (the probe) or near-zero (the tool) —
 either answer closes the question. **Rollback**: none to make; nothing was changed for this.
 
-### C. On a clean path the kernel carrier carries 1.8× what mhd does, and the rule meant to notice could not fire
+### C. On a clean path the kernel carrier beats mhd on **both** axes, and the policy pays 6.7× the tail for a benefit it only gets under loss
 
-**Measured as a pair (2026-12-06).** The earlier version of this section was two
-runs — one carrier pinned per run — and it is superseded. Same binary, same
-topology, `stage`/`cost`, two arms differing only in `MOLEHILL_DATA_CARRIER`
-(a wrapper script per arm), so both carriers ran inside one run's alternating
-rounds:
+**Symptom**: the same mixed cell (`cost`, bulk spine + interactive + churn + UDP, `clean`), one carrier per run:
 
-| cell | mhd | kernel | ratio |
-|---|---|---|---|
-| `clean` throughput | 7.66 Gbit/s | **13.99** | **1.83×** |
-| `clean` CPU per carried Gbit | 0.863 s | **0.586** | 0.68× |
-| `clean` interactive p99 | 3.91 ms | 4.00 ms | level |
-| `loss1@tunnel` throughput | 0.088 | **5.88** | 67× |
-| `loss1@tunnel` p99 | 1 108 ms | 1 123 ms | level |
+| carrier | p99 | p50 | throughput | CPU |
+|---|---|---|---|---|
+| mhd (pinned) | **12.65 ms** | 1.18 | 8.42 Gbit/s | 0.968 s/Gbit |
+| kernel (pinned) | **1.89 ms** | 1.09 | **14.51** | **0.570** |
 
-The throughput half holds (1.8×), the **tail half does not**: the carriers are
-level on p99 in both cells, so the 6.7× tail that sent every service to mhd on a
-clean path is not a property of this tree. And mhd's advertised impaired-path
-advantage does not appear either — at `loss1@tunnel` it carried **0.09 Gbit/s**,
-which reads like the stall of §I rather than a verdict on the carrier.
+`dropped_packets` is **0** in both, so the mhd arm's tail is not loss repair — it is queueing inside the lane. Neither run
+carried an A/A twin (each arm was one pinned carrier), so this is a two-run comparison rather than a claim: 6.7× is an order
+above anything this cell has shown, and the two runs differ in the switch and in nothing else the fingerprint records. And the
+policy sends *conversational* services to mhd by design (§2), where the carrier exists for the tail it gives on **impaired**
+paths (1 % and 5 % loss, where it is 11× and 3.8× tighter than the kernel carrier). On a clean path it is **6.7× worse in
+the tail and 1.7× worse in throughput**, and every deployment that is not losing packets pays that.
 
-**Why the policy could not act on any of that.** Three defects, each measured:
+**Unknown**: what signal distinguishes "this path is clean, use the kernel carrier" from "this path is impaired, keep the
+lane" *before* the traffic arrives — the existing carrier rule triggers on mhd *losing* traffic (a ≥ 4 % retransmit share),
+which a clean-but-slow path never produces.
 
-1. **Its trigger could not fire on a clean path.** `carrier_move` moved a lane
-   only when the *peer's* lane queue **refused** ≥1 % of what it offered. A
-   refusal is the peer's queue being full — backpressure, available on either
-   carrier — and a clean-but-slow path never produces one.
-2. **It moved one lane, not the claim.** When it did fire it drained a single
-   lane; measured, one of the bulk claim's two lanes moving read **4.61 Gbit/s
-   against 4.67** for staying put — half a claim on each carrier carries no more
-   than the slower one.
-3. **Its drain could never finish on a lane that was carrying.** Retirement waits
-   for the lane's flows to be silent for `DRAIN_QUIET` (3 s), and a bulk claim's
-   flows are never silent: the client asked at +3 s, the peer acknowledged at
-   once, and the client **called the drain off at +33 s**. A carrier move could
-   not touch live traffic at all — which is §E from the other side.
+**Next experiment**: an in-situ comparison rather than a trigger — the rule already has a probe that compares carried bytes
+between the two carriers; arm it on a *rate* difference (the lane delivering materially less per round trip than a kernel
+probe) rather than on loss, and measure `cost` at `clean` and at `loss1` in the same run. This **changes the policy**, which
+§2 freezes, so it is an open question until that measurement says which way.
 
-**What shipped (2026-12-06)**: the **product starts on the kernel carrier.**
-`transport::carrier::product_carrier()` is the deployment default, `CarrierChoice`
-gained a `starting(endpoint, carrier)` seam so the product's default and the
-*build's* first carrier are no longer the same question, and the client's one
-production construction site passes the product default. mhd is not demoted: the
-pool's own probe compares both carriers by delivered bytes and moves an endpoint
-to mhd when a path proves it, `MOLEHILL_DATA_CARRIER` forces either, and a build
-without `mhd` is untouched.
-
-Measured, `l3-pair`, HEAD against the change (one round a cell, so directional):
-
-| cell | kernel-carrier default | mhd default |
-|---|---|---|
-| clean | **5.16 Gbit/s** | 4.44 |
-| `loss1@tunnel` | 6.80 | 6.94 |
-| clean#2 | **21.60** | 19.37 |
-| clean p99 | 1.77 ms | 1.69 |
-| `loss1@tunnel` p99 | **88.9 ms** | 101.4 |
-
-**Tried and reverted in the same round**, each measured rather than argued: a
-claim-side **rate rule** with a one-shot probe (4.61 against 4.67 — nothing), a
-**whole-claim** carrier move (4.25 against 4.78 — 11 % worse), and with the drain
-forced past its quiet window the lossy cell **collapsed** (0.0009 Gbit/s against
-6.87) because draining a claim's lanes mid-loss churns the data plane it needs.
-The reason those three failed is the same in each: on this path the carrier is
-chosen correctly at *startup*, and every later move pays a burst, a re-dial and a
-reorder for a decision the start already made.
-
-**Still open**: whether one probe-and-move can ever pay for itself on a *long*
-path change (the `l3-pair` schedule changes the path under a live claim and the
-moves there cost more than they earned); and whether mhd's 0.09 Gbit/s at
-`loss1@tunnel` is its architecture or the stall of §I — that number is why the
-default moved, so it is the one worth revisiting first.
+**Pass**: `cost` at `clean` within 1.2× of the kernel carrier's p99 **and** `loss1`/`loss5` unmoved. **Rollback**: the policy
+stays as it is, and this section keeps the number that says what it costs on a clean path.
 
 ### E. The auto carrier policy decides correctly — and changes nothing on a workload whose streams are already open
 

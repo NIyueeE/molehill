@@ -172,20 +172,6 @@ pub const MAX_TRANSPARENT_LANES: u16 = 1024;
 /// `lanes x claims` connections, each a socket, ~2.6 file descriptors and
 /// 0.5-0.8 MiB RSS on **both** ends, and a slot in the server's
 /// `[server.data].max_tunnels` valve (unlimited by default).
-///
-/// **The ramp figure above no longer reproduces (2026-12-06).** Re-measured as
-/// two arms of one `capacity` run — two lanes a claim against four, two rounds
-/// each, the same binary and topology — both reach the ramp's ceiling (**8 of 8
-/// streams**) and neither breaks the SLO at any level (`slo_broken=0`
-/// throughout); the four-lane arm's interactive p99 read 1.42-2.45 ms against
-/// the two-lane arm's 1.42-3.99. The 271-560 ms tail and the 8 to 3 collapse
-/// were real on the tree that measured them and are not a property of four
-/// lanes as such: recovery, pacing and lane sealing have all changed since. What
-/// still separates the arms is not speed — per level four lanes read flat
-/// (5.2-6.7 Gbit/s) where two lanes ride transients to 9-15 and fall back to 4 —
-/// so four lanes buys stability, not throughput, and costs twice the lanes. Two
-/// stays the default on that trade; `tunnels` is the key that buys the other
-/// side of it, and the record is HANDOFF.md, "B, priced".
 pub const DEFAULT_CLAIM_LANES: u16 = 2;
 
 // The pool no longer reaps idle tunnels (`[client.data].idle_timeout` and this
