@@ -4454,7 +4454,6 @@ fn carrier_rule_suspicion(previous: &HealthSample, now: &HealthSample) -> Option
 /// sends is not a path to measure, it is a carrier to leave. Requiring *both*
 /// signals keeps a merely lossy path (re-sending, delivering) a probe's
 /// subject.
-#[cfg(feature = "client")]
 /// Whether any tunnel carrying material traffic delivered materially less than
 /// the peer handed it.
 ///
@@ -4467,6 +4466,7 @@ fn carrier_rule_suspicion(previous: &HealthSample, now: &HealthSample) -> Option
 /// carrier pinned, i.e. the comparison spent 19 % of the throughput it exists to
 /// defend (`HANDOFF.md` §C). A path that is actually losing something shows it
 /// here: delivery stays at 99 % on a healthy one however much it re-sends.
+#[cfg(feature = "client")]
 fn carrier_rule_starved(previous: &HealthSample, now: &HealthSample) -> bool {
     now.iter().any(|(id, (_, _, delivered_now, handed_now))| {
         let Some((_, (_, _, delivered_prev, handed_prev))) = previous.iter().find(|(p, _)| p == id)
@@ -4482,6 +4482,7 @@ fn carrier_rule_starved(previous: &HealthSample, now: &HealthSample) -> bool {
     })
 }
 
+#[cfg(feature = "client")]
 fn carrier_rule_degraded(previous: &HealthSample, now: &HealthSample) -> Option<(usize, f64, f64)> {
     let mut worst: Option<(usize, f64, f64)> = None;
     for (id, (emitted_now, resent_now, delivered_now, handed_now)) in now {
