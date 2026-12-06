@@ -2339,12 +2339,32 @@ cell with the rule's switch on, this is neutral (7.66 against 7.63) — because 
 rule is off in the default configuration — and it is the guard that keeps a
 comparison from costing the throughput it exists to defend.
 
-**Still open, and the next thing to chase**: the default arm reads **7.46 against
-9.20** for the same pool with its carrier pinned, on a clean cell, with every
-rule's switch in its default position. Something the *unpinned* path does costs
-**19 %** of the throughput — the class/mix spares dialed on the other carrier are
-the first suspect — and nobody has isolated it yet. That is a real defect in the
-scheduler, and it is worth more than any carrier choice.
+**The 19 % was drift, measured.** That gap was the next thing to chase, and it
+dissolved: the same default arm read **8.33** in a diagnostic run and **8.92**
+over four rounds against a pinned-mhd arm's 9.20, while the run's own A/A twin
+(one binary, both arms) read **8.92 against 8.76** — two per cent apart — over
+rounds that scattered 6.57 to 9.31. So a pool cell's *per-round* scatter is about
+±20 % and the policy's cost is inside it. The heavy spare tunnels the mix dials
+(`tunnels=2/0/0/mhd, 2/0/1/mhd, 1/0/0/mhd, 2/0/0/mhd, 0/0/0/tcp, 0/0/0/tcp`) do
+carry no streams, and they still cost nothing a cell this size can see.
+
+**Where that leaves the carrier scheduler.** Four changes were built and
+measured, and the default beat or matched every one inside the noise:
+
+| change | result |
+|---|---|
+| a claim's rates rule + one-shot probe (no loss needed) | 4.61 against 4.67 |
+| a whole-claim carrier move | 4.25 against 4.78 (−11 %) |
+| a forced drain so a busy lane can end | lossy cell 0.0009 against 6.87 |
+| a claim's lanes defaulting to the kernel carrier | `cost` 4.52 against 4.89 over five rounds |
+| the pool's probe gated on a delivery deficit | 7.66 against 7.63 (shipped as a guard) |
+
+The default already carries the pinned datagram carrier's throughput **and** the
+best tail of the three arms above, so **the scheduler is not this release's
+defect and no change to it can be proved to pay.** What is left of §C is a
+measured trade, not a bug: the kernel carrier would carry 1.6× more and spend two
+thirds of the CPU, and it would triple the tail — which this project's priority
+order declines.
 
 ### E. The auto carrier policy decides correctly — and changes nothing on a workload whose streams are already open
 
