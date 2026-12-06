@@ -440,6 +440,29 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > lend its only lane (the reachability invariant relaxed), which is the one
 > mechanism the evidence still points at, and which is a release decision.
 
+> **Path 1, measured in the same run as path 2's remains: it fails too, and
+> costs the lossy cell (2026-12-06).** One `l3-pair` run with three arms in it —
+> L4 (four tunnels), L3 with the relaxed invariant, and L3 before it:
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | L4 | 9.133 | 6.228 |
+> | **L3, path 1** | 4.364 | **3.966** |
+> | L3, before | 4.744 | 6.591 |
+> | path 1 / L4 | **0.478** | **0.637** |
+> | before / L4 | 0.519 | 1.058 |
+> Clean is slightly **worse** than before (0.519 to 0.478) and the lossy cell,
+> which was the one thing L3 did better than L4, **regresses by 36 %** (1.058 to
+> 0.637). Reverted in the same round.
+> **So both routes the operator was offered are now measured dead**: raising the
+> budget is either the default or a measured trade of the interactive SLO, and no
+> ranking variant (flow-count, demand, thresholded) nor the reachability relaxation
+> reaches 0.75 of a four-tunnel L4 — two of the four also wreck the lossy cell.
+> What the numbers say, plainly: on this workload the L3 claim's two lanes carry
+> half of what four tunnels do, and **every mechanism the product has for moving a
+> lane is a net loss when it runs**. The remaining hypotheses are structural rather
+> than in the allocator — the per-packet path (1.9 M syscalls against 0.74 M for
+> half the bytes) or the claim's own fan-out — and neither has been tested.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
