@@ -392,6 +392,30 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > packets rather than flows. `MOLEHILL_L3_STATS=1` plus the two `l3-stats:` lines
 > is the instrument for both, and `l3-pair` is the run.
 
+> **The real root cause: `shortfall` counts flows, and flows are unbounded
+> (2026-12-06).** The lend is not stuck — it is **unwinnable**, and the code says
+> so once the whole arm is read:
+> - `shortfall() = talking_flows() - lanes.len()`. The chatter claim shows **1 051
+>   flows on five lanes**, so it is 1 046 short, every second, for ever; the bulk
+>   claim is 4 short. Flow count decides, and it always decides for the chatter.
+> - Those 1 051 "flows" are a **flow table**, not a live set: an entry survives
+>   until `FLOW_IDLE_EVICTION` (60 s) after its last packet, so a workload of
+>   thousands of short connections keeps the number at a level no lane count can
+>   satisfy. The claim is therefore permanently short and the allocator keeps
+>   proposing a lend for it, one per `LEND_COOLDOWN`, retiring an idle donor's lane
+>   and dialling for the chatter claim — which is exactly what the run shows
+>   (`lent lane … to claim …:2401`), and why the bulk claim never gets a third.
+> - So `shortfall` by flow count is not a demand signal at all: it is an
+>   **unbounded** number dominated by history. No ranking that keeps it as the
+>   primary key can ever prefer the claim carrying the bytes, and no budget can
+>   satisfy it — which is what every "budget" experiment was actually measuring.
+> **What the change should be**: demand in **load**, not in flows — packets (or
+> bytes) per lane, with a factor that keeps a claim from stealing lanes while it
+> is merely chatty, which is the "thresholded" variant the objective names. The
+> two `l3-stats:` lines already print both sides of that comparison, so the change
+> is measurable in one `l3-pair` run: the question to ask is whether the plan
+> named `…:2402` at all, and whether clean then reaches 0.75 of a four-tunnel L4.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
