@@ -258,23 +258,6 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > within-run pair) plus the per-lane stats, because the budget alone is now shown
 > not to move the number.
 
-> **The lane allocator now ranks by demand (2026-12-06).** `lanes::plan` picked
-> the claim with the largest `shortfall()` — flows minus lanes — which is how a
-> claim with 279 small flows outranked the one carrying a bulk transfer on three,
-> and why a larger budget changed nothing. The first key is packets per lane now
-> (`ClaimLoad::demand_per_lane`), with the flow count and the endpoint behind it as
-> tie-breaks, and the hub supplies each member's own packet count
-> (`enqueued_packets + injected_packets`).
-> `a_claim_carrying_the_bytes_outranks_one_full_of_small_flows` pins it: 100 flows
-> with ten packets each lose to three flows with five million, and the idle lane of
-> the chatter claim is what the bulk claim takes. The fifteen tests that predate
-> the key keep their ordering, because their claims carry zero demand and the
-> ranking falls through to the flow count.
-> **Not measured yet**: the change needs the same within-run pair the budget
-> experiment used (`--arms l3,l3-lanes10`) plus the per-lane stats, and it should
-> also be checked at `loss1@tunnel` where L3 is currently the faster arm — a
-> lane-spreading change that costs the lossy case would be a bad trade.
-
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a

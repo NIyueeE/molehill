@@ -52,16 +52,6 @@ pub struct LaneLoad {
     pub slot: usize,
     /// The flows the claim has placed in it.
     pub flows: usize,
-    /// Packets this lane carried in the sampling window: the demand behind the
-    /// flow count.
-    ///
-    /// **The allocator used to rank claims by flows alone**, and a claim with
-    /// 279 small flows beat the one carrying a bulk transfer on three flows every
-    /// round: measured with `MOLEHILL_L3_STATS=1`, the bulk claim held two lanes
-    /// while the chatter claim held five, whatever the budget was
-    /// (`HANDOFF.md`, "the lane allocator spreads by flow count"). Packets per
-    /// lane is the claim's own least-loaded equivalent.
-    pub packets: u64,
     /// Whether this lane is being handed over to another carrier right now.
     ///
     /// A lane under a drain is already on its way out: the peer has been asked
@@ -96,16 +86,6 @@ impl ClaimLoad {
             .filter(|lane| !lane.handover)
             .min_by_key(|lane| lane.flows)
             .copied()
-    }
-
-    /// Packets per lane: what the claim is actually carrying, normalised by the
-    /// lanes it already has. The allocator's first key, for the reason above.
-    #[must_use]
-    pub fn demand_per_lane(&self) -> u64 {
-        let total: u64 = self.lanes.iter().map(|lane| lane.packets).sum();
-        total
-            .checked_div(u64::try_from(self.lanes.len()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
     }
 
     /// The flows this claim is carrying: what it wants one lane per.
@@ -340,17 +320,10 @@ pub fn plan(loads: &[ClaimLoad], budget: usize, used: usize) -> Option<Plan> {
     // are still joining (or all of them just died, which is the hub's replacement
     // path to fix, not this one). Acting on it here would dial a lane beside the
     // share the claim is already opening.
-    // **Demand first, then the flow count.** The flow count alone lets a claim
-    // full of small flows outrank the one carrying the bytes — measured, a bulk
-    // claim on three flows held two lanes while a claim with 279 flows held five,
-    // and a larger budget changed nothing because the ranking never reached it
-    // (`HANDOFF.md`, "the lane allocator spreads by flow count"). Packets per
-    // lane is the same idea the L4 pool's placement uses on the other side of the
-    // product.
     let short = loads
         .iter()
         .filter(|claim| !claim.lanes.is_empty() && claim.shortfall() > 0)
-        .max_by_key(|claim| (claim.demand_per_lane(), claim.shortfall(), claim.endpoint))?;
+        .max_by_key(|claim| (claim.shortfall(), claim.endpoint))?;
 
     // Budget no claim is using: growing costs nobody.
     if used < budget {
@@ -395,10 +368,6 @@ mod tests {
                 .map(|(slot, flows)| LaneLoad {
                     slot,
                     flows: *flows,
-                    // Zero demand: the tests that predate the demand key keep the
-                    // ranking they were written against, and a tie on demand falls
-                    // through to the flow count.
-                    packets: 0,
                     handover: false,
                 })
                 .collect(),
@@ -418,35 +387,6 @@ mod tests {
     /// The endpoint helper, so an expectation reads as the claim it means.
     fn at(last_octet: u8) -> Endpoint {
         claim(last_octet, &[]).endpoint
-    }
-
-    /// Nothing else being short is not what decides it: **demand does**.
-    ///
-    /// The ranking used to be flows alone, and a claim full of small flows (100 of
-    /// them, mostly idle) outranked the one carrying a bulk transfer on three —
-    /// which is what `MOLEHILL_L3_STATS=1` showed on the bench, with the bulk
-    /// claim stuck on two lanes while the chatter claim held five, whatever the
-    /// budget was.
-    #[test]
-    fn a_claim_carrying_the_bytes_outranks_one_full_of_small_flows() {
-        let mut chatter = claim(1, &[100, 0]);
-        for lane in &mut chatter.lanes {
-            lane.packets = 10;
-        }
-        let mut bulk = claim(2, &[2, 1]);
-        for lane in &mut bulk.lanes {
-            lane.packets = 5_000_000;
-        }
-        let loads = [chatter, bulk];
-        assert_eq!(
-            plan(&loads, 2, 2),
-            Some(Plan::Lend {
-                from: at(1),
-                from_slot: 1,
-                to: at(2)
-            }),
-            "the claim carrying the bytes grows, and the idle lane of the chatter claim is what it takes"
-        );
     }
 
     /// A claim carrying more flows than it has lanes is the one that grows, and
