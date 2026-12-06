@@ -137,13 +137,70 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The carrier a **claim** starts on, and the one a **pool tunnel** starts on.
+///
+/// They differ, and both halves are measured rather than preferred. Two arms of
+/// one `stage`/`cost` run — same binary, same topology, differing only in
+/// `MOLEHILL_DATA_CARRIER`, so both carriers ran inside the same alternating
+/// rounds — put the kernel carrier at **13.99 Gbit/s against mhd's 7.66** on a
+/// clean path for **0.586 s of CPU per carried Gbit against 0.863**, level on the
+/// interactive tail (4.00 ms against 3.91), and at **5.88 against 0.088** at
+/// `loss1@tunnel`.
+///
+/// A **claim's** lane is one carrier connection and nothing multiplexes it, so
+/// that comparison is the claim's own: the change reads clean 5.16 against 4.44
+/// Gbit/s and clean#2 21.60 against 19.37 on the `l3-pair` schedule, with the
+/// lossy cell level.
+///
+/// A **forwarding pool's** tunnel is *not* so clean a case: with the kernel
+/// carrier the pool read **8.49 Gbit/s against 11.03** for mhd and spent
+/// **0.882 s of CPU per carried Gbit against 0.708** in the same run — the
+/// kernel carrier's tunnels are streams over the control channel's stack, so
+/// they share one flow where mhd's are separate UDP connections. So the pool
+/// keeps mhd, which is what it always had, and the claim gains the kernel
+/// carrier, which is where the measurement points.
+///
+/// In both cases the policy may still move an endpoint: a probe compares the two
+/// carriers by delivered bytes (`transport::multiplex`), `MOLEHILL_DATA_CARRIER`
+/// forces one, and a build without `mhd` has one carrier.
+#[must_use]
+pub fn product_claim_carrier() -> Carrier {
+    forced_carrier().unwrap_or(Carrier::Tcp)
+}
+
+/// The carrier a forwarding pool starts on (see [`product_claim_carrier`]).
+#[must_use]
+pub fn product_pool_carrier() -> Carrier {
+    forced_carrier().unwrap_or(if cfg!(feature = "mhd") {
+        Carrier::Mhd
+    } else {
+        Carrier::Tcp
+    })
+}
+
 impl CarrierChoice {
-    /// A choice for one endpoint, starting at the first carrier to try.
+    /// A choice for one endpoint, starting at this build's first carrier.
+    ///
+    /// [`first_carrier`] is the *build's* answer (mhd when it is compiled in).
+    /// The product's deployment defaults are [`product_claim_carrier`] and
+    /// [`product_pool_carrier`], which the client names explicitly through
+    /// [`Self::starting`]. A test wants *a* carrier it states, which is why this
+    /// one exists beside them rather than being the product's entry point.
+    #[cfg(test)]
     #[must_use]
     pub fn new(endpoint: impl Into<String>) -> Arc<Self> {
+        Self::starting(endpoint, first_carrier())
+    }
+
+    /// A choice for one endpoint, starting wherever the caller says.
+    ///
+    /// The seam exists so the product's defaults can change without every test's
+    /// expectation moving with it: a test states the carrier it means.
+    #[must_use]
+    pub fn starting(endpoint: impl Into<String>, first: Carrier) -> Arc<Self> {
         Arc::new(Self {
             endpoint: endpoint.into(),
-            chosen: AtomicU8::new(first_carrier() as u8),
+            chosen: AtomicU8::new(first as u8),
             retry_at_ms: AtomicU64::new(0),
             switch_allowed_at_ms: AtomicU64::new(0),
             fallback_notice: RepeatNotice::new(),

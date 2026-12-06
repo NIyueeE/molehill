@@ -5681,7 +5681,7 @@ impl ClientSession {
             debug!(service = %name, pool = %key, "Reusing the session's tunnel pool");
             return Ok((pool.clone(), key));
         }
-        let choice = self.carrier_for(data_addr);
+        let choice = self.carrier_for(data_addr, crate::transport::carrier::product_pool_carrier());
         let dial = PoolDial {
             transport: &slot.transport,
             data_addr,
@@ -5702,12 +5702,21 @@ impl ClientSession {
     /// path, and services that dial the same address share it — including the
     /// one bounded mhd attempt it costs when the path cannot carry mhd.
     #[cfg(any(feature = "multiplex", mh_l3_client))]
-    fn carrier_for(&mut self, data_addr: &AddrMaybeCached) -> Arc<CarrierChoice> {
-        let key = data_addr.addr.clone();
+    fn carrier_for(&mut self, data_addr: &AddrMaybeCached, shape: Carrier) -> Arc<CarrierChoice> {
+        // The **shape** is part of the key, not a global: a claim's lanes and a
+        // pool's tunnels ride different things (one connection each, versus
+        // streams over the control channel's stack), and the pair measured them
+        // differently — the claim on the kernel carrier, the pool on mhd
+        // (`transport::carrier::product_claim_carrier`). A client serving both
+        // shapes on one endpoint therefore keeps two decisions, which is what
+        // "the decision is per endpoint because the network path is" was always
+        // trying to say.
+        let key = format!("{}/{}", shape.as_str(), data_addr.addr);
+        let first = crate::transport::carrier::forced_carrier().unwrap_or(shape);
         Arc::clone(self.carriers.entry(key.clone()).or_insert_with(|| {
-            let choice = CarrierChoice::new(key.clone());
+            let choice = CarrierChoice::starting(key.clone(), first);
             debug!(
-                endpoint = %key,
+                endpoint = %data_addr.addr,
                 carrier = choice.carrier().as_str(),
                 "data endpoint will try this carrier first"
             );
@@ -5795,9 +5804,17 @@ impl ClientSession {
         };
 
         // The carrier decision for this service's data endpoint (the same one
-        // every service dialing it shares).
+        // every service dialing it shares). A claim's lane is one carrier
+        // connection and nothing multiplexes it, so it starts on the carrier the
+        // pair measured faster there — the kernel one (`HANDOFF.md` §C).
         #[cfg(any(feature = "multiplex", mh_l3_client))]
-        let choice = self.carrier_for(&data_addr);
+        let shape = if slot.service.service_type == ServiceType::Transparent {
+            crate::transport::carrier::product_claim_carrier()
+        } else {
+            crate::transport::carrier::product_pool_carrier()
+        };
+        #[cfg(any(feature = "multiplex", mh_l3_client))]
+        let choice = self.carrier_for(&data_addr, shape);
         let active = ActiveService {
             args: Arc::new(RunDataChannelArgs {
                 session_nonce: *nonce,

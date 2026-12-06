@@ -172,14 +172,15 @@ without adding aggregation. The measured trade is in
 ### Migrating to 0.11: the carrier and the pool's clock
 
 Which carrier works is a property of the network, not of the deployment, so the
-data plane chooses it at runtime (mhd first, falling back to TCP) and the keys
-that used to state it are gone. The pool is **pinned** too — it is established
+data plane chooses it at runtime (a forwarding pool on mhd, a claim's lanes on
+the kernel carrier, each moving to the other when a probe measures it carrying
+materially more) and the keys that used to state it are gone. The pool is **pinned** too — it is established
 at service start and repaired, never grown on load or reaped for idleness — so
 there is no shrink clock to configure:
 
 | Removed key | Write instead |
 |---|---|
-| `[client.data].default_carrier` | Nothing: the data plane dials mhd and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
+| `[client.data].default_carrier` | Nothing: a pool dials mhd, a claim dials the kernel carrier, and each moves an endpoint to the other when a probe measures it carrying materially more. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
 | `[client.services.<name>].carrier` | Nothing — the same reason. A service's own `tunnels` is the data-plane key it may still write |
 | `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width, whichever carrier it rides |
 | `[client.data.kcp]` | `[client.data].tunnels` — the same |
@@ -246,7 +247,7 @@ The first choice is the mode: `[client]` forwards to a local application,
 about the process, not about a service, so it comes before anything below.
 
 The defaults — a pinned pool of `tunnels = 4` multiplexed connections, a Noise
-control channel (required), and a data plane that tries mhd before falling back
+control channel (required), and a data plane that is on mhd for a forwarding pool and on the kernel carrier for a claim, moving on measured evidence
 to TCP — are the right starting point for almost everyone. Deviate only when the tree says so, change one thing at a time, and
 measure the result on your own path: the published runs, their numbers and how
 to reproduce them are
@@ -305,7 +306,7 @@ retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed int
 [client.data]
 # default_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_addr`). The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
 # tunnels = 4 # Optional. The session's single pool width: how many carrier connections the client holds for every service it carries. Default: 4. Must be `>= 1`; values above 64 are clamped
-# The carrier is deliberately **not** a key here: the data plane tries mhd (feature `mhd`) and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
+# The carrier is deliberately **not** a key here: the data plane dials mhd (feature `mhd`) for a forwarding pool and the **kernel carrier** for a claim's lanes — the two shapes were measured differently, so they start differently — and either one moves an endpoint to the other when a probe measures it carrying materially more per lane, because which one is *faster* is a property of the network and not of the deployment. Measured as a pair: on its lanes the kernel carrier carries 1.8× what mhd does for 0.7× the CPU, and a pool on the kernel carrier read 8.49 Gbit/s against mhd's 11.03 for 25 % more CPU per byte. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
 
 
 [client.noise]
@@ -423,10 +424,12 @@ service always multiplexes (there is no `mode` to write), and a
   stream to retire and is refused if none does. Size `tunnels` for the
   concurrency you expect; the measurements behind the sizing are in
   [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
-- **The data plane chooses the carrier.** It dials mhd
-  (feature `mhd`, in the default set) and falls back to TCP when a session
-  cannot be established, because which of the two works is a property of the
-  network between the two ends: UDP may be blocked, shaped, or fine today and
+- **The data plane chooses the carrier.** A forwarding pool dials mhd (feature
+  `mhd`, in the default set) and a claim's lanes dial the kernel carrier; either
+  moves an endpoint to the other when a probe measures it carrying materially
+  more, because which of the two is faster — and whether one works at all — is a
+  property of the network between the two ends: UDP may be blocked, shaped, or
+  fine today and
   blocked tomorrow. A fallback is announced once at `INFO`, is re-probed every
   60 s, and never changes how packets are carried once a pool or a lane is up.
   To *measure* the two paths apart — or to reproduce a test that needs TCP —
