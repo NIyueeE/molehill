@@ -313,6 +313,33 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > key), which is exactly that combination, and the per-lane line says whether the
 > bulk claim finally reaches three lanes.
 
+> **The two levers together do not work either, and the demand key costs the
+> lossy case (2026-12-06).** The combination had never been run — budget ten (arm
+> `l3-lanes10`) against the binary with the demand key (`1b2764f`) and the one
+> without (HEAD), both arms in one run:
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | demand key + budget ten | 4.472 | **4.152** |
+> | no demand key + budget ten | 4.491 | 6.755 |
+> | ratio | **0.996** | **0.615** |
+> So the pair buys nothing on clean and **loses 38 % of the lossy case**, and the
+> lane counts say why the clean half is flat: with the budget at ten the chatter
+> claim dropped from five lanes to **two** — the budget change did take effect —
+> and the bulk claim `…:2402` still holds **two**. The room that opened went
+> somewhere other than the claim carrying the bytes.
+> **That closes the lane-count line of inquiry as it was framed.** Neither lever
+> alone nor the pair moves the bulk claim off two lanes, and the one mechanism
+> that would — letting an idle claim lend its only lane — is excluded by a
+> deliberate, tested invariant ("one connection is what makes it reachable at
+> all"). Changing that promise is a design decision for the operator, not a
+> measurement.
+> **What is left for this objective** is therefore one of two things, and both are
+> decisions rather than experiments: either the reachability invariant is relaxed
+> (idle claims may lend, at the cost of a re-dial when they get traffic), or the
+> default budget grows and the ranking is fixed in the same release — the second
+> being what the two inert experiments above were each half of. Until one of them
+> is chosen, the clean L3/L4 ratio stays at 0.49-0.51 by design.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
