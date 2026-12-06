@@ -3679,6 +3679,12 @@ impl LanePool {
                 .map(|lane| LaneLoad {
                     slot: lane.slot,
                     flows: lane.flows,
+                    // What the lane carried, so the allocator can rank by demand
+                    // rather than by flow count (`lanes::ClaimLoad`).
+                    packets: lane
+                        .counters
+                        .enqueued_packets
+                        .saturating_add(lane.counters.injected_packets),
                     // A lane is under a handover when this end asked the peer to
                     // drain it: the ask is what makes it unavailable to lending
                     // (a handover in flight outranks a lend).
