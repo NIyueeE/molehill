@@ -307,11 +307,9 @@ pub enum Plan {
 ///
 /// The order is deliberate: free budget first (nobody loses anything), then a
 /// swap. A claim is short when it holds fewer lanes than it has talking flows; a
-/// claim must hold more than one lane to give one up, **unless it has no talking
-/// flows at all** — the minimum one lane is the promise that a claim is always
-/// reachable, and a claim with nothing to carry has nothing to be reachable for,
-/// while the client dials a lane again the moment one is missing. Only an idle
-/// lane is ever given up, so no flow is ever moved by this. Ties are broken by endpoint and
+/// claim must hold more than one lane to give one up — the minimum one lane is
+/// the promise that a claim is always reachable — and only an idle lane is ever
+/// given up, so no flow is ever moved by this. Ties are broken by endpoint and
 /// slot so the same snapshot always yields the same decision.
 #[must_use]
 pub fn plan(loads: &[ClaimLoad], budget: usize, used: usize) -> Option<Plan> {
@@ -335,21 +333,9 @@ pub fn plan(loads: &[ClaimLoad], budget: usize, used: usize) -> Option<Plan> {
     // Otherwise it is a swap: the idlest lane of a claim that has a lane to
     // spare. The giver must not be the receiver (a claim cannot lend to
     // itself), and the receiver must not be the giver's only lane.
-    // **An idle claim may lend its only lane.** The rule below ("a claim must
-    // hold more than one lane to give one up") is the promise that a claim is
-    // always reachable — and a claim carrying **no flows at all** has nothing to
-    // be reachable for. The promise is kept by the other half of the client: a
-    // claim whose lanes are empty is dialled one again on the next tick
-    // (`step`'s lane-less loop, which is what makes a claim reachable at all when
-    // every lane dies). Measured, this was the whole reason a busy claim could not
-    // grow: three claims sat idle with one lane each, the chatter claim's lanes
-    // all had flows, and `used` already equalled the budget, so the claim
-    // carrying 7.1 M packets per lane could never be given a third
-    // (`HANDOFF.md`, "shortfall counts flows").
     let donor = loads
         .iter()
-        .filter(|claim| claim.endpoint != short.endpoint)
-        .filter(|claim| claim.lanes.len() > 1 || claim.talking_flows() == 0)
+        .filter(|claim| claim.endpoint != short.endpoint && claim.lanes.len() > 1)
         .filter_map(|claim| claim.lendable().map(|lane| (lane, claim)))
         // Emptiness, not merely quiet: it is the condition the hub retires on
         // (`MemberSlot::flows == 0`), so the retire below is atomic — the
@@ -428,34 +414,15 @@ mod tests {
         );
     }
 
-    /// **A claim may give up its last lane only when it is carrying nothing.**
-    /// The one-lane minimum is the promise that a claim is always reachable; an
-    /// idle claim has nothing to be reachable for, and the client dials it a lane
-    /// again as soon as it has one (`step`'s lane-less loop). This is what lets a
-    /// busy claim grow on a topology of mostly-idle claims — measured, it was the
-    /// reason the claim carrying the bytes could never get a third lane
-    /// (`HANDOFF.md`, "shortfall counts flows").
+    /// A claim never gives up its last lane, however idle: one connection is
+    /// what makes it reachable at all.
     #[test]
-    fn only_an_idle_claim_gives_up_its_last_lane() {
-        // Two idle claims and one busy one: the busy claim takes an idle lane.
+    fn a_claims_last_lane_is_never_lent() {
         let loads = [claim(1, &[4]), claim(2, &[0]), claim(3, &[0])];
         assert_eq!(
             plan(&loads, 3, 3),
-            Some(Plan::Lend {
-                from: at(2),
-                from_slot: 0,
-                to: at(1)
-            }),
-            "an idle claim's only lane is lent to the claim that is short"
-        );
-
-        // A claim with **any** traffic keeps its last lane, however quiet: the
-        // one-lane minimum still holds for everything that is reachable.
-        let loads = [claim(1, &[4]), claim(2, &[1])];
-        assert_eq!(
-            plan(&loads, 2, 2),
             None,
-            "a claim carrying a flow keeps its only lane"
+            "no claim holds a lane it can spare"
         );
     }
 
