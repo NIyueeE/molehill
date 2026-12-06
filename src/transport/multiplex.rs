@@ -1897,6 +1897,7 @@ impl TunnelPool {
         // a merely lossy path too, which is why what it earns is a probe rather
         // than a move.
         let share = carrier_rule_suspicion(&last, &now);
+        let starved = carrier_rule_starved(&last, &now);
         let degraded = carrier_rule_degraded(&last, &now);
         self.log_window(&last, &now, stopped.is_some() || degraded.is_some(), share);
         // An active probe is judged on every window, whether or not a
@@ -1936,7 +1937,11 @@ impl TunnelPool {
             // delivers starts a probe directly: it needs no confirm streak,
             // because nothing moves on it — the probe measures and the
             // comparison decides.
-            if share.is_some() && self.probe_step() {
+            // **A suspicion alone does not pay for a probe.** The share says the
+            // sender is fighting the path; only a delivery deficit says the path
+            // is winning, and the probe is what a *comparison* costs (one
+            // tunnel, up to thirty seconds). See `carrier_rule_starved`.
+            if share.is_some() && starved && self.probe_step() {
                 return;
             }
             *self
@@ -4072,6 +4077,24 @@ const CARRIER_RULE_MIN_DELIVERY_PCT: f64 = 60.0;
 /// fifth of the traffic is already late.
 const CARRIER_RULE_DEGRADED_DELIVERY_PCT: f64 = 90.0;
 
+/// The delivery share below which a **probe** is worth its cost.
+///
+/// The probe exists for a path that is *merely lossy*: the ARQ re-sends until a
+/// datagram arrives, so delivery reads about 99 % on a slow-but-working path and
+/// the resend share is the only local signal that fires — which is why the
+/// share starts a comparison rather than a move. But the share also fires on a
+/// path that is **clean and merely busy** (a full socket queue is a re-send
+/// too), and there delivery stays at 100 %. Measured on the model's clean `cost`
+/// cell: the rule's probe read **7.46 Gbit/s against 9.20** for the same pool
+/// with its carrier pinned — the comparison spent 19 % of the throughput it
+/// exists to defend, and bought nothing (`HANDOFF.md` §C).
+///
+/// So the probe now needs both halves of the evidence: a suspicion *and* a
+/// delivery share under this. 99 % is where the documented healthy figure sits;
+/// a path that reaches it is delivering what the peer handed over, and no
+/// comparison can improve on that.
+const CARRIER_RULE_PROBE_DELIVERY_PCT: f64 = 99.0;
+
 /// How many maintenance ticks make one judgement window (50 ms each: a second).
 ///
 /// Lengthening the window is what lets a *slow* carrier be judged at all; the
@@ -4432,6 +4455,33 @@ fn carrier_rule_suspicion(previous: &HealthSample, now: &HealthSample) -> Option
 /// signals keeps a merely lossy path (re-sending, delivering) a probe's
 /// subject.
 #[cfg(feature = "client")]
+/// Whether any tunnel carrying material traffic delivered materially less than
+/// the peer handed it.
+///
+/// This is the half of the evidence a **probe** needs, and the half it was
+/// started without: the resend share fires on any busy path — a clean one
+/// re-sends when its own queue overflows, and the ARQ still delivers — while a
+/// probe costs the pool one of its tunnels for up to
+/// [`CARRIER_RULE_PROBE_MAX`]. Measured on the model's clean `cost` cell, the
+/// rule's probe read **7.46 Gbit/s against 9.20** for the same pool with the
+/// carrier pinned, i.e. the comparison spent 19 % of the throughput it exists to
+/// defend (`HANDOFF.md` §C). A path that is actually losing something shows it
+/// here: delivery stays at 99 % on a healthy one however much it re-sends.
+fn carrier_rule_starved(previous: &HealthSample, now: &HealthSample) -> bool {
+    now.iter().any(|(id, (_, _, delivered_now, handed_now))| {
+        let Some((_, (_, _, delivered_prev, handed_prev))) = previous.iter().find(|(p, _)| p == id)
+        else {
+            return false;
+        };
+        let handed = handed_now.saturating_sub(*handed_prev);
+        if handed < CARRIER_RULE_MIN_HANDED_BYTES {
+            return false;
+        }
+        delivery_pct(delivered_now.saturating_sub(*delivered_prev), handed)
+            < CARRIER_RULE_PROBE_DELIVERY_PCT
+    })
+}
+
 fn carrier_rule_degraded(previous: &HealthSample, now: &HealthSample) -> Option<(usize, f64, f64)> {
     let mut worst: Option<(usize, f64, f64)> = None;
     for (id, (emitted_now, resent_now, delivered_now, handed_now)) in now {

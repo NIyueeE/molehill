@@ -2299,33 +2299,52 @@ the tool on the first run that sees one.
 **Pass**: a run with `wedge_count > 0` whose silences carry large `late_ms` (the probe) or near-zero (the tool) —
 either answer closes the question. **Rollback**: none to make; nothing was changed for this.
 
-### C. On a clean path the kernel carrier beats mhd on **both** axes, and the policy pays 6.7× the tail for a benefit it only gets under loss
+### C. The carrier choice is a throughput/**:tail:** trade, measured as a pair — and the policy costs 19 % without buying any of it
 
-**Symptom**: the same mixed cell (`cost`, bulk spine + interactive + churn + UDP, `clean`), one carrier per run:
+**Paired measurement (2026-12-06)**, three arms in one `stage`/`cost` run, one
+binary, two of them pinned only by `MOLEHILL_DATA_CARRIER`:
 
-| carrier | p99 | p50 | throughput | CPU |
-|---|---|---|---|---|
-| mhd (pinned) | **12.65 ms** | 1.18 | 8.42 Gbit/s | 0.968 s/Gbit |
-| kernel (pinned) | **1.89 ms** | 1.09 | **14.51** | **0.570** |
+| arm | throughput | interactive p99 | CPU per carried Gbit |
+|---|---|---|---|
+| kernel carrier, pinned | **15.11 Gbit/s** | 16.91 ms (9.52–24.29) | **0.594 s** |
+| mhd, pinned | 9.20 | 5.16 ms | 0.880 |
+| the product's default | 7.46 | **2.02 ms** | 0.911 |
 
-`dropped_packets` is **0** in both, so the mhd arm's tail is not loss repair — it is queueing inside the lane. Neither run
-carried an A/A twin (each arm was one pinned carrier), so this is a two-run comparison rather than a claim: 6.7× is an order
-above anything this cell has shown, and the two runs differ in the switch and in nothing else the fingerprint records. And the
-policy sends *conversational* services to mhd by design (§2), where the carrier exists for the tail it gives on **impaired**
-paths (1 % and 5 % loss, where it is 11× and 3.8× tighter than the kernel carrier). On a clean path it is **6.7× worse in
-the tail and 1.7× worse in throughput**, and every deployment that is not losing packets pays that.
+So the kernel carrier carries **1.6×** what mhd does for two thirds of the CPU —
+and pays for it in the tail, by a factor of three and with four times the spread.
+An earlier pair measured the same shape (13.99 against 7.66, tails level at 4.00
+and 3.91 ms), which is the honest description of this cell: **the tail is noisy
+and the kernel carrier's is the worse and wilder of the two while its throughput
+is reliably the larger**. The project's priority order is latency first
+(`src/main.rs`), so mhd stays the default and the kernel carrier stays what the
+policy moves *to*.
 
-**Unknown**: what signal distinguishes "this path is clean, use the kernel carrier" from "this path is impaired, keep the
-lane" *before* the traffic arrives — the existing carrier rule triggers on mhd *losing* traffic (a ≥ 4 % retransmit share),
-which a clean-but-slow path never produces.
+**Two changes were tried and reverted, both measured**: making a claim's lanes
+start on the kernel carrier (clean 5.16 against 4.44 Gbit/s, but the 5-round
+`cost` cell read 4.52 against 4.89 — no gain, and the tail went the wrong way),
+and arming the claim's own carrier rule on delivered rate with a one-shot probe
+(4.61 against 4.67) plus a whole-claim move (4.25 against 4.78, −11 %), and a
+forced drain so a busy lane could end at all (the lossy cell collapsed to 0.0009
+Gbit/s against 6.87 — draining a claim's lanes mid-loss tears down the data plane
+it needs). The lesson is the same in each: on this path the carrier is settled at
+startup, and every later move pays a burst, a re-dial and a reorder.
 
-**Next experiment**: an in-situ comparison rather than a trigger — the rule already has a probe that compares carried bytes
-between the two carriers; arm it on a *rate* difference (the lane delivering materially less per round trip than a kernel
-probe) rather than on loss, and measure `cost` at `clean` and at `loss1` in the same run. This **changes the policy**, which
-§2 freezes, so it is an open question until that measurement says which way.
+**What did change**: the pool's suspicion rule no longer *pays* for a probe it
+cannot use. It used to probe on a re-send share alone, and a share fires on a
+clean-but-busy path as readily as on a lossy one; a probe splits a tunnel off the
+pool for up to thirty seconds. It now needs a **delivery deficit** as well
+(`carrier_rule_starved`, `CARRIER_RULE_PROBE_DELIVERY_PCT` 99 %: a healthy path
+delivers what the peer handed it however much it re-sends). Measured on the clean
+cell with the rule's switch on, this is neutral (7.66 against 7.63) — because the
+rule is off in the default configuration — and it is the guard that keeps a
+comparison from costing the throughput it exists to defend.
 
-**Pass**: `cost` at `clean` within 1.2× of the kernel carrier's p99 **and** `loss1`/`loss5` unmoved. **Rollback**: the policy
-stays as it is, and this section keeps the number that says what it costs on a clean path.
+**Still open, and the next thing to chase**: the default arm reads **7.46 against
+9.20** for the same pool with its carrier pinned, on a clean cell, with every
+rule's switch in its default position. Something the *unpinned* path does costs
+**19 %** of the throughput — the class/mix spares dialed on the other carrier are
+the first suspect — and nobody has isolated it yet. That is a real defect in the
+scheduler, and it is worth more than any carrier choice.
 
 ### E. The auto carrier policy decides correctly — and changes nothing on a workload whose streams are already open
 
