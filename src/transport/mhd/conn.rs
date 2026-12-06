@@ -265,6 +265,19 @@ const GAIN_DEN: u64 = 4;
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
 
+/// How often every stream's arrival frontier is *re*-reported.
+///
+/// One report per stream per progress is not enough on a lossy path: the
+/// acknowledgement that carries it can be lost, and the stream it named then goes
+/// quiet — so the peer keeps counting bytes its own reader has already taken
+/// against its window, and once that window fills nothing can be sent and no
+/// further acknowledgement is earned. Measured: 179 986 bytes still "in flight"
+/// after five idle seconds on a 1 %-loss path, with both ends reporting nothing
+/// to send (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
+/// Fifty milliseconds is a couple of round trips on the paths this was measured
+/// on, and a repeat costs one acknowledgement that was going to be sent anyway.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// How long a stream may hold bytes it cannot send before it is abandoned.
 ///
 /// Five seconds is two hundred and fifty round trips at the model's 20 ms lossy
@@ -1211,6 +1224,8 @@ pub(crate) struct Conn {
     /// still in flight, and the transfer stops after 2.53 MB
     /// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
     unreported: std::collections::BTreeMap<u32, u64>,
+    /// When every stream's frontier is next re-reported (see [`REPORT_EVERY`]).
+    report_at: std::time::Instant,
     arrived_stream: u32,
     /// How many of that stream's bytes arrived with no hole.
     arrived_prefix: u64,
@@ -1446,6 +1461,7 @@ impl Conn {
             advertised: 0,
             read: 0,
             unreported: std::collections::BTreeMap::new(),
+            report_at: std::time::Instant::now(),
             arrived_stream: 0,
             arrived_prefix: 0,
             woke: Vec::new(),
@@ -2399,6 +2415,18 @@ impl Conn {
     /// One pass of the scheduler, without the post accounting.
     fn build_packet(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<usize> {
         self.none_reason = None;
+        // Re-state every stream that has arrived bytes, periodically: a report
+        // lost to the path is otherwise never repeated for a stream that has gone
+        // quiet (see [`REPORT_EVERY`]).
+        if now >= self.report_at {
+            self.report_at = now + REPORT_EVERY;
+            for (&id, state) in &self.streams {
+                let arrived = state.recv.arrived();
+                if arrived > 0 {
+                    self.unreported.insert(id, arrived);
+                }
+            }
+        }
         if self.closed.is_some() {
             self.none_reason = Some("connection closed");
             self.snapshot_none("connection closed");
@@ -2407,12 +2435,19 @@ impl Conn {
         // **One stream per acknowledgement, round-robin over the ones with news.**
         // A quiet stream's prefix is what lets its bytes leave the peer's window,
         // and a frame-driven choice reported only the stream that happened to
-        // arrive (`unreported`).
-        if let Some((stream, prefix)) = self.unreported.pop_first() {
+        // arrive (`unreported`). The report is *taken* only when a packet is
+        // actually being built: taking it before the block existed dropped it
+        // unspoken, and the stream's bytes stayed counted in the peer's window
+        // for ever (`budget` showed 179 986 bytes in flight after five idle
+        // seconds).
+        let block = self.acks.packet();
+        if block.is_some()
+            && let Some((stream, prefix)) = self.unreported.pop_first()
+        {
             self.arrived_stream = stream;
             self.arrived_prefix = prefix;
         }
-        let ack = self.acks.packet().map(|block| {
+        let ack = block.map(|block| {
             self.acks_attached = self.acks_attached.saturating_add(1);
             wire::Ack {
                 stream: self.arrived_stream,
@@ -2445,6 +2480,17 @@ impl Conn {
         }
         if let Some(len) = self.transmit_fin(now, out, ack) {
             return Some(len);
+        }
+        // **A stream with unreported progress owes an acknowledgement.** Without
+        // one the peer keeps counting bytes its reader has already taken: they
+        // stay in its send buffer, they count against its window, and once that
+        // window is full the application cannot write, no stream has anything to
+        // send, and no further acknowledgement can be earned either — a lane that
+        // stops dead with its buffer half full. Measured after the picker fix
+        // removed the `range is empty` refusal: 7 594 passes of `no eligible
+        // stream` and 354 `reader parked with bytes held` in one lossy stage.
+        if !self.unreported.is_empty() {
+            self.ack_pending = true;
         }
         if self.ack_pending
             && let Some(packet_len) =
@@ -7252,6 +7298,29 @@ mod tests {
                 second += moved;
             }
         }
+        // **And the quiet tail is acknowledged.** Every byte the reader took has
+        // to leave the sender's buffer, or the phantom in-flight bytes fill its
+        // window and the lane stops with half its buffer free.
+        for step in 400..500u64 {
+            let now = start + Duration::from_millis(step * 50);
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 100);
+            for stream in &streams {
+                let _ = take(&mut link.b, *stream);
+            }
+        }
+        let outstanding: u64 = link
+            .a
+            .streams
+            .values()
+            .map(|state| state.send.written().saturating_sub(state.send.base()))
+            .sum();
+        assert_eq!(
+            outstanding, 0,
+            "a quiet lane acknowledges everything its reader took: {outstanding} bytes \
+             still counted in flight after five idle seconds"
+        );
         let ledger = link.a.take_ledger();
         assert!(
             second * 2 > first,

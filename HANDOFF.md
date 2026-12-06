@@ -2420,13 +2420,36 @@ times a millisecond, for the whole second half of a twenty-second run. The branc
 now requires genuinely new bytes (`next_offset() < written()`), the reproduction
 passes, and it is un-ignored as the regression test.
 
-**What that does not fix.** The bench cell still collapses: pinned mhd at
-`loss1@tunnel` read 0.033 Gbit/s against the old binary's 0.078 in the paired run,
-inside a cell whose own scatter across runs of one binary spans 0.023-0.089. So
-the picker defect is real and repaired, and the lossy collapse has another cause
-still — most likely the same phantom-in-flight accounting the reproduction showed
-(streams holding 10-20 KB the peer has already read, against a connection window
-of 13 KB), which the round-robin prefix reporting only partly answered.
+**What that did not fix, and what did.** After the picker fix the lossy stage's
+stop reason became `no eligible stream` (7 594 passes) with 354 `reader parked
+with bytes held`: nothing to send because the application could not write,
+because the window was full of bytes the peer had already read. The reproduction
+pinned it: **179 986 bytes still counted in flight after five idle seconds.** Two
+causes, both now repaired:
+
+- the acknowledgement that carries a stream's arrival frontier was taken *before*
+  a packet existed to carry it, so a report could be dropped unspoken;
+- and it was reported **once per progress**, so a report lost to the path was
+  never repeated for a stream that then went quiet.
+
+Every stream with arrived bytes now re-states its frontier every
+`REPORT_EVERY` (50 ms), and an unreported frontier keeps the acknowledgement
+owed. The reproduction's idle tail now ends with **zero** bytes outstanding.
+
+Measured, two rounds a cell, against the binary from before this round:
+
+| cell | before | after |
+|---|---|---|
+| `loss1@tunnel` | 0.081 Gbit/s (0.034-0.129) | **0.128** (0.079-0.177) |
+| `loss1@tunnel` wire per byte | 1.177 | **1.078** |
+| `clean` | 6.95 (6.49-7.41) | 7.69 (6.95-8.43) |
+| `clean` p99 | **2.18 ms** | 2.88 (2.16-3.60) |
+
+So the collapse is mitigated by about half again and the wire overhead fell, and
+it is still two orders of magnitude below the kernel carrier's 5.88 Gbit/s on the
+same cell. The clean tail is 0.7 ms worse for 11 % more throughput — a trade this
+project's latency-first order would refuse if it turned out to be real at four
+rounds, which two cannot show.
 
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
