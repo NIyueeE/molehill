@@ -2372,6 +2372,21 @@ with nothing in flight and the peer's credit wide open? That question is the
 whole of the lossy collapse, and it is the one the carrier policy has been
 fleeing by choosing the kernel carrier on impaired paths.
 
+**The first change that moves the lossy cell: a bounded wedge.** The picker's
+`range is empty` comes from a stream that has repaired past `REPAIR_LIMIT` with
+its acknowledged frontier unmoved and no *new* bytes to send: the repair branch
+refuses it, the new-data branch computes `written - next_offset` = 0, and every
+pass picks it and refuses it while its bytes hold up to 32 MiB of the
+connection's buffer. Such a stream is now abandoned after `STUCK_STREAM_AGE`
+(five seconds) — reset, so its bytes stop counting and the streams that can move
+keep the lane. Measured, two rounds a cell: `loss1@tunnel` **0.097 against
+0.062 Gbit/s** (ranges overlap: 0.093-0.101 against 0.034-0.090) and `clean`
+**level** (7.55 against 7.62, p99 3.49 against 2.73 with overlapping ranges). So
+it bounds the damage; it does not cure the collapse, because the streams should
+not be wedging at all — the next question is why a 1%-loss path drives a stream
+past sixty-four repairs with no progress, which is the spurious-loss side of
+`recovery` rather than the picker.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

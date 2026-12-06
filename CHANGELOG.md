@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A stream that cannot make progress no longer holds its lane for ever. One that
+  has repaired past the engine's limit with its acknowledged frontier unmoved and
+  no new bytes to send — the state a peer that retired the stream leaves behind —
+  is reset after five seconds instead of being picked and refused on every pass.
+  Measured on the model's 1%-loss tunnel cell: 0.097 against 0.062 Gbit/s for the
+  same build without it, with the clean cell level (7.55 against 7.62). It is a
+  bound on the damage, not a cure for the collapse that exposes it.
 - The bench can produce the one traffic shape the pool's carrier rule is
   written for. A timeline's churn series takes a payload (`churn_size`, default
   64 B), the `udp_starved` condition polices UDP to 1 250 packets/s, and the

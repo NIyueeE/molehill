@@ -265,6 +265,16 @@ const GAIN_DEN: u64 = 4;
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
 
+/// How long a stream may hold bytes it cannot send before it is abandoned.
+///
+/// Five seconds is two hundred and fifty round trips at the model's 20 ms lossy
+/// path, which is far longer than a repair burst needs to drain and far shorter
+/// than a stage: the stream this catches has repaired past [`REPAIR_LIMIT`] with
+/// its base unmoved and no new bytes to send, and it is what the picker's
+/// `reason="range is empty"` counts thousands of times while the lane carries
+/// nothing (`HANDOFF.md` §C).
+const STUCK_STREAM_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How many bandwidth-delay products a lane may hold in its send buffer.
 ///
 /// The credit window bounds what the *peer* will take and `MAX_BUFFERED` bounds what
@@ -2971,6 +2981,60 @@ impl Conn {
         wire::encode_control(out, self.id, self.recovery.last_number(), ack, Frame::None)
     }
 
+    /// End the streams that cannot make progress and are holding the lane.
+    ///
+    /// A stream that has repaired [`REPAIR_LIMIT`] times without its acknowledged
+    /// base moving, and that has no **new** bytes left to send, is in a state the
+    /// picker can only fail on: the repair branch refuses it (`stuck`), and the
+    /// new-data branch computes `written - next_offset` = 0. So every pass picks
+    /// it and refuses it, which is what `reason="range is empty"` means — measured
+    /// on the model's `loss1@tunnel` cell as **5 864** such passes in one stage
+    /// while the lane carried **0.046 Gbit/s**, with **32 MiB** of the
+    /// connection's buffer held by bytes that were never going to leave.
+    ///
+    /// The peer this happens with is the one the repair comment describes: it
+    /// retired the stream and drops what arrives. Such a stream is already dead
+    /// for the application, so it is named a reset here — which stops its bytes
+    /// counting against the connection's buffer and lets the streams that *can*
+    /// move keep the lane.
+    fn abandon_stuck_streams(&mut self) {
+        let now = std::time::Instant::now();
+        let stuck: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, state)| {
+                state.reset.is_none_or(|code| code == ResetCode::Finished)
+                    && state.send.has_repair()
+                    && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT
+                    && state.send.next_offset() >= state.send.written()
+                    // **And nothing has moved for seconds.** A repair burst that
+                    // is still draining meets every condition above for a moment;
+                    // a stream that has had bytes it cannot send for
+                    // [`STUCK_STREAM_AGE`] is the one that is wedged. The clock is
+                    // the per-stream `unsent_at`, which the builder already keeps
+                    // for exactly this question.
+                    && state
+                        .unsent_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= STUCK_STREAM_AGE)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stuck {
+            if let Some(state) = self.streams.get_mut(&id) {
+                state.reset = Some(ResetCode::Aborted);
+                state.prefix_at = None;
+                state.prefix_retries = 0;
+            }
+            self.resets.push_back((id, ResetCode::Aborted));
+            tracing::debug!(
+                lane = self.id,
+                stream = id,
+                "mhd stream wedged: repaired past its limit with no new bytes and no \
+                 progress; resetting it so the lane's other streams can move"
+            );
+        }
+    }
+
     /// The next stream with bytes to send, walking from the cursor.
     ///
     /// The walk is two bounded ranges over the table rather than a collected
@@ -2981,6 +3045,15 @@ impl Conn {
         if self.streams.is_empty() {
             self.unsent_at = None;
             return None;
+        }
+        // Cheap enough to keep off the hot path: a lane whose bytes are moving
+        // clears `unsent_at` on every pass, so the scan only runs on a lane that
+        // has had something unsendable for seconds.
+        if self
+            .unsent_at
+            .is_some_and(|at| at.elapsed() >= STUCK_STREAM_AGE)
+        {
+            self.abandon_stuck_streams();
         }
         let cursor = self.cursor;
         let eligible = |(id, state): (&u32, &StreamState)| {
