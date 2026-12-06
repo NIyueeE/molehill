@@ -2348,6 +2348,19 @@ rounds that scattered 6.57 to 9.31. So a pool cell's *per-round* scatter is abou
 (`tunnels=2/0/0/mhd, 2/0/1/mhd, 1/0/0/mhd, 2/0/0/mhd, 0/0/0/tcp, 0/0/0/tcp`) do
 carry no streams, and they still cost nothing a cell this size can see.
 
+**And the reason the policy flees mhd on a lossy path is a carrier defect, not
+a preference.** Pinned to mhd, the `loss1@tunnel` cell carries **0.046 Gbit/s**
+(two rounds: 0.012 and 0.081) where the kernel carrier carries 5.88 — reproducible,
+three times over. The daemons' own lines name the shape: **5 125** `mhd reader
+parked with bytes held` and **5 864** `mhd pump built nothing while bytes were
+queued` in one stage, with lanes reading 13 KB of window, **nothing in flight**
+and up to **1.7 MiB buffered** for the whole 120 s. So it is the stall family of
+§I, not a policy choice: mhd has a stream it cannot send and a peer that cannot
+read. The first fix tried — a lane with nothing in flight may spend its whole
+window's rate (the restart TCP does after an idle period, `pacing_rate`) — made
+the cell **worse** (0.022 against 0.065) and was reverted: the bytes are not
+waiting on the pacer, the pump never builds them.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
