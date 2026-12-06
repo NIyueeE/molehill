@@ -367,6 +367,31 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > *before* the demand key could influence them, which the planner-input line can
 > answer by printing the plan as well as its inputs.
 
+> **The allocator does decide — the same lend, every second, and never to the
+> claim carrying the bytes (2026-12-06).** The plan is logged beside its inputs
+> now (`l3-stats: lane plan`), and one run of `l3-pair` answers the question the
+> reverted ranking left open:
+> ```
+> l3-stats: lane plan used=10 budget=10 plan=lend 10.99.0.1:2403 -> 10.99.0.1:2401
+> ```
+> 31 times in one run, **identical every second**. Two separate defects, and
+> neither is the ranking key as it was framed:
+> 1. **The receiver is always the chatter claim.** `shortfall()` decides it — the
+>    claim with 1 051 flows on five lanes is 1 046 short, the bulk claim with 6
+>    flows on two is 4 short — so the plan never names `…:2402`, whatever its
+>    7.1 M packets per lane. The demand key would have picked it; the demand key's
+>    own A/B (0.873) was inside the noise and is not evidence either way.
+> 2. **The lend never completes.** The same plan is made again the next second and
+>    the second after that: the donor's lane is not retired and the receiver's dial
+>    does not land, so the allocator spends one decision a second for the whole
+>    stage and moves nothing. That is a bug in its own right, and it is upstream of
+>    any ranking question — the ranking cannot matter while its decision has no
+>    effect.
+> **So the order of work changes**: first make a lend land (a donor lane retires,
+> a receiver lane dials), then ask whether the receiver should be chosen by
+> packets rather than flows. `MOLEHILL_L3_STATS=1` plus the two `l3-stats:` lines
+> is the instrument for both, and `l3-pair` is the run.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a

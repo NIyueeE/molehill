@@ -3896,6 +3896,19 @@ impl LanePool {
             }
             return;
         };
+        // **The decision itself, beside the inputs** (`l3-stats: lane planner
+        // input` is the other half). Whether the ranking ever mattered is a
+        // question about how often a plan is made at all: a single lend at start-up
+        // would settle the allocation before any key could be consulted.
+        debug!(
+            used,
+            budget = self.budget(),
+            plan = %match &plan {
+                lanes::Plan::Add { to } => format!("add->{to}"),
+                lanes::Plan::Lend { from, to, .. } => format!("lend {from}->{to}"),
+            },
+            "l3-stats: lane plan"
+        );
         match plan {
             lanes::Plan::Add { to } => {
                 // Room under the budget means a claim is holding fewer lanes than
