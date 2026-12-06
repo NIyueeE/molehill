@@ -521,6 +521,15 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   architectural and are release decisions: hide the round trip the way the
 >   forwarding path does, or give a claim enough lanes that more flows are in
 >   flight at once.
+> - **The lane count is the one lever that exists, and it is worth about a
+>   third.** `pool_cap=20` — four lanes a claim instead of two — read **5.89
+>   against 4.58** in the same run (its A/A twin 4.46), with the four-lane arm's
+>   two rounds at **3.91 and 7.88**: a two-fold spread, so +29 % is directional
+>   and not a claim. The interactive p99 did not move (1.65 against 1.73/1.54).
+>   It costs a second socket, handshake and stream set per claim, and it still
+>   does not reach the four-tunnel forwarding pool's 9.05 — which is the shape of
+>   the thing: a claim cannot be given more lanes than its visitor's flows have
+>   bytes in flight for.
 
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
