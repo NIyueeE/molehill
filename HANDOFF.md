@@ -2361,6 +2361,17 @@ window's rate (the restart TCP does after an idle period, `pacing_rate`) — mad
 the cell **worse** (0.022 against 0.065) and was reverted: the bytes are not
 waiting on the pacer, the pump never builds them.
 
+The second, aimed at the pump's own refusal, did not fire at all: the picker's
+`reason="range is empty"` beside **`window=0`**, `credit=15 838 255` and
+`buffer=32 615 463` says the stream still had bytes and the *connection's window
+budget* was zero, so `prefix_retries` never reached `STALL_REPAIR_ATTEMPTS` and a
+"wedge ⇒ reset the stream" change was inert (0.024 Gbit/s against the cell's
+0.046-0.065). Reverted. **So the next reader starts here**: why does a lane whose
+cwnd the window line reports as 13 410 picture a zero window to its own picker,
+with nothing in flight and the peer's credit wide open? That question is the
+whole of the lossy collapse, and it is the one the carrier policy has been
+fleeing by choosing the kernel carrier on impaired paths.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
