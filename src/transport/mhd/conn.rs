@@ -7176,6 +7176,64 @@ mod tests {
     /// shape of the `l3` stall (0.0001 Gbit/s, `credit_blocked=false`, buffer
     /// free, a record still covering the frontier), and this test is how it is
     /// asked cheaply instead of six bench minutes at a time.
+    /// **The cell that collapses, in a unit test.** The model's `loss1@tunnel`
+    /// carrier leg is a 20 ms round trip with one datagram in a hundred dropped
+    /// each way, and the pool shape that failed there had twenty-odd streams
+    /// open and a saturated writer. This drives twenty-four of them, writing as
+    /// fast as the buffer allows, for twenty simulated seconds and compares the
+    /// two halves: the failure was not a slow path, it was a path that **stopped**.
+    ///
+    /// It exists because every hypothesis about the collapse had to be paid for
+    /// with a twelve-minute bench run, and three of them were wrong. A wedge that
+    /// reproduces here costs seconds to check.
+    #[test]
+    #[ignore = "reproduces the lossy collapse rather than guarding against it: \
+                24 bulk streams on a 1 %-loss 20 ms path deliver 2.53 MB in the \
+                first ten seconds and then nothing at all (HANDOFF.md §C). It \
+                stays in the tree so the next attempt can iterate in a second \
+                instead of a bench run — un-ignore it when it passes."]
+    fn many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        // 10 ms each way: the round trip the lossy cell measures.
+        link.delay = Duration::from_millis(10);
+        let streams: Vec<u32> = (0..24).map(|_| link.a.open().id).collect();
+        let chunk = payload(16 * 1024);
+        let (mut first, mut second) = (0usize, 0usize);
+        for step in 0..400u64 {
+            let now = start + Duration::from_millis(step * 50);
+            for stream in &streams {
+                // Until the buffer refuses: the bench's writer is saturated, and
+                // the buffer ceiling is what turns one wedged stream into a
+                // connection-wide stall.
+                while link.a.write(*stream, &chunk) > 0 {}
+            }
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 100);
+            let mut moved = 0usize;
+            for stream in &streams {
+                moved += take(&mut link.b, *stream).len();
+            }
+            if step < 200 {
+                first += moved;
+            } else {
+                second += moved;
+            }
+        }
+        let budget = link.a.budget();
+        let b_budget = link.b.budget();
+        let b_ledger = link.b.take_ledger();
+        let ledger = link.a.take_ledger();
+        assert!(
+            second * 2 > first,
+            "budget credit/cwnd/buffer/unsent = {budget:?}; peer {b_budget:?} {b_ledger}; \
+             twenty-four bulk streams keep moving on a 1 %-loss 20 ms path: the \
+             first ten seconds delivered {first} bytes and the second ten {second} \
+             — a path that stops is the defect this test exists to catch; {ledger}"
+        );
+    }
+
     #[test]
     fn a_bulk_stream_keeps_moving_across_a_lossy_long_haul_path() {
         let start = Instant::now();

@@ -2387,6 +2387,27 @@ not be wedging at all — the next question is why a 1%-loss path drives a strea
 past sixty-four repairs with no progress, which is the spurious-loss side of
 `recovery` rather than the picker.
 
+**A reproduction in under a second, and what it says.** The collapse is now a
+unit test (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`,
+ignored, with its reason): twenty-four bulk streams on a 20 ms path with one
+datagram in a hundred dropped each way deliver **2 530 035 bytes in the first ten
+simulated seconds and 0 in the second ten**, in 0.57 s of test time rather than a
+twelve-minute bench run. Its diagnostics narrow the question to one place:
+
+- the **sender** has 14 MB of credit, 49 KB of window and 33 MB of buffer free,
+  so nothing of its own is holding it back — and its `buffered` is ~0.4 MB, i.e.
+  it believes the transfer was acknowledged;
+- the **receiver** has taken delivery of **3 556 895** bytes and the reader could
+  read only **2 530 035** of them, with **1 026 860** duplicate bytes counted.
+
+So roughly a mebibyte is *received and acknowledged but not readable*: the
+packet-number frontier the acknowledgement is built from and the stream byte
+reassembly the reader walks have come apart, and once they do, neither end moves.
+That is the shape behind the bench's `reader parked with bytes held` (5 125 a
+stage) and it is where the next attempt should start — the receiver's ack
+frontier against its own stream buffer, not the picker, not the pacer, not the
+repair table.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
