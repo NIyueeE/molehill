@@ -282,6 +282,37 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > the two `demand_per_lane` values beside the decision answers that in one run,
 > and it is cheaper than any further change to the ranking.
 
+> **The planner's own input, and why neither lever worked alone (2026-12-06).**
+> The debug line now printed beside the plan (`l3-stats: lane planner input`)
+> answers the question the reverted demand key raised, and the answer is not about
+> the ranking:
+> | claim | lanes | flows | packets | packets per lane |
+> |---|---|---|---|---|
+> | `…:2401` (chatter) | 5 | 1 051 | 11 526 | 2 305 |
+> | **`…:2402` (bulk)** | **2** | 6 | **14 230 240** | **7 115 120** |
+> | `…:2403/4/5` | 1 each | 0 | 0 | 0 |
+> The bulk claim's demand per lane is **3 000x** the chatter claim's, so a
+> demand-first ranking would have picked it every round — and the allocation still
+> did not move, because the plan never reaches the ranking:
+> - `used` is **ten** lanes against a budget of **five**, so free budget is not
+>   available and only a lend is possible;
+> - a donor needs `lanes.len() > 1`, and the three **idle** claims hold one lane
+>   each — so the only claims with nothing to carry are exactly the ones not
+>   allowed to give;
+> - the chatter claim's five lanes all have flows, so none of them is an idle lane.
+> **And that is by design**: `a_claims_last_lane_is_never_lent` pins it — "one
+> connection is what makes it reachable at all". Loosening it was written and
+> reverted untouched in the same round: breaking a documented invariant is not a
+> measurement decision.
+> **What this means for the two experiments already run**: each lever alone is
+> inert for its own reason — a bigger budget does nothing while the *flow-count*
+> ranking feeds it to the chatter claim (measured 0.984), and a demand ranking does
+> nothing while the budget is spent and the donors are excluded (allocation
+> unchanged). **The pair has never been tested together.** The next run is
+> `--arms l3-lanes10` (budget ten) with `--binary-b da1ff10` (before the demand
+> key), which is exactly that combination, and the per-lane line says whether the
+> bulk claim finally reaches three lanes.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
