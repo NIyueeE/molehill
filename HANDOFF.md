@@ -503,8 +503,12 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > - **What the visitor's own TCP says.** In L4 the bulk flow is **rwnd-limited
 >   95 %** of the time by a **43–50 KB** receive window over a **0.14–0.38 ms**
 >   round trip; in L3 it is not rwnd-limited at all (6 MB of send window) but
->   pays a **3.6 ms** round trip against the tunnel's own 1.4 ms, and its
->   per-stream rate is **1.10 against 1.60 Gbit/s**.
+>   pays a **3.6 ms** round trip against the 1.4 ms a lane's own estimator
+>   reports for the tunnel, and its per-stream rate is **1.10 against 1.60
+>   Gbit/s**. The extra is not a queue of ours: a sixty-packet TUN queue reads
+>   the same as a thousand, the hub drops nothing, and the pumps are idle — it
+>   is the two device crossings and the tunnel traversal in each direction,
+>   which is what carrying a packet instead of terminating a flow costs.
 > - **The plain statement, and where it points.** On a workload whose flows are
 >   window-limited — this one, in both arms, against a control arm that reads
 >   47–52 Gbit/s — a claim's throughput is *the visitor's window ÷ the round trip
