@@ -195,9 +195,11 @@ impl TransparentClientConfig {
     /// depend on what it happened to be doing a minute ago. What moves after
     /// that is lending: with `[transparent.data].lend` on (the default) a lane
     /// an idle claim is not using may be lent to a sibling carrying more flows
-    /// than lanes — never a claim's last one — and with it off the split stays
-    /// static. The measurement behind the default is HANDOFF.md, "Lending,
-    /// measured".
+    /// than lanes. A claim keeps its last lane **unless it is carrying nothing**:
+    /// the one-lane minimum is what makes a claim reachable, and a claim with no
+    /// flows has nothing to be reachable for — the client dials it a lane again
+    /// the moment one is missing. With lending off the split stays static. The
+    /// measurement behind the default is HANDOFF.md, "Lending, measured".
     pub(crate) fn claim_lanes(&self) -> usize {
         (self.lane_budget() / self.claims().max(1)).max(1)
     }
