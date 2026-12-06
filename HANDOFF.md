@@ -177,8 +177,11 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > |---|---|---|---|---|
 > | 1 | clean | 9.077 | 4.471 | **0.49** |
 > | 1 | `loss1@tunnel` | 6.182 | 7.114 | **1.15** |
-> | 2 | clean | 9.052 | — | no sample |
-> | 2 | `loss1@tunnel` | 6.265 | — | no sample |
+> | 2 | clean | 9.052 | 4.620 | **0.51** |
+> | 2 | `loss1@tunnel` | 6.265 | 6.768 | **1.08** |
+> **A correction, recorded because it was made**: the first reading of run 2
+> reported no sample for both L3 cells — it was taken while the results file was
+> still being written. Re-read when the run finished, both cells have numbers.
 > Two things follow, and the first changes the objective:
 > - **The `loss1@tunnel` gap is not there**: L3 carried 15 % *more* than L4 in the
 >   one run where both sampled. Goal (2) ("pull 0.44 back to L4") rests on a
@@ -188,13 +191,17 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >   about half of L4 with no impairment at all. That is the one stable L3 defect
 >   in the record, and it is goal (3) — which this makes the first thing to work
 >   on, not the third.
-> - **And the L3 arm can lose a whole run**: run 2 produced no sample in *either*
->   of its stages while the L4 arm's two were fine, and the `clean` stage's own
->   `iperf3` **exited 0** (`wall_s` 32.02 for `secs` 30.0) with no
->   `gbps_received_own_window` in its JSON, while the `loss1` stage left no
->   artifact at all. So "L3 produced no sample" is also an **instrument** outcome
->   for this arm, not only a carrier one — which is the categorical question goal
->   (1) has to be written against.
+> - **The `loss1` result is now n=2 and consistent**: L3 carried 1.15x and 1.08x
+>   of L4, so the record's 0.44 is most likely its arm order rather than a defect,
+>   and goal (2) should be **dropped or restated** rather than chased.
+> - **The clean gap is n=2 as well and just as consistent**: 0.49 and 0.51, so L3
+>   carries about half of L4 with no impairment. That is a real, stable L3 defect
+>   and it is the one worth working on.
+> - **What is still unmeasured** is the categorical question: with these binaries
+>   `loss5@tunnel` produced six of six samples and `loss1@tunnel` two of two, so
+>   the no-sample rate has not been observed at all since the rebuild fix — the
+>   baseline goal (1) needs is 0 in eight attempts, and it needs more attempts
+>   before it means anything.
 > `l3-pair` is committed as a diagnostic profile; it answers both questions in
 > two runs of ~450 s each instead of a full schedule.
 
