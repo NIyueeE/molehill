@@ -416,6 +416,30 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > is measurable in one `l3-pair` run: the question to ask is whether the plan
 > named `…:2402` at all, and whether clean then reaches 0.75 of a four-tunnel L4.
 
+> **The thresholded demand key, measured: no gain on clean and it destroys the
+> lossy cell (2026-12-06).** The acceptance A/B the objective asked for, both arms
+> in one `l3-pair` run (`--binary-b e4d3e9f`, `MOLEHILL_L3_STATS=1`):
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | thresholded demand key | 4.253 | **0.0013** |
+> | before | 4.769 | 6.798 |
+> | ratio | 0.892 | **0.0002** |
+> Clean is inside the noise this entry has measured (1.2-1.26x) — no gain — and
+> the lossy cell **collapses from 6.8 Gbit/s to 1.3 Mbit/s**, three and a half
+> orders of magnitude. The plan line shows the new arm still deciding only `lend`
+> (31 times in the stage), so the threshold did not even change the *kind* of
+> decision; it changed whom it was offered to, and on a lossy path a claim that
+> keeps receiving lanes while its siblings are drained is exactly the wrong
+> trade — the same failure the unthresholded version showed at 0.615, worse.
+> Reverted. **That closes path 2 as a whole**: raising the default budget is
+> either the same as the default (it already is claims x 2) or a measured trade of
+> the interactive SLO (2 ms to 560 ms), and every ranking variant tried —
+> flow-count, demand, thresholded demand — fails its acceptance test, two of them
+> by wrecking the lossy case.
+> **What is left is path 1**, which the operator has not chosen: let an idle claim
+> lend its only lane (the reachability invariant relaxed), which is the one
+> mechanism the evidence still points at, and which is a release decision.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
