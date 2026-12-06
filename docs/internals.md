@@ -419,6 +419,19 @@ How a claim's lane set is opened, held and repaired:
   one lane per talking flow; and a claim is never reduced below one lane, which
   is what keeps it reachable. The signal is the placement table's own per-slot
   `flows` count, so what the allocator sees is what the router does.
+  **What caps a claim is neither the allocator nor the per-packet path.**
+  Measured on the same shape: L3 spends 0.58 s of CPU per carried Gbit against
+  the forwarding path's 0.98, its lane pumps are idle three quarters of the time,
+  and four times the flight (`WINDOW_FLOOR`), four times the device drain width
+  and a sixty-packet TUN queue each leave throughput inside the run's own noise.
+  The term that moves is the one the *visitor's* TCP pays: through a claim it
+  pays the **tunnel's** round trip (3.6 ms measured, against a 1.4 ms carrier
+  estimate and 0.14 ms on the forwarding path, which terminates the flow
+  locally), and a window-limited flow gets `window ÷ that round trip`. A claim
+  therefore carries what its visitor's flows keep in flight over the path, and
+  its two lanes are a starting share of a budget rather than the thing to
+  optimise. The measurement record is HANDOFF.md, "The structural hypotheses,
+  measured".
 
 Both ends run the same hub
 (`src/transparent/hub.rs`): one reader per TUN device, a **lane set** per

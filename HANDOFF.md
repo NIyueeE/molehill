@@ -463,6 +463,61 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > than in the allocator — the per-packet path (1.9 M syscalls against 0.74 M for
 > half the bytes) or the claim's own fan-out — and neither has been tested.
 
+> **The structural hypotheses, measured: both are dead, and the number is the
+> visitor's window over the round trip (2026-12-06).** Five instrumented runs
+> settle the two hypotheses the allocator thread left open, and neither is the
+> cause. The runs are the model's own shapes — `stage` (`cost`, one operating
+> point) and `l3-pair` — with `MOLEHILL_MHD_STATS=1`, a 2 s sampler of
+> `/proc/<pid>/task/*/stat`, and `ss -ti` inside the visitor namespace.
+>
+> - **The fan-out is already balanced.** From the daemons' per-member window
+>   lines (`l3-stats: role=client … member=`, the `l3-lanes10` run, clean
+>   stage): the bulk claim's two lanes each held **3 flows** and split the
+>   device hand-over **4 100 / 5 670 frames a second** and **200 / 278 thousand
+>   datagrams** — 42/58. The 94/6 an earlier read of the same file showed is the
+>   *lossy* stage, where one lane carries all four flows after its partner
+>   leaves. Placement is the least-loaded slot on the flow's first packet, and
+>   that is what the counters show.
+> - **The per-packet path is not a cost, and the syscall count was read the
+>   wrong way.** The same run prices L3 at **0.58 s of CPU per carried Gbit
+>   against L4's 0.98**, using 2.8 cores against 8.8: the architecture that
+>   spends a syscall and a copy on *every* packet is the cheaper one per byte.
+>   The syscall count says L3's work is per packet where L4's is per record; on
+>   this path neither is what fills the interval.
+> - **The per-lane ceiling is a per-lane ceiling in both architectures, and it
+>   is not the congestion window.** L4 reads 9.05 Gbit/s over four tunnels (2.26
+>   a lane), L3 4.75–5.07 over two (2.4 a lane). `WINDOW_FLOOR` 256 KiB → 1 MiB
+>   — four times the flight — read **5.07 against 4.89**, with the A/A twin at
+>   4.67 and the run's own floor at 9.5 %: no effect, reverted.
+> - **The pump is starved, not busy.** A saturated lane's `mhd window` line:
+>   **5 297 passes/s carrying 31.5 datagrams each**, with `flush` 16 % of the
+>   second, `gap` 3.5 %, `yield` 3.3 %, `record` 0.4 % — a quarter of the
+>   interval accounted for. No thread in either process exceeded **0.82 cores**
+>   over the whole run; the busiest *process* peaked at 5.9 of the host's 20.
+> - **The device drain is not the cap either.** `DRAIN_BATCH` 32 → 128 with a
+>   256 KiB byte bound read **4.99 against 4.99** for its own A/A twin. The
+>   old-binary arm of that run scattered 1.05–4.47, which is why the raw pair's
+>   +81 % is not a claim; reverted.
+> - **Nor is the TUN queue depth.** `txqueuelen` 60 against 1 000 read **4.80
+>   against 4.75**, inside that run's 6.8 % floor.
+> - **What the visitor's own TCP says.** In L4 the bulk flow is **rwnd-limited
+>   95 %** of the time by a **43–50 KB** receive window over a **0.14–0.38 ms**
+>   round trip; in L3 it is not rwnd-limited at all (6 MB of send window) but
+>   pays a **3.6 ms** round trip against the tunnel's own 1.4 ms, and its
+>   per-stream rate is **1.10 against 1.60 Gbit/s**.
+> - **The plain statement, and where it points.** On a workload whose flows are
+>   window-limited — this one, in both arms, against a control arm that reads
+>   47–52 Gbit/s — a claim's throughput is *the visitor's window ÷ the round trip
+>   the path exposes*, and L3 exposes the tunnel's round trip where L4 hides it
+>   behind a local termination: 3.6 ms against 0.14 ms. Lane count, window
+>   ceiling, drain width and queue depth are all downstream of that, which is why
+>   seven changes to them — four allocator variants and these three — all read
+>   inside their run's noise. Nothing on the claim's side can move it, because
+>   the traffic is not waiting on our queues. The candidates that remain are
+>   architectural and are release decisions: hide the round trip the way the
+>   forwarding path does, or give a claim enough lanes that more flows are in
+>   flight at once.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
