@@ -395,6 +395,24 @@ How a claim's lane set is opened, held and repaired:
   split static; everything else about the claim — its lanes, its placement, its
   replacement bookkeeping — is the same, which is what makes the key a usable
   control in a measurement rather than a second code path.
+
+  **The allocator is a starting policy, not a performance lever, and that is
+  measured rather than assumed.** Four rules were tried against a paired
+  `l3-pair` run and none reached 0.75 of a four-tunnel forwarding pool (the
+  default is 0.519 of it): ranking by flows, ranking by packets per lane, a
+  thresholded form of the latter, and letting a claim lend its *only* lane when
+  it carries nothing. Two of them cost the lossy cell outright (0.615 and 0.0002
+  of the four-tunnel arm) and the reachability relaxation cost it 36 %. The
+  reason is the shape of the demand: `shortfall` counts **flows**, and a flow
+  table holding a thousand short connections is short of a thousand lanes for
+  ever — an entry survives `FLOW_IDLE_EVICTION` past its last packet — so the
+  claim that is merely talkative outranks the one carrying the bytes (7.1 M
+  packets per lane against 2 305) and wins every plan. What moves throughput is
+  the **budget**, set in configuration: a claim at one lane carries 2.35 Gbit/s,
+  at two 3.28, at four 5.19, with the interactive SLO paying for the last step
+  (benchmarks.md, "the L3 data path"). Re-litigating the allocator has been
+  measured to be a dead end; the record is in HANDOFF.md, "shortfall counts
+  flows" and its neighbours.
   Two consequences: **a single flow cannot be sped up by more
   lanes** — its packets have to stay in order, which is why placement pins it to
   one lane — so the parallelism a claim gains is per *flow*, and the target is
