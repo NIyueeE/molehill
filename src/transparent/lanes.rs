@@ -52,6 +52,16 @@ pub struct LaneLoad {
     pub slot: usize,
     /// The flows the claim has placed in it.
     pub flows: usize,
+    /// Packets this lane carried in the sampling window: the load behind the
+    /// flow count.
+    ///
+    /// **`shortfall` counts flows, and flows are unbounded.** A claim whose flow
+    /// table holds a thousand short connections is "short" of a thousand lanes
+    /// every second for ever — an entry survives `FLOW_IDLE_EVICTION` past its
+    /// last packet — so it wins every plan and the claim actually carrying the
+    /// bytes never gets one (`HANDOFF.md`, "shortfall counts flows"). Packets per
+    /// lane is the load that distinguishes the two.
+    pub packets: u64,
     /// Whether this lane is being handed over to another carrier right now.
     ///
     /// A lane under a drain is already on its way out: the peer has been asked
@@ -86,6 +96,16 @@ impl ClaimLoad {
             .filter(|lane| !lane.handover)
             .min_by_key(|lane| lane.flows)
             .copied()
+    }
+
+    /// Packets per lane: the load, normalised by the lanes the claim already
+    /// has. Zero when it holds none.
+    #[must_use]
+    pub fn demand_per_lane(&self) -> u64 {
+        let total: u64 = self.lanes.iter().map(|lane| lane.packets).sum();
+        total
+            .checked_div(u64::try_from(self.lanes.len()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
     }
 
     /// The flows this claim is carrying: what it wants one lane per.
@@ -299,6 +319,18 @@ pub enum Plan {
     },
 }
 
+/// How much more load one claim must carry per lane before it outranks its
+/// siblings whatever their flow counts.
+///
+/// Four: below it the two are within the same order of load and the flow count is
+/// the better signal (it is what the "one lane per flow" promise is written in);
+/// above it the difference is the traffic itself. Measured separation on the
+/// bench is three orders of magnitude (7.1 M packets per lane against 2 305), so
+/// the threshold is not a close call in practice — it exists so the *lossy* case
+/// cannot have a lane taken from a claim whose packets per lane are merely a few
+/// times larger.
+const LANE_DEMAND_RATIO: u64 = 4;
+
 /// Decide at most one lane to move, from what the claims are carrying.
 ///
 /// `budget` is the carrier's lane budget (`[transparent.data.<carrier>].tunnels`
@@ -320,10 +352,29 @@ pub fn plan(loads: &[ClaimLoad], budget: usize, used: usize) -> Option<Plan> {
     // are still joining (or all of them just died, which is the hub's replacement
     // path to fix, not this one). Acting on it here would dial a lane beside the
     // share the claim is already opening.
+    // **Load decides, but only when it is decisively different.** A claim whose
+    // packets per lane exceed the other's by [`LANE_DEMAND_RATIO`] is the one that
+    // needs the lane; anything closer than that is the flow count's business, so a
+    // claim that is merely chatty cannot take a lane from a claim that is merely
+    // quieter. Both keys are printed by the caller's `l3-stats:` lines, and the
+    // threshold exists because the unthresholded version regressed the lossy cell
+    // when it was tried (`HANDOFF.md`, "the demand key changed nothing").
     let short = loads
         .iter()
         .filter(|claim| !claim.lanes.is_empty() && claim.shortfall() > 0)
-        .max_by_key(|claim| (claim.shortfall(), claim.endpoint))?;
+        .max_by(|a, b| {
+            let (da, db) = (a.demand_per_lane(), b.demand_per_lane());
+            let a_leads = da >= db.saturating_mul(LANE_DEMAND_RATIO);
+            let b_leads = db >= da.saturating_mul(LANE_DEMAND_RATIO);
+            match (a_leads, b_leads) {
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                _ => a
+                    .shortfall()
+                    .cmp(&b.shortfall())
+                    .then_with(|| a.endpoint.cmp(&b.endpoint)),
+            }
+        })?;
 
     // Budget no claim is using: growing costs nobody.
     if used < budget {
@@ -368,6 +419,7 @@ mod tests {
                 .map(|(slot, flows)| LaneLoad {
                     slot,
                     flows: *flows,
+                    packets: 0,
                     handover: false,
                 })
                 .collect(),
@@ -387,6 +439,54 @@ mod tests {
     /// The endpoint helper, so an expectation reads as the claim it means.
     fn at(last_octet: u8) -> Endpoint {
         claim(last_octet, &[]).endpoint
+    }
+
+    /// **The threshold, both ways.** Load decides only when it is decisively
+    /// larger: four times the packets per lane. Below that the flow count is the
+    /// signal, which is what keeps a merely-chatty claim from taking a lane off a
+    /// merely-quieter one — the unthresholded version regressed the lossy cell.
+    #[test]
+    fn load_decides_only_when_it_is_decisively_larger() {
+        // The chatter claim: many flows, almost no packets per lane.
+        let mut chatter = claim(1, &[200, 0]);
+        for lane in &mut chatter.lanes {
+            lane.packets = 100;
+        }
+        // The bulk claim, three times the load per lane — under the ratio.
+        let mut bulk = claim(2, &[3, 0]);
+        for lane in &mut bulk.lanes {
+            lane.packets = 300;
+        }
+        let loads = [chatter, bulk];
+        assert_eq!(
+            plan(&loads, 2, 2),
+            Some(Plan::Lend {
+                from: at(2),
+                from_slot: 1,
+                to: at(1)
+            }),
+            "three times the load is not decisive: the flow count still decides, and the bulk claim lends"
+        );
+
+        // Five times: decisive.
+        let mut chatter = claim(1, &[200, 0]);
+        for lane in &mut chatter.lanes {
+            lane.packets = 100;
+        }
+        let mut bulk = claim(2, &[3, 0]);
+        for lane in &mut bulk.lanes {
+            lane.packets = 500;
+        }
+        let loads = [chatter, bulk];
+        assert_eq!(
+            plan(&loads, 2, 2),
+            Some(Plan::Lend {
+                from: at(1),
+                from_slot: 1,
+                to: at(2)
+            }),
+            "five times the load is decisive, and the idle lane of the chatter claim is what the bulk claim takes"
+        );
     }
 
     /// A claim carrying more flows than it has lanes is the one that grows, and

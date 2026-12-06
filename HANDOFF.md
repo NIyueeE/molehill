@@ -416,6 +416,22 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > is measurable in one `l3-pair` run: the question to ask is whether the plan
 > named `…:2402` at all, and whether clean then reaches 0.75 of a four-tunnel L4.
 
+> **The thresholded demand key is implemented and unit-tested, not yet measured
+> (2026-12-06).** `lanes::plan` ranks by packets per lane **only when one claim
+> carries `LANE_DEMAND_RATIO` (4x) more than the other**; below that the flow count
+> still decides, which is the property the unthresholded version lacked (it
+> regressed the lossy cell by 38 %). `LaneLoad` carries the lane's packets —
+> `enqueued_packets + injected_packets` from the hub's member stats — and
+> `ClaimLoad::demand_per_lane` is the comparison.
+> `load_decides_only_when_it_is_decisively_larger` pins both sides: at 3x the flow
+> count still decides and the bulk claim lends; at 5x the load decides and the bulk
+> claim receives the chatter claim's idle lane.
+> **The acceptance run has not happened yet**, so nothing is claimed about the
+> throughput: `l3-pair` with `--binary-b` against the commit before it, reading the
+> `l3-stats: lane plan` line to see whether the plan names `…:2402` at all, and
+> whether clean then reaches 0.75 of a four-tunnel L4 without costing
+> `loss1@tunnel`.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
