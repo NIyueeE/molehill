@@ -72,7 +72,8 @@ exactly one dated non-empty changelog section with an empty `[Unreleased]`,
 the committed bench results/chart, and
 the container job structure (GHCR job, image tags, `--help` smoke test),
 then prints an advisory checklist — CHANGELOG and docs audit, container
-build review, benchmark gate, deliberate-release confirmation — that only a
+build review, benchmark gate, a green CI run for the commit, deliberate-release
+confirmation — that only a
 human/agent review can clear. Bench assets are required at tag creation; on
 a re-push of a historical tag they degrade to a note (the ritual postdates
 older tags, and re-pushing one to fix a failed release must stay possible).
@@ -90,9 +91,9 @@ The ritual produces three artifacts and one verdict: the results file
 refreshed README benchmark numbers, and `just bench gate`'s verdict on the run
 (plus its comparison against the previous tag when a baseline is given).
 
-The sweep is one profile of the one model, so the staged schedule and the load
-ramp travel in the same artifact: `--profile sweep` runs the `timeline` and
-`capacity` scenarios over the arms the profile names (`molehill`, `frp`,
+The sweep uses one profile of the benchmark model, so the staged schedule and
+the load ramp travel in the same artifact: `--profile sweep` runs the `timeline`
+and `capacity` scenarios over the arms the profile names (`molehill`, `frp`,
 `rathole`, `nps`). They are two instruments and never cross-check each other —
 the schedule answers what happens as the path changes over time, the ramp
 answers where the ceiling is — and every cell records the scenario and stage it
@@ -116,7 +117,7 @@ only third-party runtime dependency is the optional `plot` extra.
 3. `just bench --profile sweep --binary target/release/molehill \
    --out benches/records/results-bench-vX.Y.Z.json`
    — run the sweep. **The profile's arm list is the requirement**: a run whose
-   arms are not `molehill,l3,frp,rathole,nps` produces a file that looks like a
+   arms are not `control,molehill,l3,frp,rathole,nps` produces a file that looks like a
    release artifact with a missing architecture or an empty peer comparison in
    it, so name them explicitly if the profile ever changes. The `l3` arm is the
    product's second architecture; it has no peer to be compared against (frp,
@@ -130,10 +131,17 @@ only third-party runtime dependency is the optional `plot` extra.
    and `tree_clean` separately — the revision names the commit, and
    `tree_clean` excludes the results file the run is writing, so an uncommitted
    *source* change is the only thing that makes it false.
-   Budget: the sweep profile's timeline is ~17 minutes per arm plus the ramp,
-   so five arms are a little over two hours on this host. `--scale 0.2` shortens the
-   holds without changing the schedule's *shape*, and the fingerprint records
-   the scale, so a shortened run can never be mistaken for the published one.
+   Budget: the sweep profile's timeline is eighteen stages — ten on the visitor
+   leg, seven on the tunnel leg — which is ~35–45 minutes per arm with the
+   between-stage drains, so the six arms — the tool-free control first, then the
+   product's two architectures and the three peers — are **five hours** on this
+   host, plus the ramp. The control arm is not optional: it is the floor every
+   other arm's reading is read against, and a release record without it has no
+   scale of its own. `--scale 0.2` shortens the holds without changing the
+   schedule's *shape*, and the fingerprint records the scale, so a shortened run
+   can never be mistaken for the published one. A record that is missing a cell
+   the schedule declared is refused by `just bench gate`: coverage that shrinks
+   silently is the one failure a reader cannot see.
 4. `just bench plot benches/records/results-bench-vX.Y.Z.json --out-dir assets/`
    — renders the chart set and prints the markdown tables: the master (per
    arm, the interactive stream over the stage schedule with its per-stage
@@ -145,13 +153,13 @@ only third-party runtime dependency is the optional `plot` extra.
    The release review enforces the provenance half of this step: the results
    file records the revision it was measured at, and `githooks/pre-tag` fails
    the tag if `src/`, `tests/`, `Cargo.*`, `build.rs` or `bench/src/bench/` changed
-   between that revision and the reviewed commit — a chart whose numbers
-   describe code that is no longer here is the one thing a reader cannot see.
-   Doc and asset commits after the sweep are fine; that is how the ritual lands
-   it.
+   between that revision and the reviewed commit. This prevents a chart from
+   describing code that is no longer in the release. Doc and asset commits
+   after the sweep are fine; that is how the ritual lands it.
 5. `just bench gate benches/records/results-bench-vX.Y.Z.json \
    --baseline benches/records/results-bench-v<previous>.json`
-   — the gate: coverage (every cell the scenarios declared), the endpoint
+   — the gate: coverage (every cell the scenarios declared), the bulk spine (a
+   stage that declared bulk streams carries a throughput sample), the endpoint
    invariant, the SLO on the clean stages, the drift and wedge axes, the
    capacity ramp, and the regression half when a comparable baseline is given.
    It blocks the tag on a violation; a peer that misses the SLO is reported
@@ -183,15 +191,14 @@ results file reduced by an older analysis is refused as a baseline, though
 either file can still be re-rendered by the current code) and the
 **pre-registered endpoints** (`--primary`). After a model revision, the
 records measured under the previous one must be re-measured before they can
-gate anything — which is the point of recording the version.
+gate anything; the recorded version is what lets the gate enforce this.
 
 ## Comparing two builds (development screening)
 
-Outside the release ritual, the question is usually *"is this direction worth
-pursuing?"* — and the answer must be minutes, not hours. That is the `screen`
-profile: one condition, one workload, two builds (or two configurations of one
-build) measured in the same rotation, with a per-metric verdict that clears the
-run's own noise floor:
+Outside the release ritual, the `screen` profile answers whether a direction is
+worth pursuing in minutes. It measures one condition and workload across two
+builds (or two configurations of one build) in the same rotation, with a
+per-metric verdict that clears the run's own noise floor:
 
 ```bash
 # build both, then one interleaved A/B
@@ -200,35 +207,45 @@ just bench --profile screen --ab-arm molehill --binary-b /path/to/other/build \
 just bench compare ~/tmp/bench-ab.json ~/tmp/bench-ab-first.json
 ```
 
-It is the fast, development-time form of
-[benchmarks.md](benchmarks.md#running-it)'s two-build comparison — minutes
-instead of a sweep, and the verdict says "no claim" when the difference is
-inside the instrument's own scatter.
+This is the development-time form of
+[benchmarks.md](benchmarks.md#running-it)'s two-build comparison. It runs in
+minutes and reports "no claim" when the difference is inside the instrument's
+own scatter.
 
 ## What the release workflow does
 
 1. **pre-release checks**: Cargo.toml version ↔ tag version, CHANGELOG
-   section present, `cargo audit`.
-2. **build matrix** (10 targets): linux gnu + musl, aarch64 gnu + musl (native
-   arm64 runners), arm/armv7 musl (`embedded` feature, via cross), macOS
-   x86_64 + aarch64 on native x64/arm64 runners, Windows msvc. The full default
-   feature set (`server,client,noise,hot-reload,multiplex,kcp,transparent`) is
+   section present, the benchmark ritual's artifacts committed, `cargo audit`.
+2. **builds** (ten artifacts): a nine-target matrix — linux gnu + musl, aarch64
+   gnu + musl (native arm64 runners), arm/armv7 musl (`embedded` feature, via
+   cross), macOS x86_64 on an Intel runner, Windows msvc — plus the arm64 macOS
+   artifact as its own job. The full default feature set
+   (`server,client,noise,hot-reload,multiplex,mhd,transparent`) is
    built by the x86_64/aarch64 legs, including the two GHCR image architectures;
-   linux artifacts are UPX-compressed. The matrix builds every artifact and
-   smoke-tests each native one with `--help`; the test suite is CI's job (it
-   runs on the PR and on `main`, including both macOS architectures), not the
-   release's —
-   re-running it here duplicated CI and turned platform flakes into release
-   blockers. The 32-bit `embedded` artifacts have no native runner and are
-   cross-checked in CI.
+   linux artifacts are UPX-compressed. Every leg smoke-tests its binary with
+   `--help`, the Linux ones again after UPX (a packed binary that will not start
+   fails the leg); the test suite is CI's job (it runs on the PR and on `main`,
+   including both macOS architectures), not the release's — re-running it here
+   duplicated CI and turned platform flakes into release blockers. The 32-bit
+   `embedded` artifacts have no native runner and are cross-checked in CI.
+   **The arm64 macOS leg is its own job because GitHub's arm64 pool does not
+   guarantee capacity**: a job whose runner never arrives is cancelled before it
+   starts, so the workflow repeats that attempt once (`cancelled` only — an
+   attempt that ran and failed fails the release). An `every artifact built` job
+   waits on both and is what the publishing jobs depend on, so nothing is
+   published from a partial build.
 3. **GitHub Release**: published **directly** (no draft stage; the tag push
    itself is the human checkpoint), with notes extracted from `CHANGELOG.md`,
-   all archives, and a `SHA256SUMS` — never edit the notes by hand.
+   all archives, and a `SHA256SUMS` — never edit the notes by hand. One
+   archive per matrix leg is required: a missing one fails the job before the
+   release is created, so a partial checksum list is never published.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
    then smoke-tests it.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
-   secret.
+   secret. It runs beside the release rather than before it: a crates.io
+   failure leaves the binaries and the image published, and the job is
+   idempotent on a re-tag or a re-run.
 
 ## CD test builds: per-commit, per-platform artifacts
 
@@ -236,5 +253,5 @@ inside the instrument's own scatter.
 without creating a release: dispatch it manually from the Actions tab, choose
 a `ref` (commit SHA, branch, or tag) and `targets` (`linux`, `linux-arm64`,
 `macos`, `macos-x64`, `windows`). Artifacts are ephemeral (7-day retention) and
-are never a Release;
+are never release artifacts;
 the usage rules and typical uses are in [AGENTS.md §6](../AGENTS.md).

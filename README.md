@@ -16,23 +16,22 @@
   <img src="https://img.shields.io/github/last-commit/NIyueeE/molehill.svg">
 </p>
 
-<p align="center">A secure, stable, high-performance reverse proxy for NAT traversal — now with transparent (L3) clients, where the device behind NAT owns its own public IP.</p>
+<p align="center">A secure, stable, high-performance reverse proxy for NAT traversal, with transparent (L3) clients.</p>
 
 [English](README.md) | [简体中文](README.zh.md)
 
 molehill exposes a service on a device behind NAT to the Internet through a server with a public IP, like [frp](https://github.com/fatedier/frp) and [ngrok](https://github.com/inconshreveable/ngrok).
 
-**Two ways to expose a service**, and the choice is the client's:
+The client chooses how to expose a service:
 
 - **Forwarding (L4)** — the server binds a public port and relays connections
   into the tunnel. The usual shape, and what every tool in this space does.
 - **Transparent (L3)** — the client **owns the public `ip:port` itself**. The
   server routes whole IP packets into the tunnel and the client's own kernel
   answers the visitor, so the backend sees the visitor's real source address
-  and the server holds no connection state for the flow at all. This is the
-  mode you want when the real source address matters — a mail server, a game
-  server, anything that logs or rate-limits by peer — and it is the reason a
-  reverse proxy in front of it is not a compromise. Linux and macOS clients and
+  and the server holds no connection state for the flow at all. Use this
+  mode when the real source address matters — a mail server, a game server,
+  anything that logs or rate-limits by peer. Linux and macOS clients and
   servers; Windows servers; a Windows client runs under WSL2.
 
 <!-- TOC -->
@@ -40,7 +39,7 @@ molehill exposes a service on a device behind NAT to the Internet through a serv
 - [molehill](#molehill)
   - [Features](#features)
   - [Benchmarks](#benchmarks)
-    - [The v0.11.2 run](#the-v0112-run)
+    - [The v1.0.0 run](#the-v100-run)
   - [Quickstart](#quickstart)
   - [Configuration](#configuration)
   - [Deployment](#deployment)
@@ -55,7 +54,7 @@ molehill exposes a service on a device behind NAT to the Internet through a serv
   Linux and macOS run both ends; a Windows server can serve a transparency
   claim, while a Windows client runs under WSL2. A `[transparent]` block is a
   run mode of its own: the server binds nothing, routes whole IP packets into
-  the tunnel, and the **client's kernel answers the visitor** — so the backend
+  the tunnel, and the client's kernel answers the visitor — so the backend
   sees the visitor's real source address, TCP keeps its end-to-end semantics,
   and the server holds no socket and no per-flow state for the connection.
   Nothing is translated; both IPv4 and IPv6 are carried. It lowers into the same
@@ -72,68 +71,83 @@ molehill exposes a service on a device behind NAT to the Internet through a serv
 - **High throughput** — measured against frp, rathole and nps on one host with the same method; the published numbers are [below](#benchmarks).
 - **Small binary** — the `minimal` profile builds a **1.84 MiB** client binary and a **2.55 MiB** embedded one (measured 2026-10-17; see the [build guide](docs/build-guide.md)).
 - **Client-authoritative services** — the server needs no per-service configuration: clients declare what to expose (including the public port) and the server enforces an `allow_ports` whitelist. One shared token authenticates everything.
-- **Multiplexing** — every data channel of a forwarding service rides as a yamux stream over one of a fixed pool of tunnel connections (`[client.data].tunnels`, default 4) — no per-connection handshakes, dramatically fewer file descriptors, throughput beyond a single TCP flow, and head-of-line isolation (a lost segment stalls only its own tunnel). The pool is established at service start and never resized for load (a dead tunnel is repaired); the data plane itself runs over KCP (feature `kcp`) and falls back to TCP when a KCP session cannot be established, which is what `MOLEHILL_DATA_CARRIER` forces apart for a measurement. A transparent (L3) claim is the one shape that does not multiplex — its channels *are* its carrier connections, allotted by the lane budget and lent between claims as their flows come and go (`[transparent.data].lend`) — and the `[client.data]` knobs are covered in [Configuration](./docs/configuration.md).
-- **Security** — a shared token is mandatory and the `allow_ports` whitelist bounds what any client can expose. The control channel **always** speaks Noise with the fixed KK handshake: both ends know each other's static X25519 key, so a man in the middle can impersonate neither, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *service* or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
+- **Multiplexing** — every data channel of a forwarding service rides as a yamux stream over one of a fixed pool of tunnel connections (`[client.data].tunnels`, default 4) — no per-connection handshakes, fewer file descriptors, throughput beyond a single TCP flow, and head-of-line isolation (a lost segment stalls only its own tunnel). The pool is established at service start and never resized for load (a dead tunnel is repaired); the data plane itself runs over mhd (feature `mhd`) and falls back to TCP when an mhd session cannot be established, which is what `MOLEHILL_DATA_CARRIER` forces apart for a measurement. A transparent (L3) claim is the one shape that does not multiplex — its channels *are* its carrier connections, allotted by the lane budget and lent between claims as their flows come and go (`[transparent.data].lend`) — and the `[client.data]` knobs are covered in [Configuration](./docs/configuration.md).
+- **Security** — a shared token is mandatory and the `allow_ports` whitelist bounds what any client can expose. The control channel always speaks Noise with the fixed KK handshake: both ends know each other's static X25519 key, so a man in the middle can impersonate neither, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *service* or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
 - **An optional status API** — a token-gated `GET /status` on its own listener, answering what the client is carrying as JSON, so a panel or a script can read it. See [Configuration](./docs/configuration.md).
 - **Hot reload** — services can be added or removed dynamically by hot-reloading the configuration file.
 
 ## Benchmarks
 
 Single-machine comparison (`visitor -> server -> client -> backend`, all four
-hops on one host), measured **through the tunnel**: the probes dial each tool's
+hops on one host), measured through the tunnel: the probes dial each tool's
 exposed port, never the backend it forwards to. Method, chart reading and
 reproduction: [Benchmarks](./docs/benchmarks.md); the decision tree behind the
 settings, and the two numbers worth measuring on your own path:
 [Configuration](./docs/configuration.md#choosing-your-configuration-decision-tree).
 
-### The v0.11.2 run
+### The v1.0.0 run
 
-Every tool is driven through the identical workload while the path follows the
-stage schedule, changed in place so a session is never rebuilt. This is the
-v0.11.2 sweep on one host, with the v0.11.2 binary's defaults — one multiplexed
-pool of four tunnels per session, the fixed-KK Noise keypair on the control
-channel (a forwarding service's data channels inherit it unless
-`data_enable = false`), and dynamic striping that starts each TCP visitor at one
-data channel and grows only on path backpressure. The v0.11.2 harness is a
-method re-baseline, so these readings are comparable only within this method;
-the comparability rule is in
-[Benchmarks](./docs/benchmarks.md#comparability).
+The harness drives every tool through the same workload and changes the path
+in place between stages, so it never rebuilds a session. This is the v1.0.0
+sweep run on **2026-12-03** on one host, with the v1.0.0 binary's defaults:
+the `mhd` carrier forwards over a pool of four UDP lanes that each carry their
+own streams, the control channel and every record are sealed with AES-256-GCM,
+and the pool places a service's **new** streams on the carrier that service's
+traffic suited. The reference tools are frp 0.72.0, rathole 0.5.0 and nps 0.26.10.
+One round, no A/A twin, so the tables report per-cell facts only — whether a cell
+met the SLO, a capacity result, a half-close result or a reading's side of a
+declared threshold — not a speed difference between arms. The comparability rule
+is in [Benchmarks](./docs/benchmarks.md#comparability).
 
-![molehill and the peers over the stage schedule](assets/bench-v0.11.2-timeline.png)
+The record is `benches/records/results-bench-v1.0.0.json`: revision
+`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+measured triples. `just bench gate` reports **PASS** without a baseline; it is the
+next baseline.
+
+![molehill and the peers over the stage schedule](assets/bench-v1.0.0-timeline.png)
 
 The same run as small multiples — one panel per stage, a lollipop per tool:
 
-![Interactive RTT per stage, per tool](assets/bench-v0.11.2-stages.png)
+![Interactive RTT per stage, per tool](assets/bench-v1.0.0-stages.png)
 
-**Interactive stream RTT p99, per stage** (ms). Every stage after `clean` is
-shaped — the harness installed the queue or the delay that dominates it — so no
-winner is marked in those columns. Sample counts and the full reading rules:
+**Interactive stream RTT p99, per stage, on the visitor leg** (ms). The degraded
+stages are shaped — the harness installed the queue or the delay that dominates
+it — so no winner is marked in those columns; `clean` and `clean#2` are unshaped.
+Sample counts and the full reading rules:
 [Benchmarks](./docs/benchmarks.md#how-to-read-a-cell).
 
-| tool | clean | rtt100 | loss1 | loss5 | rate100 | rate20 | jitter | clean (repeat) |
-|---|---|---|---|---|---|---|---|---|
-| molehill (L4) | 30.8 | 401.3 | 1083.4 | 1463.5 | 196.2 | 433.9 | 268.5 | 11.9 |
-| molehill (L3) | 1.4 | 401.4 | 1057.4 | 1451.4 | 196.1 | 419.9 | 263.9 | 1.5 |
-| frp | 1.2 | 401.3 | 1064.8 | 2475.0 | 196.1 | 429.3 | 268.2 | 1.7 |
-| rathole | 1.7 | 401.0 | 1058.0 | 1897.1 | 198.7 | 430.4 | 276.2 | 1.7 |
-| nps | 201.2 | 415.6 | 1065.8 | 1460.7 | 196.3 | 431.5 | 301.1 | 18.3 |
+| tool | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean (repeat) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| molehill (L4) | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
+| molehill (L3) | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
+| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
+| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
+| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
 
-**Bulk throughput per stage** (Gbit/s, over the stage's whole measured window,
-not its best second).
+On the visitor leg, `clean` / `clean#2` p99 reads 1.9 / 1.7 ms for
+`molehill (L4)` and 1.9 / 4.2 ms for `molehill (L3)`.
 
-| tool | clean | rtt100 | loss1 | loss5 | rate100 | rate20 | jitter | clean (repeat) |
-|---|---|---|---|---|---|---|---|---|
-| molehill (L4) | 8.641 | 3.370 | 6.950 | 1.136 | 0.094 | 0.019 | 0.019 | 7.066 |
-| molehill (L3) | 5.811 | 3.164 | 4.715 | 1.036 | 0.093 | 0.019 | 0.019 | 5.830 |
-| frp | 6.073 | 3.387 | 6.167 | 1.195 | 0.094 | 0.019 | 0.019 | 6.056 |
-| rathole | 29.038 | 3.401 | 14.746 | 1.202 | 0.094 | 0.019 | 0.019 | 29.153 |
-| nps | 0.134 | 0.136 | 0.134 | 0.136 | 0.094 | 0.019 | 0.019 | 0.134 |
+The **tunnel leg** is the second half of the schedule — the hop the tool owns,
+where its own carrier lives. At `loss1@tunnel`, p99 reads 66.5 ms for
+`molehill (L4)`, 61.6 ms for `molehill (L3)` and 1 071.8 ms for the tool-free
+control. At `udp_blocked@tunnel`, the two product arms read 65.8 ms and 3.5 ms,
+respectively. Full tunnel-leg table:
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
-**How to read it.** `molehill (L3)` is this project's second architecture, not
-a fifth tool: its comparison is `molehill (L4)` and the tool-free control arm.
-These are one host's v0.11.2 readings; only same-schema, same-method, same-host
-runs compare directly. The stage schedule, the run's own noise floor, the
-capacity ramp, the drift and cost panels, and how to reproduce a run are in
+The published p99 tables here and in
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model)
+report interactive RTT only; the timeline chart also shows bulk throughput.
+The capacity ramp sustains **8 of 8 streams** for the control, `molehill` (both
+architectures), rathole and nps, and **6 of 8** for frp. The half-close cell
+returns **65 536 bytes** for the control, `molehill` (both architectures) and
+rathole, and **0 bytes** for frp and nps.
+
+
+**How to read the arms.** `molehill (L3)` is this project's second architecture,
+not a fifth tool: its comparison is `molehill (L4)` and the tool-free control
+arm. These are one host's v1.0.0 readings; only same-schema, same-method,
+same-host runs compare directly. The stage schedule, the run's own noise floor,
+the capacity ramp, the drift and cost panels, and how to reproduce a run are in
 [Benchmarks](./docs/benchmarks.md).
 
 A deployment that wants the data plane unencrypted sets
@@ -141,9 +155,10 @@ A deployment that wants the data plane unencrypted sets
 control channel; the cost of that choice is measured at
 [Benchmarks](./docs/benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 
-The rest of the run's chart set: `bench-v0.11.2-capacity.png` (the load ramp),
-`bench-v0.11.2-drift.png` (RSS, fds and threads over the run) and
-`bench-v0.11.2-cost.png` (CPU-seconds per carried Gbit).
+The run's other charts are `bench-v1.0.0-capacity.png` (the load ramp),
+`bench-v1.0.0-cells.png` (the timeline cells), `bench-v1.0.0-drift.png` (RSS, fds
+and threads over the run) and `bench-v1.0.0-cost.png` (CPU-seconds per carried
+Gbit).
 
 ## Quickstart
 
@@ -195,7 +210,7 @@ Create `client.toml` and adapt it to your needs.
 default_token = "use_a_secret_that_only_you_know" # Must match the server's `default_token` # security-scan:allow documentation placeholder
 
 [client.control]
-default_remote_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
+default_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
 
 
 # The server's public key, from `molehill --genkey`

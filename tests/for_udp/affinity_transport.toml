@@ -3,7 +3,7 @@
 default_token = "default_token_if_not_specify" # security-scan:allow fixture placeholder, not a credential
 
 [client.control]
-default_remote_addr = "127.0.0.1:2339"
+default_addr = "127.0.0.1:2339"
 
 [client.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

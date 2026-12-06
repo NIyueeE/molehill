@@ -35,6 +35,9 @@ Before touching anything, verify three things:
    check, plus pyright — run in the pre-commit chain from the `bench/` project;
    install: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 
+   `cargo-hack` is not a hook dependency, but `just powerset` (CI's `features`
+   job) needs it: `cargo install cargo-hack --locked`.
+
    Note: `cargo fmt` and `cargo clippy` are guaranteed by the components
    declared in `rust-toolchain.toml`; rustup installs them with the toolchain.
 
@@ -59,8 +62,8 @@ code-level.**
   outdated, docs alignment, secret scan, and anything added later): fix if fixable, waive
   only when genuinely unfixable, in code, at the narrowest scope, with a
   reason.
-- The waiver *forms* — which attribute, what scope counts as minimal, the one
-  sanctioned module-level exception, the `unsafe` rule and the python policy —
+- The waiver *forms* — which attribute, what scope counts as minimal, the
+  sanctioned module-level exceptions, the `unsafe` rule and the python policy —
   and the declared lint set are owned by
   [docs/lint-policy.md](docs/lint-policy.md): read it before writing a waiver.
   What each gate runs, and what to do when one blocks you, is
@@ -194,13 +197,14 @@ is the voice contract for writing it.
   place** under that number; once the tag exists, the next change is the next
   number. The line so far: 0.6 v1, 0.7 v2, 0.8–0.9 v3, 0.10 v4, 0.11.0 v5.0,
   0.11.1 v5.1, 0.11.2 v5.2 — each read off its tag's
-  `CURRENT_PROTO_VERSION`. Every tagged dialect's commands are fixed. v5.1
-  deliberately breaks the v5.0 wire in a patch release (the two-byte version
-  and the transparent frame-format negotiation); `5.1` is a dialect label, not
-  a SemVer-compatible minor. v5.2 makes the striped command the only TCP
-  forward (`StartForwardTcp` and `[server.data].stripe_count` are gone) and
-  carries `max_udp_workers` in the registration. The next wire change is 5.3;
-  a redesign would be 6.0.
+  `CURRENT_PROTO_VERSION` — and 1.0.0 v6.0, whose tag does not exist yet, so
+  its commands are still extended in place. v5.0 is tagged, so its commands are
+  fixed. v5.1 deliberately breaks the v5.0 wire in a patch release (the two-byte
+  version and the transparent frame-format negotiation); `5.1` is a dialect
+  label, not a SemVer-compatible minor. v6.0 is the carrier's own dialect: the
+  data plane is this repository's `mhd` engine, a lane carries its own streams
+  under a per-lane root, and the registration carries the carrier's name —
+  which is why renaming it was a wire change rather than a cosmetic one.
 - `CHANGELOG.md` is the **single source of release notes**, maintained in
   [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and
   following [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -285,13 +289,13 @@ Details: [docs/release.md](docs/release.md).
   stops there. A push that only deletes branches is not ambiguous either: it
   carries no commits, so pre-push stops after classification (deleting a `v*`
   tag still takes the full chain). Deleting a classifier restores the full chain, which is the safe
-  direction. `main`
-  is not branch-protected today — the
-  `full check chain` check and the no-force-push rule are enforced by
-  convention (CI red on main is the top priority; the one sanctioned
-  exception to history rules: a coordinated history rebuild, explicitly
-  requested and backed up first). Enabling branch protection is a repo
-  settings change for a human to make.
+  direction. `main` carries a
+  ruleset that blocks force-push and deletion; repository admins may bypass
+  it, which is what the one sanctioned exception to history rules needs (a
+  coordinated history rebuild, explicitly requested and backed up first).
+  The `full check chain` check is still enforced by convention (CI red on
+  main is the top priority). Anything further — required reviews, required
+  checks — is a repo settings change for a human to make.
 - Formatting: `just fmt` (Rust) and `just py-fmt` (python bench project)
   auto-fix; `just check` rehearses the whole chain before committing.
 - Dependencies: add or remove them only through cargo — `cargo add` (add
@@ -301,7 +305,8 @@ Details: [docs/release.md](docs/release.md).
   same step, avoiding hand-written specs that drift from the lock or trip the
   dependency gates.
 - Maintenance: Dependabot opens weekly updates for GitHub Actions and cargo
-  dependencies; they merge only with CI green.
+  dependencies, and security updates for vulnerable dependencies; they merge
+  only with CI green.
 - Security reports go through GitHub's private vulnerability reporting
   (SECURITY.md), never public issues.
 
@@ -451,9 +456,11 @@ pointers, not copies:
   carry forwarded traffic.
 - **Crate**: `molehill-rathole`, binary `molehill`, edition 2024,
   Apache-2.0. Feature-gated: `server` / `client` modes; `noise`;
-  `hot-reload`; `carrier` (the KCP/TCP choice and fallback, implied by
+  `hot-reload`; `carrier` (the mhd/TCP choice and fallback, implied by
   `multiplex` and `transparent`); `multiplex` (yamux, in the default set);
-  `kcp` (KCP-over-UDP data tunnels, in the default set; implies `multiplex`);
+  `mhd` (the datagram carrier: one UDP pool whose lanes carry their own
+  streams, in the default set; implies `multiplex`, and pulls `ring` and
+  `hkdf` for the record layer's AES-256-GCM);
   `transparent` (a client-owned public `ip:port` carried as whole IP packets
   over a TUN device: Linux and macOS run both ends, Windows can serve but not
   claim, in the default set; it implies `carrier` (whose lane budget and
@@ -463,21 +470,22 @@ pointers, not copies:
   Platform predicates are emitted once by `build.rs` (`mh_linux`, `mh_macos`,
   `mh_windows`, `mh_l3`, `mh_l3_client`, `mh_l3_server`); L3 code uses those,
   not repeated `target_os`/feature combinations.
-  Clippy runs twice in the pre-commit gate: the second pass covers the
+  Clippy runs three times in the pre-commit gate: the second pass covers the
   minimal no-default-features `server,client` build that the default-feature
-  pass never compiles.
+  pass never compiles, and the third covers the bench's protocol-level harness
+  (a workspace member the product's passes do not build).
 - **Tests are serial** (`--test-threads=1`): integration tests spawn real
   server/client pairs on fixed ports. `cargo run -- server.toml|client.toml`;
   `cargo run -- --genkey` (noise keypair).
-- **Protocol**: v5.2, one control session per endpoint; the rule and the
+- **Protocol**: v6.0, one control session per endpoint; the rule and the
   release line are §5, the wire and the forwarding design are
   [docs/internals.md](docs/internals.md).
 - **Build profiles** (`release` with lto/strip/panic=abort, `minimal` at
   `opt-level = "z"`, `bench`) and the scratch container image are
   [docs/build-guide.md](docs/build-guide.md).
-- **Unsafe** is denied crate-wide; the modules that opt in per item, the
-  `src/mux.rs` forbid and the single surviving `#[allow]` are
-  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe").
+- **Unsafe** is denied crate-wide; the items that opt in per item, the
+  `src/mux.rs` forbid and the sanctioned module-level waivers are
+  [docs/lint-policy.md](docs/lint-policy.md) ("Unsafe", "Module-level waivers").
 - **The bench model is the `bench/` uv project**: one console script
   (`just bench <verb>`), ruff and pyright configured in
   `bench/pyproject.toml`, and the tool adapters that start the subject and every

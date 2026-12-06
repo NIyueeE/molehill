@@ -29,6 +29,64 @@ use tracing::{debug, info};
 /// A multiplexed stream adapted to tokio's IO traits.
 pub type MuxStream = crate::mux::Stream;
 
+/// One carrier stream, whichever carrier produced it.
+///
+/// The pool places streams and charges them to a lane; what a stream *is* —
+/// a yamux stream over TCP, or the datagram carrier's own — is the lane's
+/// business. Boxing is what keeps that sentence true in the type system.
+pub(crate) trait CarrierIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> CarrierIo for T {}
+
+pub(crate) type CarrierStream = Box<dyn CarrierIo>;
+
+/// A boxed stream takes owned writes through the borrowed path.
+///
+/// The owned-write trait carries an associated constant, so a trait object
+/// cannot implement it; the box can, by delegating. The cost is one copy per
+/// record at the boundary above, which is the price of a carrier-neutral stream
+/// until the carrier implements the owned path on its own type.
+impl crate::common::owned_write::AsyncWriteOwned for CarrierStream {
+    fn poll_write_owned(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: bytes::Bytes,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let inner: &mut dyn CarrierIo = self.get_mut().as_mut();
+        std::pin::Pin::new(inner).poll_write(cx, &buf)
+    }
+}
+
+/// Why a lane refused to open a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneError {
+    /// The lane is gone; the pool repairs it.
+    Closed,
+    /// The lane is at its stream ceiling right now.
+    Busy,
+}
+
+impl From<crate::mux::ConnectionError> for LaneError {
+    fn from(error: crate::mux::ConnectionError) -> Self {
+        match error {
+            crate::mux::ConnectionError::TooManyStreams => Self::Busy,
+            _ => Self::Closed,
+        }
+    }
+}
+
+impl std::fmt::Display for LaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the lane is gone"),
+            Self::Busy => f.write_str("the lane is at its stream ceiling"),
+        }
+    }
+}
+
 /// Announce a freshly opened outbound stream, then deliver it to the caller.
 ///
 /// rust-yamux opens outbound streams lazily: the SYN flag is piggybacked on
@@ -141,7 +199,7 @@ pub(crate) fn stream_cap() -> usize {
 
 /// The next tunnel id: unique per process, so two pools' tunnels can never be
 /// confused in the client's pin accounting.
-fn next_tunnel_id() -> usize {
+pub(crate) fn next_tunnel_id() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -184,8 +242,28 @@ pub(crate) struct TunnelCounters {
     /// Established streams. Incremented when an open completes, decremented
     /// when the caller drops the stream ([`StreamLease`]).
     streams: std::sync::atomic::AtomicUsize,
+    /// How many of those streams belong to a service the pool has read as **bulk**.
+    ///
+    /// This is what isolates a conversational flow: placement sends one to a
+    /// tunnel that no bulk stream occupies, so an interactive request is never
+    /// queued behind a backup's bytes *on its own lane*. Measured both ways — an
+    /// isolation keyed on the **carrier** cost the long-lived cell 2 → 18.5 ms and
+    /// bought the capacity ramp 69 → 2 ms, because the carrier was only ever a
+    /// proxy for what actually shares a tunnel (§4.509).
+    bulk: std::sync::atomic::AtomicUsize,
     /// Opens requested but not yet completed on this tunnel.
     pending: std::sync::atomic::AtomicUsize,
+    /// Stream slots returned since the last telemetry window, and how long they
+    /// were held in total, and the longest single hold.
+    ///
+    /// A count alone cannot tell "the workload is wide" from "slots are held and
+    /// never returned": the soak hit the ceiling at 224 slots and again at 448,
+    /// which is a count that grows with the space given to it. These three say
+    /// whether the slots that *do* come back were held for milliseconds or for
+    /// minutes.
+    held_count: std::sync::atomic::AtomicU64,
+    held_nanos: std::sync::atomic::AtomicU64,
+    held_max_nanos: std::sync::atomic::AtomicU64,
     /// Bytes delivered from this tunnel's streams to the forwarding code.
     ///
     /// Counted per IO poll by [`crate::core::client::ClientDataChannel::Mux`]
@@ -195,7 +273,7 @@ pub(crate) struct TunnelCounters {
     delivered: std::sync::atomic::AtomicU64,
     /// Bytes the forwarding code handed to this tunnel's streams.
     written: std::sync::atomic::AtomicU64,
-    /// The KCP session's own ARQ counters, when this tunnel rides KCP (see
+    /// The mhd session's own ARQ counters, when this tunnel rides mhd (see
     /// [`crate::transport::health::SessionHealth`]): the retransmit share of the pair is
     /// the per-tunnel signal a carrier policy judges. `None` on a TCP tunnel
     /// — the kernel's TCP has no userspace retransmit counter to offer, which
@@ -207,14 +285,14 @@ pub(crate) struct TunnelCounters {
     /// One session has an engine at each end, so a tunnel's real ARQ share is
     /// both ends' counters together: a path that polices UDP destroys the
     /// *sender's* datagrams, and on a downstream workload that sender is the
-    /// peer — measured at 22.9 % re-sent there against 0.04 % here. The
-    /// sequence is what makes a stale report (one that overtook a newer sample
-    /// in flight) ignorable.
+    /// peer — measured at 22.9 % re-sent there against 0.04 % here. Each report
+    /// is a **delta** since the peer's previous one, so a report that overtook
+    /// a newer one in flight still counts.
     peer: std::sync::Mutex<PeerHealth>,
 }
 
-/// The peer's last report for one tunnel: its counters and the report's
-/// sequence, or nothing until the first one arrives.
+/// The peer's totals for one tunnel, as its reports added up, or nothing until
+/// the first one arrives.
 #[derive(Debug, Default, Clone, Copy)]
 struct PeerHealth {
     counters: Option<(u64, u64)>,
@@ -223,22 +301,35 @@ struct PeerHealth {
     /// denominator is this, so the pair says what fraction of what was offered
     /// actually arrived — the distinction the ARQ share could not make.
     handed: u64,
-    seq: Option<u8>,
 }
 
 impl TunnelCounters {
-    /// The tunnel's counters, with the KCP session's health when it rides KCP.
+    /// The tunnel's counters, with the mhd session's health when it rides mhd.
     fn with_health(
         health: Option<std::sync::Arc<crate::transport::health::SessionHealth>>,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             streams: std::sync::atomic::AtomicUsize::new(0),
+            bulk: std::sync::atomic::AtomicUsize::new(0),
             pending: std::sync::atomic::AtomicUsize::new(0),
+            held_count: std::sync::atomic::AtomicU64::new(0),
+            held_nanos: std::sync::atomic::AtomicU64::new(0),
+            held_max_nanos: std::sync::atomic::AtomicU64::new(0),
             delivered: std::sync::atomic::AtomicU64::new(0),
             written: std::sync::atomic::AtomicU64::new(0),
             health,
             peer: std::sync::Mutex::new(PeerHealth::default()),
         })
+    }
+
+    /// The counters a lane that is not a yamux session owns.
+    ///
+    /// Same bookkeeping, built by the carrier rather than by the yamux driver:
+    /// the pool charges streams and bytes to a lane whoever produced them.
+    pub(crate) fn for_lane_with(
+        health: Option<std::sync::Arc<crate::transport::health::SessionHealth>>,
+    ) -> std::sync::Arc<Self> {
+        Self::with_health(health)
     }
 
     /// Bytes this end delivered off the tunnel to the forwarding code.
@@ -263,8 +354,7 @@ impl TunnelCounters {
         let peer = self
             .peer
             .lock()
-            .map(|peer| peer.counters)
-            .unwrap_or_default()
+            .map_or_default(|peer| peer.counters)
             .unwrap_or((0, 0));
         Some((
             local.0.saturating_add(peer.0),
@@ -272,23 +362,24 @@ impl TunnelCounters {
         ))
     }
 
-    /// Record the peer's report for this tunnel, ignoring one that arrives out
-    /// of order: the sequence is cumulative per tunnel connection, so an older
-    /// sample must not overwrite a newer one.
-    pub(crate) fn note_peer_health(&self, counters: (u64, u64), handed: u64, seq: u8) {
+    /// Add the peer's report for this tunnel to this end's totals.
+    ///
+    /// The three numbers are **deltas** since the peer's previous report: the
+    /// frame's fields are 32 bits wide, and a cumulative byte count saturates
+    /// them in seconds on a busy lane (4 GiB at 1 Gbit/s is 34 s), after which
+    /// every window reads zero and a rule that divides by them goes blind. Added
+    /// to 64-bit totals, a report that arrives out of order still counts, which
+    /// is why the frame's sequence is not consulted.
+    pub(crate) fn note_peer_health(&self, counters: (u64, u64), handed: u64, _seq: u8) {
         let Ok(mut peer) = self.peer.lock() else {
             return;
         };
-        let newer = peer.seq.is_none_or(|last| {
-            // `wrapping_sub` in `u8` space: a sequence that wrapped is still
-            // newer than the one before it, and one from two lives ago is not.
-            seq.wrapping_sub(last) != 0 && seq.wrapping_sub(last) < 128
-        });
-        if newer {
-            peer.counters = Some(counters);
-            peer.handed = handed;
-            peer.seq = Some(seq);
-        }
+        let (out, resent) = peer.counters.unwrap_or((0, 0));
+        peer.counters = Some((
+            out.saturating_add(counters.0),
+            resent.saturating_add(counters.1),
+        ));
+        peer.handed = peer.handed.saturating_add(handed);
     }
 
     fn load(&self) -> TunnelLoad {
@@ -308,10 +399,82 @@ impl TunnelCounters {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One bulk-class stream now lives on this tunnel (`delta` is +1 or -1).
+    fn note_bulk(&self, delta: isize) {
+        use std::sync::atomic::Ordering;
+        if delta >= 0 {
+            self.bulk.fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
+        } else {
+            self.bulk.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+        }
+    }
+
+    /// How many bulk-class streams this tunnel holds — what a conversational
+    /// open avoids.
+    fn bulk_streams(&self) -> usize {
+        self.bulk.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The open failed or was abandoned: the reservation comes back.
     fn release(&self) {
         use std::sync::atomic::Ordering;
         self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Record one slot's whole life, from the open that charged it to the drop
+    /// that returned it.
+    fn note_held(&self, held: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let nanos = u64::try_from(held.as_nanos()).unwrap_or(u64::MAX);
+        self.held_count.fetch_add(1, Ordering::Relaxed);
+        self.held_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.held_max_nanos.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    /// Take the window's held-time readings: `(count, mean ms, max ms)`.
+    /// The same three readings **without clearing them**, for a line that repeats.
+    fn held_peek(&self) -> (u64, f64, f64) {
+        use std::sync::atomic::Ordering;
+        let count = self.held_count.load(Ordering::Relaxed);
+        let nanos = self.held_nanos.load(Ordering::Relaxed);
+        let max = self.held_max_nanos.load(Ordering::Relaxed);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "nanosecond counts over a second of window are far below 2^53"
+        )]
+        let mean_ms = if count == 0 {
+            0.0
+        } else {
+            (nanos as f64 / count as f64) / 1e6
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the same bound applies: a hold of hours is still below 2^53 nanoseconds"
+        )]
+        let max_ms = max as f64 / 1e6;
+        (count, mean_ms, max_ms)
+    }
+
+    fn take_held(&self) -> (u64, f64, f64) {
+        use std::sync::atomic::Ordering;
+        let count = self.held_count.swap(0, Ordering::Relaxed);
+        let nanos = self.held_nanos.swap(0, Ordering::Relaxed);
+        let max = self.held_max_nanos.swap(0, Ordering::Relaxed);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "nanosecond counts over a second of window are far below 2^53"
+        )]
+        let mean_ms = if count == 0 {
+            0.0
+        } else {
+            (nanos as f64 / count as f64) / 1e6
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the same bound applies: a hold of hours is still below 2^53 nanoseconds"
+        )]
+        let max_ms = max as f64 / 1e6;
+        (count, mean_ms, max_ms)
     }
 
     /// The open completed: the reservation becomes a live stream.
@@ -351,17 +514,87 @@ impl TunnelCounters {
 /// implements both IO traits), so the charge lives exactly as long as the data
 /// channel does.
 pub(crate) struct StreamLease {
-    stream: MuxStream,
+    /// A process-wide number, so one lease's life can be followed from open to drop:
+    /// counting opens against drops says how many are outstanding, and the number
+    /// says **which** (§4.485).
+    id: u64,
+    stream: CarrierStream,
+    /// When the slot was charged, so its whole life can be recorded on drop.
+    charged_at: std::time::Instant,
     /// The id of the tunnel this stream is charged to (unique per process).
     tunnel_id: usize,
     counters: std::sync::Arc<TunnelCounters>,
+    /// Whether this channel's service is **bulk**, so its drop returns the lane's
+    /// bulk count as well as its stream count.
+    bulk: bool,
+    /// The service this channel carries.
+    ///
+    /// The pool's carrier policy reads a service's traffic class from what its
+    /// channels carried (see [`crate::transport::pool::TrafficProfile`]), and a
+    /// channel is the only place that traffic is visible — so the lease carries
+    /// the key and reports the two observations a channel can make: it crossed
+    /// [`crate::transport::pool::BULK_BYTES`], or it ended below
+    /// [`crate::transport::pool::SMALL_BYTES`].
+    service: Option<crate::protocol::ServiceId>,
+    /// Bytes this channel has carried, both directions together.
+    bytes: std::sync::atomic::AtomicU64,
+    /// The next byte count at which this channel reports another megabyte.
+    ///
+    /// Per megabyte rather than per channel: a bulk service's channel is one
+    /// long transfer, so a rule that waited for it to *end* would learn nothing
+    /// until the transfer it was supposed to place was already over.
+    next_bulk_mark: std::sync::atomic::AtomicU64,
     /// The pool this stream came from, for the capacity wake-up: an open that
     /// found every tunnel at its ceiling is waiting for exactly this drop, and
     /// a weak reference cannot keep a dead pool alive.
     pool: std::sync::Weak<PoolShared>,
 }
 
+/// Stamp a lease: the stream, the slot it was charged to, and the service whose
+/// traffic it will report.
+///
+/// One constructor for both arms of an open's fall-through — the reserved tunnel
+/// and the next candidate — so a lease cannot be built with one field set and
+/// another forgotten.
+fn stamp_lease(
+    service: Option<crate::protocol::ServiceId>,
+    bulk: bool,
+    charged_at: std::time::Instant,
+    stream: CarrierStream,
+    tunnel_id: usize,
+    counters: std::sync::Arc<TunnelCounters>,
+    pool: std::sync::Weak<PoolShared>,
+) -> StreamLease {
+    if bulk {
+        counters.note_bulk(1);
+    }
+    StreamLease {
+        bulk,
+        id: StreamLease::next_id(),
+        charged_at,
+        stream,
+        tunnel_id,
+        counters,
+        service,
+        bytes: std::sync::atomic::AtomicU64::new(0),
+        next_bulk_mark: std::sync::atomic::AtomicU64::new(crate::transport::pool::BULK_BYTES),
+        pool,
+    }
+}
+
+/// The next lease number.
+static NEXT_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl StreamLease {
+    /// Stamp a lease, once per stream.
+    fn next_id() -> u64 {
+        let id = NEXT_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if crate::transport::stats::enabled() {
+            tracing::debug!(lease = id, "mhd lease opened");
+        }
+        id
+    }
+
     /// The tunnel this stream is charged to (the pin accounting's key).
     pub(crate) fn tunnel_id(&self) -> usize {
         self.tunnel_id
@@ -371,17 +604,80 @@ impl StreamLease {
     /// forwarding wrapper ([`crate::core::client::ClientDataChannel::Mux`])
     /// calls this instead of the global registry its predecessor kept — see
     /// [`TunnelCounters::count_bytes`].
+    ///
+    /// The same call is where a channel tells the pool what its service carries:
+    /// the first megabyte is the observation that this service moves bulk, and
+    /// it is reported once (`bulk_reported`), so a hundred-megabyte transfer
+    /// costs the pool one lock and not a hundred.
     pub(crate) fn count_bytes(&self, delivered: u64, written: u64) {
         self.counters.count_bytes(delivered, written);
+        let moved = delivered.saturating_add(written);
+        if moved == 0 {
+            return;
+        }
+        let total = self
+            .bytes
+            .fetch_add(moved, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(moved);
+        let mark = self
+            .next_bulk_mark
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // One report per megabyte, and at most one per call: a poll never moves
+        // more than a copy buffer, so the exchange cannot lose a crossing and the
+        // loop cannot run away.
+        if total >= mark
+            && self
+                .next_bulk_mark
+                .compare_exchange(
+                    mark,
+                    total.saturating_add(crate::transport::pool::BULK_BYTES),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            && let (Some(pool), Some(service)) = (self.pool.upgrade(), self.service)
+        {
+            pool.note_observation(service, crate::transport::pool::Observation::Bulk);
+        }
     }
 }
 
 impl Drop for StreamLease {
     fn drop(&mut self) {
+        if crate::transport::stats::enabled() {
+            tracing::debug!(
+                lease = self.id,
+                tunnel = self.tunnel_id,
+                age_ms = u64::try_from(self.charged_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "mhd lease dropped"
+            );
+        }
         self.counters
             .streams
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if self.bulk {
+            self.counters.note_bulk(-1);
+        }
+        self.counters.note_held(self.charged_at.elapsed());
         if let Some(pool) = self.pool.upgrade() {
+            // Client-only: the field feeds the rate rule, and a build without
+            // the client side does not have one (`feature powerset` caught this
+            // as an unconditional field access).
+            #[cfg(feature = "client")]
+            pool.done_streams
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // **What a small channel proves.** A channel that never reached the
+            // bulk mark and ended below the small mark is one exchange: it is the
+            // evidence that this service is conversational, and it is the only
+            // observation a request/response flow ever produces. A channel between
+            // the two marks leaves none, which is the conservative answer for a
+            // rule that only ever moves *new* channels.
+            if self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+                < crate::transport::pool::SMALL_BYTES
+                && let Some(service) = self.service
+            {
+                pool.note_observation(service, crate::transport::pool::Observation::Small);
+            }
             // One stream of capacity came back. `notify_waiters` (not
             // `notify_one`) because every waiter re-reads the whole pool: the
             // wake-up is a hint that the state changed, not a hand-off of one
@@ -446,6 +742,14 @@ struct PoolEvent {
 pub struct PoolSnapshot {
     /// The pool's key in its session: `session:<data endpoint>`.
     pub key: String,
+    /// Stream slots returned since the last read, their mean and worst lifetime
+    /// in milliseconds.
+    ///
+    /// The count alone cannot separate "the workload is wide" from "slots are
+    /// held and not returned" — the soak hit its ceiling at 224 slots and again
+    /// at 448, which is a count that grows with the space given to it. These say
+    /// how long the slots that *do* come back were held.
+    pub held: (u64, f64, f64),
     /// `Carrier::as_str`.
     pub carrier: &'static str,
     /// The number of live tunnels.
@@ -465,12 +769,12 @@ pub struct PoolSnapshot {
     /// [`PoolSnapshot::tunnels`]: the `MOLEHILL_TUNNEL_STATS` line's source and
     /// the windowed per-tunnel evidence a carrier policy differences.
     pub bytes: Vec<(u64, u64)>,
-    /// Per-tunnel KCP ARQ health, cumulative `(datagrams_out, retransmits)`,
-    /// in the same order — `None` where the tunnel does not ride KCP (a TCP
+    /// Per-tunnel mhd ARQ health, cumulative `(datagrams_out, retransmits)`,
+    /// in the same order — `None` where the tunnel does not ride mhd (a TCP
     /// tunnel's retransmit state stays in the kernel). The carrier rule's
     /// degradation signal: a healthy session re-sends ~nothing, a carrier
     /// losing its traffic re-sends segments by the thousands (S1, round 37).
-    pub kcp_health: Vec<Option<(u64, u64)>>,
+    pub mhd_health: Vec<Option<(u64, u64)>>,
     /// Whether each entry in `tunnels` accepts new streams.
     pub draining: Vec<bool>,
     /// Active handover as `(old tunnel id, target carrier, phase)`.
@@ -526,6 +830,30 @@ struct PoolHandover {
     phase_since: std::time::Instant,
 }
 
+/// What the pool needs from one carrier connection, whichever carrier it
+/// rides.
+///
+/// The pool places streams, charges them to a lane and repairs what dies; it
+/// must not care whether the lane is a yamux session over a byte stream or the
+/// datagram carrier's own streams. Anything a carrier-specific handle can do
+/// beyond this stays behind the implementation.
+#[async_trait::async_trait]
+pub(crate) trait PoolLane: Send + Sync {
+    /// The lane's process-unique id: the pin-accounting key and the
+    /// telemetry label.
+    fn id(&self) -> usize;
+    /// The lane's bookkeeping, as the pool and the status API read it.
+    fn counters(&self) -> &std::sync::Arc<TunnelCounters>;
+    /// Whether the driver is still running. The pool polls it: a lane whose
+    /// connection died must leave the pool even if it still holds streams, or
+    /// every later placement lands on a corpse.
+    fn is_alive(&self) -> bool;
+    /// Stop placing anything on this lane: its connection is gone.
+    fn mark_dead(&self);
+    /// Open one stream, charged to this lane.
+    async fn open_stream(&self) -> Result<CarrierStream, LaneError>;
+}
+
 /// One live tunnel of a pool.
 struct PoolEntry {
     /// The carrier this tunnel was established on. Per entry, not per pool: a
@@ -534,15 +862,23 @@ struct PoolEntry {
     carrier: Carrier,
     /// Draining entries keep established streams but receive no new opens.
     phase: TunnelPhase,
-    tunnel: ClientTunnel,
+    tunnel: std::sync::Arc<dyn PoolLane>,
     /// Dropping this ends the driver; the pool holds it for the tunnel's whole
     /// life, so removal actually releases the connection.
     _shutdown: tokio::sync::watch::Sender<bool>,
 }
 
+/// Wrap a yamux-backed tunnel handle as the pool's carrier-neutral lane.
+///
+/// The pool stores `Arc<dyn PoolLane>` so a second carrier can hand it lanes of
+/// its own without the pool knowing what either one is.
+pub(crate) fn as_lane(tunnel: ClientTunnel) -> std::sync::Arc<dyn PoolLane> {
+    std::sync::Arc::new(tunnel)
+}
+
 impl PoolEntry {
     fn load(&self) -> TunnelLoad {
-        self.tunnel.counters.load()
+        self.tunnel.counters().load()
     }
 }
 
@@ -555,12 +891,18 @@ struct Reservation {
     /// (see [`StreamLease::pool`]).
     pool: std::sync::Weak<PoolShared>,
     placement: Placement,
-    tunnel: ClientTunnel,
+    tunnel: std::sync::Arc<dyn PoolLane>,
 }
 
 /// What one pool needs to create a new tunnel: the dialer, plus the shutdown
 /// sender of the driver it started.
-pub type DialResult = Result<(ClientTunnel, tokio::sync::watch::Sender<bool>), String>;
+pub type DialResult = Result<
+    (
+        std::sync::Arc<dyn PoolLane>,
+        tokio::sync::watch::Sender<bool>,
+    ),
+    String,
+>;
 
 /// The pool's way to add a tunnel. `ClientTunnel`s carry no index; the pool
 /// assigns one when it inserts the tunnel.
@@ -585,7 +927,7 @@ pub(crate) enum OpenError {
     /// The pool has no tunnel at all (nothing established, no dialer).
     NoTunnel,
     /// Every candidate tunnel refused the stream.
-    Refused(crate::mux::ConnectionError),
+    Refused(LaneError),
     /// Every tunnel is at [`crate::transport::pool::TUNNEL_STREAM_CEILING`] and
     /// the pool could not reach its count (its own `tunnels`, or the server's
     /// `max_tunnels` valve), or the carrier's dial failed.
@@ -647,9 +989,64 @@ struct ProbeState {
     backoff_until: Option<std::time::Instant>,
 }
 
+/// How long a changed carrier mix must persist before the pool resizes for it.
+///
+/// Stage boundaries can flip the observed traffic class twice in fifty
+/// milliseconds. Resizing on each sample made the pool give a tunnel back and
+/// immediately dial its replacement, which stalled new interactive pairings on
+/// the very path being measured. The first mix still applies at once; only
+/// changes after it are debounced.
+const MIX_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The last stable carrier mix and the candidate currently being measured.
+struct MixSample {
+    stable: Option<(usize, usize)>,
+    candidate: Option<(usize, usize)>,
+    since: std::time::Instant,
+    sampled: bool,
+    seen_mix: bool,
+}
+
+impl MixSample {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            stable: None,
+            candidate: None,
+            since: now,
+            sampled: false,
+            seen_mix: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        raw: Option<(usize, usize)>,
+        now: std::time::Instant,
+    ) -> Option<(usize, usize)> {
+        if !self.sampled || !self.seen_mix {
+            self.stable = raw;
+            self.candidate = raw;
+            self.since = now;
+            self.sampled = true;
+            self.seen_mix |= raw.is_some();
+            return raw;
+        }
+        if self.candidate != raw {
+            self.candidate = raw;
+            self.since = now;
+        }
+        if now.saturating_duration_since(self.since) >= MIX_SETTLE {
+            self.stable = raw;
+        }
+        self.stable
+    }
+}
+
 struct PoolShared {
     carrier: Carrier,
     started: std::time::Instant,
+    /// The debounced carrier mix (see [`MIX_SETTLE`]).
+    mix_sample: std::sync::Mutex<MixSample>,
     diagnostic_handover_fired: std::sync::atomic::AtomicBool,
     /// When this pool's diagnostic handover fires, read from the environment
     /// **at pool creation**: the switch is documented as "that many seconds
@@ -670,6 +1067,24 @@ struct PoolShared {
     /// Counters for the opt-in telemetry line.
     grows: std::sync::atomic::AtomicU64,
     shrinks: std::sync::atomic::AtomicU64,
+    /// What each service of this session has carried, and the traffic class the
+    /// pool reads from it.
+    ///
+    /// One map per pool, keyed by service, because that is the granularity the
+    /// decision has: a session carries several services and the channels of one
+    /// service are what share a workload. It lives on the shared half rather than
+    /// with the entries so a channel's own drop can report into it — a lease holds
+    /// a `Weak<PoolShared>` and nothing else.
+    ///
+    /// Empty until a channel ends or crosses a megabyte, and the placement rule
+    /// answers "no evidence" the same way it answers "conversational", so an
+    /// unclassified service is placed exactly as it was before this existed.
+    profiles: std::sync::Mutex<
+        std::collections::HashMap<
+            crate::protocol::ServiceId,
+            crate::transport::pool::TrafficProfile,
+        >,
+    >,
     /// The pool timeline, drained once per second by the telemetry task.
     events: std::sync::Mutex<Vec<PoolEvent>>,
     /// Set while the pool is establishing a tunnel, so two repair dials cannot
@@ -705,6 +1120,36 @@ struct PoolShared {
     /// [`CARRIER_RULE_WINDOW_TICKS`] rather than once per tick.
     #[cfg(feature = "client")]
     rule_tick: std::sync::atomic::AtomicU32,
+    /// When this pool's tunnels died **while carrying traffic**, for as long as
+    /// they are judged ([`CARRIER_DEATH_WINDOW`]).
+    #[cfg(feature = "client")]
+    deaths: std::sync::Mutex<Vec<std::time::Instant>>,
+    /// Whether the death rule runs for this pool
+    /// ([`CARRIER_DEATH_RULE_ENV`], read at creation).
+    #[cfg(feature = "client")]
+    death_rule_enabled: bool,
+    /// Whether the rate rule runs for this pool
+    /// ([`CARRIER_RATE_RULE_ENV`], read at creation).
+    #[cfg(feature = "client")]
+    rate_rule_enabled: bool,
+    /// The rate rule's own bookkeeping: how many streams the pool had finished
+    /// at the last window, the window rates behind it, and the streak.
+    #[cfg(feature = "client")]
+    rate: std::sync::Mutex<RateState>,
+    /// Maintenance ticks, so the rate is judged once per window rather than
+    /// once per tick.
+    #[cfg(feature = "client")]
+    rate_tick: std::sync::atomic::AtomicU32,
+    /// Streams this pool has finished, **cumulative and pool-level**.
+    ///
+    /// Not the sum of the tunnels' own counters: those are per tunnel, so a
+    /// tunnel that dies and is replaced restarts at zero and the pool's total
+    /// goes *backwards* — measured on the `udp_shaped` policer, where the rate
+    /// rule read every window as zero on a path that was losing eight tunnels
+    /// (`HANDOFF.md`, "the rate rule"). A pool-level counter cannot be reset by
+    /// a repair.
+    #[cfg(feature = "client")]
+    done_streams: std::sync::atomic::AtomicU64,
     /// Whether this pool's carrier rule runs at all, read from the
     /// environment **at pool creation** (the hatch's pattern): a test builds
     /// the rule on without touching process state.
@@ -731,6 +1176,61 @@ impl PoolShared {
             events.remove(0);
         }
         events.push(event);
+    }
+
+    /// Record what one channel proved about its service.
+    ///
+    /// Called from a channel's own byte counter and from its drop (see
+    /// [`StreamLease`]), so it must stay cheap: one lock, one profile, and the
+    /// profile's own arithmetic — which decides the class only when a window of
+    /// [`crate::transport::pool::CLASS_WINDOW`] observations completes.
+    fn note_observation(
+        &self,
+        service: crate::protocol::ServiceId,
+        observation: crate::transport::pool::Observation,
+    ) {
+        let mut profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let profile = profiles.entry(service).or_default();
+        let before = profile.class();
+        profile.observe(observation);
+        let after = profile.class();
+        drop(profiles);
+        if before != after {
+            // A class change is what moves a service's *new* channels to another
+            // carrier, so an operator who watches a pool split needs to see why.
+            // Once per change, and a change needs two agreeing windows of
+            // evidence, so this cannot repeat.
+            tracing::info!(
+                pool = %self.key,
+                service = ?service,
+                from = before.as_str(),
+                to = after.as_str(),
+                "pool-stats: a service's traffic class changed"
+            );
+        }
+    }
+
+    /// The traffic class this session has earned for one service.
+    ///
+    /// `None` when the service has produced no evidence: a service nobody has
+    /// watched is placed exactly as it was before the policy existed, which is
+    /// what keeps this rule invisible on a deployment that carries one kind of
+    /// traffic.
+    fn class_of(
+        &self,
+        service: crate::protocol::ServiceId,
+    ) -> crate::transport::pool::ServiceClass {
+        self.profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&service)
+            .map_or(
+                crate::transport::pool::ServiceClass::Conversational,
+                crate::transport::pool::TrafficProfile::class,
+            )
     }
 }
 
@@ -853,14 +1353,208 @@ struct TunnelPoolInner {
     pins: std::sync::Arc<PinRegistry>,
 }
 
+impl TunnelPoolInner {
+    /// The extra tunnel the mix may hold while it converges on the short
+    /// carrier, if it is owed one.
+    ///
+    /// **Why a spare and not a drain.** A pinned pool dials its whole count
+    /// before any service has carried a byte, so a mix is never reachable by
+    /// dialling and always needs a slot. Handing one over — stop placing, wait
+    /// for the tunnel to empty, dial its replacement — is the cheap route and the
+    /// one the carrier rule uses, but it needs the tunnel to *empty*, and a cell
+    /// whose every tunnel holds a long-lived stream never gives one back: measured
+    /// on the mixed `cost` cell, the move was requested 30 ms after the class
+    /// flipped and then hit its drain budget with the tunnel still busy
+    /// (§4.504). A spare has no such precondition: the second carrier
+    /// exists immediately, and the over-represented tunnel is removed when it
+    /// empties on its own.
+    ///
+    /// Bounded by construction: at most one, only while the mix is unsatisfied,
+    /// and it is given back by [`TunnelPool::trim_step`] as soon as a tunnel of
+    /// the over-represented carrier is idle.
+    fn spare_owed(&self, entries: &[PoolEntry], count: usize) -> Option<Carrier> {
+        if entries.len() >= count.saturating_add(crate::transport::pool::SPARE_MAX) {
+            return None;
+        }
+        let (mhd_target, tcp_target) = self.stable_target_mix(count)?;
+        let mhd = entries
+            .iter()
+            .filter(|entry| entry.carrier == Carrier::Mhd)
+            .count();
+        let tcp = entries.len().saturating_sub(mhd);
+        if mhd > mhd_target && tcp < tcp_target {
+            Some(Carrier::Tcp)
+        } else if tcp > tcp_target && mhd < mhd_target {
+            Some(Carrier::Mhd)
+        } else {
+            None
+        }
+    }
+
+    /// How many of the pool's tunnels each carrier should hold.
+    ///
+    /// Three answers, in the order they are decided:
+    ///
+    /// - **A session that carries only bulk services** puts the pool on the
+    ///   kernel carrier, one tunnel short of all of it. Nothing in such a session
+    ///   is conversational, so there is no tail to protect, and the kernel carrier
+    ///   is the faster of the two for bulk on every path this repository has
+    ///   measured. The one tunnel left on the datagram carrier is the lane a
+    ///   service would land on if it turned out to be conversational after all —
+    ///   keeping it costs one idle lane, and its absence would cost the first
+    ///   interactive flow a cold grow on the visitor's path.
+    /// - **A session that carries one kind and not the other** answers `None`,
+    ///   which means "nothing to rebalance": the pool rides the endpoint's
+    ///   preferred carrier exactly as it did before this policy existed. That is
+    ///   every session before its first megabyte, and every conversation-only
+    ///   session — the datagram carrier is already where the preference points.
+    /// - **A session that carries both** splits the pool by how much each kind
+    ///   carried, which is where the trade the policy exists for is real.
+    ///
+    /// The bulk-only answer is not taken when the carrier is **forced**
+    /// (`MOLEHILL_DATA_CARRIER`): that switch is a measurement arm or an
+    /// operator's answer, and a policy that overrode it would make both lies.
+    ///
+    /// A quarter of a mixed pool goes to the kernel carrier, at least one and
+    /// never all of it: one is where the bulk traffic lands (placement sends it
+    /// there), and keeping one on the datagram carrier is what leaves the
+    /// conversational services their tail even while bulk is being carried.
+    fn target_mix(&self, total: usize) -> Option<(usize, usize)> {
+        // **A forced carrier stands the whole policy down.** The switch means one
+        // carrier for the process — it is how a measurement arm names the path it
+        // measures and how an operator deliberately accepts mhd's failure instead
+        // of a silent downgrade — so a pool that dialled the other carrier anyway
+        // would make both the arm's name and its numbers false. That it *did* was a
+        // measurement defect: a run pinned to mhd still grew kernel-carrier spares
+        // as soon as a second service's class appeared (§4.514).
+        if crate::transport::carrier::forced_carrier().is_some() {
+            return None;
+        }
+        let (bulk, conversational, every_service_bulk) = {
+            let profiles = self
+                .shared
+                .profiles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The weight of a class is what its services have carried: a bulk
+            // observation is a megabyte, a small one is the top of its range, so
+            // this is a byte share and not a channel count — a chat service that
+            // opens a thousand small channels must not outvote the backup that
+            // moves a gigabyte through one.
+            let mut bulk: u64 = 0;
+            let mut conversational: u64 = 0;
+            // Whether *every* service this session has watched is bulk. Counted
+            // separately from the weights because a service with no evidence yet
+            // weighs nothing: a session carrying one measured bulk service and one
+            // service nobody has classified would otherwise look bulk-only, and
+            // move a chat service's lane to the kernel carrier on the strength of
+            // its neighbour's traffic.
+            let mut any = false;
+            let mut every_service_bulk = true;
+            for profile in profiles.values() {
+                any = true;
+                let class = profile.class();
+                if class != crate::transport::pool::ServiceClass::Bulk {
+                    every_service_bulk = false;
+                }
+                let (bulk_units, small_units) = profile.weights();
+                match class {
+                    crate::transport::pool::ServiceClass::Bulk => {
+                        bulk = bulk.saturating_add(bulk_units.max(small_units));
+                    }
+                    crate::transport::pool::ServiceClass::Conversational => {
+                        conversational = conversational.saturating_add(small_units);
+                    }
+                }
+            }
+            (bulk, conversational, any && every_service_bulk)
+        };
+        if total < 2 {
+            return None;
+        }
+        if every_service_bulk {
+            // Only from the datagram carrier: a pool whose preference is already
+            // the kernel carrier has nothing to move, and one that fell back to it
+            // must not be dragged back.
+            return ((self.preferred)() == Carrier::Mhd).then_some((1, total - 1));
+        }
+        if bulk == 0 || conversational == 0 {
+            return None;
+        }
+        // The kernel carrier takes the bulk's share of the pool, and never all of
+        // it: a session with both kinds keeps at least one tunnel on the datagram
+        // carrier, which is where the conversational services' tail comes from.
+        // Integer arithmetic, rounded: the quantities are tunnel counts and
+        // megabyte marks, and a float here would be a rounding rule nobody can
+        // read back from the number.
+        let units = bulk.saturating_add(conversational);
+        let scaled = u128::from(bulk)
+            .saturating_mul(u128::try_from(total).unwrap_or(u128::MAX))
+            .saturating_add(u128::from(units) / 2);
+        let tcp = usize::try_from(scaled / u128::from(units))
+            .unwrap_or(total)
+            .clamp(1, total - 1);
+        Some((total - tcp, tcp))
+    }
+
+    /// The carrier mix the pool may act on, with stage-boundary hysteresis.
+    ///
+    /// The first mix applies immediately, so a cold session still grows on its
+    /// first bulk observation. After that, a changed target must persist for
+    /// [`MIX_SETTLE`] before resizing follows it. Without this, a stage boundary
+    /// could trim one carrier and dial the other fifty milliseconds later,
+    /// stalling the interactive pairings the stage was about to measure.
+    fn stable_target_mix(&self, total: usize) -> Option<(usize, usize)> {
+        if total < 2 || crate::transport::carrier::forced_carrier().is_some() {
+            return None;
+        }
+        let raw = self.target_mix(total);
+        let now = std::time::Instant::now();
+        self.shared
+            .mix_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(raw, now)
+    }
+
+    /// The carrier the next dial should establish.
+    ///
+    /// Three answers in order: the endpoint's own preference (which is what the
+    /// fallback moves and every pool rode before this policy), then whichever
+    /// carrier the mix is short of. A pool that is at its count in total but
+    /// short of one carrier is the handover's business, not a dial's.
+    fn wanted_carrier(&self, entries: &[PoolEntry], total: usize) -> Carrier {
+        let preferred = (self.preferred)();
+        let Some((mhd_target, tcp_target)) = self.stable_target_mix(total) else {
+            return preferred;
+        };
+        let mhd = entries
+            .iter()
+            .filter(|entry| entry.carrier == Carrier::Mhd)
+            .count();
+        let tcp = entries.len().saturating_sub(mhd);
+        if mhd < mhd_target {
+            Carrier::Mhd
+        } else if tcp < tcp_target {
+            Carrier::Tcp
+        } else {
+            preferred
+        }
+    }
+}
+
 impl TunnelPool {
     /// Wrap the tunnels an establishment pass already produced, on a pool that
     /// cannot repair (no dialer).
+    #[cfg(test)]
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         carrier: Carrier,
         key: String,
-        initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)>,
+        initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )>,
         tunnels: usize,
     ) -> TunnelPool {
         Self::with_dialer(
@@ -875,10 +1569,14 @@ impl TunnelPool {
 
     /// The same, with the dialer a repair uses (`None` on a pool that cannot
     /// replace a dead tunnel) and the client's UDP pin registry.
-    pub fn with_dialer(
+    #[cfg(test)]
+    pub(crate) fn with_dialer(
         carrier: Carrier,
         key: String,
-        initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)>,
+        initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )>,
         tunnels: usize,
         dial: Option<Dialer>,
         pins: std::sync::Arc<PinRegistry>,
@@ -901,10 +1599,14 @@ impl TunnelPool {
     /// pinned to the carrier it was born on keeps repairing into a path that has
     /// stopped carrying it, while the client's own carrier choice has already
     /// fallen back.
-    pub fn with_preference(
+    #[cfg(test)]
+    pub(crate) fn with_preference(
         carrier: Carrier,
         key: String,
-        initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)>,
+        initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )>,
         tunnels: usize,
         dial: Option<Dialer>,
         preferred: PreferredCarrier,
@@ -921,10 +1623,13 @@ impl TunnelPool {
         clippy::too_many_arguments,
         reason = "the pool constructor is the one seam every caller builds a                   pool through; a params struct would fork the existing call                   sites for one optional the tests pass as None"
     )]
-    pub fn with_choice(
+    pub(crate) fn with_choice(
         carrier: Carrier,
         key: String,
-        initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)>,
+        initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )>,
         tunnels: usize,
         dial: Option<Dialer>,
         preferred: PreferredCarrier,
@@ -932,9 +1637,11 @@ impl TunnelPool {
         carrier_choice: Option<std::sync::Arc<crate::transport::carrier::CarrierChoice>>,
     ) -> TunnelPool {
         let rule_enabled = carrier_rule_enabled();
+        let now = std::time::Instant::now();
         let shared = std::sync::Arc::new(PoolShared {
             carrier,
-            started: std::time::Instant::now(),
+            started: now,
+            mix_sample: std::sync::Mutex::new(MixSample::new(now)),
             diagnostic_handover_fired: std::sync::atomic::AtomicBool::new(false),
             hatch_at: diagnostic_handover_at(),
             key,
@@ -942,6 +1649,7 @@ impl TunnelPool {
             grow_failed_at: std::sync::Mutex::new(None),
             grows: std::sync::atomic::AtomicU64::new(0),
             shrinks: std::sync::atomic::AtomicU64::new(0),
+            profiles: std::sync::Mutex::new(std::collections::HashMap::new()),
             events: std::sync::Mutex::new(Vec::new()),
             resizing: std::sync::atomic::AtomicBool::new(false),
             grown: tokio::sync::Notify::new(),
@@ -955,6 +1663,18 @@ impl TunnelPool {
             probe: std::sync::Mutex::new(ProbeState::default()),
             #[cfg(feature = "client")]
             rule_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            deaths: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "client")]
+            death_rule_enabled: carrier_death_rule_enabled(),
+            #[cfg(feature = "client")]
+            rate_rule_enabled: carrier_rate_rule_enabled(),
+            #[cfg(feature = "client")]
+            rate: std::sync::Mutex::new(RateState::default()),
+            #[cfg(feature = "client")]
+            rate_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            done_streams: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "client")]
             rule_enabled,
             #[cfg(feature = "client")]
@@ -1015,7 +1735,7 @@ impl TunnelPool {
             return;
         }
         // `from` is the carrier the pool's tunnels actually ride — after a
-        // fallback a pool born on KCP may hold only TCP entries, and the hatch
+        // fallback a pool born on mhd may hold only TCP entries, and the hatch
         // has to move one of *those* — and the target is the other one.
         let state = self.inner.state.lock();
         let Some(&from) = state
@@ -1029,8 +1749,8 @@ impl TunnelPool {
         };
         drop(state);
         let target = match from {
-            Carrier::Kcp => Carrier::Tcp,
-            Carrier::Tcp => Carrier::Kcp,
+            Carrier::Mhd => Carrier::Tcp,
+            Carrier::Tcp => Carrier::Mhd,
         };
         if self.begin_handover(from, target) {
             self.inner
@@ -1100,7 +1820,7 @@ impl TunnelPool {
         );
     }
 
-    /// The quality rule the handover mechanism was built for: hand one KCP
+    /// The quality rule the handover mechanism was built for: hand one mhd
     /// tunnel over to TCP when its session is measurably losing traffic.
     ///
     /// The signal is the tunnel's own ARQ counters (see
@@ -1111,7 +1831,7 @@ impl TunnelPool {
     /// re-sends by the thousands — a separation orders of magnitude wide, so
     /// the floors below sit far inside it and far above scatter. TCP has no
     /// userspace equivalent, so the rule is **one-sided by construction**: it
-    /// moves KCP → TCP on KCP's own evidence, and never judges a TCP tunnel
+    /// moves mhd → TCP on mhd's own evidence, and never judges a TCP tunnel
     /// (the kernel keeps its retransmit state where userspace cannot read
     /// it); a move back is the L3 policy's business, driven by that rule's
     /// evidence chain.
@@ -1121,7 +1841,7 @@ impl TunnelPool {
     /// uses. [`CARRIER_RULE_MIN_DATAGRAMS`] keeps a quiet session from being
     /// judged on one stray retransmit; [`CARRIER_RULE_RETRANSMIT_SHARE_PCT`]
     /// is the share at which the cell the S1 ran on says the carrier is
-    /// losing (1 % loss path, KCP re-sending 5.7 % at its ceiling); a
+    /// losing (1 % loss path, mhd re-sending 5.7 % at its ceiling); a
     /// retransmitting tunnel is preferred for the move over a clean one of
     /// the same carrier (the worst lane leaves first, as the lane policy
     /// retires its worst).
@@ -1170,29 +1890,58 @@ impl TunnelPool {
         let Some(last) = previous.replace(now.clone()) else {
             return; // a first sample is a baseline, not a window
         };
-        let verdict = carrier_rule_verdict(&last, &now);
+        let stopped = carrier_rule_verdict(&last, &now);
         // The suspicion half: the worst re-sent share on any tunnel carrying
-        // material traffic. The delivery verdict above names a tunnel that
-        // *stops* delivering; the share names a sender that is *fighting* the
-        // path — on the policed condition it is the only local signal that
-        // fires at all (measured: 27 % there, delivery pinned at 99 % by the
-        // ARQ's own re-sends), and it fires on a merely lossy path too, which
-        // is why what it earns is a probe rather than a move.
+        // material traffic. The verdicts above name a tunnel that is *losing*;
+        // the share names a sender that is *fighting* the path, and it fires on
+        // a merely lossy path too, which is why what it earns is a probe rather
+        // than a move.
         let share = carrier_rule_suspicion(&last, &now);
-        self.log_window(&last, &now, verdict.is_some(), share);
+        let starved = carrier_rule_starved(&last, &now);
+        let degraded = carrier_rule_degraded(&last, &now);
+        self.log_window(&last, &now, stopped.is_some() || degraded.is_some(), share);
         // An active probe is judged on every window, whether or not a
         // suspicion fired in it: the probe's verdict comes from the two
         // carriers' carried bytes, and gating it on the sender would gate the
         // answer on the metric measured to be the wrong shape.
-        self.probe_judge(&last, &now);
+        let concluded = self.probe_judge(&last, &now);
         drop(previous);
-        let Some((tunnel_id, share_pct)) = verdict else {
-            // No delivery verdict: the streak resets (one clean tick is
-            // enough — the confirm ticks exist to ride out bursts, not to
-            // require a unanimous history). A share suspicion starts a probe
-            // directly: it needs no confirm streak, because nothing moves on
-            // it — the probe measures and the comparison decides.
-            if share.is_some() && self.probe_step() {
+        if concluded {
+            // This window *was* the probe's evidence, and its verdict has been
+            // acted on. Reading the same window again as a suspicion would start
+            // the next probe at once — on the carrier the pool has just been
+            // moved to.
+            return;
+        }
+        // A tunnel that stopped delivering, or one that is both re-sending and
+        // delivering less than it was handed, is losing: the carrier is the
+        // problem, and the answer is the other one.
+        let losing = match (stopped, degraded) {
+            (Some((id, pct)), _) => Some((
+                id,
+                format!("tunnel {id} delivered {pct:.1}% of what the peer handed it"),
+            )),
+            (None, Some((id, share_pct, delivery_pct))) => Some((
+                id,
+                format!(
+                    "tunnel {id} re-sent {share_pct:.1}% of its datagrams and delivered \
+                     {delivery_pct:.1}% of what the peer handed it"
+                ),
+            )),
+            (None, None) => None,
+        };
+        let Some((tunnel_id, why)) = losing else {
+            // Nothing is losing: the streak resets (one clean tick is enough —
+            // the confirm ticks exist to ride out bursts, not to require a
+            // unanimous history). A share suspicion on a tunnel that still
+            // delivers starts a probe directly: it needs no confirm streak,
+            // because nothing moves on it — the probe measures and the
+            // comparison decides.
+            // **A suspicion alone does not pay for a probe.** The share says the
+            // sender is fighting the path; only a delivery deficit says the path
+            // is winning, and the probe is what a *comparison* costs (one
+            // tunnel, up to thirty seconds). See `carrier_rule_starved`.
+            if share.is_some() && starved && self.probe_step() {
                 return;
             }
             *self
@@ -1215,68 +1964,50 @@ impl TunnelPool {
         }
         *streak = 0;
         drop(streak);
-        // The suspicion is confirmed — but the sender's own share cannot tell
-        // a policed carrier from a merely lossy one (measured, round 6: it
-        // fires on both classes), so the confirmed move is a **probe**, not a
-        // flip: hand one tunnel to the other carrier and let the two carry
-        // the same path side by side. `probe_step` starts it, or `false`
-        // means no probe is possible right now (a one-tunnel pool, a handover
-        // already in flight, the backoff still running) and the flip below
-        // is what the suspicion earned instead.
-        if self.probe_step() {
-            return;
-        }
-        // The move: exclude the tunnel from new placements, and flip the
-        // endpoint's choice so every later dial rides TCP under the switch
-        // cooldown. `prefer` is refused inside the cooldown — then the
-        // handover does not start either: a carrier that cannot change yet
-        // must not have a tunnel taken out of service for it.
-        let switched = self
-            .inner
-            .shared
-            .carrier_choice
-            .as_deref()
-            .is_none_or(|choice| {
-                choice.prefer(
-                    Carrier::Tcp,
-                    &format!(
-                        "tunnel {tunnel_id} re-sent {share_pct:.1}% of its datagrams over the window"
-                    ),
-                )
-            });
-        if !switched {
+        // The move. **The endpoint's choice first**, so every later repair dials
+        // the other carrier: that is the fallback's own mechanism, on measured
+        // evidence instead of on a dial that happened to fail. The convicted
+        // tunnel's handover follows and is best effort — on the path that armed
+        // the verdict a tunnel can die while it drains, and the ordinary repair
+        // then refills the pool on the carrier the choice now names. The first
+        // cut probed first, and the probe could not finish on the very path it
+        // was built for: its handover drained a tunnel the policer killed, the
+        // pool stayed on the losing carrier, and the service did not come back
+        // (`HANDOFF.md`, "the rule fires — and cannot finish").
+        let choice = self.inner.shared.carrier_choice.as_deref();
+        let switched = choice.is_none_or(|choice| choice.prefer(Carrier::Tcp, &why));
+        if !switched && choice.is_some_and(|choice| choice.carrier() != Carrier::Tcp) {
             debug!(
                 pool = %self.inner.shared.key,
                 "carrier rule: move to tcp deferred by the switch cooldown"
             );
             return;
         }
-        self.move_convicted_tunnel(tunnel_id, share_pct);
+        self.move_convicted_tunnel(tunnel_id, &why);
     }
 
-    /// The move a confirmed delivery verdict earns: hand the convicted tunnel
+    /// The move a confirmed losing verdict earns: hand the convicted tunnel
     /// to TCP through the handover, preferring it over the emptiest member.
     ///
     /// The verdict names a tunnel, but the handover's own selection is
     /// least-loaded-first; asking for the convicted id is what makes the log's
-    /// "handing it over" describe the tunnel that actually left.
-    fn move_convicted_tunnel(&self, convicted: usize, share_pct: f64) {
-        if let Some(moved) = self.begin_handover_on(Carrier::Kcp, Carrier::Tcp, Some(convicted)) {
+    /// "handing it over" describe the tunnel that actually left. Best effort by
+    /// design: the endpoint's choice has already moved, so a tunnel that dies
+    /// instead of draining is replaced on the other carrier.
+    fn move_convicted_tunnel(&self, convicted: usize, why: &str) {
+        if let Some(moved) = self.begin_handover_on(Carrier::Mhd, Carrier::Tcp, Some(convicted)) {
             if moved == convicted {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
-                    share = format!("{share_pct:.1}%"),
-                    "carrier rule: tunnel re-sent its share of the window; \
-                     handing it over to tcp"
+                    "carrier rule: {why}; handing it over to tcp"
                 );
             } else {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
                     convicted,
-                    share = format!("{share_pct:.1}%"),
-                    "carrier rule: the convicted tunnel cannot drain right now; \
+                    "carrier rule: {why}, and the convicted tunnel cannot drain right now; \
                      handing over the least-loaded one"
                 );
             }
@@ -1289,7 +2020,7 @@ impl TunnelPool {
         }
     }
 
-    /// One sample of every tunnel's KCP health, keyed by tunnel id, in pool
+    /// One sample of every tunnel's mhd health, keyed by tunnel id, in pool
     /// order — the rule's window input.
     #[cfg(feature = "client")]
     fn health_sample(&self) -> HealthSample {
@@ -1303,18 +2034,18 @@ impl TunnelPool {
             .iter()
             .map(|e| {
                 (
-                    e.tunnel.id,
+                    e.tunnel.id(),
                     // The ARQ pair (both ends summed — the peer's report is what
                     // makes it direction-independent) and the delivery pair: what
                     // this end received off the tunnel against what the peer's
                     // application handed it. The rule judges on the second.
                     {
-                        let arq = e.tunnel.counters.health_counts().unwrap_or((0, 0));
+                        let arq = e.tunnel.counters().health_counts().unwrap_or((0, 0));
                         (
                             arq.0,
                             arq.1,
-                            e.tunnel.counters.received(),
-                            e.tunnel.counters.peer_handed(),
+                            e.tunnel.counters().received(),
+                            e.tunnel.counters().peer_handed(),
                         )
                     },
                 )
@@ -1355,9 +2086,9 @@ impl TunnelPool {
         };
         entry
             .tunnel
-            .counters
+            .counters()
             .note_peer_health(counters, handed, seq);
-        entry.tunnel.counters.health_counts()
+        entry.tunnel.counters().health_counts()
     }
 
     /// Start the rule's probe, or report that one is already running: `true`
@@ -1390,12 +2121,12 @@ impl TunnelPool {
         {
             return false;
         }
-        // The probe rides the carrier the pool is NOT on: a Kcp pool probes
-        // tcp, and a Tcp pool probes kcp (the shape the lane policy's
+        // The probe rides the carrier the pool is NOT on: a Mhd pool probes
+        // tcp, and a Tcp pool probes mhd (the shape the lane policy's
         // suspicion-driven probe takes on its own scale).
         let probed = match self.inner.shared.carrier {
-            Carrier::Kcp => Carrier::Tcp,
-            Carrier::Tcp => Carrier::Kcp,
+            Carrier::Mhd => Carrier::Tcp,
+            Carrier::Tcp => Carrier::Mhd,
         };
         if self.begin_handover(self.inner.shared.carrier, probed) {
             probe.active = Some((probed, std::time::Instant::now()));
@@ -1415,13 +2146,16 @@ impl TunnelPool {
 
     /// Judge the running probe on one window: the pool carrier's per-tunnel
     /// carried bytes against the probe tunnel's, acted on when they separate.
+    /// Answers whether this window **concluded** a probe (a verdict acted on,
+    /// or the budget expiring), which the caller must not read again as a
+    /// suspicion.
     ///
     /// A probe that stays inconclusive for [`CARRIER_RULE_PROBE_MAX`] is
     /// given back (and its backoff starts) here rather than by `probe_step`,
     /// because this is where the windows are — the caller already took the
     /// health sample the verdict reads.
     #[cfg(feature = "client")]
-    fn probe_judge(&self, last: &HealthSample, now: &HealthSample) {
+    fn probe_judge(&self, last: &HealthSample, now: &HealthSample) -> bool {
         let seconds = f64::from(CARRIER_RULE_WINDOW_TICKS) * 0.05;
         let probe_tunnel = {
             let probe = self
@@ -1453,15 +2187,15 @@ impl TunnelPool {
                         );
                         self.begin_handover(probed, self.inner.shared.carrier);
                     }
-                    return;
+                    return true;
                 }
-                None => return,
+                None => return false,
             }
         };
         let Some(probe_id) = self.probe_tunnel_of(probe_tunnel) else {
             // The probe's tunnel is gone (a repair removed it, or the handover
             // that dialled it has not completed): there is nothing to compare.
-            return;
+            return false;
         };
         let (chosen_bytes, probe_bytes) = probe_carried_bytes(last, now, probe_id);
         #[expect(
@@ -1472,74 +2206,87 @@ impl TunnelPool {
         let (chosen_per_s, probe_per_s) =
             (chosen_bytes as f64 / seconds, probe_bytes as f64 / seconds);
         // A probe whose window carried (near) nothing has not been measured:
-        // placement routes new streams to it, but a window can close before
-        // the first open lands. Judging an idle tunnel against a busy
+        // it is placed like any other tunnel, so a window can close before an
+        // open lands on it. Judging an idle tunnel against a busy
         // incumbent reads "carries less" on zero evidence and gives the probe
         // back — measured, four probes in a row reverted on exactly that
         // artifact. Hold until the probed carrier has carried material
         // traffic; the budget expires it if the routing never fills it.
         if probe_per_s < CARRIER_RULE_PROBE_MIN_BYTES_PER_S {
-            return;
+            return false;
         }
         match probe_verdict(chosen_per_s, probe_per_s) {
-            ProbeVerdict::Hold => {}
-            ProbeVerdict::Move => {
-                if !self.probe_conclude(probe_tunnel) {
-                    return;
-                }
-                info!(
-                    pool = %self.inner.shared.key,
-                    probe_bytes_per_s = format!("{probe_per_s:.0}"),
-                    chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
-                    "carrier rule: the probe's carrier carries materially more; \
-                     moving the pool to it"
-                );
-                let switched = self
-                    .inner
-                    .shared
-                    .carrier_choice
-                    .as_deref()
-                    .is_none_or(|choice| {
-                        choice.prefer(
-                            probe_tunnel,
-                            &format!(
-                                "probe tunnel carried {probe_per_s:.0} B/s against \
-                                 {chosen_per_s:.0} B/s on the pool's carrier"
-                            ),
-                        )
-                    });
-                if switched {
-                    // The probe's tunnel is the seed of the new carrier: the
-                    // move hands a tunnel of the *old* carrier to the probed
-                    // one, which is what flips the pool's entries over.
-                    self.begin_handover(self.inner.shared.carrier, probe_tunnel);
-                }
-            }
-            ProbeVerdict::Revert => {
-                if !self.probe_conclude(probe_tunnel) {
-                    return;
-                }
-                // The probed carrier carried less: the suspicion was a lossy
-                // path, not a policed one, and probing again at the next
-                // window would be churn. The backoff is what makes a healthy
-                // path pay one split tunnel for half a minute and nothing
-                // after ([`CARRIER_RULE_PROBE_BACKOFF`]).
-                self.inner
-                    .shared
-                    .probe
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .backoff_until = Some(std::time::Instant::now() + CARRIER_RULE_PROBE_BACKOFF);
-                info!(
-                    pool = %self.inner.shared.key,
-                    probe_bytes_per_s = format!("{probe_per_s:.0}"),
-                    chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
-                    "carrier rule: the probe's carrier carries materially less; \
-                     giving the tunnel back and backing off"
-                );
-                self.begin_handover(probe_tunnel, self.inner.shared.carrier);
-            }
+            ProbeVerdict::Hold => false,
+            ProbeVerdict::Move => self.probe_move(probe_tunnel, chosen_per_s, probe_per_s),
+            ProbeVerdict::Revert => self.probe_revert(probe_tunnel, chosen_per_s, probe_per_s),
         }
+    }
+
+    /// The probe's Move verdict: the probed carrier carried materially more.
+    /// Closes the probe, moves the endpoint's decision under the switch
+    /// cooldown, and hands the pool's tunnels over to the probed carrier — the
+    /// probe's own tunnel is the seed of the new carrier. `false` when another
+    /// path closed the probe first.
+    #[cfg(feature = "client")]
+    fn probe_move(&self, probed: Carrier, chosen_per_s: f64, probe_per_s: f64) -> bool {
+        if !self.probe_conclude(probed) {
+            return false;
+        }
+        info!(
+            pool = %self.inner.shared.key,
+            probe_bytes_per_s = format!("{probe_per_s:.0}"),
+            chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
+            "carrier rule: the probe's carrier carries materially more; \
+             moving the pool to it"
+        );
+        let switched = self
+            .inner
+            .shared
+            .carrier_choice
+            .as_deref()
+            .is_none_or(|choice| {
+                choice.prefer(
+                    probed,
+                    &format!(
+                        "probe tunnel carried {probe_per_s:.0} B/s against \
+                         {chosen_per_s:.0} B/s on the pool's carrier"
+                    ),
+                )
+            });
+        if switched {
+            // The probe's tunnel is the seed of the new carrier: the move hands
+            // a tunnel of the *old* carrier to the probed one, which is what
+            // flips the pool's entries over.
+            self.begin_handover(self.inner.shared.carrier, probed);
+        }
+        true
+    }
+
+    /// The probe's Revert verdict: the probed carrier carried materially less.
+    /// The suspicion was a lossy path, not a policed one, and probing again at
+    /// the next window would be churn; the backoff is what makes a healthy path
+    /// pay one split tunnel for half a minute and nothing after
+    /// ([`CARRIER_RULE_PROBE_BACKOFF`]).
+    #[cfg(feature = "client")]
+    fn probe_revert(&self, probed: Carrier, chosen_per_s: f64, probe_per_s: f64) -> bool {
+        if !self.probe_conclude(probed) {
+            return false;
+        }
+        self.inner
+            .shared
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backoff_until = Some(std::time::Instant::now() + CARRIER_RULE_PROBE_BACKOFF);
+        info!(
+            pool = %self.inner.shared.key,
+            probe_bytes_per_s = format!("{probe_per_s:.0}"),
+            chosen_bytes_per_s = format!("{chosen_per_s:.0}"),
+            "carrier rule: the probe's carrier carries materially less; \
+             giving the tunnel back and backing off"
+        );
+        self.begin_handover(probed, self.inner.shared.carrier);
+        true
     }
 
     /// Close out a probe whose verdict has been acted on, or `false` when
@@ -1587,6 +2334,16 @@ impl TunnelPool {
     /// `from` from future placement. Its live streams stay on it; the repair
     /// dials its replacement on `target` once the entry drains to zero.
     fn begin_handover(&self, from: Carrier, target: Carrier) -> bool {
+        // The single choke point every move goes through, so the forced-carrier
+        // rule cannot be bypassed by a path added later: the environment pinned
+        // the carrier for a measurement, and moving a tunnel against it would
+        // poison the arm. The callers each kept their own guard and one of them
+        // was missing — measured as a *pinned* pool shrinking and dialing mhd
+        // with `MOLEHILL_DATA_CARRIER=tcp` set, which failed three integration
+        // tests that had never been run under a forced carrier.
+        if crate::transport::carrier::forced_carrier().is_some() {
+            return false;
+        }
         self.begin_handover_on(from, target, None).is_some()
     }
 
@@ -1763,6 +2520,7 @@ impl TunnelPool {
     #[must_use]
     pub fn snapshot(&self) -> PoolSnapshot {
         self.try_snapshot().unwrap_or_else(|| PoolSnapshot {
+            held: (0, 0.0, 0.0),
             key: self.inner.shared.key.clone(),
             carrier: self.inner.shared.carrier.as_str(),
             size: 0,
@@ -1771,7 +2529,7 @@ impl TunnelPool {
             shrinks: 0,
             tunnels: Vec::new(),
             bytes: Vec::new(),
-            kcp_health: Vec::new(),
+            mhd_health: Vec::new(),
             draining: Vec::new(),
             handover: None,
         })
@@ -1782,7 +2540,17 @@ impl TunnelPool {
     fn try_snapshot(&self) -> Option<PoolSnapshot> {
         use std::sync::atomic::Ordering;
         let state = self.inner.state.try_lock()?;
+        // Summed across the pool's tunnels: one figure for the whole pool, which
+        // is the unit a reader compares against `streams`.
+        let mut held = (0u64, 0.0f64, 0.0f64);
+        for entry in &state.entries {
+            let (count, mean, max) = entry.tunnel.counters().take_held();
+            held.0 += count;
+            held.1 = held.1.max(mean);
+            held.2 = held.2.max(max);
+        }
         Some(PoolSnapshot {
+            held,
             key: self.inner.shared.key.clone(),
             carrier: self.inner.shared.carrier.as_str(),
             size: state.entries.len(),
@@ -1805,15 +2573,15 @@ impl TunnelPool {
             bytes: state
                 .entries
                 .iter()
-                .map(|e| e.tunnel.counters.bytes())
+                .map(|e| e.tunnel.counters().bytes())
                 .collect(),
             // The rule's own reading — both ends summed — rather than this
             // end's half: an operator watching the line sees what the policy
             // acts on, and the peer's half is where a policed path shows up.
-            kcp_health: state
+            mhd_health: state
                 .entries
                 .iter()
-                .map(|e| e.tunnel.counters.health_counts())
+                .map(|e| e.tunnel.counters().health_counts())
                 .collect(),
             draining: state
                 .entries
@@ -1847,7 +2615,7 @@ impl TunnelPool {
             .lock()
             .entries
             .get(index)
-            .map(|e| e.tunnel.id)
+            .map(|e| e.tunnel.id())
         else {
             return 0;
         };
@@ -1862,8 +2630,18 @@ impl TunnelPool {
     /// maintenance tick. The reservation is charged before the first `await`,
     /// which is what makes back-to-back opens land on distinct tunnels while the
     /// pool has them.
-    pub(crate) async fn open_stream(&self) -> Result<StreamLease, OpenError> {
-        self.open_avoiding(&[]).await
+    /// The same open for a channel whose service is known, so the pool can place
+    /// it on the carrier that service's traffic has earned.
+    ///
+    /// A service with no evidence is placed exactly as [`Self::open_stream`]
+    /// places it: the class is a *preference* handed to the placement rule, and a
+    /// pool riding one carrier cannot satisfy any preference, so this parameter
+    /// changes nothing until the pool holds both carriers.
+    pub(crate) async fn open_stream_for(
+        &self,
+        service: crate::protocol::ServiceId,
+    ) -> Result<StreamLease, OpenError> {
+        self.open_avoiding(Some(service), &[]).await
     }
 
     /// Open one stream for a stripe of a group, on a tunnel the group does not
@@ -1880,19 +2658,30 @@ impl TunnelPool {
     /// stripes share them rather than failing.
     pub(crate) async fn open_stream_on_distinct(
         &self,
+        service: crate::protocol::ServiceId,
         used: &[usize],
         stripes: usize,
     ) -> Result<StreamLease, OpenError> {
         // `stripes` stays in the signature because the caller still sizes the
         // request by it; placement reads only the group's occupied tunnels.
         let _ = stripes;
-        self.open_avoiding(used).await
+        self.open_avoiding(Some(service), used).await
     }
 
     /// The body of every open: `avoid` names tunnels this request must not
     /// take while it can take another (only a stripe group passes a non-empty
     /// list — see [`Self::open_stream_on_distinct`]).
-    async fn open_avoiding(&self, avoid: &[usize]) -> Result<StreamLease, OpenError> {
+    async fn open_avoiding(
+        &self,
+        service: Option<crate::protocol::ServiceId>,
+        avoid: &[usize],
+    ) -> Result<StreamLease, OpenError> {
+        // Where a visitor's five to eight milliseconds actually go. The stream
+        // open itself is measured on the lane (`hs_us`) and stays under five; this
+        // interval is everything **in front of** it — reserving a slot in the pool,
+        // and waiting for one to retire when every tunnel is at its ceiling.
+        let placing = std::time::Instant::now();
+        let mut waited = std::time::Duration::ZERO;
         if self.size() == 0 {
             self.grow(GrowReason::Repair).await;
             // The repair above is a no-op when another task already holds the
@@ -1906,7 +2695,19 @@ impl TunnelPool {
         }
         let ceiling = self.ceiling();
         let avoid = self.indices_of(avoid);
-        let Some(reservation) = self.reserve(&[], &avoid, ceiling) else {
+        // **What this service's traffic has earned.** The class is read once per
+        // open, from the pool's own record of what the service carried; a service
+        // with no evidence, or one that reads conversational, asks for no carrier
+        // at all and is placed exactly as it was before this rule existed.
+        let class = service.map(|service| self.inner.shared.class_of(service));
+        let prefer = class.and_then(crate::transport::pool::carrier_for);
+        // **A conversational flow asks for a lane no bulk stream occupies**, which
+        // is what isolates it: the carrier was only ever a proxy for that, and
+        // isolation keyed on the carrier alone cost the long-lived cell 2 → 18.5 ms
+        // while buying the capacity ramp 69 → 2 ms (§4.509).
+        let prefer_quiet = class == Some(crate::transport::pool::ServiceClass::Conversational);
+        let bulk = class == Some(crate::transport::pool::ServiceClass::Bulk);
+        let Some(reservation) = self.reserve(prefer, prefer_quiet, &[], &avoid, ceiling) else {
             // Nothing under the ceiling. An empty pool is a different failure
             // from a full one — the dialer could not bring a tunnel up — and
             // reporting it as `AtCapacity` would blame the load for the
@@ -1923,10 +2724,15 @@ impl TunnelPool {
             // Register before the second look, or a retirement landing in
             // between would be lost and this open would sleep out the budget.
             freed.as_mut().enable();
-            if self.reserve(&[], &avoid, ceiling).is_none() {
+            if self
+                .reserve(prefer, prefer_quiet, &[], &avoid, ceiling)
+                .is_none()
+            {
+                let before = std::time::Instant::now();
                 let _ = tokio::time::timeout(crate::transport::pool::CAPACITY_WAIT, freed).await;
+                waited = before.elapsed();
             }
-            let Some(reservation) = self.reserve(&[], &avoid, ceiling) else {
+            let Some(reservation) = self.reserve(prefer, prefer_quiet, &[], &avoid, ceiling) else {
                 // The final refusal: every serving tunnel is at the ceiling,
                 // and no stream retired inside the budget. During a handover,
                 // this is short-lived placement pressure, not pool saturation.
@@ -1935,9 +2741,66 @@ impl TunnelPool {
                 }
                 return Err(OpenError::AtCapacity);
             };
-            return self.complete(reservation, &avoid).await;
+            return self
+                .place(
+                    service,
+                    prefer,
+                    prefer_quiet,
+                    bulk,
+                    placing,
+                    waited,
+                    reservation,
+                    &avoid,
+                )
+                .await;
         };
-        self.complete(reservation, &avoid).await
+        self.place(
+            service,
+            prefer,
+            prefer_quiet,
+            bulk,
+            placing,
+            waited,
+            reservation,
+            &avoid,
+        )
+        .await
+    }
+
+    /// Complete one placement, reporting it when it was slow.
+    ///
+    /// `wait_us` is time spent waiting for a stream to retire because every tunnel
+    /// was at its ceiling; `place_us` is the whole reservation. Both are evidence
+    /// for the one question the visitor's setup asks — is the cost in front of the
+    /// stream open or inside it — and neither is read on a healthy open.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one open's whole context, read once: what it is for, what it prefers, and
+                  what it may not take — a struct here would be built per open to be
+                  destructured on the next line"
+    )]
+    async fn place(
+        &self,
+        service: Option<crate::protocol::ServiceId>,
+        prefer: Option<Carrier>,
+        prefer_quiet: bool,
+        bulk: bool,
+        placing: std::time::Instant,
+        waited: std::time::Duration,
+        reservation: Reservation,
+        avoid: &[usize],
+    ) -> Result<StreamLease, OpenError> {
+        let elapsed = placing.elapsed();
+        if elapsed >= std::time::Duration::from_millis(1) && crate::transport::stats::enabled() {
+            tracing::info!(
+                pool = %self.inner.shared.key,
+                place_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                wait_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                "mhd pool placement"
+            );
+        }
+        self.complete(service, prefer, prefer_quiet, bulk, reservation, avoid)
+            .await
     }
 
     /// The concurrent streams one tunnel of this pool may carry.
@@ -1975,11 +2838,33 @@ impl TunnelPool {
                 true
             },
             || {
+                // **How long the streams it holds have been held.** `note_held` has
+                // accumulated this since the pool existed and no line printed it
+                // (`HANDOFF.md` §0): milliseconds means the ceiling is a rate problem,
+                // seconds means something holds streams past their request.
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "stream counts are far below 2^53; the same bound as the hold times"
+                )]
+                let (held_count, held_mean_ms, held_max_ms) = {
+                    let state = self.inner.state.lock();
+                    let (mut n, mut sum, mut max) = (0u64, 0f64, 0f64);
+                    for entry in &state.entries {
+                        let (c, mean, hi) = entry.tunnel.counters().held_peek();
+                        n += c;
+                        sum += mean * c as f64;
+                        max = max.max(hi);
+                    }
+                    (n, if n == 0 { 0.0 } else { sum / n as f64 }, max)
+                };
                 debug!(
                     pool = %self.inner.shared.key,
                     carrier,
                     count,
                     ceiling,
+                    held_count,
+                    held_mean_ms,
+                    held_max_ms,
                     "pool-stats: pool still at its stream ceiling"
                 );
                 false
@@ -2048,7 +2933,14 @@ impl TunnelPool {
     /// what makes back-to-back opens land on distinct tunnels — and what makes
     /// a stripe group's concurrent placements spread even when a sibling has
     /// not recorded its tunnel yet.
-    fn reserve(&self, tried: &[usize], avoid: &[usize], ceiling: usize) -> Option<Reservation> {
+    fn reserve(
+        &self,
+        prefer: Option<Carrier>,
+        prefer_quiet: bool,
+        tried: &[usize],
+        avoid: &[usize],
+        ceiling: usize,
+    ) -> Option<Reservation> {
         let mut state = self.inner.state.lock();
         let loads: Vec<TunnelLoad> = state.entries.iter().map(PoolEntry::load).collect();
         let cursor = state.next_cursor;
@@ -2062,36 +2954,42 @@ impl TunnelPool {
                     .is_some_and(|entry| entry.phase == TunnelPhase::Serving)
             })
             .collect();
-        // While a carrier probe runs, every new stream the visitor opens is
-        // routed to the probe tunnel first: the comparison is meaningless
-        // unless the probed carrier carries traffic, and a probe that sits
-        // idle measures nothing while the incumbent's windows keep confirming
-        // its own lead (measured: four probes gave back on a first window of
-        // zero carried bytes against 3 MB/s on the incumbent — an idle
-        // tunnel, not a verdict). A stream here is one open; the probe's
-        // budget is seconds, and the drain hands its streams back if the
-        // verdict is Revert.
-        #[cfg(feature = "client")]
-        if let Some((probed, _)) = self
-            .inner
-            .shared
-            .probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            && let Some(probe_index) = state
-                .entries
-                .iter()
-                .position(|entry| entry.phase == TunnelPhase::Serving && entry.carrier == probed)
-        {
-            order.retain(|index| *index != probe_index);
-            order.insert(0, probe_index);
-        }
+        // **The carrier this service's traffic asked for.** A preference, never a
+        // constraint: `prefer_carrier` only reorders, and the walk below still
+        // falls through every tunnel in turn — so a pool that cannot satisfy it (it
+        // rides one carrier, or its member refuses) serves the open exactly as it
+        // did before this rule existed.
+        // **A probe is one tunnel among the pool's, and placement treats it
+        // like any other.** The first cut routed every new stream to the probe
+        // tunnel first, so that the probed carrier would carry something; on
+        // short-lived traffic that made the comparison a statement about
+        // placement rather than about carriers — the incumbents drained while
+        // the probe took every new stream, and any probe read "materially
+        // more". A probe that carries nothing is now handled where it belongs,
+        // by the verdict: below its bytes floor the window holds rather than
+        // reverts, and the budget gives the tunnel back.
         // The group's own tunnels first: a stripe takes one its siblings do not
         // have yet, and only when every tunnel is already part of the group (a
         // pool the group cannot spread over) does the exclusion give way — the
         // group must still forward, exactly as it did before it had a name.
-        let candidates = crate::transport::pool::order_candidates_for(&order, tried, avoid);
+        // **A conversational flow's own lane first.** The tunnels no bulk-class
+        // stream occupies come before the rest, so an interactive request is queued
+        // behind nothing but its own service's traffic. Every other tunnel stays
+        // behind them, so the walk still falls through when they are busy, which is
+        // what makes this an isolation rather than a constraint.
+        if prefer_quiet {
+            let (quiet, busy): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|index| {
+                state
+                    .entries
+                    .get(*index)
+                    .is_some_and(|entry| entry.tunnel.counters().bulk_streams() == 0)
+            });
+            order = quiet;
+            order.extend(busy);
+        }
+        let carriers: Vec<Carrier> = state.entries.iter().map(|entry| entry.carrier).collect();
+        let candidates =
+            crate::transport::pool::order_placement(&order, &carriers, tried, avoid, prefer);
         // The least-loaded untried tunnel with pending budget left; when every
         // candidate is at its budget, the least-loaded untried one still takes
         // the open — refusing a visitor outright is worse than queueing it
@@ -2122,7 +3020,7 @@ impl TunnelPool {
         let fallback = chosen.is_none();
         let index = chosen.or(over_budget)?;
         let entry = state.entries.get(index)?;
-        entry.tunnel.counters.reserve();
+        entry.tunnel.counters().reserve();
         let load = entry.load();
         // The worst eligible candidate: what the placement rule gave up by not
         // picking it. S1's spread is `worst - best`.
@@ -2160,6 +3058,10 @@ impl TunnelPool {
     /// fails a healthy run with one ERROR.
     async fn complete(
         &self,
+        service: Option<crate::protocol::ServiceId>,
+        prefer: Option<Carrier>,
+        prefer_quiet: bool,
+        bulk: bool,
         reservation: Reservation,
         avoid: &[usize],
     ) -> Result<StreamLease, OpenError> {
@@ -2170,8 +3072,25 @@ impl TunnelPool {
             mut placement,
             tunnel,
         } = reservation;
-        let counters = std::sync::Arc::clone(&tunnel.counters);
-        match tunnel.open_stream().await {
+        let counters = std::sync::Arc::clone(tunnel.counters());
+        let opening = std::time::Instant::now();
+        let opened = tunnel.open_stream().await;
+        // **The last unsplit interval on a visitor's arrival.** Placement, the
+        // pool's reservation and the carrier's own write are each measured and each
+        // read fast; what is left is this call, and a round trip hiding inside it
+        // would explain a pairing that costs two of them (`HANDOFF-archive.md` §4.303).
+        if crate::transport::stats::enabled()
+            && let Ok(_) = &opened
+            && opening.elapsed() >= std::time::Duration::from_millis(1)
+        {
+            tracing::info!(
+                pool = %self.inner.shared.key,
+                tunnel = index,
+                open_us = u64::try_from(opening.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "mhd tunnel open_stream took a millisecond or more"
+            );
+        }
+        match opened {
             Ok(stream) => {
                 counters.charge();
                 // `chosen_load` is what the tunnel looks like *after* its open;
@@ -2181,12 +3100,15 @@ impl TunnelPool {
                 // negative on a single-tunnel pool, which is what caught this).
                 placement.chosen_load = counters.load();
                 PlacementStats::record(placement, started.elapsed(), None);
-                Ok(StreamLease {
+                Ok(stamp_lease(
+                    service,
+                    bulk,
+                    started,
                     stream,
-                    tunnel_id: tunnel.id(),
+                    tunnel.id(),
                     counters,
                     pool,
-                })
+                ))
             }
             Err(e) => {
                 counters.release();
@@ -2195,13 +3117,13 @@ impl TunnelPool {
                     tunnel = index,
                     "pool-stats: tunnel refused an open: {e}"
                 );
-                let note = if matches!(e, crate::mux::ConnectionError::TooManyStreams) {
+                let note = if matches!(e, LaneError::Busy) {
                     // A cap hit is a refusal of this open, never a death:
                     // record it and report it back to the caller.
                     PlacementStats::record(placement, started.elapsed(), Some("too_many_streams"));
                     return Err(OpenError::Refused(e));
                 } else {
-                    if matches!(e, crate::mux::ConnectionError::Closed) {
+                    if matches!(e, LaneError::Closed) {
                         // A tunnel died, so a retried growth is meaningful
                         // again: cut the failed-growth hold short (D14). The
                         // tunnel itself is marked dead here rather than left
@@ -2218,12 +3140,14 @@ impl TunnelPool {
                 let mut last = e;
                 let mut tried = vec![index];
                 let ceiling = self.ceiling();
-                while let Some(mut next) = self.reserve(&tried, avoid, ceiling) {
+                while let Some(mut next) =
+                    self.reserve(prefer, prefer_quiet, &tried, avoid, ceiling)
+                {
                     tried.push(next.index);
                     next.placement.fallback = true;
                     match next.tunnel.open_stream().await {
                         Ok(stream) => {
-                            let counters = std::sync::Arc::clone(&next.tunnel.counters);
+                            let counters = std::sync::Arc::clone(next.tunnel.counters());
                             counters.charge();
                             next.placement.chosen_load = counters.load();
                             PlacementStats::record(
@@ -2231,16 +3155,19 @@ impl TunnelPool {
                                 started.elapsed(),
                                 Some("fallback"),
                             );
-                            return Ok(StreamLease {
+                            return Ok(stamp_lease(
+                                service,
+                                bulk,
+                                started,
                                 stream,
-                                tunnel_id: next.tunnel.id(),
+                                next.tunnel.id(),
                                 counters,
-                                pool: next.pool,
-                            });
+                                next.pool,
+                            ));
                         }
                         Err(e) => {
-                            next.tunnel.counters.release();
-                            if matches!(e, crate::mux::ConnectionError::Closed) {
+                            next.tunnel.counters().release();
+                            if matches!(e, LaneError::Closed) {
                                 // Another dead tunnel: same as above (D14).
                                 next.tunnel.mark_dead();
                                 self.release_growth_hold();
@@ -2261,7 +3188,25 @@ impl TunnelPool {
         if self.inner.shared.resizing.swap(true, Ordering::AcqRel) {
             return;
         }
+        // **A growth is the one part of a fresh connection that happens once per
+        // burst, not once per connection.** If a visitor's p99 is wide only when
+        // sixteen arrive at once, this is where it comes from: the pool dialling a
+        // tunnel while opens wait on the empty-pool path. Timed so the claim can be
+        // checked instead of assumed.
+        let growing = std::time::Instant::now();
+        let size_before = self.size();
         let result = self.grow_locked(reason).await;
+        let took = growing.elapsed();
+        crate::transport::stats::note_pool_grow(took);
+        if crate::transport::stats::enabled() {
+            info!(
+                pool = %self.inner.shared.key,
+                size_before,
+                size_after = self.size(),
+                grow_us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX),
+                "mhd pool growth"
+            );
+        }
         self.inner.shared.resizing.store(false, Ordering::Release);
         // Whoever waited on an empty pool re-reads the size here and either
         // places its open or fails on its own.
@@ -2317,27 +3262,49 @@ impl TunnelPool {
         let Some(dial) = self.inner.dial.clone() else {
             return Err("the pool has no dialer".to_owned());
         };
-        let (size, count) = {
+        // The configured count is a promise: ordinary repair stops there, and only
+        // a mix that is owed a second carrier raises the ceiling, by at most
+        // `SPARE_MAX`.
+        let (size, count, spare) = {
             let state = self.inner.state.lock();
-            (state.entries.len(), state.count)
+            let spare = self.inner.spare_owed(&state.entries, state.count);
+            (state.entries.len(), state.count, spare)
         };
-        if size >= count {
+        let limit = if spare.is_some() {
+            count.saturating_add(crate::transport::pool::SPARE_MAX)
+        } else {
+            count
+        };
+        if size >= limit {
             return Err(format!("already at the configured tunnel count ({count})"));
         }
         // A deliberate replacement follows the requested target even when the
         // endpoint choice has not committed yet; ordinary repairs follow the
-        // current preference, including a fallback that happened mid-dial.
-        let wanted = self
-            .inner
-            .state
-            .lock()
-            .handover
-            .as_ref()
-            .filter(|handover| handover.phase == HandoverPhase::Dialing)
-            .map_or_else(|| (self.inner.preferred)(), |handover| handover.target);
+        // current preference, including a fallback that happened mid-dial — and,
+        // when this session carries both kinds of service, the carrier the mix is
+        // short of rather than the endpoint's one answer for both.
+        let wanted = {
+            let state = self.inner.state.lock();
+            let total = state.count;
+            state
+                .handover
+                .as_ref()
+                .filter(|handover| handover.phase == HandoverPhase::Dialing)
+                .map_or_else(
+                    || self.inner.wanted_carrier(&state.entries, total),
+                    |handover| handover.target,
+                )
+        };
         let (tunnel, shutdown) = dial(wanted).await?;
         let mut state = self.inner.state.lock();
-        if state.entries.len() >= state.count {
+        let limit = if spare.is_some() {
+            state
+                .count
+                .saturating_add(crate::transport::pool::SPARE_MAX)
+        } else {
+            state.count
+        };
+        if state.entries.len() >= limit {
             return Err("the pool reached its configured tunnel count while dialing".to_owned());
         }
         let from = state.entries.len();
@@ -2370,7 +3337,7 @@ impl TunnelPool {
         // A repair is a lifecycle event: one INFO line per size change. The
         // carrier named is the one the new tunnel actually rides (`wanted`) —
         // the pool's birth carrier would hide a handover's replacement (and
-        // did: a switched run read `carrier="kcp"` for every repair while the
+        // did: a switched run read `carrier="mhd"` for every repair while the
         // truth lived only in the pool-stats timeline).
         info!(
             pool = %self.inner.shared.key,
@@ -2398,24 +3365,51 @@ impl TunnelPool {
     /// carrying — and D14's dial hold is released, because a death is the event
     /// that makes a retry meaningful.
     fn reap_dead(&self) -> bool {
-        let (from, to) = {
+        let (from, to, died_carrying) = {
             let mut state = self.inner.state.lock();
             if state.entries.iter().all(|e| e.tunnel.is_alive()) {
                 return false;
             }
             let from = state.entries.len();
+            let mut died_carrying = 0usize;
             let mut index = 0;
             while index < state.entries.len() {
                 if state.entries[index].tunnel.is_alive() {
                     index += 1;
                 } else {
+                    // A death while it was *carrying* is evidence about the
+                    // path; one that never moved a byte is a connection that
+                    // went away before it was asked to do anything. **Both
+                    // counters, not the stream count**: a stream that breaks
+                    // with its tunnel is dropped by its caller, so by the time
+                    // the tick reaps the corpse the slot count is usually back
+                    // to zero — measured, the first version of this rule read
+                    // 13 deaths as zero and never fired (HANDOFF.md, "the
+                    // carrier-policy validation").
+                    let counters = state.entries[index].tunnel.counters();
+                    let relaxed = std::sync::atomic::Ordering::Relaxed;
+                    if counters.delivered.load(relaxed) > 0 || counters.written.load(relaxed) > 0 {
+                        died_carrying += 1;
+                    }
                     // Dropping the entry drops the driver's shutdown sender:
                     // whatever the task was still doing ends here.
                     state.entries.remove(index);
                 }
             }
-            (from, state.entries.len())
+            (from, state.entries.len(), died_carrying)
         };
+        #[cfg(feature = "client")]
+        if died_carrying > 0 && self.inner.shared.death_rule_enabled {
+            let mut deaths = self
+                .inner
+                .shared
+                .deaths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for _ in 0..died_carrying {
+                deaths.push(std::time::Instant::now());
+            }
+        }
         self.release_growth_hold();
         if to < from {
             self.inner
@@ -2443,6 +3437,181 @@ impl TunnelPool {
         true
     }
 
+    /// Judge the tunnels that died carrying traffic: a carrier whose tunnels
+    /// keep dying under a load it accepted is the wrong carrier **for this
+    /// path**, and the pool leaves it.
+    ///
+    /// This is the one part of the carrier policy that needs no volume, no
+    /// window of peer reports and no probe: a death is a fact the pool already
+    /// records, and the measurement says it separates the two classes cleanly
+    /// — 2-6 deaths per stage on the policed path, none at all on the 5 %-loss
+    /// path or on the clean path either side
+    /// ([`CARRIER_DEATH_THRESHOLD`]). It is also what the *fallback* would
+    /// eventually do — every repair dials the carrier the endpoint chose — but
+    /// the fallback waits for a dial to fail, and the service is broken for as
+    /// long as that takes. Moving the choice here means the repair that follows
+    /// the next death dials the other carrier.
+    ///
+    /// **It costs no handover.** The tunnels it convicts are already gone, so
+    /// there is nothing to drain and nothing to probe: the next dial simply
+    /// rides the other carrier.
+    #[cfg(feature = "client")]
+    fn carrier_death_step(&self) {
+        if !self.inner.shared.death_rule_enabled {
+            return;
+        }
+        // One-sided by construction: the pool rides mhd (a TCP pool has no
+        // other carrier to try), and a forced carrier is the run's answer.
+        if self.inner.shared.carrier != Carrier::Mhd
+            || crate::transport::carrier::forced_carrier().is_some()
+        {
+            return;
+        }
+        let (burst, drift) = {
+            let mut deaths = self
+                .inner
+                .shared
+                .deaths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The longer window keeps the shorter one's evidence: a burst is a
+            // subset of a drift, and pruning to thirty seconds first would make
+            // the two-minute count unable to see its own first death.
+            deaths.retain(|at| at.elapsed() <= CARRIER_DEATH_DRIFT_WINDOW);
+            let burst = deaths
+                .iter()
+                .filter(|at| at.elapsed() <= CARRIER_DEATH_WINDOW)
+                .count();
+            (burst, deaths.len())
+        };
+        // A burst is the carrier failing outright; a drift is the same verdict
+        // at a rate a path that works never reaches.
+        let (deaths, window) = if burst >= CARRIER_DEATH_THRESHOLD {
+            (burst, CARRIER_DEATH_WINDOW)
+        } else if drift >= CARRIER_DEATH_DRIFT {
+            (drift, CARRIER_DEATH_DRIFT_WINDOW)
+        } else {
+            return;
+        };
+        let Some(choice) = self.inner.shared.carrier_choice.as_deref() else {
+            return;
+        };
+        let why = format!("{deaths} of its tunnels died while carrying traffic within {window:?}");
+        // `prefer` refuses inside the switch cooldown and when the choice has
+        // already moved; both are answers, so the window is closed either way —
+        // keeping the deaths would only make every later tick ask again.
+        choice.prefer(Carrier::Tcp, &why);
+        self.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Judge the carrier on **how many streams it finishes**: the one signal
+    /// both carriers produce (see [`CARRIER_RATE_DEGRADED_PCT`]).
+    ///
+    /// mhd's own counters describe mhd; a TCP tunnel's retransmits stay in the
+    /// kernel; the least-loaded placement equalises carried bytes, so a pool's
+    /// per-tunnel bytes cannot say which carrier is better. What both carriers
+    /// do report is the streams they finished — and on the `udp_shaped` policer
+    /// that figure separates them cleanly (234.7 a second clean against 176.0
+    /// under the policer for mhd, 234.8 against 235.0 for TCP).
+    ///
+    /// The comparison is against this pool's **own** recent best, not against
+    /// the other carrier, because a pool rides one carrier: the other carrier's
+    /// rate is not available to compare with at the moment the decision has to
+    /// be made.
+    #[cfg(feature = "client")]
+    fn carrier_rate_step(&self) {
+        if !self.inner.shared.rate_rule_enabled {
+            return;
+        }
+        if self.inner.shared.carrier != Carrier::Mhd
+            || crate::transport::carrier::forced_carrier().is_some()
+        {
+            return;
+        }
+        let tick = self
+            .inner
+            .shared
+            .rate_tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if !tick.is_multiple_of(CARRIER_RULE_WINDOW_TICKS) {
+            return;
+        }
+        // The pool's own cumulative total, not its tunnels' sum: a repair
+        // resets a tunnel's counter, and that made every window on a path that
+        // loses tunnels read as zero.
+        let finished = self
+            .inner
+            .shared
+            .done_streams
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let verdict = {
+            let mut rate = self
+                .inner
+                .shared
+                .rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let window = finished.saturating_sub(rate.finished);
+            rate.finished = finished;
+            if window < CARRIER_RATE_MIN_PER_WINDOW {
+                // Too few completions to judge: neither the baseline nor the
+                // streak moves, because a quiet second says nothing about the
+                // carrier.
+                return;
+            }
+            rate.recent.push_back(window);
+            while rate.recent.len() > CARRIER_RATE_BASELINE_WINDOWS {
+                rate.recent.pop_front();
+            }
+            let best = rate.recent.iter().copied().max().unwrap_or(window);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a window's stream count is far below 2^53"
+            )]
+            let floor = best as f64 * CARRIER_RATE_DEGRADED_PCT / 100.0;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a window's stream count is far below 2^53"
+            )]
+            let losing = (window as f64) < floor;
+            if !losing {
+                rate.streak = 0;
+                return;
+            }
+            rate.streak += 1;
+            if rate.streak < CARRIER_RATE_CONFIRM {
+                return;
+            }
+            rate.streak = 0;
+            Some((window, best))
+        };
+        let Some((window, best)) = verdict else {
+            return;
+        };
+        let Some(choice) = self.inner.shared.carrier_choice.as_deref() else {
+            return;
+        };
+        let why = format!(
+            "it finished {window} streams in a window against its own {best} a moment before"
+        );
+        if choice.prefer(Carrier::Tcp, &why) {
+            // The baseline belonged to the carrier that was losing.
+            self.inner
+                .shared
+                .rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recent
+                .clear();
+        }
+    }
+
     /// The maintenance tick, in repair form.
     ///
     /// A pinned pool has exactly one thing to reconcile: how many tunnels it
@@ -2459,8 +3628,87 @@ impl TunnelPool {
         #[cfg(feature = "client")]
         self.carrier_rule_step();
         self.reap_dead();
+        #[cfg(feature = "client")]
+        self.carrier_death_step();
+        #[cfg(feature = "client")]
+        self.carrier_rate_step();
+        // **One pool-size change per tick.** A convergence step is a trim and a
+        // dial, and doing both in the same tick makes the pool bounce between two
+        // sizes while the split moves — visible in `size` against `count` and
+        // worth nothing. The next tick is 50 ms away.
+        let trimmed = self.trim_step();
         self.handover_step();
-        self.repair().await;
+        if !trimmed {
+            self.repair().await;
+        }
+    }
+
+    /// Give the mix's spare tunnel back once the over-represented carrier has
+    /// one to spare.
+    ///
+    /// The spare is taken by [`Self::repair`] and this is its only way home: a
+    /// tunnel of the carrier the mix has too many of is removed when it holds no
+    /// stream, no reserved open and no pinned UDP peer, which is the same
+    /// emptiness test every other move uses. Nothing that is carrying traffic is
+    /// ever removed — a live stream finishes on the tunnel it started on.
+    ///
+    /// If no such tunnel is idle the pool keeps the spare and stays one wide: a
+    /// pool one over its configured count is bounded, visible in `size` against
+    /// `count`, and strictly better than a mix that can never be reached.
+    fn trim_step(&self) -> bool {
+        let mut state = self.inner.state.lock();
+        let count = state.count;
+        if state.entries.len() <= count {
+            return false;
+        }
+        let Some((mhd_target, tcp_target)) = self.inner.stable_target_mix(count) else {
+            return false;
+        };
+        let mhd = state
+            .entries
+            .iter()
+            .filter(|entry| entry.carrier == Carrier::Mhd)
+            .count();
+        let tcp = state.entries.len().saturating_sub(mhd);
+        let over = if mhd > mhd_target {
+            Carrier::Mhd
+        } else if tcp > tcp_target {
+            Carrier::Tcp
+        } else {
+            return false;
+        };
+        let pins = self.inner.pins.counts();
+        let Some(index) = state.entries.iter().position(|entry| {
+            entry.carrier == over
+                && entry.phase == TunnelPhase::Serving
+                && entry.load().streams == 0
+                && entry.load().pending == 0
+                && pins.get(&entry.tunnel.id()).copied().unwrap_or(0) == 0
+        }) else {
+            return false;
+        };
+        let from = state.entries.len();
+        let entry = state.entries.remove(index);
+        let to = state.entries.len();
+        drop(entry);
+        drop(state);
+        self.inner
+            .shared
+            .shrinks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.shared.push_event(PoolEvent {
+            grow: false,
+            reason: "mix",
+            from,
+            to,
+        });
+        info!(
+            pool = %self.inner.shared.key,
+            carrier = over.as_str(),
+            from, to,
+            "pool-stats: the mix converged; giving the spare tunnel back"
+        );
+        true
     }
 
     /// Dial until the pool holds its configured count again.
@@ -2471,12 +3719,25 @@ impl TunnelPool {
     /// [`crate::transport::pool::GROW_FAILURE_COOLDOWN`] rather than letting a
     /// 50 ms tick become a dial storm.
     async fn repair(&self) {
-        let (size, target) = {
+        let (size, count, spare) = {
             let state = self.inner.state.lock();
-            (state.entries.len(), state.count)
+            let spare = self.inner.spare_owed(&state.entries, state.count);
+            (state.entries.len(), state.count, spare)
         };
-        if size >= target || self.growth_held_off() {
+        let limit = if spare.is_some() {
+            count.saturating_add(crate::transport::pool::SPARE_MAX)
+        } else {
+            count
+        };
+        if size >= limit || self.growth_held_off() {
             return;
+        }
+        if let Some(carrier) = spare {
+            info!(
+                pool = %self.inner.shared.key,
+                carrier = carrier.as_str(),
+                "pool-stats: this session carries both kinds of service; adding one tunnel on the short carrier"
+            );
         }
         self.grow(GrowReason::Repair).await;
     }
@@ -2786,7 +4047,7 @@ const CARRIER_RULE_MIN_HANDED_BYTES: u64 = 64 * 1024;
 ///
 /// **It fires on neither class, and that is measured rather than assumed.** On
 /// the policed path this end receives *everything* the peer hands over — 100.0 %
-/// with the tunnel's `handed` sitting at the policer's own ceiling — because KCP
+/// with the tunnel's `handed` sitting at the policer's own ceiling — because mhd
 /// is reliable: a dropped datagram is re-sent until it arrives, so a policed
 /// carrier surfaces as **throughput**, not as a delivery gap. A threshold on any
 /// local quantity therefore cannot separate the classes (the re-send share fires
@@ -2798,12 +4059,41 @@ const CARRIER_RULE_MIN_HANDED_BYTES: u64 = 64 * 1024;
 /// verdict: measured on the two
 /// classes (HANDOFF.md, round 6-7): a UDP-policed path — where the handover to
 /// TCP is worth 10-13x — delivers ~10-20 % of what the server hands it, while the
-/// healthy lossy class, where KCP is the carrier to keep, delivers ~95-100 %.
+/// healthy lossy class, where mhd is the carrier to keep, delivers ~95-100 %.
 /// The two do not overlap, which is why a floor here can be both sensitive and
 /// safe; 60 % sits between them with a 3x margin below and a 1.6x margin above.
 /// The residues that keep a healthy tunnel below 100 % (the multiplexer's own
 /// framing, a stream retiring mid-window) are a few percent, not tens.
 const CARRIER_RULE_MIN_DELIVERY_PCT: f64 = 60.0;
+
+/// The delivery ratio below which a tunnel that is *also* re-sending is judged
+/// to be losing, in percent — the degraded verdict's ceiling.
+///
+/// 90 % is the measured gap, not a guess: the loaded tunnel under the `chatty`
+/// workload's policer read 81 % delivered with a 16 % re-sent share, and the
+/// same tunnels read 96-100 % with 0 % on the clean path either side. The
+/// stopped verdict's 60 % stays where it is; this one exists because a reliable
+/// carrier only shows a delivery gap once its ARQ cannot keep up, and by then a
+/// fifth of the traffic is already late.
+const CARRIER_RULE_DEGRADED_DELIVERY_PCT: f64 = 90.0;
+
+/// The delivery share below which a **probe** is worth its cost.
+///
+/// The probe exists for a path that is *merely lossy*: the ARQ re-sends until a
+/// datagram arrives, so delivery reads about 99 % on a slow-but-working path and
+/// the resend share is the only local signal that fires — which is why the
+/// share starts a comparison rather than a move. But the share also fires on a
+/// path that is **clean and merely busy** (a full socket queue is a re-send
+/// too), and there delivery stays at 100 %. Measured on the model's clean `cost`
+/// cell: the rule's probe read **7.46 Gbit/s against 9.20** for the same pool
+/// with its carrier pinned — the comparison spent 19 % of the throughput it
+/// exists to defend, and bought nothing (`HANDOFF.md` §C).
+///
+/// So the probe now needs both halves of the evidence: a suspicion *and* a
+/// delivery share under this. 99 % is where the documented healthy figure sits;
+/// a path that reaches it is delivering what the peer handed over, and no
+/// comparison can improve on that.
+const CARRIER_RULE_PROBE_DELIVERY_PCT: f64 = 99.0;
 
 /// How many maintenance ticks make one judgement window (50 ms each: a second).
 ///
@@ -2865,6 +4155,116 @@ const CARRIER_RULE_SUSPICION_SHARE_PCT: f64 = 4.0;
 /// evidence. Half the window's share floor, rounded to the byte — enough to
 /// prove traffic was routed, far below anything worth calling a rate.
 const CARRIER_RULE_PROBE_MIN_BYTES_PER_S: f64 = 8_192.0;
+
+/// What the rate rule remembers between windows.
+///
+/// `finished` is the pool's *cumulative* finished-stream count at the last
+/// window (the per-tunnel counters are monotonic, and the pool's total is their
+/// sum), `recent` the window rates that make the baseline, and `streak` the
+/// consecutive windows the floor has held.
+#[cfg(feature = "client")]
+#[derive(Debug, Default)]
+struct RateState {
+    finished: u64,
+    recent: std::collections::VecDeque<u64>,
+    streak: u32,
+}
+
+/// How many tunnels must die **while carrying traffic** inside one
+/// [`CARRIER_DEATH_WINDOW`] before the pool reads it as the carrier's own
+/// failure rather than one connection's bad luck.
+///
+/// Two, and the measurement is what picks it: on the `chatty` workload the
+/// policed path lost 2-6 tunnels per stage in every run, while the 5 %-loss path
+/// lost **none** in either run and the clean path either side lost none
+/// (`benches/records`, HANDOFF.md "the carrier-policy validation"). A lossy path
+/// is where mhd is the carrier to *keep*, and it keeps its tunnels; a path that
+/// kills them is a path mhd cannot work on.
+const CARRIER_DEATH_THRESHOLD: usize = 2;
+
+/// The window the burst is counted over: [`CARRIER_DEATH_THRESHOLD`] deaths
+/// inside it, and the pool leaves the carrier.
+///
+/// Thirty seconds: long enough that one recovery (a server restart, a dial
+/// storm) does not read as a path property, short enough that a pool under a
+/// policer is not left re-dialing a losing carrier for a stage.
+const CARRIER_DEATH_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many deaths inside [`CARRIER_DEATH_DRIFT_WINDOW`] are a *drift* rather
+/// than a burst — the same verdict, reached from the other side.
+///
+/// The measurement that picked the burst was a policer: tunnels died two and
+/// four at a time. Real paths degrade more gently than that, and a pool that
+/// loses one tunnel every forty seconds is never going to see two inside
+/// thirty — it would re-dial a losing carrier for as long as the condition
+/// lasts, which is exactly the failure the burst threshold exists to stop.
+/// Three inside two minutes is one every forty seconds: already far above the
+/// rate a healthy path loses a tunnel at (measured: zero on both the clean and
+/// the 5 %-loss timelines), and slow enough that a single restart cannot reach
+/// it.
+const CARRIER_DEATH_DRIFT: usize = 3;
+
+/// The window the drift is counted over (see [`CARRIER_DEATH_DRIFT`]).
+const CARRIER_DEATH_DRIFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The death rule's switch: `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it **off**.
+///
+/// On by default, unlike the quality rule beside it, because it needs no volume
+/// and no window of traffic to be right about what it sees: a tunnel that dies
+/// while it carries traffic is dead, and a path that does that twice in thirty
+/// seconds is a path to leave. The switch is for a measurement arm and for an
+/// operator whose path has a cause this rule cannot know.
+const CARRIER_DEATH_RULE_ENV: &str = "MOLEHILL_TUNNEL_DEATH_RULE";
+
+/// Whether the death rule runs for this pool, read **at pool creation** (the
+/// rule beside it reads its own switch the same way).
+#[cfg(feature = "client")]
+fn carrier_death_rule_enabled() -> bool {
+    !matches!(
+        std::env::var(CARRIER_DEATH_RULE_ENV).as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
+/// The rate rule's switch: `MOLEHILL_TUNNEL_RATE_RULE=1` turns it on.
+///
+/// **Off by default.** It is the first candidate built on the one signal that is
+/// comparable across both carriers — how many streams each finished per second —
+/// and until it has an A/B that shows it beating the death rule beside it, it is
+/// a measurement arm rather than a policy.
+const CARRIER_RATE_RULE_ENV: &str = "MOLEHILL_TUNNEL_RATE_RULE";
+
+/// How many windows of finished-stream rates make the baseline the rule
+/// compares against.
+///
+/// Half a minute: long enough to hold a clean stage's own rate while a
+/// condition bites, short enough that a path which improves for good is not
+/// judged against a rate it cannot reach any more.
+const CARRIER_RATE_BASELINE_WINDOWS: usize = 30;
+
+/// The share of its own recent best below which a carrier is losing, in percent.
+///
+/// Measured, and stated before the run it was tested on: the `udp_shaped`
+/// policer costs the datagram carrier a quarter of its completions (234.7
+/// streams a second clean, 176.0 under the policer), and the kernel carrier,
+/// which the policer does not touch, does not move (234.8 against 235.0). A
+/// fifth off is a loss no steady path produces.
+const CARRIER_RATE_DEGRADED_PCT: f64 = 80.0;
+
+/// How many consecutive windows the floor must hold before the move.
+const CARRIER_RATE_CONFIRM: u32 = 3;
+
+/// The least a window may finish and still be judged, in streams.
+///
+/// A handful of completions a second is noise: one long-lived flow starting or
+/// ending moves it by more than the floor does.
+const CARRIER_RATE_MIN_PER_WINDOW: u64 = 20;
+
+/// Whether the rate rule runs for this pool, read **at pool creation**.
+#[cfg(feature = "client")]
+fn carrier_rate_rule_enabled() -> bool {
+    std::env::var(CARRIER_RATE_RULE_ENV).is_ok_and(|v| v.trim() == "1")
+}
 
 /// The rule's switch: `MOLEHILL_TUNNEL_CARRIER_RULE=1` turns it on for the
 /// process. **Off by default**, deliberately, and the first wiring run is
@@ -3040,6 +4440,81 @@ fn carrier_rule_suspicion(previous: &HealthSample, now: &HealthSample) -> Option
     worst
 }
 
+/// The tunnel that is both fighting the path and delivering less than it was
+/// handed: `(tunnel id, re-sent share, delivery percent)`, worst delivery
+/// first.
+///
+/// The stopped verdict ([`carrier_rule_verdict`]) waits for a tunnel to deliver
+/// under 60 %, which on a reliable carrier means waiting for it to *stop*: mhd
+/// re-sends until the bytes arrive, so a policed path surfaces as a delivery
+/// gap only once the ARQ cannot keep up. The pair measured on the `chatty`
+/// workload under a 1 250 packets/s policer is 16 % re-sent with 81 % delivered,
+/// against 0 % and 96-100 % on the same tunnels before the policer — a tunnel
+/// losing a fifth of what it was handed while re-sending a sixth of what it
+/// sends is not a path to measure, it is a carrier to leave. Requiring *both*
+/// signals keeps a merely lossy path (re-sending, delivering) a probe's
+/// subject.
+/// Whether any tunnel carrying material traffic delivered materially less than
+/// the peer handed it.
+///
+/// This is the half of the evidence a **probe** needs, and the half it was
+/// started without: the resend share fires on any busy path — a clean one
+/// re-sends when its own queue overflows, and the ARQ still delivers — while a
+/// probe costs the pool one of its tunnels for up to
+/// [`CARRIER_RULE_PROBE_MAX`]. Measured on the model's clean `cost` cell, the
+/// rule's probe read **7.46 Gbit/s against 9.20** for the same pool with the
+/// carrier pinned, i.e. the comparison spent 19 % of the throughput it exists to
+/// defend (`HANDOFF.md` §C). A path that is actually losing something shows it
+/// here: delivery stays at 99 % on a healthy one however much it re-sends.
+#[cfg(feature = "client")]
+fn carrier_rule_starved(previous: &HealthSample, now: &HealthSample) -> bool {
+    now.iter().any(|(id, (_, _, delivered_now, handed_now))| {
+        let Some((_, (_, _, delivered_prev, handed_prev))) = previous.iter().find(|(p, _)| p == id)
+        else {
+            return false;
+        };
+        let handed = handed_now.saturating_sub(*handed_prev);
+        if handed < CARRIER_RULE_MIN_HANDED_BYTES {
+            return false;
+        }
+        delivery_pct(delivered_now.saturating_sub(*delivered_prev), handed)
+            < CARRIER_RULE_PROBE_DELIVERY_PCT
+    })
+}
+
+#[cfg(feature = "client")]
+fn carrier_rule_degraded(previous: &HealthSample, now: &HealthSample) -> Option<(usize, f64, f64)> {
+    let mut worst: Option<(usize, f64, f64)> = None;
+    for (id, (emitted_now, resent_now, delivered_now, handed_now)) in now {
+        let Some((_, (out_prev, resent_prev, delivered_prev, handed_prev))) =
+            previous.iter().find(|(p, _)| p == id)
+        else {
+            continue;
+        };
+        let handed = handed_now.saturating_sub(*handed_prev);
+        if handed < CARRIER_RULE_MIN_HANDED_BYTES {
+            continue;
+        }
+        let Some(share) = window_share_pct(
+            emitted_now.saturating_sub(*out_prev),
+            resent_now.saturating_sub(*resent_prev),
+        ) else {
+            continue;
+        };
+        if share < CARRIER_RULE_SUSPICION_SHARE_PCT {
+            continue;
+        }
+        let delivery = delivery_pct(delivered_now.saturating_sub(*delivered_prev), handed);
+        if delivery >= CARRIER_RULE_DEGRADED_DELIVERY_PCT {
+            continue;
+        }
+        if worst.is_none_or(|(_, _, best)| delivery < best) {
+            worst = Some((*id, share, delivery));
+        }
+    }
+    worst
+}
+
 #[cfg(feature = "client")]
 fn carrier_rule_verdict(previous: &HealthSample, now: &HealthSample) -> Option<(usize, f64)> {
     let mut worst: Option<(usize, f64)> = None;
@@ -3141,12 +4616,12 @@ impl TunnelPool {
             || "-".to_owned(),
             |(tunnel, target, phase)| format!("{tunnel}/{}:{phase}", target.as_str()),
         );
-        // The KCP half of the carrier rule's evidence, on the same line:
+        // The mhd half of the carrier rule's evidence, on the same line:
         // per-tunnel cumulative `(datagrams_out, retransmits)` — `-` where the
-        // tunnel does not ride KCP. A reader that differences two lines per
+        // tunnel does not ride mhd. A reader that differences two lines per
         // tunnel sees exactly the window the rule judges.
         let health: Vec<String> = snapshot
-            .kcp_health
+            .mhd_health
             .iter()
             .map(|h| h.map_or_else(|| "-".to_owned(), |(out, ret)| format!("{out}/{ret}")))
             .collect();
@@ -3174,7 +4649,10 @@ impl TunnelPool {
             grows = snapshot.grows,
             shrinks = snapshot.shrinks,
             handover = %handover,
-            kcp_health = %health.join(","),
+            mhd_health = %health.join(","),
+            returned = snapshot.held.0,
+            held_mean_ms = format!("{:.1}", snapshot.held.1),
+            held_max_ms = format!("{:.1}", snapshot.held.2),
             "pool-stats: tunnel pool timeline"
         );
     }
@@ -3225,8 +4703,8 @@ impl ClientTunnel {
         Self::start_with_health(io, None, config, shutdown)
     }
 
-    /// The same, carrying the KCP session's ARQ health when the tunnel's
-    /// connection is a KCP session (see [`crate::transport::health::SessionHealth`]): the
+    /// The same, carrying the mhd session's ARQ health when the tunnel's
+    /// connection is an mhd session (see [`crate::transport::health::SessionHealth`]): the
     /// counters live on the tunnel's own bookkeeping, so the pool reads this
     /// tunnel's retransmit share apart from every other tunnel's. A TCP
     /// tunnel passes `None` — the kernel keeps its retransmit state where
@@ -3390,6 +4868,30 @@ impl ClientTunnel {
     }
 }
 
+#[async_trait::async_trait]
+impl PoolLane for ClientTunnel {
+    fn id(&self) -> usize {
+        Self::id(self)
+    }
+
+    fn counters(&self) -> &std::sync::Arc<TunnelCounters> {
+        &self.counters
+    }
+
+    fn is_alive(&self) -> bool {
+        Self::is_alive(self)
+    }
+
+    fn mark_dead(&self) {
+        Self::mark_dead(self);
+    }
+
+    async fn open_stream(&self) -> Result<CarrierStream, LaneError> {
+        let stream = Self::open_stream(self).await.map_err(LaneError::from)?;
+        Ok(Box::new(stream))
+    }
+}
+
 #[cfg(all(test, feature = "client", feature = "server"))]
 mod tests {
     #![expect(
@@ -3399,6 +4901,48 @@ mod tests {
     )]
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A stage boundary may flip the observed mix twice in fifty milliseconds.
+    /// The pool keeps the last stable target until the new one has persisted,
+    /// instead of trimming one carrier and dialing the other around the same
+    /// interactive pairing.
+    #[test]
+    fn a_changing_carrier_mix_waits_for_a_stable_window() {
+        let now = std::time::Instant::now();
+        let mut mix = MixSample::new(now);
+        assert_eq!(mix.update(None, now), None);
+        assert_eq!(mix.update(Some((2, 2)), now), Some((2, 2)));
+        assert_eq!(
+            mix.update(Some((1, 3)), now),
+            Some((2, 2)),
+            "the first change is only a candidate"
+        );
+        assert_eq!(
+            mix.update(Some((1, 3)), now + MIX_SETTLE),
+            Some((1, 3)),
+            "a persistent change becomes the target"
+        );
+        assert_eq!(
+            mix.update(Some((3, 1)), now + 2 * MIX_SETTLE),
+            Some((1, 3)),
+            "the next transient change does not resize the pool"
+        );
+        assert_eq!(
+            mix.update(Some((3, 1)), now + 3 * MIX_SETTLE),
+            Some((3, 1)),
+            "and applies once it persists"
+        );
+        assert_eq!(
+            mix.update(None, now + 4 * MIX_SETTLE),
+            Some((3, 1)),
+            "a quiet stage does not stand the mix down immediately"
+        );
+        assert_eq!(
+            mix.update(None, now + 5 * MIX_SETTLE),
+            None,
+            "but a sustained one-class period does"
+        );
+    }
 
     /// The carrier rule's verdict: a tunnel that delivered a fraction of what
     /// the peer handed it is named; a merely lossy-but-delivering window is not
@@ -3435,6 +4979,354 @@ mod tests {
         assert_eq!(carrier_rule_verdict(&before, &joined), None);
     }
 
+    /// Two tunnels dying **under traffic** inside one window is the carrier
+    /// failing on this path, and the pool leaves it — no probe, no handover,
+    /// no peer report: the tunnels are already gone, so the next repair simply
+    /// dials the other carrier. One death is not a verdict (a server restart,
+    /// one connection's bad luck).
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn tunnels_dying_under_traffic_move_the_endpoint_off_the_carrier() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:1");
+        let (pool, servers, _rxs) = killable_pool(2, 2, &choice);
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
+        }
+        assert_eq!(choice.carrier(), Carrier::Mhd);
+        // Payload stands in as counters: the rule reads the byte counters, and a
+        // tunnel that never carried anything is not evidence about the path.
+        {
+            let state = pool.inner.state.lock();
+            for entry in &state.entries {
+                entry
+                    .tunnel
+                    .counters()
+                    .delivered
+                    .fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        // One death while carrying: below the threshold, and the pool stays.
+        servers[0].abort();
+        for _ in 0..200 {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            pool.inner.shared.deaths.lock().unwrap().len(),
+            1,
+            "the death was recorded as one that happened under traffic"
+        );
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "one death is not a path property"
+        );
+
+        // The second one, while the survivors are carrying: the carrier is the
+        // problem.
+        servers[1].abort();
+        let both = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < both && choice.carrier() == Carrier::Mhd {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "two tunnels died under traffic within the window: the pool leaves mhd"
+        );
+        drop(streams);
+    }
+
+    /// A path that loses a tunnel every forty seconds never shows a burst, and
+    /// the drift threshold is what catches it: three deaths inside two minutes
+    /// is the same verdict as two inside thirty, reached from the other side.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_carrier_that_kills_one_tunnel_every_forty_seconds_loses_the_endpoint() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:3");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        let now = std::time::Instant::now();
+        let age = |secs: u64| {
+            now.checked_sub(std::time::Duration::from_secs(secs))
+                .expect("the test clock starts far from the monotonic origin")
+        };
+        let record = |deaths: &[std::time::Instant]| {
+            let mut slot = pool.inner.shared.deaths.lock().unwrap();
+            slot.clear();
+            slot.extend_from_slice(deaths);
+        };
+
+        // Two, a minute apart: inside the drift window, outside the burst, and
+        // below the drift count.
+        record(&[age(60), age(20)]);
+        pool.carrier_death_step();
+        assert_eq!(choice.carrier(), Carrier::Mhd, "two deaths are not a drift");
+
+        // The third, forty seconds after the first: the verdict.
+        record(&[age(80), age(40), age(0)]);
+        pool.carrier_death_step();
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "one tunnel lost every forty seconds is a path that cannot carry mhd"
+        );
+
+        // And a burst still answers on its own, without needing the third.
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:4");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        pool.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap()
+            .extend([age(1), age(0)]);
+        pool.carrier_death_step();
+        assert_eq!(choice.carrier(), Carrier::Tcp, "a burst is still a verdict");
+    }
+
+    /// The rate rule: a carrier that starts finishing materially fewer streams
+    /// than it did a moment ago is losing, and the pool leaves it — the one
+    /// signal both carriers produce, since mhd's counters describe mhd and a TCP
+    /// tunnel's retransmits stay in the kernel.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+    )]
+    async fn a_carrier_that_finishes_fewer_streams_loses_the_endpoint() {
+        // SAFETY: single-threaded test process; read at this pool's creation
+        // (below), before any other pool in the suite is built.
+        unsafe {
+            std::env::set_var("MOLEHILL_TUNNEL_RATE_RULE", "1");
+        }
+        let choice = crate::transport::carrier::CarrierChoice::new("rate-test:1");
+        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        // One window of completions, recorded the way `StreamLease::drop` does:
+        // the pool's own counter, which a repair cannot reset.
+        let finish = |count: u64| {
+            pool.inner
+                .shared
+                .done_streams
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        };
+        let window = || {
+            for _ in 0..CARRIER_RULE_WINDOW_TICKS {
+                pool.carrier_rate_step();
+            }
+        };
+        // Two steady windows: 100 completions a window across the pool.
+        for _ in 0..2 {
+            finish(100);
+            window();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "a steady rate moves nothing"
+        );
+
+        // Then half the rate, for as many windows as the rule confirms over.
+        for _ in 0..CARRIER_RATE_CONFIRM {
+            finish(50);
+            window();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "half the streams a second is a carrier that is losing"
+        );
+    }
+
+    /// The death rule is refused where it cannot apply: a pool already on TCP
+    /// has no other carrier to try (and the rule is one-sided by construction),
+    /// so a burst of deaths must not spend the switch cooldown on nothing.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_tcp_pool_does_not_convict_itself_of_a_carrier_it_does_not_ride() {
+        let choice = crate::transport::carrier::CarrierChoice::new("death-test:2");
+        // Move the endpoint to TCP first, then build the pool that rides it.
+        assert!(choice.prefer(Carrier::Tcp, "test: the endpoint is already on tcp"));
+        let (pool, _rxs) = duplex_pool_on(Carrier::Tcp, 2, 2);
+        pool.inner
+            .shared
+            .deaths
+            .lock()
+            .unwrap()
+            .extend([std::time::Instant::now(); CARRIER_DEATH_THRESHOLD]);
+        for _ in 0..10 {
+            pool.carrier_death_step();
+        }
+        assert_eq!(choice.carrier(), Carrier::Tcp);
+        assert_eq!(
+            pool.inner.shared.deaths.lock().unwrap().len(),
+            CARRIER_DEATH_THRESHOLD,
+            "a pool that cannot act keeps the evidence instead of spending it"
+        );
+    }
+
+    /// The degraded verdict: a tunnel that is both re-sending and delivering
+    /// less than it was handed. Re-sending alone is a probe's subject and
+    /// delivering badly alone is the stopped verdict's; the pair is the shape
+    /// measured under the `chatty` profile's policer (16 % re-sent, 81 %
+    /// delivered) against the clean path's (0 %, 96-100 %).
+    #[test]
+    fn the_carrier_rule_judges_a_tunnel_that_is_fighting_and_losing() {
+        const MIB: u64 = 1 << 20;
+        let before = vec![(7usize, (100_000u64, 1u64, 5 * MIB, 5 * MIB))];
+        // 11.4 % re-sent, 98.75 % delivered: a path to measure, not a verdict.
+        let fighting = vec![(7, (200_000, 11_401, 5 * MIB + 7_900_000, 13 * MIB))];
+        assert_eq!(
+            carrier_rule_degraded(&before, &fighting),
+            None,
+            "re-sending while delivering is a probe's subject"
+        );
+        // The same re-sends with 81 % of the 8 MiB delivered: both signals.
+        let losing = vec![(7, (200_000, 11_401, 5 * MIB + 6_815_744, 13 * MIB))];
+        let (id, share, delivery) =
+            carrier_rule_degraded(&before, &losing).expect("both signals are the verdict");
+        assert_eq!(id, 7);
+        assert!((share - 11.4).abs() < 0.5, "{share}");
+        assert!((delivery - 81.3).abs() < 0.5, "{delivery}");
+        // Delivering badly without re-sending is the stopped verdict's.
+        let silent = vec![(7, (200_000, 1, 5 * MIB + 1_200_000, 13 * MIB))];
+        assert_eq!(carrier_rule_degraded(&before, &silent), None);
+    }
+
+    /// A confirmed losing verdict moves the **endpoint's choice**, so every
+    /// later repair dials the other carrier — the fallback's own mechanism, on
+    /// measured evidence instead of on a dial that happened to fail — and hands
+    /// the convicted tunnel over without probing first. The first cut probed
+    /// first, and the probe could not finish on the path that armed it.
+    #[cfg(feature = "mhd")]
+    #[tokio::test]
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+    )]
+    async fn a_confirmed_losing_verdict_moves_the_endpoints_choice() {
+        // SAFETY: single-threaded test process; read at this pool's creation
+        // (below), before any other pool in the suite is built.
+        unsafe {
+            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
+        }
+        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
+        let counters: Vec<std::sync::Arc<TunnelCounters>> = {
+            let state = pool.inner.state.lock();
+            state
+                .entries
+                .iter()
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
+                .collect()
+        };
+        let mut seq = 0u8;
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
+            seq = seq.wrapping_add(1);
+            for counters in &counters {
+                counters
+                    .delivered
+                    .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
+                counters.note_peer_health(arq, handed, seq);
+            }
+        };
+        window(7 << 20, 8 << 20, (100_000, 1_000));
+        for _ in 0..20 {
+            pool.carrier_rule_step();
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "a healthy window moves nothing"
+        );
+
+        // The degraded pair — a tenth re-sent, 81 % delivered — for the three
+        // windows the rule confirms over.
+        for _ in 0..3 {
+            window(6_500_000, 8 << 20, (100_000, 10_000));
+            for _ in 0..20 {
+                pool.carrier_rule_step();
+            }
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "the verdict moved the endpoint: {:?}",
+            pool.snapshot()
+        );
+        assert!(
+            pool.inner.shared.probe.lock().unwrap().active.is_none(),
+            "a losing verdict does not probe"
+        );
+        assert!(
+            pool.snapshot().handover.is_some(),
+            "and it hands the convicted tunnel over: {:?}",
+            pool.snapshot()
+        );
+        drop(pool);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+
+    /// A probe is one tunnel among the pool's: new streams are spread over all
+    /// of them, not routed to the probe first. The first cut put the probe
+    /// first in every placement, which on short-lived traffic made the
+    /// incumbents drain and every probe read "materially more" — a statement
+    /// about placement rather than about carriers.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    #[tokio::test]
+    async fn a_probe_tunnel_is_placed_like_any_other() {
+        let (pool, _rxs) = duplex_pool_on(Carrier::Mhd, 3, 3);
+        {
+            let mut state = pool.inner.state.lock();
+            state.entries.push(PoolEntry {
+                carrier: Carrier::Tcp,
+                phase: TunnelPhase::Serving,
+                tunnel: as_lane(duplex_tunnel()),
+                _shutdown: tokio::sync::watch::channel(false).0,
+            });
+        }
+        pool.inner.shared.probe.lock().unwrap().active =
+            Some((Carrier::Tcp, std::time::Instant::now()));
+        let mut streams = Vec::new();
+        for _ in 0..8 {
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
+        }
+        let per_tunnel: Vec<(usize, Carrier)> = pool
+            .snapshot()
+            .tunnels
+            .iter()
+            .map(|(streams, _, _, carrier)| (*streams, *carrier))
+            .collect();
+        let probe_streams: usize = per_tunnel
+            .iter()
+            .filter(|(_, carrier)| *carrier == Carrier::Tcp)
+            .map(|(streams, _)| *streams)
+            .sum();
+        let incumbent_streams: usize = per_tunnel
+            .iter()
+            .filter(|(_, carrier)| *carrier == Carrier::Mhd)
+            .map(|(streams, _)| *streams)
+            .sum();
+        assert!(
+            probe_streams > 0 && incumbent_streams > 0,
+            "eight opens over three mhd tunnels and one probe use both: {per_tunnel:?}"
+        );
+        assert!(
+            probe_streams <= 3,
+            "the probe takes a share, not every stream: {per_tunnel:?}"
+        );
+    }
+
     /// The probe lifecycle on a real pool: the delivery signal confirms, a
     /// tunnel is handed to the other carrier, and the *carried bytes* decide —
     /// more, and the endpoint's choice moves (`prefer` is the authority, the
@@ -3452,33 +5344,33 @@ mod tests {
         unsafe {
             std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
         }
-        // A Kcp-carrier pool with a live choice: the probe hands a tunnel to
+        // A Mhd-carrier pool with a live choice: the probe hands a tunnel to
         // tcp, and a Move verdict goes through the choice's `prefer`.
-        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Kcp, 2, 2);
+        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
                 .entries
                 .iter()
-                .map(|e| std::sync::Arc::clone(&e.tunnel.counters))
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .collect()
         };
 
         // Baseline window: the peer hands both tunnels 8 MiB and this end
         // delivers nearly all of it — then the losing windows the rule reads.
         let mut seq = 0u8;
-        let mut handed_total: u64 = 0;
-        let mut window = |delivered: u64, handed: u64| {
+        // Deltas in: the peer's report is a delta since its last one, and this
+        // end's own counter is cumulative for the connection's life.
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
             seq = seq.wrapping_add(1);
-            handed_total = handed_total.saturating_add(handed);
             for counters in &counters {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health(arq, handed, seq);
             }
         };
-        window(7 << 20, 8 << 20);
+        window(7 << 20, 8 << 20, (100_000, 1_000));
         for _ in 0..20 {
             pool.carrier_rule_step();
         }
@@ -3487,10 +5379,13 @@ mod tests {
             "a delivering window starts nothing"
         );
 
-        // Losing windows until the suspicion confirms and the probe starts:
-        // the peer keeps handing 8 MiB, this end delivers 1 MiB — 12.5 %.
+        // Suspicious windows until the probe starts: the peer keeps handing
+        // 8 MiB and this end delivers 95 % of it while re-sending a tenth of
+        // its datagrams — the shape a merely lossy path has, which is what a
+        // probe is for. A tunnel that is *losing* does not probe any more: it
+        // moves the endpoint's choice (see the verdict tests below).
         for _ in 0..200 {
-            window(1 << 20, 8 << 20);
+            window(7_600_000, 8 << 20, (100_000, 10_000));
             for _ in 0..20 {
                 pool.carrier_rule_step();
             }
@@ -3509,7 +5404,7 @@ mod tests {
             .as_ref()
             .map(|(carrier, _)| *carrier)
             .expect("the confirmed suspicion starts a probe");
-        assert_eq!(probed, Carrier::Tcp, "a Kcp pool probes tcp");
+        assert_eq!(probed, Carrier::Tcp, "a Mhd pool probes tcp");
         assert!(
             pool.snapshot().handover.is_some(),
             "the probe is a real handover: {snap:?}",
@@ -3519,8 +5414,9 @@ mod tests {
         // Wait for the handover to dial the probe's replacement, then let the
         // probe tunnel carry materially more than the incumbent tunnels: the
         // written half of the byte counters is what `probe_carried_bytes`
-        // differences, and a window of 4 MiB against 1 MiB is 4x — past the
-        // 1.5x edge with the measured 1.9x+ of the divergent cells to spare.
+        // differences, and the window below is 16 MiB against 8.6 — 1.86x,
+        // past the 1.5x edge with the measured 1.9x+ of the divergent cells to
+        // spare.
         for _ in 0..400 {
             pool.maintain().await;
             if pool.probe_tunnel_of(probed).is_some() {
@@ -3531,21 +5427,23 @@ mod tests {
         let probe_id = pool
             .probe_tunnel_of(probed)
             .expect("the probe's tunnel arrives with the handover's dial");
-        // One more losing window so the suspicion's health sample has a
+        // One more suspicious window so the suspicion's health sample has a
         // baseline, then the probe's carrying window.
-        window(1 << 20, 8 << 20);
+        window(7_600_000, 8 << 20, (100_000, 10_000));
         let probe_counters: std::sync::Arc<TunnelCounters> = {
             let state = pool.inner.state.lock();
             state
                 .entries
                 .iter()
                 .find(|e| e.tunnel.id() == probe_id)
-                .map(|e| std::sync::Arc::clone(&e.tunnel.counters))
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .expect("the probe tunnel is held")
         };
+        // 16 MiB on the probe against the 8.6 MiB the incumbent carried in the
+        // same window: 1.86x, past the 1.5x edge.
         probe_counters
             .delivered
-            .fetch_add(4 << 20, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(16 << 20, std::sync::atomic::Ordering::Relaxed);
         for counters in &counters {
             if !std::sync::Arc::ptr_eq(counters, &probe_counters) {
                 counters
@@ -3571,8 +5469,8 @@ mod tests {
     /// clearly less gives the tunnel back and parks the pool in its backoff,
     /// so a merely lossy path pays one split tunnel and then nothing.
     /// Needs both carriers: a probe hands a tunnel to the carrier the pool is
-    /// not riding, and a build without `kcp` has only one to ride.
-    #[cfg(feature = "kcp")]
+    /// not riding, and a build without `mhd` has only one to ride.
+    #[cfg(feature = "mhd")]
     #[tokio::test]
     #[expect(
         unsafe_code,
@@ -3584,33 +5482,33 @@ mod tests {
         unsafe {
             std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
         }
-        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Kcp, 2, 2);
+        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
                 .entries
                 .iter()
-                .map(|e| std::sync::Arc::clone(&e.tunnel.counters))
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .collect()
         };
         let mut seq = 0u8;
-        let mut handed_total: u64 = 0;
-        let mut window = |delivered: u64, handed: u64| {
+        // Deltas in: the peer's report is a delta since its last one, and this
+        // end's own counter is cumulative for the connection's life.
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
             seq = seq.wrapping_add(1);
-            handed_total = handed_total.saturating_add(handed);
             for counters in &counters {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health(arq, handed, seq);
             }
         };
-        window(7 << 20, 8 << 20);
+        window(7 << 20, 8 << 20, (100_000, 1_000));
         for _ in 0..20 {
             pool.carrier_rule_step();
         }
         for _ in 0..200 {
-            window(1 << 20, 8 << 20);
+            window(7_600_000, 8 << 20, (100_000, 10_000));
             for _ in 0..20 {
                 pool.carrier_rule_step();
             }
@@ -3639,7 +5537,7 @@ mod tests {
         let probe_id = pool
             .probe_tunnel_of(probed)
             .expect("the probe's tunnel arrives");
-        window(1 << 20, 8 << 20);
+        window(7_600_000, 8 << 20, (100_000, 10_000));
         // The probe carries a *tenth* of the incumbent average: a clear
         // Revert — and above the idle-window floor, so the comparison is a
         // measurement and not the routing artifact the floor exists to hold.
@@ -3649,7 +5547,7 @@ mod tests {
                 .entries
                 .iter()
                 .find(|e| e.tunnel.id() == probe_id)
-                .map(|e| std::sync::Arc::clone(&e.tunnel.counters))
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .expect("the probe tunnel is held")
         };
         probe_counters
@@ -3679,7 +5577,7 @@ mod tests {
         }
         assert_eq!(
             choice.carrier(),
-            Carrier::Kcp,
+            Carrier::Mhd,
             "a Revert verdict leaves the endpoint's choice alone"
         );
         // Same reason as the Move test: the registry entry must expire before
@@ -3704,15 +5602,15 @@ mod tests {
         unsafe {
             std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
         }
-        // A Kcp-carrier pool: the rule's move is Kcp → Tcp, and a handover
-        // looks for Kcp entries in the pool it runs on.
-        let (pool, _rxs) = duplex_pool_on(Carrier::Kcp, 2, 2);
+        // A Mhd-carrier pool: the rule's move is Mhd → Tcp, and a handover
+        // looks for Mhd entries in the pool it runs on.
+        let (pool, _rxs) = duplex_pool_on(Carrier::Mhd, 2, 2);
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
                 .entries
                 .iter()
-                .map(|e| std::sync::Arc::clone(&e.tunnel.counters))
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
                 .collect()
         };
 
@@ -3731,7 +5629,7 @@ mod tests {
                 counters
                     .delivered
                     .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
-                counters.note_peer_health((100_000, 1_000), handed_total, seq);
+                counters.note_peer_health((100_000, 1_000), handed, seq);
             }
         };
         window(7 << 20, 8 << 20);
@@ -3880,7 +5778,11 @@ mod tests {
         let (pool, _rxs) = duplex_pool(2, 2);
         let mut streams = Vec::new();
         for _ in 0..2 {
-            streams.push(pool.open_stream().await.expect("an open"));
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
         }
         // Two polls on the first tunnel, one on the second, on both sides of
         // the counter: the pairs add up apart, never mixed.
@@ -4192,8 +6094,8 @@ mod tests {
     }
 
     /// The same, on the named carrier: the carrier rule's tests need a pool
-    /// whose entries ride Kcp, because its move is `Kcp → Tcp` and a
-    /// `begin_handover` refuses to look for Kcp entries in a Tcp pool.
+    /// whose entries ride Mhd, because its move is `Mhd → Tcp` and a
+    /// `begin_handover` refuses to look for Mhd entries in a Tcp pool.
     fn duplex_pool_on(
         carrier: Carrier,
         n: usize,
@@ -4209,18 +6111,64 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             std::mem::forget(shutdown_tx);
             tunnels.push((
-                ClientTunnel::start_with_health(
+                as_lane(ClientTunnel::start_with_health(
                     client_io,
                     Some(crate::transport::health::SessionHealth::new()),
                     mux_config(),
                     shutdown_rx,
-                ),
+                )),
                 tokio::sync::watch::channel(false).0,
             ));
             rxs.push(rx);
         }
         let pool = TunnelPool::new(carrier, "test".to_owned(), tunnels, count);
         (pool, rxs)
+    }
+
+    /// The mhd pool whose tunnels the test can take down: each one's server
+    /// task is kept, so a death happens the way a path makes it happen rather
+    /// than by editing the entries behind the pool's back.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    fn killable_pool(
+        n: usize,
+        count: usize,
+        choice: &std::sync::Arc<crate::transport::carrier::CarrierChoice>,
+    ) -> (
+        TunnelPool,
+        Vec<tokio::task::JoinHandle<()>>,
+        Vec<mpsc::Receiver<MuxStream>>,
+    ) {
+        let mut tunnels = Vec::new();
+        let mut servers = Vec::new();
+        let mut rxs = Vec::new();
+        for _ in 0..n {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (tx, rx) = mpsc::channel(8);
+            servers.push(tokio::spawn(run_server_tunnel(server_io, mux_config(), tx)));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            std::mem::forget(shutdown_tx);
+            tunnels.push((
+                as_lane(ClientTunnel::start_with_health(
+                    client_io,
+                    Some(crate::transport::health::SessionHealth::new()),
+                    mux_config(),
+                    shutdown_rx,
+                )),
+                tokio::sync::watch::channel(false).0,
+            ));
+            rxs.push(rx);
+        }
+        let pool = TunnelPool::with_choice(
+            Carrier::Mhd,
+            "test".to_owned(),
+            tunnels,
+            count,
+            None,
+            std::sync::Arc::new(|| Carrier::Mhd),
+            std::sync::Arc::new(PinRegistry::new()),
+            Some(std::sync::Arc::clone(choice)),
+        );
+        (pool, servers, rxs)
     }
 
     /// The duplex pool with a live `CarrierChoice` installed, so a probe's
@@ -4247,12 +6195,12 @@ mod tests {
                 tokio::spawn(run_server_tunnel(server_io, mux_config(), tx));
                 let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
                 tunnels.push((
-                    ClientTunnel::start_with_health(
+                    as_lane(ClientTunnel::start_with_health(
                         client_io,
                         Some(crate::transport::health::SessionHealth::new()),
                         mux_config(),
                         shutdown_rx,
-                    ),
+                    )),
                     tokio::sync::watch::channel(false).0,
                 ));
                 rxs.push(rx);
@@ -4263,7 +6211,12 @@ mod tests {
             // fixture without one can never produce the tunnel the probe is
             // supposed to measure.
             let dial: Dialer = std::sync::Arc::new(|_: Carrier| {
-                Box::pin(async move { Ok((duplex_tunnel(), tokio::sync::watch::channel(false).0)) })
+                Box::pin(async move {
+                    Ok((
+                        as_lane(duplex_tunnel()),
+                        tokio::sync::watch::channel(false).0,
+                    ))
+                })
             });
             (
                 TunnelPool::with_choice(
@@ -4297,15 +6250,266 @@ mod tests {
 
     /// A pool that starts with `n` in-memory tunnels and is configured for
     /// `count`: every repair dials one more, until the count is reached.
+    /// The split follows what each kind of traffic carried, not a fixed quarter:
+    /// a session whose bulk dominates gives the kernel carrier most of the pool,
+    /// and one that carries equal parts splits it evenly — either way the datagram
+    /// carrier keeps at least one tunnel.
+    #[tokio::test]
+    async fn a_mixed_session_splits_the_pool_by_what_each_kind_carried() {
+        use crate::transport::pool::{Observation, ServiceClass};
+        let pool = growable_pool(4, 4);
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        // One class only — here bulk — is one answer for the whole session: there
+        // is nothing to split against. This fixture rides the kernel carrier
+        // already, so the bulk-only answer has nothing to move either (the move
+        // itself is its own test below).
+        for _ in 0..8 {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(pool.inner.target_mix(4), None);
+        assert_eq!(
+            pool.inner.shared.class_of(bulk),
+            ServiceClass::Conversational
+        );
+        for _ in 0..8 {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(pool.inner.shared.class_of(bulk), ServiceClass::Bulk);
+        assert_eq!(pool.inner.target_mix(4), None, "still one kind");
+        // The other kind appears with the same weight: half the pool each.
+        for _ in 0..16 {
+            pool.inner.shared.note_observation(chat, Observation::Small);
+        }
+        assert_eq!(pool.inner.target_mix(4), Some((2, 2)));
+        // More bulk volume moves the split towards the kernel carrier, and the
+        // datagram carrier keeps one tunnel to itself.
+        for _ in 0..56 {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(pool.inner.target_mix(4), Some((1, 3)));
+        assert_eq!(pool.inner.target_mix(8), Some((1, 7)));
+        assert_eq!(pool.inner.target_mix(2), Some((1, 1)));
+        // A pool of one cannot hold two carriers.
+        assert_eq!(pool.inner.target_mix(1), None);
+    }
+
+    /// A session whose only service is bulk moves the pool to the kernel
+    /// carrier, one tunnel short of all of it — and a session that rides the
+    /// kernel carrier already has nothing to move.
+    ///
+    /// This is the conservatism of §11.4(b) of `MHD-FINALIZATION-PLAN.md`
+    /// removed: the class was only ever read for *placement*, so a bulk-only
+    /// session kept every tunnel on the datagram carrier and the bulk traffic
+    /// with it, at the carrier gap the same plan records. The datagram carrier
+    /// keeps one tunnel because the class is a measurement and can be revised —
+    /// a service that turns out conversational lands on a warm lane instead of
+    /// paying a cold grow.
+    #[tokio::test]
+    async fn a_bulk_only_session_moves_the_pool_to_the_kernel_carrier() {
+        use crate::transport::pool::Observation;
+        let bulk = crate::protocol::ServiceId::new(1);
+        let pool = growable_pool_on(Carrier::Mhd, 4, 4);
+        for _ in 0..16 {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(
+            pool.inner.shared.class_of(bulk),
+            crate::transport::pool::ServiceClass::Bulk
+        );
+        assert_eq!(
+            pool.inner.target_mix(4),
+            Some((1, 3)),
+            "bulk-only: the pool moves, and one datagram lane stays warm"
+        );
+        assert_eq!(pool.inner.target_mix(8), Some((1, 7)));
+        assert_eq!(pool.inner.target_mix(2), Some((1, 1)));
+        assert_eq!(
+            pool.inner.target_mix(1),
+            None,
+            "a pool of one cannot hold two carriers"
+        );
+        // The next dial is the carrier the move asked for, and the surplus
+        // datagram tunnels are the ones given back — never a carrying one.
+        {
+            let state = pool.inner.state.lock();
+            assert_eq!(
+                pool.inner.wanted_carrier(&state.entries, 4),
+                Carrier::Tcp,
+                "a bulk-only session dials the kernel carrier"
+            );
+            assert_eq!(
+                pool.inner.spare_owed(&state.entries, state.count),
+                Some(Carrier::Tcp),
+                "and the pool is owed a tunnel on it"
+            );
+        }
+        // A pool that already rides the kernel carrier is not moved anywhere:
+        // the bulk-only answer is about the datagram carrier, not about bulk.
+        let on_tcp = growable_pool_on(Carrier::Tcp, 4, 4);
+        for _ in 0..16 {
+            on_tcp
+                .inner
+                .shared
+                .note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(on_tcp.inner.target_mix(4), None);
+    }
+
+    /// A full pool on one carrier, with both kinds of service in the session,
+    /// takes **one** extra tunnel on the short carrier and gives it back as soon
+    /// as a tunnel of the over-represented carrier is idle.
+    ///
+    /// This is the mix end to end without a socket: the class, the spare, the
+    /// dial, and the trim.
+    #[tokio::test]
+    async fn a_mixed_session_adds_one_tunnel_on_the_short_carrier_and_gives_it_back() {
+        use crate::transport::pool::{CLASS_WINDOW, Observation};
+        let pool = growable_pool_on(Carrier::Mhd, 4, 4);
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        let spare = || {
+            let state = pool.inner.state.lock();
+            pool.inner.spare_owed(&state.entries, state.count)
+        };
+        // One kind of service only: nothing to converge on. The *conversational*
+        // kind, because a session whose only service is bulk is the one case that
+        // does move the pool — it has its own test below.
+        for _ in 0..(CLASS_WINDOW * 2) {
+            pool.inner.shared.note_observation(chat, Observation::Small);
+        }
+        assert_eq!(spare(), None);
+        // The second kind appears, and the pool owes the kernel carrier one
+        // tunnel.
+        for _ in 0..(CLASS_WINDOW * 2) {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(spare(), Some(Carrier::Tcp));
+        // The repair dials it: one more tunnel, riding the short carrier.
+        pool.repair().await;
+        {
+            let state = pool.inner.state.lock();
+            assert_eq!(
+                state.entries.len(),
+                5,
+                "the spare is one tunnel, not a resize"
+            );
+            assert_eq!(
+                state
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.carrier == Carrier::Tcp)
+                    .count(),
+                1,
+                "the spare rides the carrier the mix was short of"
+            );
+        }
+        // A second spare is still owed while the split is short — two, so that a
+        // move of several tunnels costs fewer rounds of waiting for one to empty.
+        assert_eq!(spare(), Some(Carrier::Tcp), "the split is still short");
+        pool.repair().await;
+        {
+            let state = pool.inner.state.lock();
+            assert_eq!(state.entries.len(), 6, "at most two spares, never more");
+        }
+        // Two is the ceiling: the pool does not grow a third time.
+        assert_eq!(spare(), None);
+        // Every tunnel is idle, so the over-represented carrier gives one back per
+        // tick until the pool is at its configured count again.
+        pool.trim_step();
+        assert_eq!(pool.inner.state.lock().entries.len(), 5);
+        pool.trim_step();
+        {
+            let state = pool.inner.state.lock();
+            assert_eq!(
+                state.entries.len(),
+                4,
+                "the pool returns to its configured count"
+            );
+            assert_eq!(
+                state
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.carrier == Carrier::Tcp)
+                    .count(),
+                2,
+                "and keeps the tunnels the mix bought"
+            );
+        }
+    }
+
+    /// A short pool is the repair's business, and the repair dials the carrier
+    /// the mix is short of — so the mix is reachable without a spare whenever a
+    /// tunnel dies.
+    #[tokio::test]
+    async fn a_repair_dials_the_carrier_the_mix_is_short_of() {
+        use crate::transport::pool::Observation;
+        let pool = growable_pool(4, 4);
+        for _ in 0..16 {
+            pool.inner
+                .shared
+                .note_observation(crate::protocol::ServiceId::new(1), Observation::Bulk);
+        }
+        for _ in 0..16 {
+            pool.inner
+                .shared
+                .note_observation(crate::protocol::ServiceId::new(2), Observation::Small);
+        }
+        let (wanted, uniform, targets) = {
+            let state = pool.inner.state.lock();
+            let wanted = pool.inner.wanted_carrier(&state.entries, 4);
+            let uniform = state
+                .entries
+                .first()
+                .map(|entry| entry.carrier)
+                .expect("the fixture has tunnels");
+            assert!(
+                state.entries.iter().all(|entry| entry.carrier == uniform),
+                "the fixture is uniform, so the short carrier is the other one"
+            );
+            (wanted, uniform, pool.inner.target_mix(4))
+        };
+        assert_ne!(
+            wanted, uniform,
+            "a uniform pool is short of the carrier the mix wants, so that is the one dialled"
+        );
+        let (mhd_target, tcp_target) = targets.expect("a mixed session owes a split");
+        let short = match wanted {
+            Carrier::Mhd => mhd_target,
+            Carrier::Tcp => tcp_target,
+        };
+        assert!(short >= 1, "the carrier it dials is one the mix asked for");
+    }
+
     fn growable_pool(n: usize, count: usize) -> TunnelPool {
+        growable_pool_on(Carrier::Tcp, n, count)
+    }
+
+    /// The same fixture, riding the carrier the test needs: the mix policy is
+    /// about which carrier a pool holds, so a test that shows it moving one has to
+    /// start from a pool that rides the other.
+    fn growable_pool_on(carrier: Carrier, n: usize, count: usize) -> TunnelPool {
         let dial: Dialer = std::sync::Arc::new(|_: Carrier| {
-            Box::pin(async move { Ok((duplex_tunnel(), tokio::sync::watch::channel(false).0)) })
+            Box::pin(async move {
+                Ok((
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                ))
+            })
         });
-        let initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)> = (0..n)
-            .map(|_| (duplex_tunnel(), tokio::sync::watch::channel(false).0))
+        let initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )> = (0..n)
+            .map(|_| {
+                (
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                )
+            })
             .collect();
         TunnelPool::with_dialer(
-            Carrier::Tcp,
+            carrier,
             "stripes".to_owned(),
             initial,
             count,
@@ -4325,11 +6529,22 @@ mod tests {
             let dials = std::sync::Arc::clone(&dials);
             Box::pin(async move {
                 dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok((duplex_tunnel(), tokio::sync::watch::channel(false).0))
+                Ok((
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                ))
             })
         });
-        let initial: Vec<(ClientTunnel, tokio::sync::watch::Sender<bool>)> = (0..n)
-            .map(|_| (duplex_tunnel(), tokio::sync::watch::channel(false).0))
+        let initial: Vec<(
+            std::sync::Arc<dyn PoolLane>,
+            tokio::sync::watch::Sender<bool>,
+        )> = (0..n)
+            .map(|_| {
+                (
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                )
+            })
             .collect();
         TunnelPool::with_dialer(
             Carrier::Tcp,
@@ -4349,7 +6564,7 @@ mod tests {
         let mut streams = Vec::with_capacity(stripes);
         for _ in 0..stripes {
             let stream = pool
-                .open_stream_on_distinct(&used, stripes)
+                .open_stream_on_distinct(crate::protocol::ServiceId::new(1), &used, stripes)
                 .await
                 .expect("a stripe of the group must open");
             used.push(stream.tunnel_id());
@@ -4464,7 +6679,11 @@ mod tests {
         let (pool, _rxs) = duplex_pool(4, 4);
         let mut streams = Vec::new();
         for _ in 0..3 {
-            streams.push(pool.open_stream().await.expect("an open"));
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
         }
         let used: Vec<usize> = pool
             .snapshot()
@@ -4495,7 +6714,11 @@ mod tests {
         let (pool, _rxs) = duplex_pool(2, 2);
         let mut streams = Vec::new();
         for _ in 0..4 {
-            streams.push(pool.open_stream().await.expect("an open"));
+            streams.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open"),
+            );
         }
         assert_eq!(streams.len(), 4, "every open still produced a stream");
         let used: Vec<usize> = pool
@@ -4521,7 +6744,7 @@ mod tests {
         let mut streams = Vec::new();
         for _ in 0..4 {
             let lease = pool
-                .open_stream_on_distinct(&used, 4)
+                .open_stream_on_distinct(crate::protocol::ServiceId::new(1), &used, 4)
                 .await
                 .expect("every stripe must still open");
             used.push(lease.tunnel_id());
@@ -4554,7 +6777,10 @@ mod tests {
     #[tokio::test]
     async fn a_closed_stream_leaves_the_tunnel_count() {
         let (pool, _rxs) = duplex_pool(1, 1);
-        let stream = pool.open_stream().await.expect("one open");
+        let stream = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .expect("one open");
         assert_eq!(pool.snapshot().streams(), 1);
         drop(stream);
         assert_eq!(pool.snapshot().streams(), 0);
@@ -4576,7 +6802,11 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..ceiling {
-            held.push(pool.open_stream().await.expect("an open under the ceiling"));
+            held.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .expect("an open under the ceiling"),
+            );
         }
         assert_eq!(
             pool.snapshot()
@@ -4588,7 +6818,9 @@ mod tests {
             "every stream slot this pool has is taken"
         );
 
-        let refusal = pool.open_stream().await;
+        let refusal = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await;
         assert!(
             matches!(&refusal, Err(OpenError::AtCapacity)),
             "a pool at its ceiling must refuse with AtCapacity after the wait: {:?}",
@@ -4616,7 +6848,7 @@ mod tests {
         // exists, with no dial and no new tunnel.
         held.pop();
         let next = pool
-            .open_stream()
+            .open_stream_for(crate::protocol::ServiceId::new(1))
             .await
             .expect("a retiring stream must let the next visitor in");
         assert_eq!(pool.size(), 1, "the pool never dialed for the visitor");
@@ -4641,7 +6873,10 @@ mod tests {
             let counter = std::sync::Arc::clone(&counter);
             Box::pin(async move {
                 counter.fetch_add(1, Ordering::Relaxed);
-                Ok((duplex_tunnel(), tokio::sync::watch::channel(false).0))
+                Ok((
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                ))
             })
         });
         let pool = TunnelPool::with_dialer(
@@ -4660,7 +6895,7 @@ mod tests {
         );
 
         let first = pool
-            .open_stream()
+            .open_stream_for(crate::protocol::ServiceId::new(1))
             .await
             .expect("the first open repairs a tunnel");
         assert_eq!(pool.size(), 1, "the open dialed exactly one tunnel");
@@ -4780,7 +7015,7 @@ mod tests {
             let server = tokio::spawn(run_server_tunnel(server_io, mux_config(), inbound_tx));
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             tunnels.push((
-                ClientTunnel::start(client_io, mux_config(), shutdown_rx),
+                as_lane(ClientTunnel::start(client_io, mux_config(), shutdown_rx)),
                 shutdown_tx.clone(),
             ));
             shutdown_senders.push(shutdown_tx);
@@ -4796,7 +7031,10 @@ mod tests {
 
         let mut live = Vec::new();
         for i in 0..OPENS {
-            let mut s = pool.open_stream().await.unwrap();
+            let mut s = pool
+                .open_stream_for(crate::protocol::ServiceId::new(1))
+                .await
+                .unwrap();
             // Eight bytes, one payload per open: the receiving tunnel echoes
             // without needing to know its ordinal.
             s.write_all(format!("msg{i:05}").as_bytes()).await.unwrap();
@@ -4821,7 +7059,10 @@ mod tests {
         // More opens than the pool is wide: they are placed on the tunnels
         // that exist, and the pinned pool never dials a third.
         for i in 0..OPENS {
-            let mut s = pool.open_stream().await.unwrap();
+            let mut s = pool
+                .open_stream_for(crate::protocol::ServiceId::new(1))
+                .await
+                .unwrap();
             s.write_all(format!("more{i:04}").as_bytes()).await.unwrap();
             s.flush().await.unwrap();
             let mut ok = [0u8; 2];
@@ -4872,14 +7113,20 @@ mod tests {
         let pool = TunnelPool::new(
             Carrier::Tcp,
             "test".to_owned(),
-            vec![(t1, shutdown1.clone()), (t2, shutdown2)],
+            vec![(as_lane(t1), shutdown1.clone()), (as_lane(t2), shutdown2)],
             2,
         );
 
         // Sanity: both tunnels work.
-        let mut a = pool.open_stream().await.unwrap();
+        let mut a = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
         a.write_all(b"aaaa").await.unwrap();
-        let mut b = pool.open_stream().await.unwrap();
+        let mut b = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
         b.write_all(b"bbbb").await.unwrap();
         let mut got = Vec::new();
         for rx in [&mut rx1, &mut rx2] {
@@ -4899,7 +7146,10 @@ mod tests {
         // Once the driver is gone the pool's fall-through is deterministic.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         for _ in 0..4 {
-            let mut s = pool.open_stream().await.unwrap();
+            let mut s = pool
+                .open_stream_for(crate::protocol::ServiceId::new(1))
+                .await
+                .unwrap();
             s.write_all(b"cccc").await.unwrap();
         }
         for _ in 0..4 {
@@ -4923,7 +7173,7 @@ mod tests {
         tx.send(true).unwrap();
     }
 
-    /// A two-tunnel KCP pool whose repairs record their dials and must ask for
+    /// A two-tunnel mhd pool whose repairs record their dials and must ask for
     /// TCP: the fixture both handover tests start from.
     fn handover_pool(key: &str) -> (TunnelPool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4935,15 +7185,24 @@ mod tests {
             Box::pin(async move {
                 recorder.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(carrier, Carrier::Tcp);
-                Ok((duplex_tunnel(), tokio::sync::watch::channel(false).0))
+                Ok((
+                    as_lane(duplex_tunnel()),
+                    tokio::sync::watch::channel(false).0,
+                ))
             })
         });
         let initial = vec![
-            (duplex_tunnel(), tokio::sync::watch::channel(false).0),
-            (duplex_tunnel(), tokio::sync::watch::channel(false).0),
+            (
+                as_lane(duplex_tunnel()),
+                tokio::sync::watch::channel(false).0,
+            ),
+            (
+                as_lane(duplex_tunnel()),
+                tokio::sync::watch::channel(false).0,
+            ),
         ];
         let pool = TunnelPool::with_preference(
-            Carrier::Kcp,
+            Carrier::Mhd,
             key.to_owned(),
             initial,
             2,
@@ -4968,22 +7227,28 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (pool, dials) = handover_pool("handover");
-        let held = pool.open_stream().await.unwrap();
-        let anchor = pool.open_stream().await.unwrap();
+        let held = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
+        let anchor = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
         assert_ne!(
             held.tunnel_id(),
             anchor.tunnel_id(),
             "back-to-back leases land on distinct tunnels"
         );
-        assert!(pool.begin_handover(Carrier::Kcp, Carrier::Tcp));
+        assert!(pool.begin_handover(Carrier::Mhd, Carrier::Tcp));
         let snapshot = pool.snapshot();
         assert!(
             snapshot
                 .draining
                 .iter()
                 .enumerate()
-                .any(|(index, draining)| *draining && snapshot.tunnels[index].3 == Carrier::Kcp),
-            "a KCP tunnel is unavailable to placement: {snapshot:?}"
+                .any(|(index, draining)| *draining && snapshot.tunnels[index].3 == Carrier::Mhd),
+            "an mhd tunnel is unavailable to placement: {snapshot:?}"
         );
         assert!(
             snapshot.handover.is_some_and(|(_, carrier, phase)| {
@@ -5022,7 +7287,10 @@ mod tests {
             );
             (anchor, held)
         };
-        let replacement_stream = pool.open_stream().await.unwrap();
+        let replacement_stream = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
         assert_eq!(replacement_stream.tunnel_id(), serving_id);
         assert_eq!(
             dials.load(Ordering::SeqCst),
@@ -5076,7 +7344,11 @@ mod tests {
         let (pool, dials) = handover_pool("convicted");
         let mut leases = Vec::new();
         for _ in 0..3 {
-            leases.push(pool.open_stream().await.unwrap());
+            leases.push(
+                pool.open_stream_for(crate::protocol::ServiceId::new(1))
+                    .await
+                    .unwrap(),
+            );
         }
         // The busier tunnel is the one the evidence names: the generic
         // least-loaded selection would drain the other one, so this is what
@@ -5097,7 +7369,7 @@ mod tests {
             loads[1].0
         };
         assert_eq!(
-            pool.begin_handover_on(Carrier::Kcp, Carrier::Tcp, Some(convicted)),
+            pool.begin_handover_on(Carrier::Mhd, Carrier::Tcp, Some(convicted)),
             Some(convicted),
             "the named tunnel is the one that drains"
         );
@@ -5146,10 +7418,10 @@ mod tests {
     ///
     /// The pool's carrier is part of its identity, and its dialer used to be
     /// built for that one carrier at pool creation — so a pool that came up on
-    /// KCP kept repairing into KCP after UDP stopped working, which is the
+    /// mhd kept repairing into mhd after UDP stopped working, which is the
     /// defect this seam exists for. The fixture makes the two answers differ on
-    /// purpose: born on TCP, preferring KCP, and the *first* repair must ask for
-    /// KCP.
+    /// purpose: born on TCP, preferring mhd, and the *first* repair must ask for
+    /// mhd.
     #[tokio::test]
     async fn a_repair_establishes_the_preferred_carrier() {
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5161,7 +7433,7 @@ mod tests {
                 Err("no server in this test".to_owned())
             })
         });
-        let preferred: PreferredCarrier = std::sync::Arc::new(|| Carrier::Kcp);
+        let preferred: PreferredCarrier = std::sync::Arc::new(|| Carrier::Mhd);
         // Empty pool, count 1: the maintenance tick's first act is a repair.
         let _pool = TunnelPool::with_preference(
             Carrier::Tcp,
@@ -5182,7 +7454,7 @@ mod tests {
         let seen = asked.lock().unwrap().clone();
         assert_eq!(
             seen.first().copied(),
-            Some(Carrier::Kcp),
+            Some(Carrier::Mhd),
             "the repair must ask for the preferred carrier, not the pool's birth one: {seen:?}"
         );
     }
@@ -5226,14 +7498,14 @@ mod tests {
                 std::mem::forget(server);
                 let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
                 let tunnel = ClientTunnel::start(client_io, mux_config(), shutdown_rx);
-                Ok((tunnel, shutdown_tx))
+                Ok((as_lane(tunnel), shutdown_tx))
             })
         });
 
         let pool = TunnelPool::with_dialer(
             Carrier::Tcp,
             "test".to_owned(),
-            vec![(t0, shutdown0)],
+            vec![(as_lane(t0), shutdown0)],
             1,
             Some(dialer),
             std::sync::Arc::new(PinRegistry::new()),
@@ -5242,7 +7514,10 @@ mod tests {
         // Hold a stream, so the tunnel is busy when its peer goes away: a
         // death is repaired whether or not the tunnel was carrying, and the
         // held stream must not keep the corpse in the pool.
-        let held = pool.open_stream().await.unwrap();
+        let held = pool
+            .open_stream_for(crate::protocol::ServiceId::new(1))
+            .await
+            .unwrap();
         assert_eq!(pool.size(), 1);
         assert_eq!(dials.load(Ordering::Relaxed), 0);
 
@@ -5253,26 +7528,26 @@ mod tests {
         // under the full suite, can stall a timer far past any local
         // expectation, which is where that deadline failed at 5 s).
         server0.abort();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The tick reaps the corpse and dials exactly one replacement, whoever
+        // gets there first (the pool's own task or this call). **One loop for
+        // both halves**: a corpse the driver has not marked yet is still the
+        // pool's one member, so a second loop keyed on `size` alone never ran
+        // at all on a runner that was slow to mark it — the Windows leg of CI
+        // failed exactly there, with "0 replacements dialed" for a repair that
+        // had never been asked for. The deadline is the loaded-runner one (30 s).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
-            let dead = pool
+            pool.maintain().await;
+            let all_live = pool
                 .inner
                 .state
                 .lock()
                 .entries
                 .iter()
-                .all(|e| !e.tunnel.is_alive());
-            if dead {
+                .all(|e| e.tunnel.is_alive());
+            if all_live && dials.load(Ordering::Relaxed) >= 1 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        // The tick reaps the corpse and dials exactly one replacement, whoever
-        // gets there first (the pool's own task or this call).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while pool.size() < 1 && std::time::Instant::now() < deadline {
-            pool.maintain().await;
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(pool.size(), 1, "the count is restored");
@@ -5294,7 +7569,7 @@ mod tests {
 
         // The replacement serves visitors.
         let served = pool
-            .open_stream()
+            .open_stream_for(crate::protocol::ServiceId::new(1))
             .await
             .expect("the replacement must serve the next visitor");
         drop(served);
