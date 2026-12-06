@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- One wedged stream no longer stops a whole lane. The packet picker's new-data
+  branch accepted any stream with something outstanding, including one whose
+  only outstanding work was a repair it had already been refused as stuck; it
+  then produced a zero-byte range, and the refusal aborted the pass for every
+  other stream on the connection. Twenty-four bulk streams on a 1 %-loss 20 ms
+  path delivered 2.53 MB in ten seconds and then nothing at all; the regression
+  test now holds that shape.
+
 ### Changed
 
 - A stream that cannot make progress no longer holds its lane for ever. One that

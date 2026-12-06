@@ -1196,6 +1196,21 @@ pub(crate) struct Conn {
     /// One stream's frontier, not every stream's: a packet acknowledges one
     /// block, and the most recent one is enough because the value is monotonic
     /// per stream and every packet carries a fresh copy (see `wire::ACK`).
+    /// Streams whose arrival frontier has moved since the last acknowledgement
+    /// named them, oldest report first.
+    ///
+    /// **One prefix per acknowledgement is not enough for a lane with more
+    /// streams than the window can carry.** The ack block names a `(stream,
+    /// prefix)` pair, and the end that sends it used to name whichever stream the
+    /// frame in hand belonged to — so a stream that went quiet kept its bytes
+    /// "unacknowledged" for ever, they counted against the *connection's*
+    /// congestion window, and once those phantom bytes filled it nothing could be
+    /// sent at all. Measured, twenty-four bulk streams on a 1 %-loss 20 ms path:
+    /// the sender reports 14 MB of credit, 49 KB of window and 33 MB of buffer
+    /// free while every one of its streams sits with 10-20 KB it believes is
+    /// still in flight, and the transfer stops after 2.53 MB
+    /// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
+    unreported: std::collections::BTreeMap<u32, u64>,
     arrived_stream: u32,
     /// How many of that stream's bytes arrived with no hole.
     arrived_prefix: u64,
@@ -1430,6 +1445,7 @@ impl Conn {
             built: 0,
             advertised: 0,
             read: 0,
+            unreported: std::collections::BTreeMap::new(),
             arrived_stream: 0,
             arrived_prefix: 0,
             woke: Vec::new(),
@@ -2388,6 +2404,14 @@ impl Conn {
             self.snapshot_none("connection closed");
             return None;
         }
+        // **One stream per acknowledgement, round-robin over the ones with news.**
+        // A quiet stream's prefix is what lets its bytes leave the peer's window,
+        // and a frame-driven choice reported only the stream that happened to
+        // arrive (`unreported`).
+        if let Some((stream, prefix)) = self.unreported.pop_first() {
+            self.arrived_stream = stream;
+            self.arrived_prefix = prefix;
+        }
         let ack = self.acks.packet().map(|block| {
             self.acks_attached = self.acks_attached.saturating_add(1);
             wire::Ack {
@@ -3080,7 +3104,16 @@ impl Conn {
                     repair: true,
                 });
             }
-            state.send.has_unsent().then(|| {
+            // **New data means new bytes**, not `has_unsent()`: that also counts a
+            // pending repair, so a stream whose repair was skipped as stuck fell
+            // through to here and produced a pick of `written - next_offset` = 0
+            // bytes. The picker then refused it as `range is empty` — and because
+            // the refusal aborts the whole pass, **one such stream stopped every
+            // other stream on the lane**: twenty-four bulk streams on a 1 %-loss
+            // 20 ms path delivered 2.53 MB and then nothing at all, for ten
+            // simulated seconds, with the sender reporting 14 MB of credit and
+            // 33 MB of buffer free (`HANDOFF.md` §C).
+            (state.send.next_offset() < state.send.written()).then(|| {
                 let offset = state.send.next_offset();
                 let unsent = state.send.unacked();
                 let want = usize::try_from(unsent).unwrap_or(0).min(MAX_STREAM_PAYLOAD);
@@ -4205,6 +4238,9 @@ impl Conn {
         // rather than on the packet records that carried them (see `wire::ACK`).
         self.arrived_stream = id;
         self.arrived_prefix = state.recv.arrived();
+        // And remember that *this* stream has something to report, so a quiet one
+        // is not forgotten once another stream's frame arrives.
+        self.unreported.insert(id, self.arrived_prefix);
         // The reader that owns this stream is the only one the pump has to wake: it
         // got bytes or an end, and the rest of the lane's readers did not.
         self.woke.push(id);
@@ -7187,11 +7223,6 @@ mod tests {
     /// with a twelve-minute bench run, and three of them were wrong. A wedge that
     /// reproduces here costs seconds to check.
     #[test]
-    #[ignore = "reproduces the lossy collapse rather than guarding against it: \
-                24 bulk streams on a 1 %-loss 20 ms path deliver 2.53 MB in the \
-                first ten seconds and then nothing at all (HANDOFF.md §C). It \
-                stays in the tree so the next attempt can iterate in a second \
-                instead of a bench run — un-ignore it when it passes."]
     fn many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path() {
         let start = Instant::now();
         let mut link = Link::new();
@@ -7221,14 +7252,10 @@ mod tests {
                 second += moved;
             }
         }
-        let budget = link.a.budget();
-        let b_budget = link.b.budget();
-        let b_ledger = link.b.take_ledger();
         let ledger = link.a.take_ledger();
         assert!(
             second * 2 > first,
-            "budget credit/cwnd/buffer/unsent = {budget:?}; peer {b_budget:?} {b_ledger}; \
-             twenty-four bulk streams keep moving on a 1 %-loss 20 ms path: the \
+            "twenty-four bulk streams keep moving on a 1 %-loss 20 ms path: the \
              first ten seconds delivered {first} bytes and the second ten {second} \
              — a path that stops is the defect this test exists to catch; {ledger}"
         );

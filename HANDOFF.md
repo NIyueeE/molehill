@@ -2408,6 +2408,26 @@ stage) and it is where the next attempt should start — the receiver's ack
 frontier against its own stream buffer, not the picker, not the pacer, not the
 repair table.
 
+**And the picker's own defect, found and fixed.** The reproduction's diagnostics
+led to one condition in `next_stream_range`: the *new-data* branch accepted any
+stream whose `has_unsent()` was true — and that includes a stream whose only
+outstanding work is a **repair it has already been refused** as stuck. Such a
+stream produced a pick with `written - next_offset` = 0 bytes; the picker refused
+it (`range is empty`), and because the refusal **aborts the whole pass**, one
+wedged stream stopped every other stream on the lane. Measured in the unit test:
+`EMPTY pick id=27 offset=102 792 want=1341 repair=false written=102 792`, five
+times a millisecond, for the whole second half of a twenty-second run. The branch
+now requires genuinely new bytes (`next_offset() < written()`), the reproduction
+passes, and it is un-ignored as the regression test.
+
+**What that does not fix.** The bench cell still collapses: pinned mhd at
+`loss1@tunnel` read 0.033 Gbit/s against the old binary's 0.078 in the paired run,
+inside a cell whose own scatter across runs of one binary spans 0.023-0.089. So
+the picker defect is real and repaired, and the lossy collapse has another cause
+still — most likely the same phantom-in-flight accounting the reproduction showed
+(streams holding 10-20 KB the peer has already read, against a connection window
+of 13 KB), which the round-robin prefix reporting only partly answered.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
