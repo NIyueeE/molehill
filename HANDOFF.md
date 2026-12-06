@@ -258,6 +258,30 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > within-run pair) plus the per-lane stats, because the budget alone is now shown
 > not to move the number.
 
+> **The demand key changed nothing, and the A/B was inside the noise
+> (2026-12-06).** Ranking `lanes::plan` by packets per lane instead of flows was
+> implemented, unit-tested and A/B'd against the commit before it in one run
+> (`--binary-b da1ff10`, `l3-pair`, `MOLEHILL_L3_STATS=1`):
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | after (demand key) | 4.706 | 6.683 |
+> | before | 5.392 | 6.853 |
+> | ratio | **0.873** | **0.975** |
+> Two things make that uninterpretable as a verdict, and the second is the
+> important one:
+> - 0.873 sits **inside** the clean noise this entry has already measured (1.2-1.26x
+>   across A/A samples), so it is neither a gain nor a loss.
+> - **The allocation did not move at all**: with the per-lane stats on, the bulk
+>   claim `…:2402` still holds **two** lanes and the chatter claim `…:2401` still
+>   holds five, exactly as before the change. So the new first key never actually
+>   reordered anything on this workload, and the 13 % is scatter.
+> Reverted in the same round rather than left in as an unproven change. **The
+> next question is not the ranking but the input**: either `demand_per_lane` is
+> not reading the counters the plan thinks it is, or on this workload the chatter
+> claim genuinely carries more packets per lane than the bulk claim does. Printing
+> the two `demand_per_lane` values beside the decision answers that in one run,
+> and it is cheaper than any further change to the ranking.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
