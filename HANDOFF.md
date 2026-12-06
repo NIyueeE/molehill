@@ -340,6 +340,33 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > being what the two inert experiments above were each half of. Until one of them
 > is chosen, the clean L3/L4 ratio stays at 0.49-0.51 by design.
 
+> **Correction: the "budget" arms were the default, so that whole line measured
+> itself (2026-12-06).** `DEFAULT_CLAIM_LANES` is **2** and
+> `lane_budget = claims x 2`, so with five claims the default budget is **ten** —
+> the same number `l3-lanes10` wrote through `pool_cap`. Every "raise the budget"
+> result in this entry is therefore a comparison of the default against itself:
+> - `l3-lanes10` vs `l3` (0.984) — the same configuration twice.
+> - the same for the combination run (0.996 clean); its `loss1` 0.615 is the one
+>   number left standing, and it is the **demand key costing the lossy case**, not
+>   the budget.
+> What the per-lane line actually showed is consistent with that: every claim
+> starts at its share of **two**, the three idle claims therefore hold two each
+> (one lendable), and lending moved those to the **chatter** claim — `2401` at
+> five lanes against `2402`'s two. The allocator's inputs are as reported
+> (7.1 M packets per lane against 2 305), so the ranking is still the suspect; the
+> budget never was.
+> **And the default cannot simply be raised**: `DEFAULT_CLAIM_LANES`'s own
+> rationale is a measured table — four lanes per claim buys 58 % more bulk
+> throughput and takes the interactive probe's p99 from **2 ms to 560 ms**. Two is
+> the knee, deliberately. Raising it is a decision to trade the SLO for bulk, and
+> the bench would have to show that trade on `l3-pair` before it is made.
+> **So the remaining work is the ranking alone**: the demand key needs to be
+> re-tested at the *default* configuration (`--arms l3`, `--binary-b` before it),
+> which is what the earlier "allocation did not move" run did — and it did not
+> move. The next thing to establish is whether the lends to `2401` happened
+> *before* the demand key could influence them, which the planner-input line can
+> answer by printing the plan as well as its inputs.
+
 > **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
 > The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
 > throughput. Reproduced in a focused profile rather than argued from a
