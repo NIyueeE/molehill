@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other stream on the connection. Twenty-four bulk streams on a 1 %-loss 20 ms
   path delivered 2.53 MB in ten seconds and then nothing at all; the regression
   test now holds that shape.
+- A stream waiting behind a hole is no longer abandoned by its own repair budget.
+  `REPAIR_LIMIT` exists for a peer that has *retired* a stream, but a stream whose
+  acknowledged frontier is stuck behind a hole is a different case: the peer is
+  alive and its reader is parked on exactly that range, and there the budget was a
+  deadlock — the repair was refused as stuck, so the hole never filled, so the
+  frontier never moved, so the budget never refreshed. Progress anywhere on the
+  connection now gives every waiting stream its budget back. On the model's
+  1 %-loss tunnel cell, two of four rounds go from a ceiling of 0.09 Gbit/s to
+  **1.24-1.33 Gbit/s**; the other two still collapse, so the cell is bimodal and
+  the remaining cause is open.
 - A quiet stream's arrival frontier is now said again while the lane has nothing
   fresher to report. A report lost to a lossy path was never repeated for a
   stream that then went quiet, so the peer kept counting bytes its own reader had

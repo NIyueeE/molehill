@@ -2449,6 +2449,45 @@ both variants end the idle tail at zero, and neither costs a busy lane anything
 by construction. The next measurement that would settle it is a longer window
 (`l3-pair`'s 120 s lossy stage, or four rounds of this cell), not another variant.
 
+**The deadlock, and the first change that moves the cell by an order of
+magnitude (2026-12-07).** The three-way ranking run — old binary, 50 ms sweep,
+idle repeat, one run, doubled window, three rounds — read 0.080, 0.095 and 0.060
+Gbit/s with every per-round value interleaved, so *none* of the report mechanics
+holds this cell down; the model's own verdict was "no claim cleared the floors".
+The daemons' lines name the real shape instead: the sender reports `no eligible
+stream` while the receiver reports `reader parked with bytes held` — a hole the
+peer is waiting on, and a sender that has stopped repairing it. That is
+`REPAIR_LIMIT` turned into a deadlock: the repair is refused as stuck, so the hole
+never fills, so the frontier never moves, so `repairs_at_base` never refreshes.
+The budget was written for a peer that has *retired* the stream (it drops what
+arrives and acknowledges nothing), and a live peer parked on a hole is the
+opposite case.
+
+Progress anywhere on the connection — a retired record, or any stream's frontier
+moving — now gives every waiting stream its budget back (`apply_ack`), so a peer
+that has really gone away still spends it. Measured on `loss1@tunnel`:
+
+| | rounds | median | range |
+|---|---|---|---|
+| before | 3 | 0.061 | 0.045-0.087 |
+| after | 4 | **0.643** | 0.025-1.330 |
+
+Per round the new binary reads **1.330, 1.242, 0.043, 0.025** — bimodal. No run
+of the old binary in this whole thread ever exceeded 0.087, and two of four here
+are fifteen times that; the other two collapse as before, so the deadlock is one
+cause among several and the cell's remaining failure is still open. The unit
+reproduction (24 streams, 1 % loss) moves with it: 14.06 MB then 13.11 MB in the
+two halves against 13.04 and 11.26.
+
+**The clean cell, and an open tail question.** Throughput is level over four
+rounds (7.73 against 7.83 Gbit/s). The interactive p99 reads **3.32 against
+2.12 ms** — and the *baseline itself* read 2.87 ms in the previous four-round run
+and 2.12 here, so the baseline drifts 0.75 ms run to run while this line has now
+read 0.5-1.2 ms above it twice. With latency first in this project's order, that
+needs attributing: four changes are stacked in this line (the wedge bound, the
+picker fix, the frontier repeats, the budget refresh) and no run has separated
+them. The next measurement is a per-commit clean A/B, not another lossy variant.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

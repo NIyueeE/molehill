@@ -4555,10 +4555,12 @@ impl Conn {
         // range acknowledged behind that hole then waits on a key the frontier
         // walk never reaches. The prefix only ever grows, so it frees those
         // bytes without needing the hole to be filled.
+        let mut prefix_moved = false;
         if ack.prefix > 0
             && let Some(state) = self.streams.get_mut(&ack.stream)
         {
             let moved = state.send.advance_to(ack.prefix);
+            prefix_moved = moved > 0;
             state.acknowledged = true;
             // **The budget restarts on the stream's own progress**, not on the records
             // the same acknowledgement happened to retire: a prefix that frees bytes
@@ -4619,6 +4621,30 @@ impl Conn {
             // prefix advance.
             if acked.bytes == 0 && (freed > 0 || late > 0) {
                 self.grow_window(now, freed.saturating_add(late));
+            }
+        }
+        // **A live lane refreshes every stream's repair budget.** `REPAIR_LIMIT`
+        // exists for a peer that has *retired* a stream: it drops what arrives
+        // and acknowledges nothing, so its repairs would be re-queued for ever.
+        // But a stream whose acknowledged frontier is stuck behind a hole is a
+        // different case — the peer is alive and waiting for exactly that range,
+        // and its own reader is parked on it — and there the budget is a
+        // deadlock: the repair is refused as stuck, so the hole never fills, so
+        // the frontier never moves, so the budget never refreshes. Measured on
+        // the 1 %-loss cell: the sender reports `no eligible stream` while the
+        // receiver reports `reader parked with bytes held`, and the transfer
+        // stops with 0.05 Gbit/s on a path that carries 5.88 on the kernel
+        // carrier (`HANDOFF.md` §C).
+        //
+        // So progress *anywhere on the connection* — a retired record, or any
+        // stream's frontier moving — gives every waiting stream its budget back.
+        // A peer that has really gone away makes no progress at all, and its
+        // budget stays spent.
+        if acked.progress || prefix_moved {
+            for state in self.streams.values_mut() {
+                if state.send.has_repair() && state.reset.is_none() {
+                    state.repairs_at_base = state.repairs_sent;
+                }
             }
         }
         // A loss only rewinds the send point: the bytes are still in the
@@ -7302,22 +7328,24 @@ mod tests {
     /// shape of the `l3` stall (0.0001 Gbit/s, `credit_blocked=false`, buffer
     /// free, a record still covering the frontier), and this test is how it is
     /// asked cheaply instead of six bench minutes at a time.
-    /// **The cell that collapses, in a unit test.** The model's `loss1@tunnel`
-    /// carrier leg is a 20 ms round trip with one datagram in a hundred dropped
-    /// each way, and the pool shape that failed there had twenty-odd streams
-    /// open and a saturated writer. This drives twenty-four of them, writing as
-    /// fast as the buffer allows, for twenty simulated seconds and compares the
-    /// two halves: the failure was not a slow path, it was a path that **stopped**.
+    /// **The wedge mechanics, in a unit test.** Twenty-four streams, a saturated
+    /// writer, one datagram in a hundred dropped in each direction, twenty
+    /// simulated seconds, and the two halves compared: the failure this was
+    /// written for was not a slow path, it was a path that **stopped** — the
+    /// first half delivered 2.53 MB and the second nothing at all.
     ///
-    /// It exists because every hypothesis about the collapse had to be paid for
-    /// with a twelve-minute bench run, and three of them were wrong. A wedge that
-    /// reproduces here costs seconds to check.
+    /// It is a regression test for the *mechanics* (a zero-byte pick, a lost
+    /// frontier report, a spent repair budget), not a model of the bench cell:
+    /// `pump_lossy` delivers without propagation delay, so the round trip here is
+    /// two packet spacings (4 ms) rather than the 20 ms the `loss1@tunnel` leg
+    /// measures, and the cell's own throughput is two orders of magnitude below
+    /// this harness's. It exists because every hypothesis about the collapse had
+    /// to be paid for with a twelve-minute bench run, and three of them were
+    /// wrong; a wedge that reproduces here costs a second to check.
     #[test]
     fn many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path() {
         let start = Instant::now();
         let mut link = Link::new();
-        // 10 ms each way: the round trip the lossy cell measures.
-        link.delay = Duration::from_millis(10);
         let streams: Vec<u32> = (0..24).map(|_| link.a.open().id).collect();
         let chunk = payload(16 * 1024);
         let (mut first, mut second) = (0usize, 0usize);
@@ -7364,6 +7392,10 @@ mod tests {
             outstanding, 0,
             "a quiet lane acknowledges everything its reader took: {outstanding} bytes \
              still counted in flight after five idle seconds"
+        );
+        println!(
+            "many_bulk_streams: first ten seconds {first} bytes, second ten {second}, \
+             outstanding after the idle tail {outstanding}"
         );
         let ledger = link.a.take_ledger();
         assert!(
