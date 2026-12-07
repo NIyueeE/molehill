@@ -2734,6 +2734,40 @@ It is reverted rather than shipped behind an off switch, because it cannot tell
 reader produces exactly the same gap. A guard that fires on a healthy path to
 fix a cell it cannot improve is worse than the bug it was written for.
 
+**The one design that would close it, written down so it is not rediscovered
+(2026-12-07).** Every measurement in this thread reduces to one sentence: the
+carrier is chosen when a stream opens, and nothing in this design can change it
+afterwards. The design that would change it — and the only one that survived the
+measurements — moves a **stream**, at a point where nothing is in flight:
+
+1. **The turning point is a drain, not a rewrite.** A stream's bytes are reliable
+   inside its tunnel, so the sender can stop feeding it and wait until the peer's
+   application has confirmed everything it handed over — the pool already exposes
+   exactly that pair per tunnel (`TunnelCounters::handed` against
+   `peer_handed`). When the two meet, the stream is empty and switching costs no
+   reordering, no replay buffer and no protocol-level sequence numbers.
+2. **The switch is one new data-channel command.** `StartForwardTcp` is a
+   one-byte command and the enum is tag-dispatched, so a
+   `ResumeForwardTcp([u8; 4])` carrying the forwarding target costs a tag and a
+   suffix, and old peers fail loudly on an unknown tag rather than reframing.
+3. **The client owns the write side, the server owns the visitor.** Whichever end
+   is writing the heavy direction (the client, for a download) performs the drain
+   and opens the replacement channel on a tunnel of the other carrier; the server,
+   on `ResumeForwardTcp`, swaps the source of the visitor's writer from the old
+   channel to the new one. `spawn_group`'s send loop and `pair_striped_group`'s
+   gather are where the two registries live.
+4. **Bound it.** The drain gets a budget; a stream that cannot drain inside it
+   stays where it is rather than being cut. Migration is chosen only when the
+   other carrier is measurably carrying more (the per-carrier delivered bytes the
+   carrier rule already computes), and never for a conversational service.
+
+What it would buy is the number this thread spent itself looking for: on `clean`,
+bulk streams moving to the kernel carrier while interactive stays on the datagram
+one is **14.54 against 8.64 Gbit/s for 0.581 against 0.884 s of CPU per carried
+Gbit**, with the tail untouched at 1.73 ms — because the 13.3 ms tail that made a
+kernel-first pool unacceptable came from interactive flows sharing the kernel
+connection, and a migrated bulk stream never puts them there.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
