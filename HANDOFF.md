@@ -2667,6 +2667,29 @@ with a change that measured level.
   close, and it is 2 000x — which is exactly why a policy that cannot move a
   running stream cannot close it.
 
+**A wider group was the next idea, and it is dead too (2026-12-07).** The
+architectural move left was to stop choosing a carrier for a *stream* and let one
+visitor connection's stripe group span both carriers — the group's seq space and
+reorder buffer already exist, and the sender already skips a stripe that cannot
+take a frame before committing. `MOLEHILL_STRIPE_COUNT` measured it directly, two
+rounds an arm, same run:
+
+| cell | K = 1 | K = 2 | K = 4 |
+|---|---|---|---|
+| `clean` throughput | 9.09 (9.07-9.12) | 9.03 (8.48-9.57) | **5.61** (3.70-7.53) |
+| `clean` interactive p99 | 1.71 ms | 1.69 ms | **5 002 ms** |
+| `clean` worst sample | 3.63 ms | **2.75** | 5 003 ms |
+| `loss1@tunnel` throughput | 1.60 (1.43-1.77) | 1.81 (1.19-2.42) | — |
+
+Two stripes are **neutral** on both paths, and four stripes are not merely worse —
+they park for five seconds, which is the idle watchdog closing groups that made
+no progress. So the widening this repository's own comments describe ("a bulk
+transfer that parks its sender wants another channel") would buy nothing at the
+width that works, and the width that might help does not function. `StripePlan`'s
+width staying fixed at one is therefore correct as it stands, and the guard test
+that says so keeps its reason — now with a measurement behind it instead of an
+argument about reordering.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
