@@ -2567,6 +2567,50 @@ the kernel start becomes landable under this project's latency-first order, and
 the scheduler's benefit stops being a guard and becomes a number: 1.7× the clean
 throughput at two thirds of the CPU, with the tail the default has today.
 
+**The kernel carrier as the product default: measured, and not landable on a
+mixed cell (2026-12-07).** Three arms on `ee6cc66` put the kernel carrier ahead
+on every axis — clean 13.85 Gbit/s at 2.90 ms p99 and 0.604 s/Gbit against mhd's
+8.85 / 3.06 / 0.870, and `loss1@tunnel` 7.74 against 0.084 — so the default was
+flipped in an experiment build. Two things then had to be learned the hard way:
+
+1. **A client-side preference alone does nothing.** `CarrierChoice::try_mhd`
+   answers "try mhd now" whenever `chosen` is mhd *or* the retry cooldown has
+   elapsed, and a fresh choice's cooldown is zero — so a choice that starts on
+   TCP still established an mhd pool. The registration's **declared** carrier
+   (which decides the listener the server opens) has to say it too. This also
+   invalidates the earlier claim-side "default to the kernel carrier" experiment
+   (`5e8927f`, measured as no gain): the mechanism never engaged, so that
+   conclusion was wrong for the wrong reason.
+2. **With the default really on the kernel carrier, the mixed cell's tail is
+   disqualifying.** Four rounds: 13.89 Gbit/s (1.73x the shipped default) at
+   0.598 s/Gbit (0.66x), but an interactive p99 of **25 ms median with rounds at
+   2.3 and 112.7 ms**. Holding one tunnel back from bulk at pool creation — the
+   strongest form of the reservation — did not fix it (15.3 ms median, rounds
+   2.7 to 81.5): the interactive flow's tail comes from sharing a *TCP* connection
+   with bulk somewhere in the path, which is what mhd's independent streams avoid.
+   So on a mixed workload this project's latency-first order keeps mhd, and the
+   kernel carrier's advantage is real only where there is no interactive tail to
+   protect.
+
+**What that leaves as the scheduler's provable benefit, and what ships.** The
+warm spare — one tunnel on the other carrier dialled as the pool comes up, instead
+of seconds later when both classes have been seen — on the shipped configuration,
+**four rounds, one run**:
+
+| | throughput | CPU per Gbit | interactive p99 | worst sample |
+|---|---|---|---|---|
+| before | 7.85 (7.55-8.42) | 0.907 | 1.80 (1.65-2.03) | 7.68 |
+| with the warm spare | **10.32** (9.54-10.61) | **0.745** | 2.26 (2.24-2.28) | **3.73** |
+
+Throughput and CPU ranges do not overlap; the tail costs 0.46 ms and the worst
+sample improves by 3.9 ms. `capacity` reaches the ramp's ceiling (**8 of 8**) with
+`slo_broken=0` at every level and 15.3 Gbit/s at the top, and `loss1@tunnel` reads
+0.99 against 0.14 Gbit/s (two rounds, one of them at 1.94 and the other at 0.04 —
+that cell is still bimodal). That is the scheduler's benefit on the product's own
+default path: bulk lands on the kernel spare, interactive keeps mhd. The larger prize — a **bulk-only** session moved wholesale
+to the kernel carrier — is the next step and needs the existing handover to move
+the pool once the class is known, with a bulk-only cell to measure it on.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
