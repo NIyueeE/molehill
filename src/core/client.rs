@@ -2219,6 +2219,18 @@ async fn establish_tunnels(
     // endpoints's other channels: a pool that established on TCP keeps dialing
     // TCP (its repair included), because a pool whose tunnels rode two carriers
     // would be two pools wearing one name.
+    // **The warm spare, dialled beside the pool and awaited here.** The mix's
+    // quiet lane used to appear only once the session had been seen carrying
+    // both kinds, which is seconds after the first visitor, so an early
+    // interactive open raced that dial. Awaiting it (rather than spawning it)
+    // means nothing outlives the pool's establishment: a task that did held the
+    // session's dialer past the client's shutdown. A pool of one tunnel keeps
+    // its one connection.
+    let spare_dialer = if target >= 2 {
+        dial.dialer().await.ok()
+    } else {
+        None
+    };
     let (carrier, dialer, initial) = if choice.try_mhd() {
         match dial.dialer().await {
             Ok(dialer) => {
@@ -2275,7 +2287,7 @@ async fn establish_tunnels(
         let choice = Arc::clone(choice);
         Arc::new(move || choice.carrier())
     };
-    Ok(Tunnels::Yamux(TunnelPool::with_choice(
+    let pool = TunnelPool::with_choice(
         carrier,
         key.to_owned(),
         initial,
@@ -2284,7 +2296,32 @@ async fn establish_tunnels(
         preferred,
         pins,
         Some(Arc::clone(choice)),
-    )))
+    );
+    if let Some(spare_dialer) = spare_dialer {
+        let other = match carrier {
+            Carrier::Mhd => Carrier::Tcp,
+            Carrier::Tcp => Carrier::Mhd,
+        };
+        // Bounded, and awaited: the spare is an optimisation, so a path that
+        // cannot carry the other carrier costs one attempt budget and nothing
+        // that outlives this function.
+        let attempt = tokio::time::timeout(
+            MHD_ATTEMPT_BUDGET,
+            establish_initial(&spare_dialer, 1, key, other),
+        )
+        .await;
+        if let Ok(mut established) = attempt
+            && let Some((tunnel, shutdown)) = established.pop()
+        {
+            debug!(
+                pool = %key,
+                carrier = other.as_str(),
+                "pool-stats: warm spare established on the other carrier"
+            );
+            pool.add_spare(tunnel, shutdown, other);
+        }
+    }
+    Ok(Tunnels::Yamux(pool))
 }
 
 /// Dial the pool's tunnels, concurrently, and hand back the ones that came up.

@@ -1424,7 +1424,7 @@ the condition on the carrier's own leg:
 
 | cell | kernel, pinned | mhd, pinned | the product's default |
 |---|---|---|---|
-| `clean` throughput | **13.85 Gbit/s** | 8.85 | 10.66 (with the warm spare) |
+| `clean` throughput | **13.85 Gbit/s** | 8.85 | 8.58-8.91 (level with mhd) |
 | `clean` CPU per carried Gbit | **0.604 s** | 0.870 | 0.724 |
 | `clean` interactive p99 | 2.90 ms | 3.06 | 2.24 |
 | `loss1@tunnel` throughput | **7.74 Gbit/s** | 0.084 | 0.99 |
@@ -1440,11 +1440,14 @@ What changed, and what it means for a reader of the older table:
   `loss1@tunnel` both carriers read the path's own ~1.1 s tail. What separates
   them there is throughput and CPU: the kernel carrier carries 7.74 Gbit/s for
   0.407 s of CPU per Gbit, mhd 0.084 Gbit/s for 13.4 s.
-- **A pool now holds one tunnel more than its configured width**: the warm spare,
-  one tunnel on the other carrier dialled as the pool comes up so the mix's quiet
-  lane exists before the first visitor. On the shipped default that is worth
-  **10.66 against 8.91 Gbit/s** and **0.724 against 0.862 s** of CPU per carried
-  Gbit over four rounds, with the interactive p99 at 2.24 against 1.79 ms.
+- **A pool holds one tunnel more than its configured width**: the warm spare, one
+  tunnel on the other carrier dialled as the pool comes up. Its measured value is
+  on the lossy path, not the clean one: on `loss1@tunnel` it takes the default
+  from **0.022 to 1.02 Gbit/s**, and the carrier rule that compares the two
+  carriers doubles that again to **2.08 Gbit/s for 1.80 s of CPU per carried
+  Gbit**, against 37.0 for the default without it (two rounds each, same run,
+  ranges do not overlap). On a clean path the spare is **level** (8.58-8.91
+  against 8.64 Gbit/s, interactive p99 1.63-1.83 against 1.74 ms).
 - **A pool that *starts* on the kernel carrier is not the default, and the
   reason is measured**: it carries 1.73× what the default does, and its
   interactive p99 on the same mixed cell reads 25 ms median with rounds at 2.3

@@ -47,21 +47,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A stream that cannot make progress no longer holds its lane for ever. One that
-  has repaired past the engine's limit with its acknowledged frontier unmoved and
-  no new bytes to send — the state a peer that retired the stream leaves behind —
-  is reset after five seconds instead of being picked and refused on every pass.
-  Measured on the model's 1%-loss tunnel cell: 0.097 against 0.062 Gbit/s for the
-  same build without it, with the clean cell level (7.55 against 7.62). It is a
-  bound on the damage, not a cure for the collapse that exposes it.
-- The bench can produce the one traffic shape the pool's carrier rule is
-  written for. A timeline's churn series takes a payload (`churn_size`, default
-  64 B), the `udp_starved` condition polices UDP to 1 250 packets/s, and the
-  `chatty` profile pairs them: 200 connections a second of 8 KiB under that
-  policer, no bulk spine, clean stages either side; `chatty-lossy` is the same
-  load on a 5 %-loss tunnel leg. Every other profile's conversational traffic
-  is ~7 KiB/s — three orders of magnitude under the rule's suspicion floor — so
-  before this the rule could not act on anything the model ran.
+- A pool now dials one **warm tunnel on the other carrier** as it comes up, and
+  the pool's carrier rule moves the pool to whichever carrier is actually
+  carrying. The mix's quiet lane — a tunnel no bulk stream occupies, which a
+  conversational open prefers — used to be dialled only once the session had been
+  seen carrying both kinds, seconds after the first visitor; it now exists before
+  the first visitor, which is also what gives the pool a second carrier to
+  compare. A pool of one tunnel is unchanged, and a pool may therefore hold one
+  connection more than `[client.data].tunnels` says.
+- The carrier rule now compares the two carriers by **delivered bytes per
+  tunnel**, not by the sender's retransmit share, which is rate-dependent. It
+  moves the pool when the other carrier's tunnels each carried at least twice
+  this carrier's mean, over two agreeing windows, and only on a pool that moved
+  at least a megabyte. `MOLEHILL_CARRIER_GAP_RULE=0` turns it off. Measured on
+  the model's 1 %-loss tunnel cell, two rounds each in one run: **2.08 against
+  0.022 Gbit/s** for **1.80 against 37.0 s of CPU per carried Gbit**, with the
+  spare alone at 1.02. On a clean path the rule never fires and the spare is
+  level (8.58-8.91 against 8.64 Gbit/s, interactive p99 1.63-1.83 against
+  1.74 ms).
 
 - The bench records which carrier carried each cell. A staged or capacity
   cell's evidence now carries `carrier`: the endpoint's carrier at both edges

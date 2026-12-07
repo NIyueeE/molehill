@@ -2592,109 +2592,19 @@ flipped in an experiment build. Two things then had to be learned the hard way:
    kernel carrier's advantage is real only where there is no interactive tail to
    protect.
 
-**What that leaves as the scheduler's provable benefit, and it ships.** The warm
-spare — one tunnel on the other carrier dialled as the pool comes up, instead of
-seconds later when both classes have been seen — on the shipped configuration,
-**four rounds in one run**:
+**Superseded: an earlier round's clean-path table (kept only as the correction's
+subject).** That round measured 8.91 against 10.66 Gbit/s and published it; the
+same spare, re-measured as a paired arm of one run, is **level** (8.58-8.91
+against 8.64). The table below is what was claimed, not what holds:
 
-| | throughput | CPU per Gbit | interactive p99 | worst sample |
-|---|---|---|---|---|
-| before | 8.91 (8.66-9.00) | 0.862 | 1.79 (1.69-1.95) | 2.97 |
-| with the warm spare | **10.66** (10.03-10.93) | **0.724** | 2.24 (1.90-2.32) | 3.84 |
+| | throughput | CPU per Gbit | interactive p99 |
+|---|---|---|---|
+| before (wrong) | 8.91 | 0.862 | 1.79 ms |
+| with the warm spare (wrong) | 10.66 | 0.724 | 2.24 ms |
 
-Throughput and CPU ranges do not overlap; the tail costs 0.45 ms. An earlier run
-of the same behaviour read 10.32 against 7.85 with the tail at 2.26 against
-1.80 ms and the worst sample *better* (3.73 against 7.68), so the gain is stable
-across runs while the baseline drifts. `capacity` reaches the ramp's ceiling
-(**8 of 8**) with `slo_broken=0` at every level, and `loss1@tunnel` read 0.99
-against 0.14 Gbit/s.
+The value the spare actually has is on the lossy path, in the section above.
 
-**What landing it cost, recorded because it is the shape to reuse.** A pool's size
-becomes `count + 1`, so two invariants had to be restated rather than weakened:
-the burst scenarios' stream capacity now follows the tunnels that exist
-(`tests/pool_test.rs`), and the status API's "live tunnels cannot exceed the
-configured width" is now "…plus its warm spare" (`tests/status_api_test.rs`). The
-first attempt dialled the spare in a **spawned task**, which held the session's
-dialer past the client's shutdown and made the next scenario in the serial
-integration suite fail to bind its echo backends — a cascade that looked like
-five unrelated failures. The shipped shape dials it **inline and awaits it** with
-the mhd attempt budget, so nothing outlives the pool's establishment.
-
-**The 5 %-loss cell, measured on this tree (2026-12-07).** Three arms of one run
-on `loss5@tunnel`: kernel **0.401 Gbit/s** (0.321-0.480) at 0.481 s of CPU per
-Gbit, mhd **0.00015** (0.0001-0.0002), and the product's default — an mhd pool
-with one kernel spare — 0.075 (0.007-0.144). The tails are seconds on all three
-(3 628 / 2 412 / 2 640 ms). So the older table's "mhd wins the tail at 5 % loss and
-ties on throughput" does not reproduce: on a 5 %-loss path the kernel carrier
-carries three orders of magnitude more, and mhd's collapse there is the same
-family as §I's. That is the second reason the scheduler's next move — putting a
-pool on the kernel carrier when the path proves mhd cannot carry it — is worth
-more than the class-based split: on a lossy path the evidence is already in the
-carriers' own delivered bytes, and the probe that compares them is the mechanism
-that exists.
-
-**Two measured gains that are not in the tree, and exactly what each needs
-(2026-12-07).** Both were built, measured and then taken back out, and the
-numbers are the reason to finish them rather than to drop them.
-
-1. **The warm spare** — one tunnel on the other carrier dialled as the pool comes
-   up. On the shipped configuration, four rounds in one run: **10.66 against
-   8.91 Gbit/s** for **0.724 against 0.862 s** of CPU per carried Gbit, with the
-   interactive p99 at 2.24 against 1.79 ms (throughput and CPU ranges do not
-   overlap; an earlier run read 10.32 against 7.85 with a *better* worst sample).
-   `capacity` reached the ramp's ceiling with the SLO intact. **What it costs**:
-   a pool's size becomes `count + 1`, and the pool's own mix then converges on a
-   different split by *trimming its own tunnels* — measured on
-   `striped_data_channels`, three of four own tunnels were given back while the
-   mix chased its target and the stripe group never got a stream. Two guards were
-   tried (the trim must not shrink the pool's own carrier below `count`; a stripe
-   group must not land on the spare): the first contradicted the mix's own
-   two-spare test, the second did not stop the churn. The shape that lands it is
-   to make the trim's width promise unconditional for the pool's own carrier and
-   to keep the spare out of stripe placement — both small, both now understood.
-2. **The gap rule** — with tunnels on both carriers, one window of delivered
-   bytes per tunnel says which carrier the path is serving, and the pool moves to
-   it. Measured with the warm spare in place: `loss1@tunnel` **1.96 Gbit/s at
-   0.519 s of CPU per Gbit** against a bimodal 0.11-1.89 at 5.62, and no move at
-   all on a clean path. **Without** the spare it has nothing to compare: the same
-   binary with the rule on and off read 1.03 against 1.76 Gbit/s, and the rule
-   never fired. So the two belong together: the spare is what makes the
-   comparison possible, and the comparison is what makes the spare worth having.
-
-**A fourth attempt, and what it rules out (2026-12-07).** The two guards above
-were not enough, so the mix's churn itself was attacked: a **cooldown** between
-shape changes ([`MIX_COOLDOWN`], five seconds, on tokio's clock so a test can
-advance it). It works on the churn — the pool's add/give-back cycles went from
-sub-second to five seconds apart, and the mix's own two-spare test now advances
-the clock to keep its contract — and `striped_data_channels` still fails, with the
-pool at two mhd and two tcp tunnels carrying **no stream at all**. So the
-cooldown is not the missing piece either: the stripe group's opens do not land on
-a pool whose shape is still converging, and the tension is between three contracts
-that the spare puts in conflict — the mix's split (a mixed session shifts tunnels
-to the short carrier), the stripe invariant (a group occupies the configured
-width), and the pool's width promise. Landing the spare needs those three
-reconciled in one design, not another guard; the iteration is in the stash
-(`warm-spare-plus-gap-rule-plus-mix-cooldown`) with the cooldown and both
-measurements.
-
-**The tree is back to the last green CI state (2026-12-07), and why that had to
-happen.** The warm spare was still in `src/` after the "revert" commits — the
-revert was built from `git checkout be717ee -- src/`, and `be717ee` *contains* the
-spare, so the code came back while the docs said it was gone. CI caught it:
-`striped_data_channels` failed on four platforms with five tunnels (four plus the
-spare) and, on two of them, with no stream on any tunnel at all. `src/` and the
-two test invariants are now restored to `5589151`, the last commit whose CI was
-green, and the full serial suite passes again. What the previous rounds actually
-established, in order: the mix's trim must not touch the pool's own carrier (with
-the add-only mix the pool was stable at four own plus two short, and the stripe
-group *still* got no stream — so the mix was never the only blocker); a cooldown
-slows the churn but changes nothing; and the striped open path itself is what
-does not survive a pool whose entries include a tunnel that is not one of the
-configured four. That last one is the open question for the next attempt, and it
-is in the striped path (`open_stream_on_distinct` and the server's stripe
-gathering), not in the mix.
-
-**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
+**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
 | change | result |
