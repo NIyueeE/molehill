@@ -265,18 +265,24 @@ const GAIN_DEN: u64 = 4;
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
 
-/// How often every stream's arrival frontier is *re*-reported.
+/// How long one full round of **repeat** reports takes.
 ///
-/// One report per stream per progress is not enough on a lossy path: the
-/// acknowledgement that carries it can be lost, and the stream it named then goes
-/// quiet — so the peer keeps counting bytes its own reader has already taken
-/// against its window, and once that window fills nothing can be sent and no
-/// further acknowledgement is earned. Measured: 179 986 bytes still "in flight"
-/// after five idle seconds on a 1 %-loss path, with both ends reporting nothing
-/// to send (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
-/// Fifty milliseconds is a couple of round trips on the paths this was measured
-/// on, and a repeat costs one acknowledgement that was going to be sent anyway.
-const REPORT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+/// A report can be lost to the path, and the stream it named then goes quiet, so
+/// the peer keeps counting bytes its own reader has already taken against its
+/// window — measured as 179 986 bytes "in flight" after five idle seconds on a
+/// 1 %-loss path, with both ends reporting nothing to send
+/// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`). So a
+/// stream whose frontier has been reported keeps being reported, once per round
+/// of this length, **while the lane has nothing fresher to say**.
+///
+/// That last clause is the whole cost control: a busy lane reports the stream
+/// whose bytes just arrived, exactly as it always did, and pays nothing; a lane
+/// that has gone quiet is the one whose last report may have been dropped, and
+/// there a repeat is the only thing that will ever free the peer's window.
+/// The first version took the *lowest-numbered* stream with news instead of the
+/// fresh one, and the healthy lane paid 11 % of its throughput and 0.85 ms of
+/// its p99 for it.
+const REPORT_CYCLE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// How long a stream may hold bytes it cannot send before it is abandoned.
 ///
@@ -1223,9 +1229,21 @@ pub(crate) struct Conn {
     /// free while every one of its streams sits with 10-20 KB it believes is
     /// still in flight, and the transfer stops after 2.53 MB
     /// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
-    unreported: std::collections::BTreeMap<u32, u64>,
-    /// When every stream's frontier is next re-reported (see [`REPORT_EVERY`]).
-    report_at: std::time::Instant,
+    /// Streams whose arrival frontier has been reported and may need saying
+    /// again, oldest first (see [`REPORT_CYCLE`]).
+    ///
+    /// **A report can be lost, and the stream it named then goes quiet.** The
+    /// acknowledgement names one `(stream, prefix)` pair, and this end names the
+    /// stream whose bytes just arrived — so a stream that stops receiving keeps
+    /// its bytes "unacknowledged" for ever once its last report is lost: they
+    /// count against the *connection's* window, and when those phantom bytes
+    /// fill it nothing can be sent and no further acknowledgement can be earned.
+    unconfirmed: std::collections::VecDeque<u32>,
+    /// When the next repeat may go out (see [`REPORT_CYCLE`]).
+    repeat_at: std::time::Instant,
+    /// The stream whose bytes arrived since the last packet was built, if any:
+    /// fresh news goes out first, exactly as it always did.
+    fresh_stream: Option<u32>,
     arrived_stream: u32,
     /// How many of that stream's bytes arrived with no hole.
     arrived_prefix: u64,
@@ -1460,8 +1478,9 @@ impl Conn {
             built: 0,
             advertised: 0,
             read: 0,
-            unreported: std::collections::BTreeMap::new(),
-            report_at: std::time::Instant::now(),
+            unconfirmed: std::collections::VecDeque::new(),
+            repeat_at: std::time::Instant::now(),
+            fresh_stream: None,
             arrived_stream: 0,
             arrived_prefix: 0,
             woke: Vec::new(),
@@ -2412,40 +2431,59 @@ impl Conn {
         std::mem::take(&mut self.in_datagrams)
     }
 
+    /// Say one waiting frontier again, and answer whether one went.
+    ///
+    /// Round-robin, so a lane whose streams are all quiet drains them in turn;
+    /// one round of [`REPORT_CYCLE`] is spread over however many are waiting, so
+    /// a lane with one stream repeats it once a cycle and a lane with twenty-four
+    /// still reaches every stream inside one.
+    fn repeat_report(&mut self, now: Instant) -> bool {
+        let waiting = self.unconfirmed.len();
+        for _ in 0..waiting {
+            let Some(stream) = self.unconfirmed.pop_front() else {
+                return false;
+            };
+            let arrived = self
+                .streams
+                .get(&stream)
+                .map_or(0, |state| state.recv.arrived());
+            if arrived == 0 {
+                continue;
+            }
+            self.unconfirmed.push_back(stream);
+            self.arrived_stream = stream;
+            self.arrived_prefix = arrived;
+            let count = u32::try_from(self.unconfirmed.len()).unwrap_or(u32::MAX);
+            self.repeat_at = now + (REPORT_CYCLE / count.max(1)).max(Duration::from_millis(1));
+            return true;
+        }
+        false
+    }
+
     /// One pass of the scheduler, without the post accounting.
     fn build_packet(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<usize> {
         self.none_reason = None;
-        // Re-state every stream that has arrived bytes, periodically: a report
-        // lost to the path is otherwise never repeated for a stream that has gone
-        // quiet (see [`REPORT_EVERY`]).
-        if now >= self.report_at {
-            self.report_at = now + REPORT_EVERY;
-            for (&id, state) in &self.streams {
-                let arrived = state.recv.arrived();
-                if arrived > 0 {
-                    self.unreported.insert(id, arrived);
-                }
-            }
-        }
         if self.closed.is_some() {
             self.none_reason = Some("connection closed");
             self.snapshot_none("connection closed");
             return None;
         }
-        // **One stream per acknowledgement, round-robin over the ones with news.**
-        // A quiet stream's prefix is what lets its bytes leave the peer's window,
-        // and a frame-driven choice reported only the stream that happened to
-        // arrive (`unreported`). The report is *taken* only when a packet is
-        // actually being built: taking it before the block existed dropped it
-        // unspoken, and the stream's bytes stayed counted in the peer's window
-        // for ever (`budget` showed 179 986 bytes in flight after five idle
-        // seconds).
+        // **Fresh news first, then one repeat.** The stream whose bytes just
+        // arrived is the one whose frontier the peer is waiting on, and that is
+        // what this end has always reported; a repeat goes out only when there is
+        // none, which is the case that needs it — a stream that went quiet after
+        // a report the path dropped (`unconfirmed`).
+        let fresh = self.fresh_stream.take().is_some();
+        if fresh {
+            // What was just said needs no saying again yet: the first repeat of a
+            // frontier waits a whole cycle, so a lane that keeps receiving never
+            // repeats at all and a report is never doubled within a round trip.
+            self.repeat_at = now + REPORT_CYCLE;
+        }
         let block = self.acks.packet();
-        if block.is_some()
-            && let Some((stream, prefix)) = self.unreported.pop_first()
-        {
-            self.arrived_stream = stream;
-            self.arrived_prefix = prefix;
+        let mut repeated = false;
+        if block.is_some() && !fresh && now >= self.repeat_at {
+            repeated = self.repeat_report(now);
         }
         let ack = block.map(|block| {
             self.acks_attached = self.acks_attached.saturating_add(1);
@@ -2481,15 +2519,15 @@ impl Conn {
         if let Some(len) = self.transmit_fin(now, out, ack) {
             return Some(len);
         }
-        // **A stream with unreported progress owes an acknowledgement.** Without
-        // one the peer keeps counting bytes its reader has already taken: they
-        // stay in its send buffer, they count against its window, and once that
-        // window is full the application cannot write, no stream has anything to
-        // send, and no further acknowledgement can be earned either — a lane that
-        // stops dead with its buffer half full. Measured after the picker fix
-        // removed the `range is empty` refusal: 7 594 passes of `no eligible
-        // stream` and 354 `reader parked with bytes held` in one lossy stage.
-        if !self.unreported.is_empty() {
+        // **A repeat that was due owes a packet to carry it.** Without one the
+        // peer keeps counting bytes its reader has already taken: they stay in
+        // its send buffer, they count against its window, and once that window is
+        // full the application cannot write, no stream has anything to send, and
+        // no further acknowledgement can be earned either — a lane that stops
+        // dead with its buffer half full. Measured after the picker fix removed
+        // the `range is empty` refusal: 7 594 passes of `no eligible stream` and
+        // 354 `reader parked with bytes held` in one lossy stage.
+        if repeated {
             self.ack_pending = true;
         }
         if self.ack_pending
@@ -4286,7 +4324,13 @@ impl Conn {
         self.arrived_prefix = state.recv.arrived();
         // And remember that *this* stream has something to report, so a quiet one
         // is not forgotten once another stream's frame arrives.
-        self.unreported.insert(id, self.arrived_prefix);
+        // The frontier goes out on the next packet this end builds; remember that
+        // the stream has something to say, so a quiet lane can say it again
+        // (see [`REPORT_CYCLE`]).
+        self.fresh_stream = Some(id);
+        if !self.unconfirmed.contains(&id) {
+            self.unconfirmed.push_back(id);
+        }
         // The reader that owns this stream is the only one the pump has to wake: it
         // got bytes or an end, and the rest of the lane's readers did not.
         self.woke.push(id);

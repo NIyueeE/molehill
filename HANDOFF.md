@@ -2424,32 +2424,30 @@ passes, and it is un-ignored as the regression test.
 stop reason became `no eligible stream` (7 594 passes) with 354 `reader parked
 with bytes held`: nothing to send because the application could not write,
 because the window was full of bytes the peer had already read. The reproduction
-pinned it: **179 986 bytes still counted in flight after five idle seconds.** Two
-causes, both now repaired:
+pinned it: **179 986 bytes still counted in flight after five idle seconds.** A
+frontier is now reported again while the lane has nothing fresher to say — fresh
+news first, one repeat per waiting stream per `REPORT_CYCLE` (200 ms) — and the
+reproduction's idle tail ends with **zero** bytes outstanding.
 
-- the acknowledgement that carries a stream's arrival frontier was taken *before*
-  a packet existed to carry it, so a report could be dropped unspoken;
-- and it was reported **once per progress**, so a report lost to the path was
-  never repeated for a stream that then went quiet.
+**The first version of that was wrong, and the four-round clean cell said so.**
+It took the *lowest-numbered* stream with news instead of the stream whose bytes
+had just arrived, which is what the end had always reported: the healthy lane
+paid **11 % of its throughput and 0.85 ms of its p99** (7.64 against 8.56 Gbit/s,
+3.09 against 2.24 ms, ranges overlapping). With fresh news first and repeats only
+on an idle lane the clean cell is level again — **8.43 against 8.37 Gbit/s** over
+four rounds — and its p99 reads 3.54 against 2.87 ms, which is the same size as
+the *baseline's own* drift between two runs of one binary (2.24 in the earlier
+run, 2.87 here). So the tail is not resolvable at four rounds in this cell, and
+the throughput is level.
 
-Every stream with arrived bytes now re-states its frontier every
-`REPORT_EVERY` (50 ms), and an unreported frontier keeps the acknowledgement
-owed. The reproduction's idle tail now ends with **zero** bytes outstanding.
-
-Measured, two rounds a cell, against the binary from before this round:
-
-| cell | before | after |
-|---|---|---|
-| `loss1@tunnel` | 0.081 Gbit/s (0.034-0.129) | **0.128** (0.079-0.177) |
-| `loss1@tunnel` wire per byte | 1.177 | **1.078** |
-| `clean` | 6.95 (6.49-7.41) | 7.69 (6.95-8.43) |
-| `clean` p99 | **2.18 ms** | 2.88 (2.16-3.60) |
-
-So the collapse is mitigated by about half again and the wire overhead fell, and
-it is still two orders of magnitude below the kernel carrier's 5.88 Gbit/s on the
-same cell. The clean tail is 0.7 ms worse for 11 % more throughput — a trade this
-project's latency-first order would refuse if it turned out to be real at four
-rounds, which two cannot show.
+**What the lossy cell can and cannot say.** The 50 ms sweep read **0.128 against
+0.081 Gbit/s** at `loss1@tunnel`; the idle-only version reads **0.037 against
+0.067**, i.e. nothing — and the *old binary's own* readings across runs span
+0.024-0.110. Two rounds of this cell cannot rank these variants against each
+other, let alone against the kernel carrier's 5.88. The unit reproduction can:
+both variants end the idle tail at zero, and neither costs a busy lane anything
+by construction. The next measurement that would settle it is a longer window
+(`l3-pair`'s 120 s lossy stage, or four rounds of this cell), not another variant.
 
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:

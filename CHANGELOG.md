@@ -16,15 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other stream on the connection. Twenty-four bulk streams on a 1 %-loss 20 ms
   path delivered 2.53 MB in ten seconds and then nothing at all; the regression
   test now holds that shape.
-- A quiet stream's arrival frontier is now **re-stated** every 50 ms instead of
-  being reported once per progress. A report lost to a lossy path was never
-  repeated for a stream that then went quiet, so the peer kept counting bytes its
-  own reader had already taken against its window — 179 986 bytes still "in
-  flight" after five idle seconds on a 1 %-loss path — and once that window filled
-  nothing could be sent and no further acknowledgement could be earned. Together
-  with the wedged-stream bound and the picker fix, the 1 %-loss cell moves from
-  0.081 to 0.128 Gbit/s at 57 % less wire overhead; the clean cell reads 7.69
-  against 6.95 Gbit/s with its p99 0.7 ms higher.
+- A quiet stream's arrival frontier is now said again while the lane has nothing
+  fresher to report. A report lost to a lossy path was never repeated for a
+  stream that then went quiet, so the peer kept counting bytes its own reader had
+  already taken against its window — 179 986 bytes still "in flight" after five
+  idle seconds on a 1 %-loss path — and once that window filled nothing could be
+  sent and no further acknowledgement could be earned. The stream whose bytes
+  just arrived still goes first, exactly as before, so a busy lane pays nothing;
+  a lane that has gone quiet repeats each waiting frontier once per 200 ms round.
+
 
 ### Changed
 
