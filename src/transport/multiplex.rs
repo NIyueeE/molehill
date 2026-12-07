@@ -2007,6 +2007,18 @@ impl TunnelPool {
             return false;
         };
         let mine_mean = *mine / (*mine_tunnels).max(1);
+        // One line per window, on DEBUG: what each carrier delivered and what the
+        // rule made of it. Without it a rule that never fires is indistinguishable
+        // from a rule that is not running (measured: a four-round lossy run in
+        // which the rule fired zero times and there was no way to tell why).
+        debug!(
+            pool = %self.inner.shared.key,
+            current = current.as_str(),
+            window_bytes,
+            mine_mean,
+            window = ?per_carrier,
+            "carrier rule: per-carrier delivered bytes this window"
+        );
         let better = per_carrier
             .iter()
             .filter(|(carrier, _)| *carrier != current)

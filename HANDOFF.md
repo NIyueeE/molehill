@@ -2633,6 +2633,45 @@ the mix has already balanced the pool before the rule can act. The instrument fo
 that is a debug line of the per-carrier means in every window, and it is the next
 step for this thread.
 
+**The instrument answered it, and the answer moves the target (2026-12-07).**
+`carrier_gap_step` now logs one DEBUG line per window with each carrier's
+delivered bytes and the incumbent's per-tunnel mean. One instrumented run of
+`loss1@tunnel` says everything:
+
+```
+current="mhd" window_bytes=334441907 mine_mean=83610191
+  window=[(Mhd, (334440766, 4)), (Tcp, (1141, 2))]
+```
+
+The datagram carrier is not collapsed: it is carrying **90 MB/s over four
+tunnels** — 0.7 Gbit/s, ten times less than the kernel carrier carries on the
+same path, but very much alive. The two kernel tunnels the pool holds delivered
+**1 KB in the same window**. So the rule is right not to fire, and the reason the
+lossy cell does not improve is not the rule's floors:
+
+- **the bulk bytes ride streams that were opened before the class was known.**
+  The mixed cell's spine opens its streams in the first seconds; the class
+  (`conversational` → `bulk`) is recorded ~90 s into the run; and from then on the
+  policy can only place *new* streams, of which this workload has almost none in
+  the bulk class. Both the class-aware placement and the mix's kernel spares are
+  therefore inert on this cell, which is why `before` and `after` read the same.
+- **a carrier move does not move a stream.** `begin_handover` retires a tunnel;
+  the streams on it are still there.
+
+That closes the search: on a workload whose bulk is long-lived, **no
+placement-or-handover policy can gain anything**, because the decision has to be
+made before the evidence exists. The only remaining lever is moving a stream that
+is already running — the visitor-side splice, which the objective named as the
+risky one.
+
+**The one policy that does not need evidence** is a different guess at cold start:
+place the first stream of a *service nobody has classified* on the kernel carrier
+instead of the datagram one, and accept that a conversational service pays for it
+until its class is known. That is the trade the `two-wave` and `clean` cells
+price, and it is measurable in one run — but it is a latency-first project's
+decision, not an optimisation, and it changes what every new deployment's first
+visitor sees.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
