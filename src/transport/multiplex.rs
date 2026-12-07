@@ -1921,6 +1921,121 @@ impl TunnelPool {
     /// switch respects. `MOLEHILL_TUNNEL_CARRIER_RULE=0` switches the whole
     /// rule off (the hatch's `MOLEHILL_TUNNEL_SWITCH_AT` stays independent of
     /// it — one is a measurement instrument, the other a policy).
+    /// **Move the pool to the carrier that is actually carrying.**
+    ///
+    /// The pool's own tunnels are the evidence: with tunnels on both carriers
+    /// (the warm spare makes that the normal state), one window of delivered
+    /// bytes per tunnel says which carrier the path is serving. Measured as
+    /// three arms of one run on this tree: at `loss1@tunnel` the kernel carrier
+    /// carries 7.74 Gbit/s against mhd's 0.084 and at `loss5@tunnel` 0.401
+    /// against 0.00015, while on a clean path the two are level on the tail. A
+    /// pool that stays on a carrier the path is not serving carries nothing, and
+    /// the probe that used to find that out had to *create* its comparison by
+    /// handing a tunnel over — which the warm spare makes unnecessary.
+    ///
+    /// The floor is deliberately blunt: the other carrier's tunnels must have
+    /// delivered at least [`CARRIER_RULE_PROBE_MIN_BYTES_PER_S`] in the window
+    /// (so an idle tunnel is not evidence), and at least twice the mean of this
+    /// carrier's tunnels. The endpoint's `prefer` is the authority, so the
+    /// 120 s switch cooldown applies as it does to every other move.
+    #[cfg(feature = "client")]
+    fn carrier_gap_step(&self, last: &HealthSample, now: &HealthSample) -> bool {
+        let carriers: Vec<(usize, Carrier)> = {
+            let state = self.inner.state.lock();
+            state
+                .entries
+                .iter()
+                .map(|entry| (entry.tunnel.id(), entry.carrier))
+                .collect()
+        };
+        // A `Vec` keyed by carrier: there are exactly two carriers, and `Carrier`
+        // is not `Ord`.
+        let mut per_carrier: Vec<(Carrier, (u64, u64))> = Vec::new();
+        for (id, carrier) in carriers {
+            let delivered_now = now
+                .iter()
+                .find(|(tunnel, _)| *tunnel == id)
+                .map_or(0, |(_, quad)| quad.2);
+            let delivered_last = last
+                .iter()
+                .find(|(tunnel, _)| *tunnel == id)
+                .map_or(0, |(_, quad)| quad.2);
+            let index = per_carrier
+                .iter()
+                .position(|(known, _)| *known == carrier)
+                .unwrap_or_else(|| {
+                    per_carrier.push((carrier, (0, 0)));
+                    per_carrier.len() - 1
+                });
+            let slot = &mut per_carrier[index].1;
+            slot.0 = slot
+                .0
+                .saturating_add(delivered_now.saturating_sub(delivered_last));
+            slot.1 = slot.1.saturating_add(1);
+        }
+        if per_carrier.len() < 2 {
+            return false;
+        }
+        let current = self.inner.shared.carrier;
+        let Some((_, (mine, mine_tunnels))) =
+            per_carrier.iter().find(|(carrier, _)| *carrier == current)
+        else {
+            return false;
+        };
+        let mine_mean = *mine / (*mine_tunnels).max(1);
+        let better = per_carrier
+            .iter()
+            .filter(|(carrier, _)| *carrier != current)
+            .map(|(carrier, (bytes, tunnels))| (*carrier, *bytes / (*tunnels).max(1)))
+            // The floor is an `f64` constant in bytes a second and the mean is a
+            // window's bytes; both are far below 2^53, so the comparison is done
+            // in `f64` with the one cast scoped.
+            .filter(|(_, mean)| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a window's byte count is orders of magnitude below \
+                              2^53"
+                )]
+                let mean_per_s = *mean as f64;
+                mean_per_s >= CARRIER_RULE_PROBE_MIN_BYTES_PER_S
+                    && *mean > mine_mean.saturating_mul(2)
+            })
+            .max_by_key(|(_, mean)| *mean);
+        let Some((target, their_mean)) = better else {
+            return false;
+        };
+        let switched = self
+            .inner
+            .shared
+            .carrier_choice
+            .as_deref()
+            .is_none_or(|choice| {
+                choice.prefer(
+                    target,
+                    &format!(
+                        "its tunnels delivered {their_mean} B/s each against {mine_mean} on {}",
+                        current.as_str()
+                    ),
+                )
+            });
+        if !switched {
+            return false;
+        }
+        if self.begin_handover(current, target) {
+            info!(
+                pool = %self.inner.shared.key,
+                from = current.as_str(),
+                to = target.as_str(),
+                their_mean,
+                mine_mean,
+                "carrier rule: the other carrier's tunnels carry materially more; \
+                 moving the pool to it"
+            );
+            return true;
+        }
+        false
+    }
+
     #[cfg(feature = "client")]
     fn carrier_rule_step(&self) {
         if !self.inner.shared.rule_enabled {
@@ -1956,6 +2071,11 @@ impl TunnelPool {
             return; // a first sample is a baseline, not a window
         };
         let stopped = carrier_rule_verdict(&last, &now);
+        // The comparison the warm spare made possible: with tunnels on both
+        // carriers, one window says which one the path is serving.
+        if self.carrier_gap_step(&last, &now) {
+            return;
+        }
         // The suspicion half: the worst re-sent share on any tunnel carrying
         // material traffic. The verdicts above name a tunnel that is *losing*;
         // the share names a sender that is *fighting* the path, and it fires on
@@ -4388,7 +4508,22 @@ fn carrier_rule_enabled() -> bool {
     // Read at pool creation, uncached: the hatch's round-36 lesson applies
     // verbatim (a process-wide cache would let whichever pool was created
     // first pin the answer onto every pool after it).
-    std::env::var("MOLEHILL_TUNNEL_CARRIER_RULE").is_ok_and(|v| v.trim() == "1")
+    //
+    // **On by default (2026-12-07), with `MOLEHILL_TUNNEL_CARRIER_RULE=0` as
+    // the off switch.** It was off because the only signal it could read was
+    // the sender's retransmit share, which is rate-dependent: on a paced 1 %
+    // path the share read 0.6 % while the carriers still diverged. Two things
+    // have changed since. A probe now needs a **delivery deficit** as well as
+    // the share (`carrier_rule_starved`), and what it decides on is the two
+    // carriers' **delivered bytes** — the number that separates them. Measured
+    // as three arms of one run on this tree: at `loss1@tunnel` the kernel
+    // carrier carries 7.74 Gbit/s against mhd's 0.084, and at `loss5@tunnel`
+    // 0.401 against 0.00015, while on a clean path they are level on the tail.
+    // A pool that never runs this rule stays on a carrier that cannot carry.
+    !matches!(
+        std::env::var("MOLEHILL_TUNNEL_CARRIER_RULE").as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
 }
 
 /// One window's verdict: the tunnel id to hand over and the retransmit share

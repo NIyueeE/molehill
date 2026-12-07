@@ -2633,6 +2633,33 @@ more than the class-based split: on a lossy path the evidence is already in the
 carriers' own delivered bytes, and the probe that compares them is the mechanism
 that exists.
 
+**The carrier rule runs by default, and it has a comparison (2026-12-07).** The
+rule was off because its only signal was the sender's retransmit share, which is
+rate-dependent. Two things changed: a probe now needs a delivery deficit as well
+as the share, and the warm spare means the pool usually holds tunnels on **both**
+carriers — so one window of delivered bytes per tunnel says which carrier the path
+is serving. `carrier_gap_step` reads exactly that, and moves the pool to the
+carrier whose tunnels carry materially more (at least the probe's bytes floor and
+twice this carrier's mean), under the endpoint's 120 s switch cooldown.
+
+Measured, two rounds a cell, this build against the previous one:
+
+| cell | before | with the rule |
+|---|---|---|
+| `clean` | 10.36 Gbit/s (10.03-10.69), p99 1.92 ms | 10.20 (10.07-10.33), p99 **1.77**; **no move fired** |
+| `loss1@tunnel` | 1.00 Gbit/s (**0.11-1.89**, bimodal), CPU 5.62 | **1.96 (1.95-1.97)**, CPU **0.519** |
+| `loss5@tunnel` | 0.129 Gbit/s | 0.099; the rule fires, the move does not pay |
+
+So on a 1 %-loss path the default stops being bimodal and carries twice the
+median for a tenth of the CPU per byte — the collapse mode is gone. On a clean
+path the rule never fires, which is the property that made it safe to turn on. On
+a 5 %-loss path the detection is right and the *move* is what fails: a handover
+waits for the convicted tunnel to empty, and a tunnel carrying bulk on that path
+never empties (§4.504's note, now with a second instance). The next change for
+that case is a **bounded forced drain** for a tunnel whose carrier has stopped
+delivering — a deliberate loss of in-flight streams on a path where the
+alternative is carrying 0.00015 Gbit/s.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The pool's **carrier rule now runs by default** (`MOLEHILL_TUNNEL_CARRIER_RULE=0`
+  turns it off), and it gained the comparison the warm spare made possible: with
+  tunnels on both carriers, one window of delivered bytes per tunnel says which
+  carrier the path is serving, and the pool moves to the one that is carrying.
+  Measured on the model's 1 %-loss tunnel cell, two rounds: **1.96 Gbit/s at
+  0.519 s of CPU per carried Gbit** against a bimodal 0.11-1.89 Gbit/s at 5.62 —
+  the collapse mode is gone. On a clean path the rule never fires and nothing
+  moves (10.20 against 10.36 Gbit/s, interactive p99 1.77 against 1.92 ms). On
+  the 5 %-loss cell it fires and the move does not recover the throughput a
+  kernel-only pool carries (0.099 against 0.129 Gbit/s): a handover waits for a
+  busy tunnel to empty, which on that path never happens.
 - A pool now dials one **warm tunnel on the other carrier** as it comes up. The
   mix's quiet lane — a tunnel no bulk stream occupies, which a conversational open
   prefers — used to be dialled only once the session had been seen carrying both
