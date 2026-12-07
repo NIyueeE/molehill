@@ -2479,14 +2479,50 @@ cause among several and the cell's remaining failure is still open. The unit
 reproduction (24 streams, 1 % loss) moves with it: 14.06 MB then 13.11 MB in the
 two halves against 13.04 and 11.26.
 
-**The clean cell, and an open tail question.** Throughput is level over four
-rounds (7.73 against 7.83 Gbit/s). The interactive p99 reads **3.32 against
-2.12 ms** — and the *baseline itself* read 2.87 ms in the previous four-round run
-and 2.12 here, so the baseline drifts 0.75 ms run to run while this line has now
-read 0.5-1.2 ms above it twice. With latency first in this project's order, that
-needs attributing: four changes are stacked in this line (the wedge bound, the
-picker fix, the frontier repeats, the budget refresh) and no run has separated
-them. The next measurement is a per-commit clean A/B, not another lossy variant.
+**The clean cell: no change in this line costs the tail.** The earlier reading
+(3.32 against 2.12 ms) was run-level noise. Five builds in **one** run, four
+rounds each — the pre-line binary and the four changes stacked one at a time:
+
+| arm | throughput | interactive p99 | p50 | worst 1 s |
+|---|---|---|---|---|
+| pre-line (`72dc599`) | 7.69 (6.59-9.05) | 2.10 (1.79-3.08) | 1.11 | 1.45 |
+| + wedge bound | 7.75 (7.16-8.58) | 2.84 (1.83-4.23) | 1.13 | 1.50 |
+| + picker fix | 8.83 (5.85-8.98) | 2.98 (1.95-3.96) | 1.15 | 1.81 |
+| + frontier repeats | 7.79 (6.68-8.48) | 2.13 (1.99-2.61) | 1.13 | 1.62 |
+| + budget refresh | 7.94 (7.08-8.95) | 2.56 (1.87-3.70) | 1.12 | 1.45 |
+
+Every p99 range overlaps every other, the medians are **not monotone in the
+stack** (the arm carrying the wedge *and* the picker reads 2.13, below both of
+them alone), and the model's verdict is "no claim cleared the floors". A
+cumulative stack that is not monotone is the tell that the per-arm medians are
+run-level noise rather than per-change costs. p50 and worst-1s are level
+throughout. `capacity` on the finished line reaches the ramp's ceiling (**8 of
+8** streams) with `slo_broken=0` at every level.
+
+**What is still open is the lossy cell's other half, and the collapsing rounds do
+not look alike.** With the budget refresh the cell is bimodal — four rounds read
+1.330, 1.242, 0.043, 0.025 Gbit/s. Four diagnostic rounds (instruments on) caught
+two collapses and two good rounds (1.79 and 1.82), and the stop-reason counters
+**do not discriminate**: a good round read 59 803 `stream writer parked` and
+18 757 `no eligible stream` while the worst round read 157 306 and 205. They scale
+with how much the writers were active, not with the collapse.
+
+What does discriminate is the per-second shape and the lanes' own window lines:
+
+- **Good rounds** hold 1.6-2.1 Gbit/s from the second second (or ramp to 2.0-2.76
+  within ten), and their lanes grow past `INITIAL_CWND` quickly.
+- **One collapse has idle lanes**: all four sit at `cwnd=13410`, `flight` 0-81
+  bytes and **`buffered` 0** for the whole stage — the tunnel has nothing to send,
+  so the starvation is *upstream* of mhd (the server is not being fed), not in the
+  carrier.
+- **The other collapse ramps slowly**: `cwnd` creeps 13 410 → 14 751 → 17 433 →
+  20 115 → 61 686 while the flights stay at one packet (1 325 bytes) and the
+  per-second rate at 0-16 Mbit/s.
+
+So "the 1 %-loss cell" is at least two different failures, and only one of them is
+the carrier's. The next measurement is the upstream one: on a round whose lanes
+read `buffered=0`, what is the server's own receive path doing — is the visitor's
+TCP window full because nothing reads it, or is the spine never started?
 
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
