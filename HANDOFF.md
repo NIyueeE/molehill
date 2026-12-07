@@ -2643,6 +2643,30 @@ what a partially copied transfer does when the new path fails. That is the hones
 next step, and it is why this version ships without a carrier gain rather than
 with a change that measured level.
 
+**Two more measurements, and they close the last doors (2026-12-07).**
+
+- **The quiet-lane reservation does not reproduce either.** That is the one
+  carrier change this session landed (`5589151`: a bulk open leaves one tunnel
+  without bulk). Paired against the binary before it, four rounds, same run:
+  throughput 7.97 against 7.60 Gbit/s (ranges overlap), interactive p99 **1.81
+  against 1.68 ms**, worst sample 3.23 against 2.79 with one round at 9.31. Its
+  original run read p99 1.72 against 1.78 and worst 2.48 against 4.22, so today it
+  is inside the scatter too. It stays in the tree because it costs nothing and
+  protects the isolation the mix depends on, not because it is a measured gain.
+- **Where the bulk streams actually go.** A DEBUG line on every placement (since
+  reverted) put 1 690 open calls on the lossy cell: **951 landed on the kernel
+  tunnels and 748 on the datagram ones**, and **every one of them had
+  `bulk=false`** — the class policy never fired for a bulk stream in the entire
+  run, because `class_of` needs observations and the bulk service's streams all
+  opened before the first window closed. Placement is therefore "least loaded",
+  which at cold start means "whatever exists at that instant", and the bytes stay
+  where they first landed.
+- **The shipped default on the worst path.** `loss5@tunnel`, two rounds: **0.0002
+  Gbit/s** with `slo_broken=1`. A kernel-pinned pool carries 0.401 Gbit/s on the
+  same cell. That is the product weakness the carrier scheduler was meant to
+  close, and it is 2 000x — which is exactly why a policy that cannot move a
+  running stream cannot close it.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
