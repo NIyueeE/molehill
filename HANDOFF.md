@@ -2690,6 +2690,29 @@ width staying fixed at one is therefore correct as it stands, and the guard test
 that says so keeps its reason — now with a measurement behind it instead of an
 argument about reordering.
 
+**Starting on the kernel carrier, measured twice, and rejected on the project's
+own priority (2026-12-07).** One knob — `MOLEHILL_CARRIER_PREFER=tcp`, which only
+changes the order the pool tries the carriers in while the mix stays free to add
+datagram tunnels — prices the whole question in two runs, four rounds each:
+
+| `clean`, 4 rounds | shipped (mhd first) | kernel first | kernel first + a quiet mhd lane |
+|---|---|---|---|
+| throughput | 8.64 (7.87-8.92) | **14.54** (14.14-17.04) | **16.70** (14.65-17.18) |
+| CPU per carried Gbit | 0.884 | **0.581** | **0.594** |
+| interactive p99 | **1.73 ms** | 13.32 (2.09-70.37) | 72.77 (27.15-89.50) |
+| worst sample | 2.99 ms | 68.59 | 132.28 |
+
+The throughput is real and large — **up to +93 % for two thirds of the CPU** — and
+so is the tail: 13 ms, and 73 ms once a quiet lane was dialled beside the pool,
+which is *worse* than without it. That is the whole finding in one table: on a
+mixed session the kernel carrier's head-of-line behaviour between bulk and
+interactive is what the datagram carrier exists to avoid, and a separate quiet
+tunnel does not buy it back, because the interactive flows that arrive before that
+tunnel exists have already queued behind bulk and every later one shares the same
+TCP connections' queues. This project orders latency first, so the order stays as
+it is; a deployment that knows its traffic is bulk gets the 14-17 Gbit/s by
+pinning `MOLEHILL_DATA_CARRIER=tcp`.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
