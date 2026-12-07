@@ -16,8 +16,8 @@
 //! ```
 //!
 //! How wide a new group is comes from the server's [`StripePlan`]: one target
-//! shared by every pairing of that server, grown when a group reports path
-//! backpressure and never shrunk. A group that ends has to take its channels
+//! shared by every pairing of that server. The width is decided at pairing and
+//! never adapts (see [`StripePlan`]). A group that ends has to take its channels
 //! with it — the receive direction owns its readers, and a group the server
 //! abandoned before forwarding is released on the client (`StripeGroups::release`)
 //! — because the channels are pool capacity either way.
@@ -182,7 +182,7 @@ const STRIPE_GROUP_TTL: Duration = Duration::from_secs(60);
 pub const STRIPE_COUNT_ENV: &str = "MOLEHILL_STRIPE_COUNT";
 
 /// The initial stripe target, settable by an in-process test before it starts
-/// a server. Production starts at one and grows on backpressure; this hook is
+/// a server. Production starts at one and the width never adapts; this hook is
 /// how the striped tests keep a known group width without a configuration key.
 static INITIAL_STRIPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 

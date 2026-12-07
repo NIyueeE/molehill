@@ -514,7 +514,7 @@ async fn wait_for_a_stream_on_every_stripe_tunnel(deadline: Duration) -> Result<
 async fn striped_data_channels() -> Result<()> {
     init();
     // The pool's four tunnels are this scenario's structural claim; the
-    // production default starts at one stripe and grows under backpressure.
+    // production default starts at one stripe and that width never adapts.
     molehill_rathole::set_initial_stripes(4);
 
     spawn_tcp_backends();

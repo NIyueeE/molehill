@@ -812,7 +812,7 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "server.data.stripe_count",
         "v0.11.2",
-        "striping is dynamic now: it starts at one data channel per visitor and grows under backpressure; remove the key",
+        "a visitor's group starts on one data channel and its width never adapts; remove the key",
     ),
     (
         "client.services.*.udp_workers",
