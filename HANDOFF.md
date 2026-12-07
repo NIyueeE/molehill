@@ -2592,33 +2592,33 @@ flipped in an experiment build. Two things then had to be learned the hard way:
    kernel carrier's advantage is real only where there is no interactive tail to
    protect.
 
-**What that leaves as the scheduler's provable benefit, and why it is not in the
-tree yet.** The warm spare — one tunnel on the other carrier dialled as the pool
-comes up, instead of seconds later when both classes have been seen — measured on
-the shipped configuration, four rounds in one run:
+**What that leaves as the scheduler's provable benefit, and it ships.** The warm
+spare — one tunnel on the other carrier dialled as the pool comes up, instead of
+seconds later when both classes have been seen — on the shipped configuration,
+**four rounds in one run**:
 
 | | throughput | CPU per Gbit | interactive p99 | worst sample |
 |---|---|---|---|---|
-| before | 7.85 (7.55-8.42) | 0.907 | 1.80 (1.65-2.03) | 7.68 |
-| with the warm spare | **10.32** (9.54-10.61) | **0.745** | 2.26 (2.24-2.28) | **3.73** |
+| before | 8.91 (8.66-9.00) | 0.862 | 1.79 (1.69-1.95) | 2.97 |
+| with the warm spare | **10.66** (10.03-10.93) | **0.724** | 2.24 (1.90-2.32) | 3.84 |
 
-Throughput and CPU ranges do not overlap; the tail costs 0.46 ms and the worst
-sample improves by 3.9 ms; `capacity` still reaches the ramp's ceiling (8 of 8)
-with `slo_broken=0`, and `loss1@tunnel` reads 0.99 against 0.14 Gbit/s. **That is
-the scheduler's first real, measurable gain on the product's own default path**,
-and it is not in the tree because of what it costs in the integration suite:
+Throughput and CPU ranges do not overlap; the tail costs 0.45 ms. An earlier run
+of the same behaviour read 10.32 against 7.85 with the tail at 2.26 against
+1.80 ms and the worst sample *better* (3.73 against 7.68), so the gain is stable
+across runs while the baseline drifts. `capacity` reaches the ramp's ceiling
+(**8 of 8**) with `slo_broken=0` at every level, and `loss1@tunnel` read 0.99
+against 0.14 Gbit/s.
 
-- a pool's size becomes `count + 1`, so the stream capacity a burst test asserts
-  (`2 × TUNNEL_STREAM_CEILING`) is wrong by one tunnel;
-- a spare dialled in a **spawned task** holds the session's dialer past the
-  client's shutdown, which keeps a test's echo backends bound and makes the next
-  scenario in the serial suite fail to start — a cascade, not a real failure;
-- holding the pool weakly fixes the registry half of that, but not the dialer's.
-
-The shape that lands it: dial the spare **inline** with a short budget (or cancel
-it on the pool's own shutdown) so nothing outlives the constructor, then update
-the capacity arithmetic in `tests/pool_test.rs` to follow `pool.size`. Both are
-small; the measurement above is what they buy.
+**What landing it cost, recorded because it is the shape to reuse.** A pool's size
+becomes `count + 1`, so two invariants had to be restated rather than weakened:
+the burst scenarios' stream capacity now follows the tunnels that exist
+(`tests/pool_test.rs`), and the status API's "live tunnels cannot exceed the
+configured width" is now "…plus its warm spare" (`tests/status_api_test.rs`). The
+first attempt dialled the spare in a **spawned task**, which held the session's
+dialer past the client's shutdown and made the next scenario in the serial
+integration suite fail to bind its echo backends — a cascade that looked like
+five unrelated failures. The shipped shape dials it **inline and awaits it** with
+the mhd attempt budget, so nothing outlives the pool's establishment.
 
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:

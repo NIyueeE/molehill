@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A pool now dials one **warm tunnel on the other carrier** as it comes up. The
+  mix's quiet lane — a tunnel no bulk stream occupies, which a conversational open
+  prefers — used to be dialled only once the session had been seen carrying both
+  kinds, which is seconds after the first visitor, so an early interactive open
+  raced that dial. A pool of one tunnel is unchanged, and the spare is dialled
+  inline and awaited, so nothing outlives the pool's own establishment. Measured
+  on the model's clean cell, four rounds in one run against the previous binary:
+  **10.66 against 8.91 Gbit/s** for **0.724 against 0.862 s of CPU per carried
+  Gbit**, with the interactive p99 at 2.24 against 1.79 ms. A pool may therefore
+  hold one tunnel more than its configured width, which the pool tests and the
+  status API now state.
 - A stream that cannot make progress no longer holds its lane for ever. One that
   has repaired past the engine's limit with its acknowledged frontier unmoved and
   no new bytes to send — the state a peer that retired the stream leaves behind —
