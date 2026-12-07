@@ -1441,13 +1441,15 @@ What changed, and what it means for a reader of the older table:
   them there is throughput and CPU: the kernel carrier carries 7.74 Gbit/s for
   0.407 s of CPU per Gbit, mhd 0.084 Gbit/s for 13.4 s.
 - **A pool holds one tunnel more than its configured width**: the warm spare, one
-  tunnel on the other carrier dialled as the pool comes up. Its measured value is
-  on the lossy path, not the clean one: on `loss1@tunnel` it takes the default
-  from **0.022 to 1.02 Gbit/s**, and the carrier rule that compares the two
-  carriers doubles that again to **2.08 Gbit/s for 1.80 s of CPU per carried
-  Gbit**, against 37.0 for the default without it (two rounds each, same run,
-  ranges do not overlap). On a clean path the spare is **level** (8.58-8.91
-  against 8.64 Gbit/s, interactive p99 1.63-1.83 against 1.74 ms).
+  tunnel on the other carrier dialled as the pool comes up, so a session holds
+  both carriers at once and the carrier rule has something to compare. Measured
+  over four rounds a cell, same run: **level** on the clean path (8.65 against
+  8.63 Gbit/s, interactive p99 1.81 against 1.68 ms) and **level at the capacity
+  ramp's ceiling** (15.40-15.58 against 15.03-15.35 Gbit/s over its last four
+  levels, the SLO intact at every one of the eight). On `loss1@tunnel` the cell
+  is bimodal for **both** binaries — 1.24 against 1.19 Gbit/s over four rounds —
+  so this page makes no claim there: see the open thread in
+  [HANDOFF](../HANDOFF.md).
 - **A pool that *starts* on the kernel carrier is not the default, and the
   reason is measured**: it carries 1.73× what the default does, and its
   interactive p99 on the same mixed cell reads 25 ms median with rounds at 2.3

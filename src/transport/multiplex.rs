@@ -1432,16 +1432,32 @@ impl TunnelPoolInner {
     /// Bounded by construction: at most one, only while the mix is unsatisfied,
     /// and it is given back by [`TunnelPool::trim_step`] as soon as a tunnel of
     /// the over-represented carrier is idle.
+    /// How many tunnels each carrier holds **in the mix's arithmetic**.
+    ///
+    /// A warm spare is not a member of the split: it exists to give a
+    /// conversational open a quiet lane, and counting it as one of the session's
+    /// tunnels makes `target_mix` compute a split for a pool that is one wider
+    /// than the one the operator configured — measured, that took the capacity
+    /// ramp's ceiling from 15.4 to 12.0 Gbit/s, because a bulk-heavy session
+    /// never reached its kernel-carrier share.
+    fn configured_mix(entries: &[PoolEntry]) -> (usize, usize) {
+        let mhd = entries
+            .iter()
+            .filter(|entry| !entry.spare && entry.carrier == Carrier::Mhd)
+            .count();
+        let tcp = entries
+            .iter()
+            .filter(|entry| !entry.spare && entry.carrier == Carrier::Tcp)
+            .count();
+        (mhd, tcp)
+    }
+
     fn spare_owed(&self, entries: &[PoolEntry], count: usize) -> Option<Carrier> {
         if entries.len() >= count.saturating_add(crate::transport::pool::SPARE_MAX) {
             return None;
         }
         let (mhd_target, tcp_target) = self.stable_target_mix(count)?;
-        let mhd = entries
-            .iter()
-            .filter(|entry| entry.carrier == Carrier::Mhd)
-            .count();
-        let tcp = entries.len().saturating_sub(mhd);
+        let (mhd, tcp) = Self::configured_mix(entries);
         if mhd > mhd_target && tcp < tcp_target {
             Some(Carrier::Tcp)
         } else if tcp > tcp_target && mhd < mhd_target {
@@ -1588,11 +1604,7 @@ impl TunnelPoolInner {
         let Some((mhd_target, tcp_target)) = self.stable_target_mix(total) else {
             return preferred;
         };
-        let mhd = entries
-            .iter()
-            .filter(|entry| entry.carrier == Carrier::Mhd)
-            .count();
-        let tcp = entries.len().saturating_sub(mhd);
+        let (mhd, tcp) = Self::configured_mix(entries);
         if mhd < mhd_target {
             Carrier::Mhd
         } else if tcp < tcp_target {
@@ -3942,12 +3954,10 @@ impl TunnelPool {
         let Some((mhd_target, tcp_target)) = self.inner.stable_target_mix(count) else {
             return false;
         };
-        let mhd = state
-            .entries
-            .iter()
-            .filter(|entry| entry.carrier == Carrier::Mhd)
-            .count();
-        let tcp = state.entries.len().saturating_sub(mhd);
+        // The mix's arithmetic excludes the warm spare (see `configured_mix`), and
+        // so does the trim: the spare is the quiet lane, not a tunnel the mix
+        // bought and may give back.
+        let (mhd, tcp) = TunnelPoolInner::configured_mix(&state.entries);
         let over = if mhd > mhd_target {
             Carrier::Mhd
         } else if tcp > tcp_target {

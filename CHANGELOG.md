@@ -47,24 +47,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A pool now dials one **warm tunnel on the other carrier** as it comes up, and
-  the pool's carrier rule moves the pool to whichever carrier is actually
-  carrying. The mix's quiet lane — a tunnel no bulk stream occupies, which a
-  conversational open prefers — used to be dialled only once the session had been
-  seen carrying both kinds, seconds after the first visitor; it now exists before
-  the first visitor, which is also what gives the pool a second carrier to
-  compare. A pool of one tunnel is unchanged, and a pool may therefore hold one
-  connection more than `[client.data].tunnels` says.
-- The carrier rule now compares the two carriers by **delivered bytes per
-  tunnel**, not by the sender's retransmit share, which is rate-dependent. It
-  moves the pool when the other carrier's tunnels each carried at least twice
-  this carrier's mean, over two agreeing windows, and only on a pool that moved
-  at least a megabyte. `MOLEHILL_CARRIER_GAP_RULE=0` turns it off. Measured on
-  the model's 1 %-loss tunnel cell, two rounds each in one run: **2.08 against
-  0.022 Gbit/s** for **1.80 against 37.0 s of CPU per carried Gbit**, with the
-  spare alone at 1.02. On a clean path the rule never fires and the spare is
-  level (8.58-8.91 against 8.64 Gbit/s, interactive p99 1.63-1.83 against
-  1.74 ms).
+- A pool now dials one **warm tunnel on the other carrier** as it comes up, so a
+  session holds both carriers at once. The mix's quiet lane — a tunnel no bulk
+  stream occupies, which a conversational open prefers — used to be dialled only
+  once the session had been seen carrying both kinds, seconds after the first
+  visitor. A pool of one tunnel is unchanged, and a pool may therefore hold one
+  connection more than `[client.data].tunnels` says. The spare is **not** counted
+  in the pool's carrier arithmetic: it is a quiet lane, not a member of the split.
+- The carrier rule gains a comparison of the two carriers by **delivered bytes per
+  tunnel**, rather than the sender's retransmit share, which is rate-dependent. It
+  moves the pool when the other carrier's tunnels each carried at least twice this
+  carrier's mean, over two agreeing windows, and only on a pool that moved at least
+  a megabyte. `MOLEHILL_CARRIER_GAP_RULE=0` turns it off.
+- Measured over four rounds a cell, same run: the pool is **level** on the clean
+  path (8.65 against 8.63 Gbit/s, interactive p99 1.81 against 1.68 ms) and
+  **level at the capacity ramp's ceiling** (15.40-15.58 against 15.03-15.35 Gbit/s
+  over its last four levels, the SLO intact at all eight).
 
 - The bench records which carrier carried each cell. A staged or capacity
   cell's evidence now carries `carrier`: the endpoint's carrier at both edges

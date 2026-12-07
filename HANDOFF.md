@@ -2604,6 +2604,35 @@ against 8.64). The table below is what was claimed, not what holds:
 
 The value the spare actually has is on the lossy path, in the section above.
 
+**What the spare is actually worth, measured four rounds a cell (2026-12-07).**
+
+| cell | before | with the spare + rule |
+|---|---|---|
+| `clean` throughput | 8.63 (7.69-9.09) | 8.65 (8.27-8.85) |
+| `clean` interactive p99 | 1.68 ms (1.38-1.86) | 1.81 (1.75-1.91) |
+| capacity L5-L8 | 15.03-15.35 Gbit/s | **15.40-15.58**, `slo_broken=0` at all eight |
+| `loss1@tunnel` | 1.19 (0.233-2.36) | 1.24 (0.039-2.13) |
+
+So: **level on the clean path and at the capacity ceiling, and no claim on the
+lossy one.** The capacity ceiling matters because the first version of this
+change *did* regress it, from 15.4 to 12.0 Gbit/s, and the cause was the spare
+being counted in the mix's arithmetic: `target_mix(total)` with `total = count+1`
+computes a split for a pool one wider than the operator configured, so a
+bulk-heavy session never reached its kernel-carrier share. Excluding the spare
+from `configured_mix` (and from the trim's arithmetic) restored the ceiling.
+
+**The lossy cell is bimodal for both binaries, and this is the honest open
+thread.** Over the same session the *same* before-binary read 0.022 Gbit/s in one
+run (0.0115-0.0322, two rounds) and 1.19 in the next (four rounds), and an
+intermediate run gave `after` 2.08 while the mix fix gave 1.24 — the cell's
+outcome depends on whether the datagram carrier happens to collapse, which varies
+run to run on this host. The carrier rule fired **zero** times in the four-round
+lossy run, which is the thing to explain before claiming anything there: either
+its floors are too strict for a path where the incumbent carrier delivers ~0, or
+the mix has already balanced the pool before the rule can act. The instrument for
+that is a debug line of the per-carrier means in every window, and it is the next
+step for this thread.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
