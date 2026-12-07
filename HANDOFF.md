@@ -2713,6 +2713,27 @@ TCP connections' queues. This project orders latency first, so the order stays a
 it is; a deployment that knows its traffic is bulk gets the 14-17 Gbit/s by
 pinning `MOLEHILL_DATA_CARRIER=tcp`.
 
+**The last idea — a carrier that confirms nothing is dead — measured, and
+reverted (2026-12-07).** The one failure the shipped default keeps recording is
+`loss5@tunnel` at 0.0002 Gbit/s with the SLO broken, where every tunnel is alive
+and the path delivers nothing. `carrier_stall_step` judged that directly: bytes
+the forwarding code **handed** the carrier against bytes the peer's application
+**confirmed**, three agreeing two-second windows, then it moved the choice to the
+kernel carrier and dropped the stalled tunnels.
+
+Two runs on that cell, two rounds each, with thresholds fitted to it (32 KiB
+handed, 8 KiB confirmed): throughput 0.075 against 0.086 Gbit/s, the rule fired
+**zero** times, `slo_broken=1` on both arms. The reason is visible in the
+numbers — that cell's *median* round is slow but very much carrying (10 MB in a
+window, 3 000x the threshold), so the rule only has anything to say in the
+collapsed rounds, and there it must drop live tunnels, after which the sample
+reads what a reset reads.
+
+It is reverted rather than shipped behind an off switch, because it cannot tell
+"the path is dead" from "the peer's application is slow": a blocked backend
+reader produces exactly the same gap. A guard that fires on a healthy path to
+fix a cell it cannot improve is worse than the bug it was written for.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
