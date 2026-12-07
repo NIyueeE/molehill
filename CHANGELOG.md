@@ -47,23 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A pool now dials one **warm tunnel on the other carrier** as it comes up, so a
-  session holds both carriers at once. The mix's quiet lane — a tunnel no bulk
-  stream occupies, which a conversational open prefers — used to be dialled only
-  once the session had been seen carrying both kinds, seconds after the first
-  visitor. A pool of one tunnel is unchanged, and a pool may therefore hold one
-  connection more than `[client.data].tunnels` says. The spare is **not** counted
-  in the pool's carrier arithmetic: it is a quiet lane, not a member of the split.
-- The carrier rule gains a comparison of the two carriers by **delivered bytes per
-  tunnel**, rather than the sender's retransmit share, which is rate-dependent. It
-  moves the pool when the other carrier's tunnels each carried at least twice this
-  carrier's mean, over two agreeing windows, and only on a pool that moved at least
-  a megabyte. `MOLEHILL_CARRIER_GAP_RULE=0` turns it off.
-- Measured over four rounds a cell, same run: the pool is **level** on the clean
-  path (8.65 against 8.63 Gbit/s, interactive p99 1.81 against 1.68 ms) and
-  **level at the capacity ramp's ceiling** (15.40-15.58 against 15.03-15.35 Gbit/s
-  over its last four levels, the SLO intact at all eight).
-
 - The bench records which carrier carried each cell. A staged or capacity
   cell's evidence now carries `carrier`: the endpoint's carrier at both edges
   of its window, the L4 pool's size per carrier, and the fallback, switch,

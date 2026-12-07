@@ -152,11 +152,9 @@ async fn the_report_carries_the_pool_registry() -> Result<()> {
             pool["configured"]["size"].as_u64().unwrap_or(0),
         );
         assert_eq!(pool["actual"]["session_up"], true);
-        // A pool may hold one warm spare (plus the mix's own) beside its
-        // configured width; it may never hold fewer configured tunnels than that.
         assert!(
-            size <= count + 2,
-            "live tunnels above the configured width plus its spares: {pool}"
+            size <= count,
+            "live tunnels above the configured width: {pool}"
         );
         let tunnels = pool["actual"]["tunnels"].as_array().map_or(0, Vec::len);
         assert!(

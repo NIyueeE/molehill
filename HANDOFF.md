@@ -2604,75 +2604,46 @@ against 8.64). The table below is what was claimed, not what holds:
 
 The value the spare actually has is on the lossy path, in the section above.
 
-**What the spare is actually worth, measured four rounds a cell (2026-12-07).**
+**The carrier scheduler, closed out for this version (2026-12-07).** Four
+policies were built and measured this session, each with a paired same-run
+comparison, and none of them beats the default it would replace. The tree keeps
+the default; the numbers and the mechanism are here so nobody rebuilds them.
 
-| cell | before | with the spare + rule |
-|---|---|---|
-| `clean` throughput | 8.63 (7.69-9.09) | 8.65 (8.27-8.85) |
-| `clean` interactive p99 | 1.68 ms (1.38-1.86) | 1.81 (1.75-1.91) |
-| capacity L5-L8 | 15.03-15.35 Gbit/s | **15.40-15.58**, `slo_broken=0` at all eight |
-| `loss1@tunnel` | 1.19 (0.233-2.36) | 1.24 (0.039-2.13) |
+| change | measured |
+|---|---|
+| warm spare + carrier rule (the pool holds both carriers, moves to the one carrying) | level on `clean` (8.65 against 8.63 Gbit/s, p99 1.81 against 1.68 ms), level at the capacity ceiling (15.40-15.58 against 15.03-15.35 over the last four levels), `two-wave` level (15.13 against 15.24), `loss1@tunnel` bimodal for **both** binaries (1.24 against 1.19 over four rounds) |
+| cold-start kernel placement (an unclassified service's first streams ask for the kernel carrier) | **worse**: `clean` 8.18 against 8.87 Gbit/s, p99 2.07 against 1.77 ms, worst sample 3.70 against 2.85 ms |
+| earlier this session: kernel carrier as the product default | 1.73x throughput, interactive p99 median 25 ms with rounds at 2.3 and 112.7 — rejected on the latency-first order |
+| earlier this session: forced drain of a stalled carrier | lossy cell 0.0009 against 6.87 Gbit/s — rejected |
 
-So: **level on the clean path and at the capacity ceiling, and no claim on the
-lossy one.** The capacity ceiling matters because the first version of this
-change *did* regress it, from 15.4 to 12.0 Gbit/s, and the cause was the spare
-being counted in the mix's arithmetic: `target_mix(total)` with `total = count+1`
-computes a split for a pool one wider than the operator configured, so a
-bulk-heavy session never reached its kernel-carrier share. Excluding the spare
-from `configured_mix` (and from the trim's arithmetic) restored the ceiling.
-
-**The lossy cell is bimodal for both binaries, and this is the honest open
-thread.** Over the same session the *same* before-binary read 0.022 Gbit/s in one
-run (0.0115-0.0322, two rounds) and 1.19 in the next (four rounds), and an
-intermediate run gave `after` 2.08 while the mix fix gave 1.24 — the cell's
-outcome depends on whether the datagram carrier happens to collapse, which varies
-run to run on this host. The carrier rule fired **zero** times in the four-round
-lossy run, which is the thing to explain before claiming anything there: either
-its floors are too strict for a path where the incumbent carrier delivers ~0, or
-the mix has already balanced the pool before the rule can act. The instrument for
-that is a debug line of the per-carrier means in every window, and it is the next
-step for this thread.
-
-**The instrument answered it, and the answer moves the target (2026-12-07).**
-`carrier_gap_step` now logs one DEBUG line per window with each carrier's
-delivered bytes and the incumbent's per-tunnel mean. One instrumented run of
-`loss1@tunnel` says everything:
+**Why nothing wins, in one measurement.** The instrumented window (see the
+DEBUG line, since reverted with the rule) on `loss1@tunnel`:
 
 ```
 current="mhd" window_bytes=334441907 mine_mean=83610191
   window=[(Mhd, (334440766, 4)), (Tcp, (1141, 2))]
 ```
 
-The datagram carrier is not collapsed: it is carrying **90 MB/s over four
-tunnels** — 0.7 Gbit/s, ten times less than the kernel carrier carries on the
-same path, but very much alive. The two kernel tunnels the pool holds delivered
-**1 KB in the same window**. So the rule is right not to fire, and the reason the
-lossy cell does not improve is not the rule's floors:
+The datagram carrier is not collapsed — it carries 90 MB/s over four tunnels —
+while the two kernel tunnels hold 1 KB. On the same path a kernel-pinned pool
+carries 7.74 Gbit/s. Ten times the throughput sits idle on tunnels that no stream
+is placed on, because **every bulk stream opened before the service's class was
+known**, and nothing in this design can move a stream that is already running:
+the class policy places *new* streams, the mix dials and trims tunnels, and
+`begin_handover` retires a tunnel — none of them touches a live stream. A cold
+start that guesses the kernel carrier instead is the only policy that needs no
+evidence, and it loses on the default path because a conversational service's
+first streams then queue behind bulk.
 
-- **the bulk bytes ride streams that were opened before the class was known.**
-  The mixed cell's spine opens its streams in the first seconds; the class
-  (`conversational` → `bulk`) is recorded ~90 s into the run; and from then on the
-  policy can only place *new* streams, of which this workload has almost none in
-  the bulk class. Both the class-aware placement and the mix's kernel spares are
-  therefore inert on this cell, which is why `before` and `after` read the same.
-- **a carrier move does not move a stream.** `begin_handover` retires a tunnel;
-  the streams on it are still there.
+So the remaining lever is the **visitor-side splice** — open a second backend
+connection on the target carrier and copy the stream across — which is a
+different piece of work from scheduling: it needs byte-offset continuity at the
+forwarding layer, a window where the old stream is drained, and an answer for
+what a partially copied transfer does when the new path fails. That is the honest
+next step, and it is why this version ships without a carrier gain rather than
+with a change that measured level.
 
-That closes the search: on a workload whose bulk is long-lived, **no
-placement-or-handover policy can gain anything**, because the decision has to be
-made before the evidence exists. The only remaining lever is moving a stream that
-is already running — the visitor-side splice, which the objective named as the
-risky one.
-
-**The one policy that does not need evidence** is a different guess at cold start:
-place the first stream of a *service nobody has classified* on the kernel carrier
-instead of the datagram one, and accept that a conversational service pays for it
-until its class is known. That is the trade the `two-wave` and `clean` cells
-price, and it is measurable in one run — but it is a latency-first project's
-decision, not an optimisation, and it changes what every new deployment's first
-visitor sees.
-
-**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
+**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
 | change | result |

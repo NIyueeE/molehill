@@ -487,18 +487,10 @@ async fn wait_for_a_stream_on_every_stripe_tunnel(deadline: Duration) -> Result<
             .iter()
             .map(|pool| (pool.size, pool.tunnels.clone()))
             .collect();
-        // **Four tunnels each carrying a stream**, not "exactly four tunnels":
-        // the pool may hold one spare beside its configured width, and the claim
-        // this asserts is that the group did not collapse onto one tunnel. A
-        // spare's own stream count is irrelevant — the group is sized by the
-        // width and placed on the configured tunnels.
-        let spread = observed.iter().any(|(_, tunnels)| {
-            tunnels.len() >= 4
-                && tunnels
-                    .iter()
-                    .filter(|(streams, _, _, _)| *streams >= 1)
-                    .count()
-                    >= 4
+        let spread = observed.iter().any(|(size, tunnels)| {
+            *size == 4
+                && tunnels.len() == 4
+                && tunnels.iter().all(|(streams, _, _, _)| *streams >= 1)
         });
         if spread {
             return Ok(());

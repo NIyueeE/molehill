@@ -78,28 +78,6 @@ const VALVE_LOAD: usize = 8;
 // scenario fail, and the file can say exactly what it measured.
 const STATS_BACKEND: &str = POOL_BACKEND_A;
 
-/// Whether a pool holds its configured tunnels and nothing but the spares it is
-/// allowed beside them.
-///
-/// The warm spare is part of the pool now — one tunnel on the *other* carrier,
-/// established with the pool so the mix's quiet lane exists before the first
-/// visitor — so "at its count" means `count` up to `count + 2` (the mix may hold
-/// spares of its own), and every one of the configured tunnels must be there.
-fn at_count(pool: &molehill_rathole::PoolSnapshot) -> bool {
-    if pool.size < pool.count {
-        return false;
-    }
-    if pool.size > pool.count.saturating_add(2) {
-        return false;
-    }
-    let own = pool
-        .tunnels
-        .iter()
-        .filter(|(_, _, _, carrier)| carrier.as_str() == pool.carrier)
-        .count();
-    own >= pool.count
-}
-
 fn init() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -224,8 +202,8 @@ async fn one_pool_serves_two_services_of_one_session() -> Result<()> {
         pool.size >= 1 && pool.streams() > 0,
         "the pool must be serving both services' channels: {pool:?}"
     );
-    assert!(
-        at_count(pool),
+    assert_eq!(
+        pool.size, pool.count,
         "a pinned pool holds exactly the count it was configured with: {pool:?}"
     );
 
@@ -297,7 +275,7 @@ async fn udp_source_port_survives_a_pinned_pool() -> Result<()> {
         probe_udp(&conn).await?;
         settle(0.4).await;
         if let Some(pool) = molehill_rathole::live_pools().first()
-            && at_count(pool)
+            && pool.size == pool.count
             && pool.pinned() > 0
         {
             complete = Some(pool.clone());
@@ -327,8 +305,8 @@ async fn udp_source_port_survives_a_pinned_pool() -> Result<()> {
             pool.pinned() > 0,
             "a live peer must keep its tunnel pinned: {pool:?}"
         );
-        assert!(
-            at_count(pool),
+        assert_eq!(
+            pool.size, pool.count,
             "a pinned pool must not resize around the pinned peer: {pool:?}"
         );
         assert_eq!(
@@ -417,9 +395,7 @@ async fn a_burst_past_the_stream_cap_never_costs_a_tunnel() -> Result<()> {
     // Past what both tunnels of the pinned pool may place: the visitors beyond
     // `count x ceiling` have nowhere to go, and the pool may not grow to give
     // them one.
-    // The pool's configured tunnels plus the spares it may hold beside them:
-    // capacity follows the tunnels that exist, not a constant.
-    let capacity = POOL_STREAM_CEILING * 4;
+    let capacity = POOL_STREAM_CEILING * 2;
     let burst = capacity + 8;
     let mut held = Vec::with_capacity(burst);
     for _ in 0..burst {
@@ -469,8 +445,8 @@ async fn a_burst_past_the_stream_cap_never_costs_a_tunnel() -> Result<()> {
     let pool = pools
         .first()
         .unwrap_or_else(|| panic!("the pool exists once its service is up"));
-    assert!(
-        at_count(pool),
+    assert_eq!(
+        pool.size, pool.count,
         "the burst must not have grown the pinned pool: {pool:?}"
     );
     assert_eq!(
@@ -534,8 +510,8 @@ async fn a_pinned_pool_starts_at_its_count_and_stays_there() -> Result<()> {
         pool.count, 2,
         "the fixture's `tunnels` is the pool's width: {pool:?}"
     );
-    assert!(
-        at_count(&pool),
+    assert_eq!(
+        pool.size, pool.count,
         "the pool must be established at its count before the first visitor: {pool:?}"
     );
     assert_eq!(
@@ -568,8 +544,8 @@ async fn a_pinned_pool_starts_at_its_count_and_stays_there() -> Result<()> {
     let pool = pools
         .first()
         .unwrap_or_else(|| panic!("the pool exists once its service is up"));
-    assert!(
-        at_count(pool),
+    assert_eq!(
+        pool.size, pool.count,
         "{LOAD_STREAMS} concurrent visitors must not move a pinned pool: {pool:?}"
     );
     assert_eq!(
@@ -587,8 +563,8 @@ async fn a_pinned_pool_starts_at_its_count_and_stays_there() -> Result<()> {
         let pool = pools
             .first()
             .unwrap_or_else(|| panic!("the pool exists for its service's lifetime"));
-        assert!(
-            at_count(pool),
+        assert_eq!(
+            pool.size, pool.count,
             "an idle pinned pool must not shrink: {pool:?}"
         );
         assert_eq!(
@@ -1416,7 +1392,7 @@ async fn wait_for_pool(
     let deadline = Instant::now() + SETTLE_WINDOW;
     loop {
         if let Some(pool) = this_pool()
-            && at_count(&pool)
+            && pool.size == pool.count
         {
             return pool;
         }
@@ -1582,7 +1558,7 @@ async fn a_live_pool_hands_a_tunnel_over_without_dropping_its_flows() -> Result<
 
     // The pool is whole again: the replacement took the drained tunnel's slot.
     let pool = this_pool().expect("the pool outlives the scenario");
-    assert!(at_count(&pool), "the count is intact: {pool:?}");
+    assert_eq!(pool.size, pool.count, "the count is intact: {pool:?}");
 
     #[expect(
         unsafe_code,

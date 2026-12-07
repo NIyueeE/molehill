@@ -1440,16 +1440,14 @@ What changed, and what it means for a reader of the older table:
   `loss1@tunnel` both carriers read the path's own ~1.1 s tail. What separates
   them there is throughput and CPU: the kernel carrier carries 7.74 Gbit/s for
   0.407 s of CPU per Gbit, mhd 0.084 Gbit/s for 13.4 s.
-- **A pool holds one tunnel more than its configured width**: the warm spare, one
-  tunnel on the other carrier dialled as the pool comes up, so a session holds
-  both carriers at once and the carrier rule has something to compare. Measured
-  over four rounds a cell, same run: **level** on the clean path (8.65 against
-  8.63 Gbit/s, interactive p99 1.81 against 1.68 ms) and **level at the capacity
-  ramp's ceiling** (15.40-15.58 against 15.03-15.35 Gbit/s over its last four
-  levels, the SLO intact at every one of the eight). On `loss1@tunnel` the cell
-  is bimodal for **both** binaries — 1.24 against 1.19 Gbit/s over four rounds —
-  so this page makes no claim there: see the open thread in
-  [HANDOFF](../HANDOFF.md).
+- **The pool's carrier is chosen once and does not move a stream.** The product
+  picks the carrier for a session (mhd, with a fallback to TCP) and places *new*
+  streams by what a service has carried; a stream already running stays on the
+  tunnel it opened on. On a session whose bulk is a few long-lived streams — which
+  is what the mixed cells here model — the carrier decision is therefore made
+  before any evidence exists, and no placement rule can change it afterwards.
+  The pinned-carrier rows above are what a deployment that knows its traffic can
+  get; the automatic path is for the deployments that carry both kinds.
 - **A pool that *starts* on the kernel carrier is not the default, and the
   reason is measured**: it carries 1.73× what the default does, and its
   interactive p99 on the same mixed cell reads 25 ms median with rounds at 2.3
