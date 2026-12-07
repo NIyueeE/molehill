@@ -2524,6 +2524,49 @@ the carrier's. The next measurement is the upstream one: on a round whose lanes
 read `buffered=0`, what is the server's own receive path doing — is the visitor's
 TCP window full because nothing reads it, or is the spine never started?
 
+**The carrier table on this tree, and the scheduler's first measured gain
+(2026-12-07).** Three arms in one run on `ee6cc66`, two rounds a cell:
+
+| | clean throughput | clean p99 | clean CPU/Gbit | `loss1@tunnel` |
+|---|---|---|---|---|
+| kernel, pinned | **13.85** (13.73-13.96) | 2.90 | **0.604** | **7.74** (7.69-7.78) |
+| mhd, pinned | 8.85 (8.81-8.90) | 3.06 | 0.870 | 0.084 (0.079-0.089) |
+| the shipped default | 8.05 (7.42-8.67) | **1.93** | 0.911 | 0.045 (0.031-0.060) |
+
+So on this tree the kernel carrier is better on **both** cells and on both
+throughput and CPU, with a level tail — the old table's "mhd wins the lossy tail
+by 11×" and "the kernel carrier's clean tail is 6.7× worse" were both measured
+before the deadlock fix and do not reproduce. A pool that *starts* on the kernel
+carrier (`first_carrier` → `Tcp`, an experiment build) reads **14.43 Gbit/s at
+0.647 s/Gbit** on the clean cell and **5.88 Gbit/s** on the lossy one — the
+shipped default's 1.8× and 137× — but its interactive p99 is **59.6 ms**
+(20.2 and 98.9), because with every tunnel carrying bulk there is no quiet lane
+for a small flow: the placement line reads `mean_spread=0`.
+
+**The fix for that, and what it measures.** A bulk open now leaves the last
+bulk-free serving tunnel alone when the session carries something conversational
+(`reserve`, `carries_conversational`), so the existing `prefer_quiet` preference
+has something to find. Measured on the clean cell, four arms in one run:
+
+| arm | throughput | interactive p99 | worst sample | CPU/Gbit |
+|---|---|---|---|---|
+| shipped default | 8.13 (7.42-8.83) | 1.78 | 4.22 | 0.887 |
+| + quiet lane | 8.26 (7.58-8.95) | **1.72** | **2.48** | 0.882 |
+| kernel start | **14.43** | 59.6 (20.2 / 98.9) | 125.0 | 0.647 |
+| kernel start + quiet lane | 13.87 (13.81-13.93) | 14.1 (2.38 / 25.9) | 30.3 | **0.596** |
+
+The reservation is a strict gain on the shipped configuration — better tail,
+better worst sample, level throughput — and `capacity` still reaches its ceiling
+(**8 of 8**) with `slo_broken=0` at every level. With the kernel start it takes
+the tail from 59.6 to 14.1 ms and one of its two rounds is already 2.38 ms; the
+other is not, and the reason is visible in the diagnostic: the quiet lane is the
+*other carrier's spare*, which the mix dials only once both classes have been
+seen, so an early interactive open races that dial. **The next change is to dial
+one warm spare on the other carrier when the pool is established** — with that,
+the kernel start becomes landable under this project's latency-first order, and
+the scheduler's benefit stops being a guard and becomes a number: 1.7× the clean
+throughput at two thirds of the CPU, with the tail the default has today.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

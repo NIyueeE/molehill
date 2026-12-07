@@ -1232,6 +1232,23 @@ impl PoolShared {
                 crate::transport::pool::TrafficProfile::class,
             )
     }
+
+    /// Whether any service this session has watched is **not** bulk.
+    ///
+    /// It is what makes the pool keep one tunnel free of bulk streams: a
+    /// conversational open already prefers a tunnel no bulk stream occupies
+    /// (`prefer_quiet`), and that is only worth anything if such a tunnel exists.
+    /// Measured with the pool on the kernel carrier: every tunnel carried bulk,
+    /// the placement line read `mean_spread=0` (the choice was degenerate), and
+    /// the interactive tail was 8-13 ms p99 with a 67-80 ms maximum — one
+    /// saturated TCP tunnel's queue in front of a small flow (`HANDOFF.md` §C).
+    fn carries_conversational(&self) -> bool {
+        self.profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|profile| profile.class() != crate::transport::pool::ServiceClass::Bulk)
+    }
 }
 
 /// The client's UDP pin accounting, shared by every hub of the pools a
@@ -2707,7 +2724,8 @@ impl TunnelPool {
         // while buying the capacity ramp 69 → 2 ms (§4.509).
         let prefer_quiet = class == Some(crate::transport::pool::ServiceClass::Conversational);
         let bulk = class == Some(crate::transport::pool::ServiceClass::Bulk);
-        let Some(reservation) = self.reserve(prefer, prefer_quiet, &[], &avoid, ceiling) else {
+        let Some(reservation) = self.reserve(prefer, prefer_quiet, bulk, &[], &avoid, ceiling)
+        else {
             // Nothing under the ceiling. An empty pool is a different failure
             // from a full one — the dialer could not bring a tunnel up — and
             // reporting it as `AtCapacity` would blame the load for the
@@ -2725,14 +2743,15 @@ impl TunnelPool {
             // between would be lost and this open would sleep out the budget.
             freed.as_mut().enable();
             if self
-                .reserve(prefer, prefer_quiet, &[], &avoid, ceiling)
+                .reserve(prefer, prefer_quiet, bulk, &[], &avoid, ceiling)
                 .is_none()
             {
                 let before = std::time::Instant::now();
                 let _ = tokio::time::timeout(crate::transport::pool::CAPACITY_WAIT, freed).await;
                 waited = before.elapsed();
             }
-            let Some(reservation) = self.reserve(prefer, prefer_quiet, &[], &avoid, ceiling) else {
+            let Some(reservation) = self.reserve(prefer, prefer_quiet, bulk, &[], &avoid, ceiling)
+            else {
                 // The final refusal: every serving tunnel is at the ceiling,
                 // and no stream retired inside the budget. During a handover,
                 // this is short-lived placement pressure, not pool saturation.
@@ -2937,6 +2956,7 @@ impl TunnelPool {
         &self,
         prefer: Option<Carrier>,
         prefer_quiet: bool,
+        bulk: bool,
         tried: &[usize],
         avoid: &[usize],
         ceiling: usize,
@@ -2986,6 +3006,40 @@ impl TunnelPool {
             });
             order = quiet;
             order.extend(busy);
+        }
+        // **A bulk open leaves one tunnel free of bulk.** The conversational
+        // preference above is only worth something if a bulk-free tunnel exists,
+        // and bulk is what takes them all: measured with the pool on the kernel
+        // carrier, every tunnel held a bulk stream, placement read
+        // `mean_spread=0` (the choice was degenerate), and the interactive tail
+        // was 8-13 ms p99 with a 67-80 ms maximum — one TCP tunnel's queue in
+        // front of a small flow. So when the session carries something
+        // conversational and exactly one serving tunnel is still bulk-free, a
+        // bulk open does not take it; with two or more free it may, and a pool of
+        // one tunnel is never constrained.
+        if bulk && !prefer_quiet && self.inner.shared.carries_conversational() {
+            let serving: Vec<usize> = (0..state.entries.len())
+                .filter(|index| {
+                    state
+                        .entries
+                        .get(*index)
+                        .is_some_and(|entry| entry.phase == TunnelPhase::Serving)
+                })
+                .collect();
+            let free: Vec<usize> = serving
+                .iter()
+                .copied()
+                .filter(|index| {
+                    state
+                        .entries
+                        .get(*index)
+                        .is_some_and(|entry| entry.tunnel.counters().bulk_streams() == 0)
+                })
+                .collect();
+            if serving.len() >= 2 && free.len() == 1 {
+                let keep = free[0];
+                order.retain(|index| *index != keep);
+            }
         }
         let carriers: Vec<Carrier> = state.entries.iter().map(|entry| entry.carrier).collect();
         let candidates =
@@ -3141,7 +3195,7 @@ impl TunnelPool {
                 let mut tried = vec![index];
                 let ceiling = self.ceiling();
                 while let Some(mut next) =
-                    self.reserve(prefer, prefer_quiet, &tried, avoid, ceiling)
+                    self.reserve(prefer, prefer_quiet, bulk, &tried, avoid, ceiling)
                 {
                     tried.push(next.index);
                     next.placement.fallback = true;
@@ -7639,5 +7693,50 @@ mod tests {
             COUNT,
             "the replacement is a live member of the pool"
         );
+    }
+
+    /// **A bulk open leaves one tunnel free of bulk.**
+    ///
+    /// The conversational preference (`prefer_quiet`) is only worth something if a
+    /// bulk-free tunnel exists, and bulk is what takes them all. With a session
+    /// that carries both kinds, a bulk open must not take the last bulk-free
+    /// serving tunnel.
+    #[tokio::test]
+    async fn a_bulk_open_leaves_one_tunnel_free_of_bulk() {
+        let (pool, _rxs) = duplex_pool_on(Carrier::Mhd, 2, 2);
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        // The session carries both kinds: one service is watched as bulk, one as
+        // small. A class reading needs a full window of observations, so feed
+        // both enough of them to be classified.
+        for _ in 0..crate::transport::pool::CLASS_WINDOW {
+            pool.inner
+                .shared
+                .note_observation(bulk, crate::transport::pool::Observation::Bulk);
+            pool.inner
+                .shared
+                .note_observation(chat, crate::transport::pool::Observation::Small);
+        }
+        assert!(
+            pool.inner.shared.carries_conversational(),
+            "the session carries a conversational service, which is what arms the rule"
+        );
+        let mut leases = Vec::new();
+        for _ in 0..6 {
+            leases.push(pool.open_stream_for(bulk).await.expect("a bulk open"));
+        }
+        let free = pool
+            .inner
+            .state
+            .lock()
+            .entries
+            .iter()
+            .filter(|entry| entry.tunnel.counters().bulk_streams() == 0)
+            .count();
+        assert!(
+            free >= 1,
+            "six bulk opens over two tunnels leave one of them bulk-free: {free} free"
+        );
+        drop(leases);
     }
 }

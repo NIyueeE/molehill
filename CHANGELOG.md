@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A pool that carries both bulk and conversational services now keeps one tunnel
+  free of bulk streams. A conversational open already preferred a tunnel no bulk
+  stream occupies, but bulk is what takes them all: with every tunnel carrying
+  bulk the placement choice was degenerate and an interactive flow queued behind
+  a saturated tunnel. A bulk open now leaves the last bulk-free serving tunnel
+  alone. Measured on the model's clean cell: the interactive p99 reads 1.72 ms
+  against 1.78 ms and the worst sample 2.48 ms against 4.22 ms, with throughput
+  level; the capacity ramp still reaches its ceiling (8 of 8) with the SLO intact
+  at every level.
 - One wedged stream no longer stops a whole lane. The packet picker's new-data
   branch accepted any stream with something outstanding, including one whose
   only outstanding work was a repair it had already been refused as stuck; it
