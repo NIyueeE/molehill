@@ -2620,6 +2620,19 @@ integration suite fail to bind its echo backends — a cascade that looked like
 five unrelated failures. The shipped shape dials it **inline and awaits it** with
 the mhd attempt budget, so nothing outlives the pool's establishment.
 
+**The 5 %-loss cell, measured on this tree (2026-12-07).** Three arms of one run
+on `loss5@tunnel`: kernel **0.401 Gbit/s** (0.321-0.480) at 0.481 s of CPU per
+Gbit, mhd **0.00015** (0.0001-0.0002), and the product's default — an mhd pool
+with one kernel spare — 0.075 (0.007-0.144). The tails are seconds on all three
+(3 628 / 2 412 / 2 640 ms). So the older table's "mhd wins the tail at 5 % loss and
+ties on throughput" does not reproduce: on a 5 %-loss path the kernel carrier
+carries three orders of magnitude more, and mhd's collapse there is the same
+family as §I's. That is the second reason the scheduler's next move — putting a
+pool on the kernel carrier when the path proves mhd cannot carry it — is worth
+more than the class-based split: on a lossy path the evidence is already in the
+carriers' own delivered bytes, and the probe that compares them is the mechanism
+that exists.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
