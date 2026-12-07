@@ -2661,6 +2661,22 @@ numbers are the reason to finish them rather than to drop them.
    never fired. So the two belong together: the spare is what makes the
    comparison possible, and the comparison is what makes the spare worth having.
 
+**A fourth attempt, and what it rules out (2026-12-07).** The two guards above
+were not enough, so the mix's churn itself was attacked: a **cooldown** between
+shape changes ([`MIX_COOLDOWN`], five seconds, on tokio's clock so a test can
+advance it). It works on the churn — the pool's add/give-back cycles went from
+sub-second to five seconds apart, and the mix's own two-spare test now advances
+the clock to keep its contract — and `striped_data_channels` still fails, with the
+pool at two mhd and two tcp tunnels carrying **no stream at all**. So the
+cooldown is not the missing piece either: the stripe group's opens do not land on
+a pool whose shape is still converging, and the tension is between three contracts
+that the spare puts in conflict — the mix's split (a mixed session shifts tunnels
+to the short carrier), the stripe invariant (a group occupies the configured
+width), and the pool's width promise. Landing the spare needs those three
+reconciled in one design, not another guard; the iteration is in the stash
+(`warm-spare-plus-gap-rule-plus-mix-cooldown`) with the cooldown and both
+measurements.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
