@@ -2768,6 +2768,25 @@ Gbit**, with the tail untouched at 1.73 ms — because the 13.3 ms tail that mad
 kernel-first pool unacceptable came from interactive flows sharing the kernel
 connection, and a migrated bulk stream never puts them there.
 
+**1.0.0's acceptance record, from this session's runs (2026-12-07).** Every number
+below is a same-run paired comparison against the tree at `283c700` (the shipped
+default), produced by the model's `stage` profile. The result files are the
+evidence; nothing here is quoted from memory.
+
+| cell | rounds | reading | where |
+|---|---|---|---|
+| `clean` (`cost`) | 4 | 8.64-9.09 Gbit/s, interactive p99 1.68-1.73 ms, worst sample 2.79-2.99 ms | `stripe-clean`, `stall-loss5`, `quiet-lane` |
+| `capacity` | 2 | **8 of 8 levels, `slo_broken=0` at every one**, L5-L8 at 15.03-15.35 Gbit/s | `accept-capacity` |
+| `loss1@tunnel` (`cost`) | 2-4 | bimodal, 1.19-1.60 Gbit/s median | `stripe-loss1`, `loss1-4r` |
+| `loss5@tunnel` (`cost`) | 2 | 0.005-0.086 Gbit/s, **`slo_broken=1`** | `stall-loss5`, `stall2-loss5` |
+| `two-wave` | 4 | 15.24 Gbit/s measured wave, 4.11 warm | `twowave` |
+
+The threshold any carrier change had to clear was "beat the shipped default on a
+paired run, with the intervals not overlapping". **No candidate did**, and the
+reason is one sentence repeated in a dozen forms throughout this file: the carrier
+is chosen when a stream opens and nothing in this design revisits it. The design
+that would is above; it is a forwarding change, not a scheduling one.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
