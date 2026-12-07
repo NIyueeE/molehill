@@ -1359,7 +1359,7 @@ pub struct TunnelPool {
     inner: std::sync::Arc<TunnelPoolInner>,
 }
 
-pub(crate) struct TunnelPoolInner {
+struct TunnelPoolInner {
     shared: std::sync::Arc<PoolShared>,
     state: parking_lot::Mutex<PoolState>,
     /// Creates a new tunnel for a repair. `None` on a pool built without one.
@@ -1371,33 +1371,6 @@ pub(crate) struct TunnelPoolInner {
 }
 
 impl TunnelPoolInner {
-    /// Take one tunnel dialled beside the pool, on another carrier (see
-    /// [`TunnelPool::add_spare`]). The handle a spawned task holds, so the type
-    /// stays inside this module's own `Arc`.
-    pub(crate) fn add_spare(
-        self: &std::sync::Arc<Self>,
-        tunnel: std::sync::Arc<dyn PoolLane>,
-        shutdown: tokio::sync::watch::Sender<bool>,
-        carrier: Carrier,
-    ) {
-        let mut state = self.state.lock();
-        if state.entries.len()
-            >= state
-                .count
-                .saturating_add(crate::transport::pool::SPARE_MAX)
-        {
-            return;
-        }
-        state.entries.push(PoolEntry {
-            carrier,
-            phase: TunnelPhase::Serving,
-            tunnel,
-            _shutdown: shutdown,
-        });
-        drop(state);
-        self.shared.grown.notify_waiters();
-    }
-
     /// The extra tunnel the mix may hold while it converges on the short
     /// carrier, if it is owed one.
     ///
@@ -1758,24 +1731,6 @@ impl TunnelPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(std::sync::Arc::downgrade(&pool.inner));
         pool
-    }
-
-    /// Take one tunnel that was dialled **beside** the pool, on another carrier.
-    ///
-    /// The mix's quiet lane: a conversational open prefers a tunnel no bulk
-    /// stream occupies, and the spare that gives it one used to be dialled only
-    /// once the session had been seen carrying both kinds — seconds after the
-    /// first visitor, so an early interactive open raced the dial. Measured with
-    /// the pool on the kernel carrier: the interactive tail was 14 ms with one
-    /// round at 2.4 ms and the other at 25.9 ms. A spare established with the
-    /// pool is there before the first open.
-    ///
-    /// It is an ordinary serving entry, so everything the pool already does with
-    /// a spare applies: placement may use it, the mix may count it, and the trim
-    /// gives it back when the mix no longer wants a tunnel on its carrier.
-    /// The pool's own handle, for a task that outlives the constructor's borrow.
-    pub(crate) fn handle(&self) -> std::sync::Arc<TunnelPoolInner> {
-        std::sync::Arc::clone(&self.inner)
     }
 
     #[cfg(feature = "client")]
