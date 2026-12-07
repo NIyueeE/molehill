@@ -145,17 +145,16 @@ async fn the_report_carries_the_pool_registry() -> Result<()> {
         anyhow::bail!("the pools key is always present: {body}");
     };
     for pool in pools {
-        // The configured width is stated even mid-repair; the live size cannot
-        // exceed it by more than the one warm spare this build dials beside the
-        // pool, and the session that owns the pool answered.
+        // The configured width is stated even mid-repair; the live size
+        // cannot exceed it, and the session that owns the pool answered.
         let (size, count) = (
             pool["actual"]["size"].as_u64().unwrap_or(0),
             pool["configured"]["size"].as_u64().unwrap_or(0),
         );
         assert_eq!(pool["actual"]["session_up"], true);
         assert!(
-            size <= count + 1,
-            "live tunnels above the configured width plus its warm spare: {pool}"
+            size <= count,
+            "live tunnels above the configured width: {pool}"
         );
         let tunnels = pool["actual"]["tunnels"].as_array().map_or(0, Vec::len);
         assert!(

@@ -2677,6 +2677,23 @@ reconciled in one design, not another guard; the iteration is in the stash
 (`warm-spare-plus-gap-rule-plus-mix-cooldown`) with the cooldown and both
 measurements.
 
+**The tree is back to the last green CI state (2026-12-07), and why that had to
+happen.** The warm spare was still in `src/` after the "revert" commits — the
+revert was built from `git checkout be717ee -- src/`, and `be717ee` *contains* the
+spare, so the code came back while the docs said it was gone. CI caught it:
+`striped_data_channels` failed on four platforms with five tunnels (four plus the
+spare) and, on two of them, with no stream on any tunnel at all. `src/` and the
+two test invariants are now restored to `5589151`, the last commit whose CI was
+green, and the full serial suite passes again. What the previous rounds actually
+established, in order: the mix's trim must not touch the pool's own carrier (with
+the add-only mix the pool was stable at four own plus two short, and the stripe
+group *still* got no stream — so the mix was never the only blocker); a cooldown
+slows the churn but changes nothing; and the striped open path itself is what
+does not survive a pool whose entries include a tunnel that is not one of the
+configured four. That last one is the open question for the next attempt, and it
+is in the striped path (`open_stream_on_distinct` and the server's stripe
+gathering), not in the mix.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

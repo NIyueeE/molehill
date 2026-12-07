@@ -1371,43 +1371,6 @@ struct TunnelPoolInner {
 }
 
 impl TunnelPoolInner {
-    /// Take one tunnel dialled **beside** the pool, on another carrier.
-    ///
-    /// The mix's quiet lane: a conversational open prefers a tunnel no bulk
-    /// stream occupies, and the spare that gives it one used to be dialled only
-    /// once the session had been seen carrying both kinds — seconds after the
-    /// first visitor, so an early interactive open raced that dial. Measured on
-    /// the shipped configuration with the spare established up front: 10.32
-    /// against 7.85 Gbit/s and 0.745 against 0.907 s of CPU per carried Gbit,
-    /// with the interactive p99 at 2.26 against 1.80 ms (`HANDOFF.md` §C).
-    ///
-    /// It is an ordinary serving entry, so everything the pool already does with
-    /// a spare applies: placement may use it, the mix may count it, and the trim
-    /// gives it back when the mix no longer wants a tunnel on its carrier.
-    pub(crate) fn add_spare(
-        &self,
-        tunnel: std::sync::Arc<dyn PoolLane>,
-        shutdown: tokio::sync::watch::Sender<bool>,
-        carrier: Carrier,
-    ) {
-        let mut state = self.state.lock();
-        if state.entries.len()
-            >= state
-                .count
-                .saturating_add(crate::transport::pool::SPARE_MAX)
-        {
-            return;
-        }
-        state.entries.push(PoolEntry {
-            carrier,
-            phase: TunnelPhase::Serving,
-            tunnel,
-            _shutdown: shutdown,
-        });
-        drop(state);
-        self.shared.grown.notify_waiters();
-    }
-
     /// The extra tunnel the mix may hold while it converges on the short
     /// carrier, if it is owed one.
     ///
@@ -1768,17 +1731,6 @@ impl TunnelPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(std::sync::Arc::downgrade(&pool.inner));
         pool
-    }
-
-    /// Take one tunnel dialled beside the pool (see
-    /// [`TunnelPoolInner::add_spare`]).
-    pub(crate) fn add_spare(
-        &self,
-        tunnel: std::sync::Arc<dyn PoolLane>,
-        shutdown: tokio::sync::watch::Sender<bool>,
-        carrier: Carrier,
-    ) {
-        self.inner.add_spare(tunnel, shutdown, carrier);
     }
 
     #[cfg(feature = "client")]
