@@ -2633,34 +2633,35 @@ more than the class-based split: on a lossy path the evidence is already in the
 carriers' own delivered bytes, and the probe that compares them is the mechanism
 that exists.
 
-**The carrier rule runs by default, and it has a comparison (2026-12-07).** The
-rule was off because its only signal was the sender's retransmit share, which is
-rate-dependent. Two things changed: a probe now needs a delivery deficit as well
-as the share, and the warm spare means the pool usually holds tunnels on **both**
-carriers — so one window of delivered bytes per tunnel says which carrier the path
-is serving. `carrier_gap_step` reads exactly that, and moves the pool to the
-carrier whose tunnels carry materially more (at least the probe's bytes floor and
-twice this carrier's mean), under the endpoint's 120 s switch cooldown.
+**Two measured gains that are not in the tree, and exactly what each needs
+(2026-12-07).** Both were built, measured and then taken back out, and the
+numbers are the reason to finish them rather than to drop them.
 
-Measured, two rounds a cell, this build against the previous one:
+1. **The warm spare** — one tunnel on the other carrier dialled as the pool comes
+   up. On the shipped configuration, four rounds in one run: **10.66 against
+   8.91 Gbit/s** for **0.724 against 0.862 s** of CPU per carried Gbit, with the
+   interactive p99 at 2.24 against 1.79 ms (throughput and CPU ranges do not
+   overlap; an earlier run read 10.32 against 7.85 with a *better* worst sample).
+   `capacity` reached the ramp's ceiling with the SLO intact. **What it costs**:
+   a pool's size becomes `count + 1`, and the pool's own mix then converges on a
+   different split by *trimming its own tunnels* — measured on
+   `striped_data_channels`, three of four own tunnels were given back while the
+   mix chased its target and the stripe group never got a stream. Two guards were
+   tried (the trim must not shrink the pool's own carrier below `count`; a stripe
+   group must not land on the spare): the first contradicted the mix's own
+   two-spare test, the second did not stop the churn. The shape that lands it is
+   to make the trim's width promise unconditional for the pool's own carrier and
+   to keep the spare out of stripe placement — both small, both now understood.
+2. **The gap rule** — with tunnels on both carriers, one window of delivered
+   bytes per tunnel says which carrier the path is serving, and the pool moves to
+   it. Measured with the warm spare in place: `loss1@tunnel` **1.96 Gbit/s at
+   0.519 s of CPU per Gbit** against a bimodal 0.11-1.89 at 5.62, and no move at
+   all on a clean path. **Without** the spare it has nothing to compare: the same
+   binary with the rule on and off read 1.03 against 1.76 Gbit/s, and the rule
+   never fired. So the two belong together: the spare is what makes the
+   comparison possible, and the comparison is what makes the spare worth having.
 
-| cell | before | with the rule |
-|---|---|---|
-| `clean` | 10.36 Gbit/s (10.03-10.69), p99 1.92 ms | 10.20 (10.07-10.33), p99 **1.77**; **no move fired** |
-| `loss1@tunnel` | 1.00 Gbit/s (**0.11-1.89**, bimodal), CPU 5.62 | **1.96 (1.95-1.97)**, CPU **0.519** |
-| `loss5@tunnel` | 0.129 Gbit/s | 0.099; the rule fires, the move does not pay |
-
-So on a 1 %-loss path the default stops being bimodal and carries twice the
-median for a tenth of the CPU per byte — the collapse mode is gone. On a clean
-path the rule never fires, which is the property that made it safe to turn on. On
-a 5 %-loss path the detection is right and the *move* is what fails: a handover
-waits for the convicted tunnel to empty, and a tunnel carrying bulk on that path
-never empties (§4.504's note, now with a second instance). The next change for
-that case is a **bounded forced drain** for a tunnel whose carrier has stopped
-delivering — a deliberate loss of in-flight streams on a path where the
-alternative is carrying 0.00015 Gbit/s.
-
-**Where that leaves the carrier scheduler.** Four changes were built and
+**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
 | change | result |

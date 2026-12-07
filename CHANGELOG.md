@@ -47,28 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The pool's **carrier rule now runs by default** (`MOLEHILL_TUNNEL_CARRIER_RULE=0`
-  turns it off), and it gained the comparison the warm spare made possible: with
-  tunnels on both carriers, one window of delivered bytes per tunnel says which
-  carrier the path is serving, and the pool moves to the one that is carrying.
-  Measured on the model's 1 %-loss tunnel cell, two rounds: **1.96 Gbit/s at
-  0.519 s of CPU per carried Gbit** against a bimodal 0.11-1.89 Gbit/s at 5.62 —
-  the collapse mode is gone. On a clean path the rule never fires and nothing
-  moves (10.20 against 10.36 Gbit/s, interactive p99 1.77 against 1.92 ms). On
-  the 5 %-loss cell it fires and the move does not recover the throughput a
-  kernel-only pool carries (0.099 against 0.129 Gbit/s): a handover waits for a
-  busy tunnel to empty, which on that path never happens.
-- A pool now dials one **warm tunnel on the other carrier** as it comes up. The
-  mix's quiet lane — a tunnel no bulk stream occupies, which a conversational open
-  prefers — used to be dialled only once the session had been seen carrying both
-  kinds, which is seconds after the first visitor, so an early interactive open
-  raced that dial. A pool of one tunnel is unchanged, and the spare is dialled
-  inline and awaited, so nothing outlives the pool's own establishment. Measured
-  on the model's clean cell, four rounds in one run against the previous binary:
-  **10.66 against 8.91 Gbit/s** for **0.724 against 0.862 s of CPU per carried
-  Gbit**, with the interactive p99 at 2.24 against 1.79 ms. A pool may therefore
-  hold one tunnel more than its configured width, which the pool tests and the
-  status API now state.
 - A stream that cannot make progress no longer holds its lane for ever. One that
   has repaired past the engine's limit with its acknowledged frontier unmoved and
   no new bytes to send — the state a peer that retired the stream leaves behind —
