@@ -5059,6 +5059,7 @@ where
             let Ok(reunited) = read.into_inner().reunite(write.into_inner()) else {
                 return Ok(false);
             };
+            crate::transport::stats::note_stream_migration();
             debug!(
                 group,
                 "carrier move: the visitor is paired again so its class can place it"

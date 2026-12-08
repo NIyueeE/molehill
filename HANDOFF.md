@@ -2787,6 +2787,31 @@ reason is one sentence repeated in a dozen forms throughout this file: the carri
 is chosen when a stream opens and nothing in this design revisits it. The design
 that would is above; it is a forwarding change, not a scheduling one.
 
+**Branch work: the move is half-built, and the missing half is named (2026-12-08,
+`feat/stream-migration`).** Two pieces are in and green on that branch, off by
+default behind `MOLEHILL_STREAM_MIGRATION=1`:
+
+- `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained
+  exactly (the receive direction ends only after delivering every frame up to the
+  sender's recorded last sequence number), and hands its two ends back.
+  `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` proves it.
+- `pair_striped_group` — with the switch on, the server awaits a managed group and,
+  once the visitor has carried 4 MB, stops it, takes the same visitor connection
+  back and pairs it again, so the client's class policy finally gets to place a
+  connection that has already proved what it is. `stats::stream_migrations()`
+  counts the moves, so a run can prove they happened.
+
+**The end-to-end test failed, and it failed informatively**: an 16 MB transfer
+stopped at 5 839 872 bytes. The server's half works — the visitor's stream is
+re-paired and continues — but the **client's** half does not exist: each group is
+paired with a *fresh* local connection to the backend, so the move hands the
+visitor's bytes to a new backend connection and the old one is closed under it.
+The missing piece is the mirror image of what the server now has: the client's
+group must hand its local socket back when its channels end, keep it under the
+group's identity, and re-use it when the server asks for that identity again.
+Until that exists the switch must stay off — a moved visitor currently loses its
+transfer, which is exactly the class of bug this thread refuses to ship.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
