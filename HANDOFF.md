@@ -2852,6 +2852,27 @@ carried. One run of the 16 MB test with those three lines answers whether the
 client is continuing the backend connection or quietly opening a second one —
 which is the only remaining candidate that explains a 10 MB loss.
 
+**The instrument says the continuation is never found, and why (2026-12-08).** Two
+log lines on the client (`carrier move: continuation lookup ... found=`) and one on
+the prepare path answer the question this thread has been guessing at:
+
+```
+carrier move: prepare-to-move arrived group=1 running=true
+carrier move: continuation lookup group=1 found=false local=127.0.0.1:8080
+carrier move: the visitor is paired again so its class can place it group=1
+```
+
+The lookup finds **nothing**, even with a two-second budget, and no run has ever
+produced `found=true`. So the client is not continuing the visitor's backend
+connection — it opens a second one, which is exactly the 5-10 MB loss: the echo
+backend sees the request restart. The park is not racing the lookup; **the group
+never reaches its keeper task at all**, because the keeper awaits the whole group,
+and a client-side group does not end on the server's stop alone.
+
+That is the next concrete thing to fix — park the connection when the group's
+*send* direction ends rather than when the whole group does — and it is a smaller
+change than any of the last three. One line of evidence, one line of fix.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

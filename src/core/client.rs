@@ -1132,7 +1132,28 @@ const MAX_CONTINUATIONS: usize = 64;
 ///
 /// The server pairs again as soon as its own group has drained, so the wait only
 /// has to cover this end's teardown of the old one — milliseconds on any path.
-const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Group ids this end has already paired once. A *first* pairing has no
+/// continuation and never will, so it must not wait for one: waiting there delays
+/// every ordinary visitor by the whole budget (measured: raising it to two seconds
+/// made the exposed service fail to come up inside fifteen).
+static SEEN_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this group has been paired before, and record it if it has not.
+fn first_pairing(group: u32) -> bool {
+    let mut seen = SEEN_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&group) {
+        return false;
+    }
+    if seen.len() >= MAX_CONTINUATIONS {
+        seen.remove(0);
+    }
+    seen.push(group);
+    true
+}
 
 /// Groups this service is currently forwarding, so a prepare-to-move can stop the
 /// right one. Keyed by the group id the server named.
@@ -1158,6 +1179,17 @@ fn unregister_running_group(group: u32) {
 
 /// Stop a running group so both ends can drain: the server asked to move it.
 fn stop_running_group(group: u32) -> bool {
+    let stopped = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(id, _)| *id == group);
+    debug!(
+        group,
+        running = stopped,
+        "carrier move: prepare-to-move arrived"
+    );
+    let _ = stopped;
     let running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2098,13 +2130,24 @@ async fn forward_data_channel(
                 // milliseconds from parking its socket when the new stripes arrive;
                 // opening a fresh backend connection in that window would strand the
                 // one the visitor is actually using. Migration path only, bounded.
+                // A first pairing has nothing to continue and must not wait.
+                let waiting = stream_migration_enabled() && !first_pairing(group);
                 let continued = if stream_migration_enabled() {
                     let deadline = std::time::Instant::now() + CONTINUATION_WAIT;
                     let mut found = take_continuation(group, &done.local_addr);
-                    while found.is_none() && std::time::Instant::now() < deadline {
+                    while waiting && found.is_none() && std::time::Instant::now() < deadline {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         found = take_continuation(group, &done.local_addr);
                     }
+                    // The one line that says whether a move continued the visitor's
+                    // backend connection or quietly opened a second one — a 10 MB loss
+                    // in a 16 MB transfer has no other explanation.
+                    debug!(
+                        group,
+                        found = found.is_some(),
+                        local = %done.local_addr,
+                        "carrier move: continuation lookup"
+                    );
                     found
                 } else {
                     None
