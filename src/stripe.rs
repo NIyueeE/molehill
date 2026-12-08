@@ -446,16 +446,18 @@ fn anchor_turnaround(frames: &Frames, n: usize) {
 /// which is what makes a carrier move possible without moving a byte between
 /// channels: the caller stops the group, gets the same visitor connection back,
 /// and pairs it again over the other carrier.
-// The managed API is wired into the server's re-pair path later in this branch;
-// until then only the tests read it, and a caller that stops a group and asks for
-// its halves is the only reason it exists.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the server's re-pair path in this same branch; the \n                  switch that turns it on stays off until it is measured"
-    )
-)]
+impl Frames {
+    /// Bytes this group has carried, both directions:
+    /// what its source gave it plus what it wrote to its destination.
+    ///
+    /// This is the number a caller reads to decide whether a connection is
+    /// bulk — the one property of a visitor that is visible on the server's side
+    /// of the carrier, where the service class is not.
+    pub(crate) fn moved(&self) -> u64 {
+        self.written.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 pub struct GroupControl<R, D> {
     /// Set to stop the group. It takes effect at a frame boundary; the send
     /// direction then records the last sequence number it produced, and the
@@ -463,6 +465,9 @@ pub struct GroupControl<R, D> {
     pub stop: tokio::sync::watch::Sender<bool>,
     /// The group's two ends, once it has stopped **and** drained.
     pub halves: tokio::sync::oneshot::Receiver<(R, D)>,
+    /// The group's own counters, for a caller watching how much the connection
+    /// has carried (see [`Frames::moved`]).
+    pub frames: std::sync::Arc<Frames>,
 }
 
 #[expect(
@@ -723,7 +728,7 @@ static GROUP_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Frames seen, and frames delivered in order, for one group's receive direction.
 #[derive(Default)]
-struct Frames {
+pub(crate) struct Frames {
     highest: std::sync::atomic::AtomicU64,
     delivered: std::sync::atomic::AtomicU64,
     /// Bytes handed to the destination, which is the number the peer can check.
@@ -1170,7 +1175,7 @@ where
     clippy::too_many_lines,
     reason = "one group's whole life: spawn, join both directions, grace, telemetry, \n              and the drain that hands its socket back. Splitting it is a refactor for \n              its own commit."
 )]
-fn spawn_managed<R, D, S>(
+pub(crate) fn spawn_managed<R, D, S>(
     src: R,
     dest: D,
     streams: Vec<S>,
@@ -1186,6 +1191,18 @@ where
     let (halves_tx, halves_rx) = tokio::sync::oneshot::channel();
     let final_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stop_seen = stop_tx.clone();
+    // The group's counters are created here, not inside the task, so the caller's
+    // control can read them: how much a connection has carried is the one property
+    // of a visitor the server can see, and it is what decides whether moving it is
+    // worth anything.
+    let group_id =
+        tag.unwrap_or_else(|| GROUP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let frames = std::sync::Arc::new(Frames {
+        group: group_id,
+        spawned_us: crate::transport::stats::epoch_us(),
+        ..Frames::default()
+    });
+    let frames_for_control = std::sync::Arc::clone(&frames);
     let task = tokio::spawn(async move {
         let started = std::time::Instant::now();
         let mut reads = Vec::with_capacity(streams.len());
@@ -1196,8 +1213,6 @@ where
             writes.push(w);
         }
         let stripes = writes.len();
-        let group_id =
-            tag.unwrap_or_else(|| GROUP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         debug!(
             group = group_id,
             "stripe group started with {stripes} stripes"
@@ -1212,11 +1227,7 @@ where
         // Created before either loop: the send loop stamps the visitor's first
         // byte and the receive loop notes the first reply, so the two share one
         // set of counters (see `note_first_reply`).
-        let frames = std::sync::Arc::new(Frames {
-            group: group_id,
-            spawned_us: crate::transport::stats::epoch_us(),
-            ..Frames::default()
-        });
+
         crate::transport::stats::note_task_spawned();
         let mut send = tokio::spawn(send_loop(
             src,
@@ -1350,6 +1361,7 @@ where
     let control = GroupControl {
         stop: stop_tx,
         halves: halves_rx,
+        frames: std::sync::Arc::clone(&frames_for_control),
     };
     (task, control)
 }
