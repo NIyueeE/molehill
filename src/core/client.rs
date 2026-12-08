@@ -6198,6 +6198,15 @@ impl ClientSession {
             return;
         };
         let pool = tunnel.pool();
+        // The value the gate below acts on, on the record: without it a threshold
+        // that never trips and a path that never loses look the same in the logs.
+        if let Some(resent) = pool.path_resent_pct() {
+            debug!(
+                group = group_id,
+                resent_pct = resent,
+                "carrier move: the path's re-send share"
+            );
+        }
         // **The offer is evidence.** The server makes it only after one
         // connection carried [`MOVE_PROOF_UNITS`] megabytes, which no
         // request/response protocol does; without recording it the class waits
