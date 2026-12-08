@@ -3071,6 +3071,10 @@ enum DataChannelRequest {
         index: u8,
         count: u8,
     },
+    /// The server is about to move this visitor's group to another carrier: the
+    /// client must stop its own group at a frame boundary so both ends drain before
+    /// the socket is handed over.
+    PrepareMove { group: [u8; 4] },
     /// The server gave up on a stripe group before forwarding it: the stripes
     /// the client parked for it must be dropped, and a stripe that is still in
     /// flight must not park at all. Without this the client would hold those
@@ -3127,6 +3131,9 @@ fn data_channel_cmd(service_id: ServiceId, request: &DataChannelRequest) -> Cont
         } => ControlChannelCmd::CreateDataChannelForStripe(service_id, *group, *index, *count),
         DataChannelRequest::ReleaseGroup(group) => {
             ControlChannelCmd::ReleaseStripedGroup(service_id, *group)
+        }
+        DataChannelRequest::PrepareMove { group } => {
+            ControlChannelCmd::PrepareMove(service_id, *group)
         }
         DataChannelRequest::Plain => ControlChannelCmd::CreateDataChannelFor(service_id),
     }
@@ -5053,6 +5060,11 @@ where
             if migrations >= 1 {
                 return Ok(false);
             }
+            // **Tell the client to stop too.** Closing our channels is the only other
+            // signal it gets, and that is abrupt: its send direction is cut mid-frame by
+            // the half-close grace and those frames are lost (measured: 8 192 bytes of a
+            // 16 MB transfer). With this, both ends stop at a frame boundary and drain.
+            let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
             if control.stop.send(true).is_err() {
                 return Ok(false);
             }

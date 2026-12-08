@@ -1134,7 +1134,40 @@ const MAX_CONTINUATIONS: usize = 64;
 /// has to cover this end's teardown of the old one — milliseconds on any path.
 const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Park a connection whose group just ended, for the server's next pairing.
+/// Groups this service is currently forwarding, so a prepare-to-move can stop the
+/// right one. Keyed by the group id the server named.
+static RUNNING_GROUPS: std::sync::Mutex<Vec<(u32, tokio::sync::watch::Sender<bool>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record a running group's stop handle.
+fn register_running_group(group: u32, stop: tokio::sync::watch::Sender<bool>) {
+    let mut running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running.retain(|(id, _)| *id != group);
+    running.push((group, stop));
+}
+
+/// Forget a group that has ended.
+fn unregister_running_group(group: u32) {
+    let mut running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running.retain(|(id, _)| *id != group);
+}
+
+/// Stop a running group so both ends can drain: the server asked to move it.
+fn stop_running_group(group: u32) -> bool {
+    let running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running
+        .iter()
+        .find(|(id, _)| *id == group)
+        .is_some_and(|(_, stop)| stop.send(true).is_ok())
+}
+
+/// Park a connection whose group just ended, for the server's next pairing./// Park a connection whose group just ended, for the server's next pairing.
 fn park_continuation(group: u32, local: &str, halves: Continuation) {
     let mut parked = CONTINUATIONS
         .lock()
@@ -2101,9 +2134,11 @@ async fn forward_data_channel(
                         None,
                         Some(u64::from(group)),
                     );
+                    register_running_group(group, control.stop.clone());
                     let local = done.local_addr.clone();
                     tokio::spawn(async move {
                         let _ = task.await;
+                        unregister_running_group(group);
                         if let Ok((read, write)) = control.halves.await {
                             park_continuation(group, &local, (read, write));
                         }
@@ -5050,6 +5085,11 @@ impl ClientSession {
                     ControlChannelCmd::ReleaseStripedGroup(id, group) => {
                         self.release_stripe_group(id, group);
                     }
+                    // The same cue as the other control loop: stop this group at a
+                    // frame boundary so its send direction drains instead of being cut.
+                    ControlChannelCmd::PrepareMove(_, group) => {
+                        stop_running_group(u32::from_be_bytes(group));
+                    }
                     ControlChannelCmd::HeartBeat => (),
                     // What the server offered one of this claim's lanes, and
                     // what that lane's queue refused there. Recorded against
@@ -5539,6 +5579,13 @@ impl ClientSession {
                 }
                 ControlChannelCmd::ReleaseStripedGroup(id, group) => {
                     self.release_stripe_group(id, group);
+                }
+                // The server is about to move this visitor: stop the group at a
+                // frame boundary so both ends are empty when the socket is handed
+                // over. Without it this end's send direction is cut mid-frame by the
+                // half-close grace and its last frames are lost.
+                ControlChannelCmd::PrepareMove(_, group) => {
+                    stop_running_group(u32::from_be_bytes(group));
                 }
                 ControlChannelCmd::HeartBeat => (),
                 ControlChannelCmd::ServiceDropped(id) => self.pending_drops.push(id),

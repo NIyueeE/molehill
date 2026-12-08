@@ -2812,6 +2812,29 @@ group's identity, and re-use it when the server asks for that identity again.
 Until that exists the switch must stay off — a moved visitor currently loses its
 transfer, which is exactly the class of bug this thread refuses to ship.
 
+**A two-sided stop needs two phases, not one flag (2026-12-08,
+`feat/stream-migration`).** The prepare-to-move command exists on the control
+channel (`ControlChannelCmd::PrepareMove(service, group)`, tag 9, the same
+fixed-width shape as the group release) and the client stops the named group at a
+frame boundary when it arrives. The end-to-end test then got **worse** — 6 699 008
+of 16 777 216 bytes, against 16 769 024 with the one-sided stop — and the reason is
+structural rather than a bug:
+
+- with both ends stopping at once, each end's **receive** direction waits for its
+  peer's channels to close (`rx.is_closed()`), and each end's channels close only
+  when its own group task ends. Both directions of both ends wait on each other;
+  the tie is broken by the half-close grace, which aborts one direction mid-frame —
+  and that is precisely the frame the move was supposed to preserve.
+- the ordering that works is a **two-phase stop**: the server asks, the client
+  drains its send direction and closes (the server's receive direction then ends on
+  its own), and only *then* does the server stop its own send direction — so each
+  phase waits on something the other end has already completed. That needs the stop
+  signal split into "stop sending" and "close", driven by the peer's observed end
+  rather than by a local flag.
+
+Nothing here is wrong about the design; the flag is simply one phase short. Until
+it has two, the capability stays off and the end-to-end test stays parked.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
