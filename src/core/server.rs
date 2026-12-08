@@ -4114,6 +4114,19 @@ impl<C> ChannelQueue<C> {
     }
 
     async fn take_for(&self, group: u32) -> Option<C> {
+        let taken = self.take_for_inner(group).await;
+        // **Whether the wait produced a channel at all.** The caller reads `None`
+        // as "stop this pool", so the answer has to be visible on the end that gives
+        // it, not only on the end that receives it.
+        debug!(
+            group,
+            got = taken.is_some(),
+            "a pairing's channel wait returned"
+        );
+        taken
+    }
+
+    async fn take_for_inner(&self, group: u32) -> Option<C> {
         debug!(group, "a pairing waits for its channel");
         // Registered before the first look, so a delivery landing between the
         // look and the wait is not lost.

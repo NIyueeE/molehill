@@ -3151,6 +3151,23 @@ explain — the next session should read the `select!` that wraps it (a branch
 disabled by its guard, or a cancelled future, can surface as `None`) rather than
 the function body.
 
+**The `None` does not come from `take_for` (2026-12-08).** Wrapping the function
+settles it: on a move run it is entered **twice**, both times returning a channel,
+and the caller's "nothing" branch still fires on the re-pair.
+
+```
+54.000  a pairing's channel wait returned group=0 got=true
+54.194  a pairing's channel wait returned group=1 got=true
+55.102  the channel wait returned nothing: stopping the pool group=1
+```
+
+So the third wait never entered `take_for` at all, and its `None` comes from the
+`select!` that wraps it — the arms are `refused`, `take_for` and the budget, and the
+first and third diverge (`continue`/`return`) rather than producing a value. The next
+instrument is therefore one line per arm: which arm completes the select on the
+re-pair. That is a ten-line question now, and it is the last one between this branch
+and a working move.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
