@@ -2915,11 +2915,23 @@ client dispatched: group=0 x1, group=1 x2
 ```
 
 The missing request belongs to **group 0 — the probe visitor**, not the moved one.
-The re-pair's request (group 1, second one) **does arrive and is dispatched**. So
-the control plane is fine, and the failure is one step further out: the client asks
-for the stripe, and the group never completes — no data channel reaches the server,
-so the re-pair's gather finds nothing to pair. The next instrument is on that hop:
-the channel open's outcome, and whether the server's gather takes a channel at all.
+The re-pair's request (group 1, second one) **does arrive and is dispatched**.
+
+Instrumenting the server's channel queue closes the next hop too, and it is the
+precise end of the trail:
+
+```
+18.013  a pairing waits for its channel group=1     <- the first pairing
+18.015  delivering a data channel group=1           <- it was delivered
+18.920  a pairing waits for its channel group=1     <- the re-pair waits
+        (no delivery follows)
+```
+
+So after a move the server's gather **waits for a channel nobody ever delivers**,
+while the client's log shows the request arriving and a channel being dispatched
+with no failure. The gap is therefore inside the client's open — between "dispatch
+a stripe request" and "a channel appears at the server" — which is the one hop left,
+and it is instrumented at neither end yet.
 
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:

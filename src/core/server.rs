@@ -3994,6 +3994,7 @@ impl<C> ChannelQueue<C> {
     /// through to the shared queue instead of being dropped — a channel is a
     /// scarce resource and the next visitor can use it.
     async fn deliver(&self, group: u32, channel: C) -> Result<(), ()> {
+        debug!(group, "delivering a data channel");
         if group != 0 {
             let waiter = self
                 .groups
@@ -4094,6 +4095,7 @@ impl<C> ChannelQueue<C> {
     }
 
     async fn take_for(&self, group: u32) -> Option<C> {
+        debug!(group, "a pairing waits for its channel");
         // Registered before the first look, so a delivery landing between the
         // look and the wait is not lost.
         let mut claim = if group == 0 {

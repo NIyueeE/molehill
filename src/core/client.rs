@@ -3275,7 +3275,10 @@ fn spawn_data_channel(
                         "a transparent claim's data channel failed: {e:#}"
                     );
                 } else {
-                    debug!("{:#}", e);
+                    // The group is what a carrier move needs: a channel that failed
+                    // for the group the re-pair asked for is the difference between
+                    // "the open broke" and "the open arrived and was never paired".
+                    debug!(group, "{:#}", e);
                 }
             }
         }
