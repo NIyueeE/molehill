@@ -3477,11 +3477,23 @@ gives it a CI of −7.53..−1.4 (p 0.125 at n = 4): a *possible* loss regressio
 that 4 rounds cannot confirm. **More rounds are required before any statement
 about loss5 beyond "CPU per bit is better", in either direction.**
 
-**What is left before the merge decision.** (1) the `capacity` ramp at 8/8 with
-`slo_broken` 0 in every cell (in flight); (2) `loss1`, and enough rounds on
-`loss5` to resolve the tail/loss signal above; (3) the docs pass (CHANGELOG,
-benchmarks both languages) and the merge into `feat/v1.0.0` — which the objective
-gates on those cells being clean, so no merge until they are.
+**The capacity ramp is not measured by a scenario slice (2026-12-08).** Two
+attempts (`--scenarios capacity --rounds 1`, first with the A/B arms only, then
+with `control` added) both ran the eight ramp levels — the work directories hold
+`iperf3-server-*-ramp-1..8.log` — and both printed `capacity_streams` as `-` for
+every arm and level. The ramp itself is exercised; the *metric* the gate reads is
+not produced by a slice run, so the merge gate's capacity criterion is **not
+satisfied and not measurable this way**. The next attempt should run the
+capacity scenario the way the record that already passes was produced (the
+profile/params the sweep uses, and then `just bench gate` against a comparable
+baseline) rather than inventing a slice, and it should be judged by the gate's
+own output, not by this table.
+
+**What is left before the merge decision.** (1) a capacity ramp the gate can
+read (above); (2) `loss1`, and enough rounds on `loss5` to resolve the
+tail/loss signal; (3) the docs pass (CHANGELOG, benchmarks both languages) and
+the merge into `feat/v1.0.0`. The clean cell is established twice over; the
+merge stays blocked on the other three.
 
 **The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
