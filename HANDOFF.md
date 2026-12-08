@@ -3089,6 +3089,28 @@ the yamux connection ends, when its bridge channel closes, or when the session's
 `ended` fires — and the fix is to keep the pool alive across a move rather than to
 keep hunting the channel path, which is now cleared at every layer.
 
+**The move drains cleanly, and then the pool is stopped (2026-12-08).** The
+millisecond before the tunnels close, the client's group ends exactly as designed:
+
+```
+44.740  prepare-to-move arrived group=1 running=true
+44.740  stripe send direction finished group=1 frames=313 bytes=10230784
+44.740  stripe send direction finished group=1 frames=304 bytes= 9935872
+44.741  stripe receive direction finished group=1 frames=313 ... final_seq=304
+44.743  Multiplexed data tunnel closed   (x3, then the fourth)
+```
+
+So the drain works, both directions end cleanly with matching frame counts, and
+**two milliseconds later the whole pool is torn down**. That is not the migration
+code failing to move a stream — it is the visitor's teardown stopping the pool the
+move depends on. `pair_striped_group` returns a `bool` that means "stop the pool",
+and something on this path returns it as `true` once the group ends; the session
+then closes and every tunnel with it, which is why the re-pair's channel is opened
+into a dead session.
+
+The next step is one grep wide: which return on the migration path yields `true`,
+and what the original code did there before the branch added a second pairing.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
