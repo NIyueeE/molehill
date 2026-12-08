@@ -3358,6 +3358,55 @@ Three things that cost a round each to find:
   reports `s/Gbit` — the CPU-per-byte half of the claim — beside the staged
   `rtt_p99_ms`.
 
+**The clean pairing ran, and it measured a dormant capability (2026-12-08).** The
+`stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
+`control / molehill / l3 / molehill~b / molehill~aa` (the last two are the same
+binary with `MOLEHILL_STREAM_MIGRATION=1` and the run's own A/A twin). Medians
+over the run's five arm-round samples:
+
+| arm | throughput | CPU | rtt p99 |
+|---|---|---|---|
+| control (no tool) | 44.59 Gbit/s | — | 3.212 ms |
+| **molehill** (A, default) | **8.55 Gbit/s** | **0.8944 s/Gbit** | **1.896 ms** |
+| **molehill~b** (migration on) | **7.61 Gbit/s** | **0.8999 s/Gbit** | 1.791 ms |
+| molehill~aa (A/A twin) | 7.92 Gbit/s | 0.9068 s/Gbit | 1.847 ms |
+| l3 | 4.43 Gbit/s | 0.6055 s/Gbit | 1.716 ms |
+
+The run's own verdict: **30 comparisons of `molehill~b` against `molehill`, 0
+claims** — and its A/A twin, two copies of the *same* build, also produced 0
+claims. The A/B difference is *inside* the A/A spread on every metric that
+matters (throughput 8.55 → 7.61 against A/A's own 8.55 → 7.92; CPU +0.6 %
+against A/A's 1.4 %), so this is not a regression and not a benefit: it is a
+measurement of nothing.
+
+**Why nothing: the capability cannot engage in any shipped configuration.** It
+moves a **stripe group**, and production pairs every visitor over exactly one
+data channel — `initial_stripes()` is 1 outside tests (`src/core/server.rs:4712`),
+the `[server.data] stripe_count` key was **removed** (`src/config/parsing.rs:813`
+lists it as a removed key), and the bench's generated `server.toml` carries no
+`[server.data]` section at all. Every bench arm therefore ran with K = 1: no
+group is built, `spawn_managed` is never called on the client, and neither end
+ever offers or takes a move. Confirmed in the artifacts: the run's logs contain
+no `proved this service bulk`, no `carrier move`, in any arm.
+
+That is the decisive scoping fact and it supersedes the "still open" framing of
+the entry above:
+
+- The mechanism is **built, tested and correct** (the integration suite proves a
+  move at K = 4: bytes identical, continuation kept, re-pair placed on the
+  kernel carrier's spares), but it is reachable **only when striping is switched
+  on**, and striping has no production switch any more.
+- Reaching the objective's numbers (14.54 against 8.64 Gbit/s, CPU 0.581 against
+  0.884) from here does **not** need a better move — it needs a move of a
+  **single-channel visitor's live stream**, i.e. the capability implemented
+  *below* the stripe layer: a `StreamLease` that can hand its yamux stream / mhd
+  lane to another tunnel. That is a different and larger design, and it is the
+  only one that can touch the default path.
+- **Do not merge this branch into `feat/v1.0.0` on the strength of this run.**
+  The capability is off by default and provably dormant; merging would add data
+  plane code that no measurement in this repository can reach. The branch stays
+  the research branch, with the mechanism and the instruments preserved.
+
 A first `compare` A/B, kept for the record because it is a *negative* result and
 because its noise floor is the reason no claim may be made from it:
 
