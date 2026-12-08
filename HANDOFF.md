@@ -2835,11 +2835,13 @@ structural rather than a bug:
 Nothing here is wrong about the design; the flag is simply one phase short. Until
 it has two, the capability stays off and the end-to-end test stays parked.
 
-**The drain is peer-driven now, and the truncation is somewhere else
-(2026-12-08).** The receive direction no longer waits on either end's stop flag: it
-ends when the peer closes the channels and nothing is parked, which is symmetric
-and cannot deadlock. With that and the prepare-to-move command in place the 16 MB
-test still stops around **6 381 568 bytes** — so the frames the drain was supposed
+**The peer-driven drain was tried and reverted (2026-12-08).** Ending the receive
+direction whenever the peer closes the channels — without either end's stop flag —
+looked right (symmetric, no deadlock) and **truncated the shipped path**:
+`striped_data_channels` with the capability off stopped at 8 297 472 of 8 388 608
+bytes, i.e. the gate it removed was what protected a normal visitor's tail. So it
+is back. The prepare-to-move command stays, and the 16 MB test still stops around
+**6 381 568 bytes** — so the frames the drain was supposed
 to save were not the whole story, and the truncated size is large enough (~10 MB)
 that the visitor's stream is being *restarted* rather than clipped.
 
