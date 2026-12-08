@@ -3499,11 +3499,41 @@ and for the A/A twin, on two independent ramps. (Lesson for the next reader: rea
 `capacity_streams` from the `ramp` cell; the level tables are not where it
 lives.)
 
-**What is left before the merge decision.** (1) a capacity ramp the gate can
-read (above); (2) `loss1`, and enough rounds on `loss5` to resolve the
-tail/loss signal; (3) the docs pass (CHANGELOG, benchmarks both languages) and
-the merge into `feat/v1.0.0`. The clean cell is established twice over; the
-merge stays blocked on the other three.
+**loss1: the CPU win holds and the throughput probably does not (2026-12-08).**
+`--condition loss1`, 4 rounds + warm-up, medians over five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.623 [6.026..10.842] Gbit/s | **6.073 [6.062..6.202]** | 8.623 [6.982..8.817] |
+| CPU per Gbit | 0.918 [0.801..0.926] | **0.565 [0.560..0.579]** | 0.864 [0.826..0.928] |
+| rtt p99 | 1 076.2 ms | 1 083.0 | 1 071.0 |
+| udp_loss_pct | 1.592 % | 2.045 | 1.937 |
+
+The CPU effect is −38 %, the same as clean and loss5 — three conditions, three
+times. The **throughput is a warning**: the migration arm's whole range
+(6.062–6.202) sits below the default's median, and the tight band looks like a
+rate the moved connection settles at rather than noise. The verdict's CI
+(−0.04..4.78) spans zero at n = 4 and labels it FRAGILE, so it is **not**
+established — but the mechanism is the one this repository already measured:
+**the kernel carrier collapses under loss**, and the capability's whole point is
+to send bulk there. On loss1 the datagram carrier's ARQ holds 8.6 Gbit/s while
+the kernel carrier holds about 6.
+
+That is the honest state of the merge gate: **clean ✅ (twice), capacity ✅
+(8/8, `slo_broken` 0 on every level, twice), loss5 ⚠️ (CPU better, throughput
+identical, tail unresolved), loss1 ⚠️ (CPU better, throughput probably worse)**.
+The merge condition "`loss1`/`loss5` 相对默认不倒退" is therefore **not met**, and
+no merge happens on this record.
+
+**The obvious next design, and why it is the right one.** The pool already
+carries the evidence that would prevent this: per-tunnel retransmit share and
+delivery ratio, from both ends. A move should be **refused when the carrier it
+would move to is the one the path is punishing** — i.e. gate `prepare_move` on
+the target carrier's measured health, not only on its presence (`carries`). That
+is a small change in the client's decision (the data is already there), plus a
+test, plus a re-run of these three conditions. Until it exists, this branch's
+honest description is "a large CPU win on clean paths and a probable throughput
+loss when the path is lossy" — which is not something to merge into a release.
 
 **The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
