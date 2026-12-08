@@ -3821,6 +3821,7 @@ impl ControlChannel {
                 // not be served any more — so the client is told the service is
                 // no longer exposed. The session stays up for its siblings.
                 Some(()) = recv_pool_death(&mut self.pool_died_rx) => {
+                    debug!("a service's control loop ends: its pool died");
                     match dropped_cmd.as_deref() {
                         Some(cmd) => {
                             if let Err(e) = self.sink.send(cmd) {
@@ -3839,6 +3840,7 @@ impl ControlChannel {
                 }
                 // Wait for the shutdown signal
                 _ = self.shutdown_rx.recv() => {
+                    debug!("a service's control loop ends: its shutdown signal fired");
                     break;
                 }
             }

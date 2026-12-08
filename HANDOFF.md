@@ -3243,6 +3243,30 @@ control task at the move** — its own shutdown signal, its writer, or the visit
 accept loop it runs returning. The task's exit is one `debug!` away, and every link
 below it is now instrumented.
 
+**Correction: the "stop the pool" trail was the test's own teardown (2026-12-08).**
+Instrumenting the service control loop's exits and reading the surrounding lines shows
+what the earlier rounds misread:
+
+```
+24.681  Shutting down gracefully...
+24.681  Shutdown
+24.681  the channel wait returned nothing: stopping the pool group=1
+24.682  visitor forwarding returned stop_pool=true
+24.682  Control channel shutdown
+```
+
+Those lines are the **test's shutdown**, which runs after the transfer has already
+failed — not the move. So `stop_pool`, the session teardown and the "who ends the
+session" chain of the last four rounds describe the *harness*, not the defect. The
+observations that stand are the ones taken *during* the move: the re-pair's gather
+waits, the client opens a channel and writes its prologue, and the server never
+accepts that stream (no `mhd tunnel stream routed`, no `server tunnel accepted an
+inbound stream`, no prologue read).
+
+That is the honest state to hand over: the fault is between the client's open and
+the server's accept, on both carriers, and four rounds of session-teardown analysis
+were chasing the harness.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
