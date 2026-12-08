@@ -3477,17 +3477,27 @@ gives it a CI of −7.53..−1.4 (p 0.125 at n = 4): a *possible* loss regressio
 that 4 rounds cannot confirm. **More rounds are required before any statement
 about loss5 beyond "CPU per bit is better", in either direction.**
 
-**The capacity ramp is not measured by a scenario slice (2026-12-08).** Two
-attempts (`--scenarios capacity --rounds 1`, first with the A/B arms only, then
-with `control` added) both ran the eight ramp levels — the work directories hold
-`iperf3-server-*-ramp-1..8.log` — and both printed `capacity_streams` as `-` for
-every arm and level. The ramp itself is exercised; the *metric* the gate reads is
-not produced by a slice run, so the merge gate's capacity criterion is **not
-satisfied and not measurable this way**. The next attempt should run the
-capacity scenario the way the record that already passes was produced (the
-profile/params the sweep uses, and then `just bench gate` against a comparable
-baseline) rather than inventing a slice, and it should be judged by the gate's
-own output, not by this table.
+**Capacity passes, and the earlier "not measured" reading was a table-reading
+mistake (2026-12-08, corrected).** Both capacity runs did produce the metric: the
+scenario writes it on the **`ramp` cell**, while the printed per-level tables
+(`capacity [L1]` … `[L8]`) show only the level cells, where the headline is `-`.
+Read from the record instead of the tables, two independent runs give the same
+answer:
+
+```
+run 2 (control + molehill + molehill~b + molehill~aa):
+  ramp: control 8 | molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+run 1 (A/B only):
+  ramp: molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+```
+
+So the merge gate's capacity condition — **8/8 with `slo_broken` 0 in every
+cell** — holds for the migration binary, for the default it is compared against,
+and for the A/A twin, on two independent ramps. (Lesson for the next reader: read
+`capacity_streams` from the `ramp` cell; the level tables are not where it
+lives.)
 
 **What is left before the merge decision.** (1) a capacity ramp the gate can
 read (above); (2) `loss1`, and enough rounds on `loss5` to resolve the
