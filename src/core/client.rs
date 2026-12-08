@@ -1134,6 +1134,23 @@ const MAX_CONTINUATIONS: usize = 64;
 /// has to cover this end's teardown of the old one — milliseconds on any path.
 const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
+/// How often a running group's bytes are read to decide what its service is.
+///
+/// Ten times a second: the pool's own maintenance tick is twenty times a second,
+/// so this adds no latency to the carrier it feeds, and a bulk group spends one
+/// atomic read per tick until it has proved itself.
+#[cfg(feature = "multiplex")]
+const GROUP_CLASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How many megabytes the server's own move offer proves a service carried.
+///
+/// It offers only after one connection passed the server's bulk threshold
+/// (`MIGRATION_BULK_BYTES`, four megabytes), so four is not a guess: it is the
+/// evidence the offer is made of, recorded against the service's class so the
+/// pool grows the carrier that connection earned while the offer is still live.
+#[cfg(feature = "multiplex")]
+const MOVE_PROOF_UNITS: u64 = 4;
+
 /// Group ids this end has already paired once. A *first* pairing has no
 /// continuation and never will, so it must not wait for one: waiting there delays
 /// every ordinary visitor by the whole budget (measured: raising it to two seconds
@@ -1155,18 +1172,30 @@ fn first_pairing(group: u32) -> bool {
     true
 }
 
+/// One running group's controls: its id, the stop its send direction watches, and
+/// the flag that keeps its socket from being half-closed (see
+/// [`crate::stripe::GroupControl::hand_back`]).
+type RunningGroup = (
+    u32,
+    tokio::sync::watch::Sender<bool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+
 /// Groups this service is currently forwarding, so a prepare-to-move can stop the
 /// right one. Keyed by the group id the server named.
-static RUNNING_GROUPS: std::sync::Mutex<Vec<(u32, tokio::sync::watch::Sender<bool>)>> =
-    std::sync::Mutex::new(Vec::new());
+static RUNNING_GROUPS: std::sync::Mutex<Vec<RunningGroup>> = std::sync::Mutex::new(Vec::new());
 
 /// Record a running group's stop handle.
-fn register_running_group(group: u32, stop: tokio::sync::watch::Sender<bool>) {
+fn register_running_group(
+    group: u32,
+    stop: tokio::sync::watch::Sender<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running.retain(|(id, _)| *id != group);
-    running.push((group, stop));
+    running.retain(|(id, _, _)| *id != group);
+    running.push((group, stop, hand_back));
 }
 
 /// Forget a group that has ended.
@@ -1174,7 +1203,7 @@ fn unregister_running_group(group: u32) {
     let mut running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running.retain(|(id, _)| *id != group);
+    running.retain(|(id, _, _)| *id != group);
 }
 
 /// Stop a running group so both ends can drain: the server asked to move it.
@@ -1183,7 +1212,7 @@ fn stop_running_group(group: u32) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|(id, _)| *id == group);
+        .any(|(id, _, _)| *id == group);
     debug!(
         group,
         running = stopped,
@@ -1195,11 +1224,94 @@ fn stop_running_group(group: u32) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     running
         .iter()
-        .find(|(id, _)| *id == group)
-        .is_some_and(|(_, stop)| stop.send(true).is_ok())
+        .find(|(id, _, _)| *id == group)
+        // **The backend connection must survive the drain.** The server closes
+        // its channels first, so this end's receive direction can end before the
+        // stop below is even read; the flag is what keeps that end from writing
+        // the FIN that would end the local connection the visitor is using.
+        .is_some_and(|(_, stop, hand_back)| {
+            hand_back.store(true, std::sync::atomic::Ordering::Release);
+            stop.send(true).is_ok()
+        })
 }
 
-/// Park a connection whose group just ended, for the server's next pairing./// Park a connection whose group just ended, for the server's next pairing.
+/// Watch one running group: park its socket when the move hands it back, and prove
+/// what its connection is while it runs.
+///
+/// Two jobs that belong to the same watchdog. **The proof**: a connection that has
+/// carried [`crate::transport::pool::BULK_BYTES`] is bulk traffic by the pool's own
+/// definition, and reading it here — at the group, where the bytes are — is what
+/// lets the pool grow the carrier the connection earned *before* the server offers
+/// to move it. Without it the class arrives a window late (measured: the class
+/// changed 200 ms after the first offer, the kernel tunnel 250 ms after that) and
+/// every offer in between is one the placement can only decline.
+///
+/// **The park**: await the *halves*, not the group. A client-side group does not
+/// end on the server's stop alone — its receive direction waits for the peer's
+/// channels to close, which the peer does when its own send finishes — so awaiting
+/// the whole group parked nothing, ever (measured: `found=false` on every lookup).
+#[cfg(feature = "multiplex")]
+fn spawn_group_keeper(
+    group: u32,
+    local: String,
+    control: crate::stripe::GroupControl<
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+    pool: Option<&Tunnels>,
+    service_id: ServiceId,
+) {
+    let pool = pool.cloned();
+    let frames = std::sync::Arc::clone(&control.frames);
+    let mut halves = control.halves;
+    tokio::spawn(async move {
+        let mut proved = false;
+        loop {
+            tokio::select! {
+                parked = &mut halves => {
+                    if let Ok((read, write)) = parked {
+                        unregister_running_group(group);
+                        park_continuation(group, &local, (read, write));
+                    }
+                    return;
+                }
+                () = tokio::time::sleep(GROUP_CLASS_POLL) => {
+                    if proved || frames.moved() < crate::transport::pool::BULK_BYTES {
+                        continue;
+                    }
+                    proved = true;
+                    if let Some(tunnel) = pool.as_ref() {
+                        tunnel.pool().note_proven_bulk(service_id, 1);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The same watchdog in a build with no tunnel pool: there is nothing to prove
+/// and no carrier to grow, so all it does is park the socket.
+#[cfg(not(feature = "multiplex"))]
+fn spawn_group_keeper(
+    group: u32,
+    local: String,
+    control: crate::stripe::GroupControl<
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+    _pool: Option<&Tunnels>,
+    _service_id: ServiceId,
+) {
+    let halves = control.halves;
+    tokio::spawn(async move {
+        if let Ok((read, write)) = halves.await {
+            unregister_running_group(group);
+            park_continuation(group, &local, (read, write));
+        }
+    });
+}
+
+/// Park a connection whose group just ended, for the server's next pairing.
 fn park_continuation(group: u32, local: &str, halves: Continuation) {
     let mut parked = CONTINUATIONS
         .lock()
@@ -1511,9 +1623,11 @@ async fn run_data_channel(args: Arc<RunDataChannelArgs>, group: u32) -> Result<(
     forward_data_channel(
         ClientDataChannel::Raw(conn),
         &args.service,
+        args.service_id,
         args.udp.clone(),
         args.stripes(),
         lane,
+        None,
     )
     .await
 }
@@ -1815,7 +1929,7 @@ async fn run_mux_data_channel(
     // pool produces — so the routing is per stream. The stream also names the
     // **tunnel** it rides, which is what lets the server say what it offered
     // that connection (see `TunnelId`).
-    let tunnel =
+    let tunnel_id =
         crate::protocol::TunnelId::new(u32::try_from(stream.tunnel_id()).unwrap_or(u32::MAX));
     // The group the server named in its request travels with the channel, so the
     // server can deliver this channel to *that* pairing instead of to whichever
@@ -1827,7 +1941,7 @@ async fn run_mux_data_channel(
     // logged `open started` and nothing else (`HANDOFF.md` §0).
     let prologue = tokio::time::timeout(
         crate::common::constants::PROLOGUE_BUDGET,
-        write_tunnel_prologue(&mut stream, args.service_id, tunnel, group),
+        write_tunnel_prologue(&mut stream, args.service_id, tunnel_id, group),
     )
     .await;
     if prologue.is_err() {
@@ -1913,11 +2027,13 @@ async fn run_mux_data_channel(
     let result = forward_data_channel(
         ClientDataChannel::Mux(stream),
         &args.service,
+        args.service_id,
         args.udp.clone(),
         args.stripes(),
         // A stream of a multiplexed tunnel is not a lane: a claim never
         // multiplexes, so nothing here has an id to report or to match.
         None,
+        Some(tunnel),
     )
     .await;
     if let Some(udp) = &args.udp {
@@ -2101,6 +2217,7 @@ impl tokio::io::AsyncWrite for ClientDataChannel {
 async fn forward_data_channel(
     mut conn: ClientDataChannel,
     service: &ClientServiceConfig,
+    service_id: ServiceId,
     udp_hub: Option<Arc<UdpHub>>,
     stripes: &StripeRegistry,
     #[cfg_attr(
@@ -2111,6 +2228,7 @@ async fn forward_data_channel(
         )
     )]
     lane: Option<LaneId>,
+    pool: Option<&Tunnels>,
 ) -> Result<()> {
     let sock_opts = SocketOpts::for_service();
     match read_data_cmd(&mut conn).await? {
@@ -2185,21 +2303,13 @@ async fn forward_data_channel(
                         None,
                         Some(u64::from(group)),
                     );
-                    register_running_group(group, control.stop.clone());
-                    let local = done.local_addr.clone();
-                    // **Park on the halves, not on the group.** The keeper used to
-                    // await the whole group first, and a client-side group does not
-                    // end on the server's stop alone: its receive direction waits for
-                    // the peer's channels to close, which the peer does when *its* send
-                    // finishes — so awaiting the group parked nothing, ever (measured:
-                    // `found=false` on every lookup, in every run).
+                    register_running_group(
+                        group,
+                        control.stop.clone(),
+                        std::sync::Arc::clone(&control.hand_back),
+                    );
                     drop(task);
-                    tokio::spawn(async move {
-                        if let Ok((read, write)) = control.halves.await {
-                            unregister_running_group(group);
-                            park_continuation(group, &local, (read, write));
-                        }
-                    });
+                    spawn_group_keeper(group, done.local_addr.clone(), control, pool, service_id);
                 } else {
                     crate::stripe::spawn_group_tagged(
                         read,
@@ -5147,9 +5257,7 @@ impl ClientSession {
                     }
                     // The same cue as the other control loop: stop this group at a
                     // frame boundary so its send direction drains instead of being cut.
-                    ControlChannelCmd::PrepareMove(_, group) => {
-                        stop_running_group(u32::from_be_bytes(group));
-                    }
+                    ControlChannelCmd::PrepareMove(id, group) => self.prepare_move(id, group),
                     ControlChannelCmd::HeartBeat => (),
                     // What the server offered one of this claim's lanes, and
                     // what that lane's queue refused there. Recorded against
@@ -5644,9 +5752,7 @@ impl ClientSession {
                 // frame boundary so both ends are empty when the socket is handed
                 // over. Without it this end's send direction is cut mid-frame by the
                 // half-close grace and its last frames are lost.
-                ControlChannelCmd::PrepareMove(_, group) => {
-                    stop_running_group(u32::from_be_bytes(group));
-                }
+                ControlChannelCmd::PrepareMove(id, group) => self.prepare_move(id, group),
                 ControlChannelCmd::HeartBeat => (),
                 ControlChannelCmd::ServiceDropped(id) => self.pending_drops.push(id),
                 // A report that arrives while a registration is in flight is
@@ -6051,6 +6157,78 @@ impl ClientSession {
     /// One visitor arrived: hand the server one more channel for that service.
     fn open_channel(&self, id: ServiceId, queued_at: std::time::Instant) {
         self.open_placed_channel(id, None, queued_at);
+    }
+
+    /// The server offered to move one visitor's group to another carrier.
+    ///
+    /// Answered here because this end is the only one that *can* answer it: the
+    /// pool holds the carriers, and the class policy that will place the re-pair
+    /// lives here too. Taking the offer stops the group at a frame boundary,
+    /// which pauses the visitor until it is paired again — so it is taken only
+    /// when the pool already carries the carrier the group's class asks for.
+    ///
+    /// **A decline costs the visitor nothing.** The server only offers; it stops
+    /// its own direction after this end has stopped, so nothing is paused while
+    /// the answer is "not yet" and the offer is repeated. That is what makes it
+    /// safe to be strict: a move taken with nowhere better to go would stop the
+    /// visitor, place it back on the carrier it was already on, and spend the one
+    /// move its connection has.
+    #[cfg(feature = "multiplex")]
+    fn prepare_move(&self, id: ServiceId, group: [u8; 4]) {
+        let group_id = u32::from_be_bytes(group);
+        let Some(active) = self.services.get(&id).and_then(|entry| match &entry.state {
+            ServiceState::Active(active) => Some(active),
+            _ => None,
+        }) else {
+            debug!(group = group_id, %id, "carrier move: for a service this end does not carry");
+            return;
+        };
+        let Some(tunnel) = active.tunnel.as_ref() else {
+            debug!(group = group_id, %id, "carrier move: for a service with no tunnel pool");
+            return;
+        };
+        let pool = tunnel.pool();
+        // **The offer is evidence.** The server makes it only after one
+        // connection carried [`MOVE_PROOF_UNITS`] megabytes, which no
+        // request/response protocol does; without recording it the class waits
+        // for two more windows of the same fact, the pool has not grown the
+        // carrier the class asks for, and every offer is declined until the
+        // window catches up — measured: class changed 200 ms after the offer, the
+        // first kernel tunnel arrived 250 ms after that.
+        pool.note_proven_bulk(id, MOVE_PROOF_UNITS);
+        let Some(wanted) =
+            crate::transport::pool::carrier_for(crate::transport::pool::ServiceClass::Bulk)
+        else {
+            return;
+        };
+        if !pool.carries(wanted) {
+            debug!(
+                group = group_id,
+                %id,
+                pool = %pool.key(),
+                wanted = wanted.as_str(),
+                "carrier move: declined, the pool has no tunnel on the carrier this group earned"
+            );
+            return;
+        }
+        if !stop_running_group(group_id) {
+            debug!(
+                group = group_id,
+                "carrier move: offered for a group that is not running"
+            );
+        }
+    }
+
+    /// Without tunnels there is nothing to place a group on: a move can only
+    /// stop the group, and the re-pair lands where it was.
+    #[cfg(not(feature = "multiplex"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the pooled variant needs the session's services; one call site in two \
+                  control loops is worth more than an associated function only one cfg uses"
+    )]
+    fn prepare_move(&self, _id: ServiceId, group: [u8; 4]) {
+        stop_running_group(u32::from_be_bytes(group));
     }
 
     /// The server asked for one stripe of a named group

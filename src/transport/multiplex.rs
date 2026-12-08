@@ -1233,6 +1233,29 @@ impl PoolShared {
             )
     }
 
+    /// Record megabytes one connection carried as proof of the service's traffic.
+    ///
+    /// A service already read as bulk is left alone: the weights would only
+    /// repeat what the class already says.
+    fn note_proven_bulk(&self, service: crate::protocol::ServiceId, units: u64) {
+        let mut profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let profile = profiles.entry(service).or_default();
+        if profile.class() == crate::transport::pool::ServiceClass::Bulk {
+            return;
+        }
+        profile.record_proof(units);
+        drop(profiles);
+        tracing::info!(
+            pool = %self.key,
+            service = ?service,
+            units,
+            "pool-stats: one connection proved this service bulk"
+        );
+    }
+
     /// Whether any service this session has watched is **not** bulk.
     ///
     /// It is what makes the pool keep one tunnel free of bulk streams: a
@@ -2529,6 +2552,37 @@ impl TunnelPool {
     #[must_use]
     pub fn size(&self) -> usize {
         self.inner.state.lock().entries.len()
+    }
+
+    /// Whether the pool currently holds a tunnel on `carrier`.
+    ///
+    /// This is what a carrier move is worth checking before it is taken: the
+    /// placement rule can only *ask* for a carrier, and a pool that holds none
+    /// of them answers by putting the stream back where it came from. A move
+    /// taken in that state stops a visitor, re-pairs it on the same carrier and
+    /// spends the one move its connection has.
+    #[must_use]
+    pub(crate) fn carries(&self, carrier: Carrier) -> bool {
+        self.inner
+            .state
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| entry.carrier == carrier)
+    }
+
+    /// Record megabytes a **single connection** carried, as proof of what the
+    /// service's traffic is (see [`crate::transport::pool::TrafficProfile::record_proof`]).
+    ///
+    /// The carrier move is what asks: its offer arrives only after one
+    /// connection has carried megabytes, which is evidence the window rule would
+    /// otherwise need two windows of. Without this the class lags the offer, the
+    /// pool has not grown the carrier the class asks for, and the move is
+    /// declined — measured on the integration suite, where the class changed
+    /// 200 ms after the offer and the pool's first kernel tunnel arrived 250 ms
+    /// after that.
+    pub(crate) fn note_proven_bulk(&self, service: crate::protocol::ServiceId, units: u64) {
+        self.inner.shared.note_proven_bulk(service, units);
     }
 
     /// A consistent view of the pool: the telemetry line's content, and what

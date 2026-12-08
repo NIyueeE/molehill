@@ -3267,7 +3267,67 @@ That is the honest state to hand over: the fault is between the client's open an
 the server's accept, on both carriers, and four rounds of session-teardown analysis
 were chasing the harness.
 
-**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
+**The move works, and the fault was a FIN (2026-12-08, `feat/stream-migration`).**
+One observation turned the thread over: the group's receive direction half-closes
+its destination when it ends (`recv_loop` → `dest.shutdown()`), which is right for
+a group whose peer has finished and wrong for one being moved — it writes the FIN
+that ends the visitor's connection **at the drain point**, which is exactly where
+the transfer was dying. With that spared, the integration suite's 8 MB striped
+transfer, run with `MOLEHILL_STREAM_MIGRATION=1`, completes byte-identical
+*through a move*, and the re-pair lands on the kernel carrier's spares:
+
+```
+00.356  one connection proved this service bulk units=1
+00.430  tunnel pool repaired carrier="tcp" 4 -> 5
+00.480  tunnel pool repaired carrier="tcp" 5 -> 6
+16.778  prepare-to-move arrived group=1 running=true
+17.225  stripe receive ended on a move: the destination stays open
+17.366  the visitor is paired again so its class can place it group=1
+17.368  prologue written group=1 tunnel=4  (and 4, 5, 5 — the kernel spares)
+17.453  continuation lookup group=1 found=true
+test result: ok. 1 passed
+```
+
+What it took, each piece a defect the earlier rounds could not see:
+
+1. **The drain shut the visitor down.** `dest.shutdown()` is the FIN that tells a
+   visitor its reply is complete. In a move it lands at the drain point and ends
+   the connection the move exists to keep: measured before the fix, the transfer
+   stopped at the last byte the group wrote (4 456 448 of 8 388 608) and the
+   client lost the backend connection too.
+2. **The consent has to be asked for, not presumed.** The server sets
+   `GroupControl::hand_back`, *offers* the move, and stops its own send direction
+   only when the peer's channels close (`GroupControl::peer_done`). A client that
+   cannot place the group elsewhere declines, and a declined offer costs the
+   visitor nothing because nothing was stopped. This is also why
+   `hand_back`, not `stop`, is what the receive direction reads: in a consented
+   move the peer closes **first**, so the decision has to be taken before the
+   answer arrives.
+3. **The class lagged the offer.** The pool's window rule wants two windows of a
+   megabyte each; a move is offered after four megabytes of one connection.
+   Measured: the class changed 200 ms *after* the offer and the first kernel
+   tunnel 250 ms after that — every offer in that window could only be declined.
+   Both ends now record a single connection's megabytes as proof
+   (`TrafficProfile::record_proof`): the client at one megabyte, from the group it
+   is forwarding, and the server's offer waits for four megabytes and 250 ms.
+4. **A `stop.send` failure ended the pairing.** A group the peer has already
+   drained has no receiver left, so `send` fails on the healthy path; only the
+   halves matter now.
+
+Covered by unit tests, not by the log: `a_peer_that_closes_first_reports_consent_and_keeps_the_socket`,
+`a_channel_lost_mid_drain_hands_back_nothing`,
+`a_proven_bulk_connection_reads_bulk_and_counts_only_its_own_bytes`, and the
+existing `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` (which
+now sets the flag the move path sets).
+
+**What is still open on this branch.** The move is proven in the integration
+suite (debug build, 8 MB), **not** in a paired bench run: the pairing, the
+capacity ramp and the documentation pass are the remaining work, and the
+capability stays behind `MOLEHILL_STREAM_MIGRATION=1` until they are done. The
+numbers the objective is measured against — 14.54 against 8.64 Gbit/s, CPU 0.581
+against 0.884 — are therefore still targets, not results.
+
+**Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
 | change | result |

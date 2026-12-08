@@ -468,6 +468,28 @@ pub struct GroupControl<R, D> {
     /// The group's own counters, for a caller watching how much the connection
     /// has carried (see [`Frames::moved`]).
     pub frames: std::sync::Arc<Frames>,
+    /// Resolves when the group's **receive** direction ended cleanly.
+    ///
+    /// This is the only thing that tells a caller its *peer* has stopped: the
+    /// receive direction ends when the peer's channels close, so a carrier move
+    /// asks the peer first and waits here for the answer. A peer that declines
+    /// leaves this pending, which is what makes a declined move leave the
+    /// visitor running instead of stopping it half way.
+    pub peer_done: tokio::sync::oneshot::Receiver<()>,
+    /// Whether this group's destination is to be **handed back open** when the
+    /// receive direction ends, instead of half-closed with a FIN.
+    ///
+    /// A group that ends normally has finished its visitor's connection, and the
+    /// FIN is how it says so. A group being moved has not: the same visitor
+    /// continues on another channel, so the FIN would end it at the drain point
+    /// (measured: the transfer stopped at the last byte the group wrote, and the
+    /// client lost the backend connection the move exists to keep).
+    ///
+    /// It is a flag of its own, rather than a read of `stop`, because the *peer*
+    /// closes first in a consented move: this end's receive direction ends before
+    /// this end has been told to stop, so a decision taken at that moment has to
+    /// have been taken earlier — before the move was offered.
+    pub hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[expect(
@@ -892,15 +914,27 @@ fn spawn_group_monitor(
     })
 }
 
+/// The two signals a receive direction needs in order to know how to end.
+///
+/// Bundled rather than passed apart because they are one decision: `stop` is this
+/// end's own frame boundary, `hand_back` is whether the socket continues on
+/// another channel — and only the second may keep the destination from being
+/// half-closed (see [`GroupControl::hand_back`]).
+struct DrainSignals {
+    stop: tokio::sync::watch::Receiver<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
     reads: Vec<R>,
     mut dest: W,
-    stop: tokio::sync::watch::Receiver<bool>,
+    drain: DrainSignals,
     final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
     frames: std::sync::Arc<Frames>,
     group: u64,
 ) -> anyhow::Result<W> {
+    let DrainSignals { stop, hand_back } = drain;
     let (tx, mut rx) = mpsc::channel::<StripeEvent>(STRIPE_REORDER_QUEUE);
     // The readers are owned by a guard for this direction's whole life. An
     // abort (the send direction failed, or the half-close grace expired) drops
@@ -1026,7 +1060,30 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
             pending.len()
         );
     }
-    dest.shutdown().await?;
+    // **A moved group hands its destination back open.** This shutdown is the FIN
+    // that tells a visitor its reply is complete — right for a group whose peer
+    // finished, wrong for one being moved: half-closing it here ends the connection
+    // the move exists to keep. Measured, the drain point itself truncated the
+    // transfer, and the visitor read EOF at the last frame the group wrote.
+    if hand_back.load(std::sync::atomic::Ordering::Acquire) {
+        debug!(
+            group,
+            "stripe receive ended on a move: the destination stays open"
+        );
+    } else {
+        dest.shutdown().await?;
+    }
+    note_recv_finished(group, next, &frames, &final_seq);
+    Ok(dest)
+}
+
+/// One line per receive direction that ended, with what it delivered.
+fn note_recv_finished(
+    group: u64,
+    next: u64,
+    frames: &Frames,
+    final_seq: &std::sync::atomic::AtomicU64,
+) {
     debug!(
         group,
         frames = next,
@@ -1035,7 +1092,6 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
         final_seq = final_seq.load(std::sync::atomic::Ordering::Acquire),
         "stripe receive direction finished"
     );
-    Ok(dest)
 }
 
 async fn write_dest<W: AsyncWrite + Unpin>(dest: &mut W, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1192,6 +1248,13 @@ where
 {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (halves_tx, halves_rx) = tokio::sync::oneshot::channel();
+    // Held in an `Option` inside the task: `oneshot::Sender::send` consumes the
+    // sender, and the receive direction's end is reached from inside a loop.
+    let (peer_done_tx, peer_done_rx) = tokio::sync::oneshot::channel();
+    let mut peer_done_tx = Some(peer_done_tx);
+    let hand_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hand_back_for_recv = std::sync::Arc::clone(&hand_back);
+    let hand_back_for_task = std::sync::Arc::clone(&hand_back);
     let final_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stop_seen = stop_tx.clone();
     // The group's counters are created here, not inside the task, so the caller's
@@ -1252,7 +1315,10 @@ where
         let mut recv = tokio::spawn(recv_loop(
             reads,
             dest,
-            stop_rx,
+            DrainSignals {
+                stop: stop_rx,
+                hand_back: hand_back_for_recv,
+            },
             std::sync::Arc::clone(&final_seq),
             activity.clone(),
             std::sync::Arc::clone(&frames),
@@ -1304,6 +1370,15 @@ where
                         debug!("stripe receive direction failed: {e:#}");
                         send.abort();
                     }
+                    // The peer's side of this group is finished: every channel it
+                    // held has closed and every frame it sent has been delivered.
+                    // A caller waiting to start a carrier move takes this as the
+                    // peer's consent; a caller whose peer never closes sees nothing.
+                    if matches!(&res, Ok(Ok(_)))
+                        && let Some(tx) = peer_done_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
                     recv_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     recv_res = Some(res);
                 }
@@ -1347,11 +1422,17 @@ where
             lived_ms = u64::try_from(lived.as_millis()).unwrap_or(u64::MAX),
             "stripe group finished"
         );
-        // **The halves go back only when the stop was honoured and both
-        // directions ended cleanly.** A group that ended because a peer closed,
-        // or because a channel broke, has no socket worth re-pairing: its last
-        // frames may be missing, and handing it back would move a truncated
-        // visitor to a new carrier rather than leaving it where it was.
+        // **The halves go back only when they are wanted and both directions
+        // ended cleanly.** A group that ended because a channel broke has no
+        // socket worth re-pairing: its last frames may be missing, and handing it
+        // back would move a truncated visitor to a new carrier rather than
+        // leaving it where it was.
+        //
+        // `hand_back` rather than `stopped` is the condition, because in a
+        // consented move the *peer* stops first: this end's group can end, both
+        // directions clean, before the caller has been told to stop — and with
+        // the stop as the gate that socket was dropped here, which is a move that
+        // neither completed nor left the visitor running.
         let stopped = *stop_seen.borrow();
         let send_clean = matches!(&send_res, Some(Ok(Ok(_))));
         let recv_clean = matches!(&recv_res, Some(Ok(Ok(_))));
@@ -1363,7 +1444,7 @@ where
             group = group_id,
             stopped, send_clean, recv_clean, "stripe group ended"
         );
-        if stopped
+        if hand_back_for_task.load(std::sync::atomic::Ordering::Acquire)
             && send_clean
             && recv_clean
             && let (Some(Ok(Ok(src))), Some(Ok(Ok(dest)))) = (send_res, recv_res)
@@ -1375,6 +1456,8 @@ where
         stop: stop_tx,
         halves: halves_rx,
         frames: std::sync::Arc::clone(&frames_for_control),
+        peer_done: peer_done_rx,
+        hand_back,
     };
     (task, control)
 }
@@ -2021,6 +2104,9 @@ mod tests {
         // **Stop, and close the peer.** The receive direction now ends when its peer
         // closes the channels — the two directions' sequence spaces are independent,
         // so only the peer's close says it has nothing left in flight.
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
         control.stop.send(true).expect("stop sent");
         drop(peer);
         let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
@@ -2029,6 +2115,82 @@ mod tests {
             .expect("the group handed its halves back");
         drop(src);
         drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **The peer closing first is the consent a carrier move waits for.**
+    ///
+    /// A consented move reverses the order: the peer stops its own direction
+    /// first, so this end's receive direction ends before the caller has been
+    /// told to stop. Two things have to hold for that to be a move rather than a
+    /// truncation — the caller is told (`peer_done`), and the socket comes back
+    /// (`hand_back`) even though `stop` was never sent.
+    #[tokio::test]
+    async fn a_peer_that_closes_first_reports_consent_and_keeps_the_socket() {
+        let (src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, mut dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(8));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // The peer says one thing and then closes its side.
+        peer.write_all(&frame_bytes(0, b"reply"))
+            .await
+            .expect("reply");
+        let mut echoed = [0u8; 5];
+        dest_r
+            .read_exact(&mut echoed)
+            .await
+            .expect("reply delivered");
+        assert_eq!(&echoed, b"reply");
+        drop(peer);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), control.peer_done)
+            .await
+            .expect("the peer's close was not reported")
+            .expect("the consent sender was dropped");
+
+        // The source then ends, and the group ends on its own: no stop was ever
+        // sent, and the socket still comes back.
+        drop(src_w);
+        let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
+            .await
+            .expect("the group ended inside the budget")
+            .expect("the group handed its halves back");
+        drop(src);
+        drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **Losing a channel during the drain hands back nothing.**
+    ///
+    /// A truncated visitor on another carrier is worse than the carrier it was
+    /// already on, so a group whose receive direction broke must not offer its
+    /// socket for a re-pair.
+    #[tokio::test]
+    async fn a_channel_lost_mid_drain_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(9));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // A frame header promising 32 bytes, three of them, and then the channel
+        // dies: the reader's early EOF is the frame the move would have lost.
+        peer.write_all(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 1, 2, 3])
+            .await
+            .expect("partial frame");
+        drop(peer);
+
+        let halves = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves).await;
+        assert!(
+            matches!(halves, Ok(Err(_))),
+            "a broken drain handed its socket back"
+        );
         task.await.expect("the supervisor ended");
     }
 

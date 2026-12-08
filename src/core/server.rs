@@ -4838,16 +4838,51 @@ fn stream_migration_enabled() -> bool {
 /// move; a visitor that never reaches it pays nothing but a counter read.
 const MIGRATION_BULK_BYTES: u64 = 4 * 1024 * 1024;
 
+/// How many times a running group's move is offered to the client.
+///
+/// A decline is not a refusal of the *principle*: the client moves a group only
+/// when its pool holds a tunnel on the carrier the group's class asks for, and
+/// that tunnel arrives one pool tick after the class changes. Four offers over
+/// [`MOVE_ASK_PAUSE`] cover that tick with room to spare, and each of them is one
+/// control frame — a bulk visitor that never becomes movable pays four small
+/// writes and nothing else.
+const MOVE_ASKS: u32 = 2;
+
+/// The pause between two offers of a move.
+///
+/// A quarter of a second: the pool's own tick is of that order, so a shorter
+/// pause would spend the offers before the tunnel it waits for exists.
+const MOVE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a **consented** move may take to drain.
+///
+/// The peer has already stopped by the time this clock starts, so the wait is
+/// this end's own last frames. A second is two orders of magnitude above the
+/// observed drain (tens of milliseconds) and still short enough that a visitor
+/// whose group cannot empty is re-paired rather than held.
+const MOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a connection must have been carrying before a move is offered.
+///
+/// The byte threshold alone offers a move on the first megabyte — a few
+/// microseconds into a gigabit transfer, and *before* the client's pool has grown
+/// the tunnel the move would use. Four megabytes and a quarter of a second is the
+/// same evidence with the carrier's own clock in it: the class flips on the
+/// connection's first megabyte, and the pool dials the carrier it asks for within
+/// one maintenance tick (fifty milliseconds). Measured on the integration suite:
+/// class at 200 ms after the offer, kernel tunnel 250 ms after that.
+const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Wait until the connection has carried enough to be worth moving.
 ///
-/// Returns when the threshold is crossed; never returns if it is not, which is why
-/// the caller races it against the group ending.
-async fn wait_for_bulk(frames: std::sync::Arc<crate::stripe::Frames>) {
+/// Returns when both the byte threshold and the minimum age are met; never returns
+/// if they are not, which is why the caller races it against the group ending.
+async fn wait_for_bulk(frames: std::sync::Arc<crate::stripe::Frames>, started: std::time::Instant) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if frames.moved() >= MIGRATION_BULK_BYTES {
+        if frames.moved() >= MIGRATION_BULK_BYTES && started.elapsed() >= MIGRATION_MIN_AGE {
             return;
         }
     }
@@ -5100,7 +5135,7 @@ where
             // gets the carrier its class asked for — without a byte moving between
             // channels and without the interactive connections ever leaving the
             // datagram carrier.
-            let (task, control) = crate::stripe::spawn_managed(
+            let (task, mut control) = crate::stripe::spawn_managed(
                 first,
                 echo,
                 gathered,
@@ -5110,22 +5145,74 @@ where
             let carried = std::sync::Arc::clone(&control.frames);
             tokio::select! {
                 _ = task => return Ok(false),
-                () = wait_for_bulk(carried) => {}
+                () = wait_for_bulk(carried, pairing_started) => {}
             }
             // One move per visitor: a second would only prove the fit is wrong, and a
             // loop between two carriers is worse than either one.
             if migrations >= 1 {
                 return Ok(false);
             }
-            // **Tell the client to stop too.** Closing our channels is the only other
-            // signal it gets, and that is abrupt: its send direction is cut mid-frame by
-            // the half-close grace and those frames are lost (measured: 8 192 bytes of a
-            // 16 MB transfer). With this, both ends stop at a frame boundary and drain.
-            let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
-            if control.stop.send(true).is_err() {
+            // **Ask before stopping anything.**
+            //
+            // The client is the end that knows whether a move buys anything: its pool
+            // holds the carriers, and its class policy is the one that will place the
+            // re-pair. This end can only see that the connection is bulk. So the move is
+            // offered — repeatedly, for as long as the budget lasts — and it happens only
+            // when the peer stops its own send direction at a frame boundary, which is
+            // what `peer_done` reports.
+            //
+            // A peer that declines leaves the visitor **running**: nothing here has been
+            // stopped, so the alternative to a move is not a stall but no move at all. The
+            // repeat exists because a decline has a reason with a clock on it — the pool
+            // grows the tunnel of the carrier the class asks for within a tick — and the
+            // second ask is what turns a declined move into a taken one.
+            let mut agreed = false;
+            // Set **before** the first offer: the peer closes its channels the
+            // moment it consents, and this end's receive direction ends with
+            // them — so the decision not to half-close the visitor has to be
+            // taken before the answer can arrive.
+            control
+                .hand_back
+                .store(true, std::sync::atomic::Ordering::Release);
+            for attempt in 1..=MOVE_ASKS {
+                let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
+                tokio::select! {
+                    _ = &mut control.peer_done => {
+                        agreed = true;
+                        break;
+                    }
+                    () = time::sleep(MOVE_ASK_PAUSE) => {
+                        debug!(group, attempt, "carrier move: offered, and not taken yet");
+                    }
+                }
+            }
+            // One last look before giving up: a consent that landed while the last
+            // pause was expiring would otherwise be cleared away with the flag, and
+            // the visitor's own FIN would then be lost when it ends. `try_recv` is
+            // what makes the two orderings distinguishable — the flag is cleared
+            // here only when the peer has *not* stopped.
+            if !agreed && control.peer_done.try_recv().is_err() {
+                // Nothing was stopped: the group is still carrying this visitor, so
+                // clearing the flag cannot race a move that has begun.
+                control
+                    .hand_back
+                    .store(false, std::sync::atomic::Ordering::Release);
+                debug!(
+                    group,
+                    MOVE_ASKS, "carrier move: declined; the visitor stays where it is"
+                );
                 return Ok(false);
             }
-            let Ok((read, write)) = control.halves.await else {
+            // **Stop our own direction too.** Closing our channels is the only other
+            // signal the client gets, and that is abrupt: its send direction is cut
+            // mid-frame by the half-close grace and those frames are lost (measured:
+            // 8 192 bytes of a 16 MB transfer). With this, both ends stop at a frame
+            // boundary and drain.
+            // A group the peer already drained needs no stop: both directions have
+            // ended and its socket is waiting in `halves`. Only the halves matter.
+            let _ = control.stop.send(true);
+            let drained = tokio::time::timeout(MOVE_DRAIN_BUDGET, control.halves).await;
+            let Ok(Ok((read, write))) = drained else {
                 // The group did not drain: it has bytes in flight and no socket worth
                 // re-pairing, so this visitor stays where it is.
                 return Ok(false);
