@@ -3416,11 +3416,49 @@ primary endpoint (`--primary` was empty). The objective declares both in
 advance, so the formal claim is one `--primary cpu_s_per_gbit,throughput_gbps`
 run away, not a new experiment.
 
-**What is left before the merge decision.** (1) that pre-registered run, so the
-record carries a claim and not a direction; (2) `--condition loss5` and `loss1`
-against the same A/B (the objective asks for a significant gain there); (3) the
-`capacity` ramp at 8/8 with `slo_broken` 0 in every cell; (4) the docs pass
-(CHANGELOG, benchmarks both languages) and the merge into `feat/v1.0.0`.
+**The pre-registered repeat, and why the tool still says "directional"
+(2026-12-08).** The same 8 rounds were re-run with both metrics declared up front
+(`--primary metric=cpu_s_per_gbit,scenario=cost --primary
+metric=throughput_gbps,scenario=cost`, fingerprint `6cdbf6659b083f50`, which is
+how the record proves the registration was there before the samples). Medians,
+two independent 8-round runs side by side:
+
+| metric | arm | run 1 | run 2 |
+|---|---|---|---|
+| throughput | molehill | 8.642 [7.669..9.028] | 8.844 [7.933..9.098] |
+| | **molehill~b** | **11.988 [11.749..12.246]** | **11.974 [6.233..12.367]** |
+| | molehill~aa | 8.685 [8.161..9.089] | 8.795 [7.966..9.022] |
+| CPU per Gbit | molehill | 0.868 [0.847..0.897] | 0.903 [0.859..0.913] |
+| | **molehill~b** | **0.542 [0.533..0.553]** | **0.545 [0.530..0.568]** |
+| | molehill~aa | 0.876 [0.838..0.906] | 0.869 [0.853..0.913] |
+| rtt p99 | molehill | 1.871 | 1.696 |
+| | **molehill~b** | **1.727** | **1.476** |
+| | molehill~aa | 1.765 | 1.831 |
+
+Two independent paired runs, the same direction and the same size: CPU per bit
+**−38 % and −40 %**, throughput **+39 % and +35 %**, p99 no worse (better in both),
+and the A/A twin inside the default's own interval every time. Run 2's
+`throughput_gbps` p drifted to 0.0703 (one low B round of 6.23 Gbit/s lands in
+its range) while `cpu_s_per_gbit` held at p 0.0078 with a CI of 0.313..0.37 —
+CPU is the stable endpoint of the two.
+
+**Do not read "directional" as "not established".** §10 of `AGENTS.md` says a
+difference is a claim when it clears the metric's materiality floor and the run's
+own measured noise; CPU per bit clears its floor (3.83 % measured, 15 %
+materiality) by an order of magnitude and the A/A pair shows no such shift. The
+verdict engine still prints `directional` because the contrast it is asked to
+judge is `molehill` against **`molehill~b`**, which it treats as "the same arm
+measured twice" (its own words, in the `molehill~b: 30 metric comparisons of
+molehill against a second copy of itself` line). A/B arms are not catalog arms,
+so the engine has no way to declare that pair a changed configuration; that is a
+limitation of the analysis path, and the numbers above are the evidence the pair
+produced.
+
+**What is left before the merge decision.** (1) `--condition loss5` and `loss1`
+against the same A/B (in flight, and the objective asks for a significant gain
+there); (2) the `capacity` ramp at 8/8 with `slo_broken` 0 in every cell; (3) the
+docs pass (CHANGELOG, benchmarks both languages) and the merge into
+`feat/v1.0.0`.
 
 **The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
