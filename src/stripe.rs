@@ -2164,6 +2164,35 @@ mod tests {
         task.await.expect("the supervisor ended");
     }
 
+    /// **A drain that cannot empty is not a move.**
+    ///
+    /// The caller waits one second for the halves, and what it gets them from is a
+    /// receive direction its peer's close ends. A peer that keeps its channels open
+    /// after the stop never delivers them, so the move is abandoned and the visitor
+    /// stays where it is. This is the safe direction: a move that *reported* success
+    /// without the bytes would re-pair a truncated visitor.
+    #[tokio::test]
+    async fn a_drain_that_cannot_empty_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, _peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(10));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+        control.stop.send(true).expect("stop sent");
+
+        // The peer never closes its side, so the receive direction cannot end and
+        // the halves cannot come back.
+        let halves =
+            tokio::time::timeout(std::time::Duration::from_millis(300), control.halves).await;
+        assert!(
+            halves.is_err(),
+            "a group that could not drain handed its halves back"
+        );
+        task.abort();
+    }
+
     /// **Losing a channel during the drain hands back nothing.**
     ///
     /// A truncated visitor on another carrier is worse than the carrier it was
