@@ -1134,6 +1134,16 @@ const MAX_CONTINUATIONS: usize = 64;
 /// has to cover this end's teardown of the old one — milliseconds on any path.
 const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
+/// The path's re-send share above which a move is refused, in percent.
+///
+/// The threshold is the measured trade, not a guess: the cell this capability
+/// regressed on (`loss1`, one percent of loss) reads above one percent of
+/// re-sent datagrams, while every clean cell reads a fraction of a percent. A
+/// move buys throughput only in the second case, and the kernel carrier's TCP
+/// loses more under loss than the datagram carrier's ARQ does.
+#[cfg(feature = "multiplex")]
+const MOVE_MAX_PATH_RESENT_PCT: f64 = 1.0;
+
 /// How often a running group's bytes are read to decide what its service is.
 ///
 /// Ten times a second: the pool's own maintenance tick is twenty times a second,
@@ -6201,6 +6211,24 @@ impl ClientSession {
         else {
             return;
         };
+        // **The path, before the carrier.** The kernel carrier collapses under
+        // loss while the datagram carrier's own ARQ holds the rate, and the move's
+        // whole job is to send bulk to the kernel — so a path that is already
+        // re-sending has nothing to gain from it. Measured on `loss1`: 8.623
+        // Gbit/s stayed on the datagram carrier, 6.073 after the move, with the
+        // default's A/A twin at 8.623. Clean paths read a fraction of a percent,
+        // so the win is untouched there.
+        if let Some(resent) = pool.path_resent_pct()
+            && resent >= MOVE_MAX_PATH_RESENT_PCT
+        {
+            debug!(
+                group = group_id,
+                %id,
+                resent_pct = resent,
+                "carrier move: declined, this path is re-sending datagrams"
+            );
+            return;
+        }
         if !pool.carries(wanted) {
             debug!(
                 group = group_id,

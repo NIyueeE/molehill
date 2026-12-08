@@ -2571,6 +2571,41 @@ impl TunnelPool {
             .any(|entry| entry.carrier == carrier)
     }
 
+    /// The share of the datagram carrier's emissions this path had to **re-send**,
+    /// in percent, over the pool's mhd tunnels; `None` until they have carried
+    /// enough to mean anything.
+    ///
+    /// This is what a carrier move should read before it sends bulk traffic to the
+    /// kernel: the path is the same for both carriers, and the kernel's TCP
+    /// collapses under loss while the datagram carrier's ARQ holds. Measured on
+    /// `loss1`: bulk on the datagram carrier 8.623 Gbit/s, the same traffic moved
+    /// onto the kernel carrier 6.073, with the default arm's own A/A twin at
+    /// 8.623. A clean path reads a fraction of a percent here; one percent of loss
+    /// is an order of magnitude above it.
+    pub(crate) fn path_resent_pct(&self) -> Option<f64> {
+        const MIN_EMITTED: u64 = 1024 * 1024;
+        let state = self.inner.state.lock();
+        let (mut out, mut resent) = (0u64, 0u64);
+        for entry in &state.entries {
+            if entry.carrier != Carrier::Mhd {
+                continue;
+            }
+            if let Some((o, r)) = entry.tunnel.counters().health_counts() {
+                out = out.saturating_add(o);
+                resent = resent.saturating_add(r);
+            }
+        }
+        drop(state);
+        if out < MIN_EMITTED {
+            return None;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a window's datagram counts are far below 2^53, the point where an f64 stops counting integers exactly"
+        )]
+        Some(100.0 * resent as f64 / out as f64)
+    }
+
     /// Record megabytes a **single connection** carried, as proof of what the
     /// service's traffic is (see [`crate::transport::pool::TrafficProfile::record_proof`]).
     ///
