@@ -3065,6 +3065,30 @@ That is where the next session starts, with every layer above it now instrumente
 and cleared: group, control plane, queue, delivery, prologue, and the accept loop's
 own exit.
 
+**Root cause found: every tunnel closes when the move begins (2026-12-08).** The
+tunnel driver's own lines settle it, on the `tcp` arm where a channel is a yamux
+stream:
+
+```
+44.741  a pairing waits for its channel group=1     <- the re-pair
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed              <- three of the four, at once
+```
+
+Four tunnels started, four closed — and they close **two milliseconds after the
+re-pair starts waiting**, i.e. when the client stops its group on the prepare
+command. That is why the re-pair's stream is never accepted: the client's pool still
+holds four tunnels, and every one of them is closed on the server side. The client
+opens a stream into a dead session, its local yamux write succeeds into a buffer,
+and the prologue never reaches the wire.
+
+So the move's own teardown closes the tunnels it depends on. The next question is
+which of the three ways a tunnel ends is firing — `run_server_tunnel` returns when
+the yamux connection ends, when its bridge channel closes, or when the session's
+`ended` fires — and the fix is to keep the pool alive across a move rather than to
+keep hunting the channel path, which is now cleared at every layer.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
