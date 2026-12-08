@@ -3327,6 +3327,47 @@ capability stays behind `MOLEHILL_STREAM_MIGRATION=1` until they are done. The
 numbers the objective is measured against — 14.54 against 8.64 Gbit/s, CPU 0.581
 against 0.884 — are therefore still targets, not results.
 
+**How to pair this capability (2026-12-08, so the next attempt does not relearn
+it).** The A/B is two *builds* of one tree, and the second one is a wrapper
+because the bench takes a binary and no environment:
+
+```sh
+printf '#!/bin/sh\nexec env MOLEHILL_STREAM_MIGRATION=1 %s "$@"\n' \
+  /home/dsh/repo/molehill/target/release/molehill > ~/tmp/arm-migrate && chmod +x ~/tmp/arm-migrate
+sudo -n env UV_PROJECT_ENVIRONMENT=/home/dsh/.cache/molehill-bench/venv HOME=/home/dsh \
+  SUDO_USER=dsh just bench run --profile stage --ab-arm molehill --rounds 4 \
+  --condition clean --binary target/release/molehill --binary-b ~/tmp/arm-migrate \
+  --out ~/tmp/mig-stage-clean.json --force --hypothesis migrate-clean
+```
+
+Three things that cost a round each to find:
+
+- **The arm id is `l4`, and `molehill` is an alias of it** — but `--ab-arm` must
+  name an arm the *profile* resolved. `compare` resolves `['control','l4','l3']`
+  and refuses `molehill`; `stage` resolves `['control','molehill','l3']` and
+  refuses `l4`.
+- **`just` splits the run's arguments on whitespace**, so `--hypothesis` may hold
+  no spaces and no quotes: a multi-word string either breaks the recipe
+  (`unexpected EOF`) or is parsed as a stray positional (`unrecognized
+  arguments`). One word, hyphenated.
+- **`compare` cannot answer this question.** Its `bulk-1` cell is shaper-limited:
+  the no-tool control read 40.1 Gbit/s while both product arms sat at ~4.0, so
+  both carriers were under one ceiling and the difference could not appear. The
+  clean pairing that produced the numbers in the objective is the **`stage`**
+  profile (`cost`, scale 1, `rounds: 4`, the arm set above), and its `clean` cell
+  reports `s/Gbit` — the CPU-per-byte half of the claim — beside the staged
+  `rtt_p99_ms`.
+
+A first `compare` A/B, kept for the record because it is a *negative* result and
+because its noise floor is the reason no claim may be made from it:
+
+```
+[l4]    bulk-1  4.052 / 3.920 Gbit/s    rr-16  3192.6 / 2932.0 1/s
+[l4~b]  bulk-1  3.949 / 4.020 / 3.964   rr-16  2707.4 / 3881.2 / 3747.0 1/s
+[control] bulk-1  40.109 Gbit/s         rr-16  30765.3 1/s
+```
+
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
