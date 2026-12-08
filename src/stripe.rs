@@ -454,7 +454,7 @@ impl Frames {
     /// bulk — the one property of a visitor that is visible on the server's side
     /// of the carrier, where the service class is not.
     pub(crate) fn moved(&self) -> u64 {
-        self.written.load(std::sync::atomic::Ordering::Relaxed)
+        self.carried.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -575,6 +575,13 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // What the source has given this group, which is the number that says
         // whether a stalled group stopped because its source stopped producing.
         sourced.fetch_add(
+            u64::try_from(n).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // The other half of what this connection carried: a trigger that read only
+        // the receive direction was blind to every workload whose bytes arrive on
+        // this one (see [`Frames::carried`]).
+        frames.carried.fetch_add(
             u64::try_from(n).unwrap_or(0),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -755,6 +762,16 @@ pub(crate) struct Frames {
     delivered: std::sync::atomic::AtomicU64,
     /// Bytes handed to the destination, which is the number the peer can check.
     written: std::sync::atomic::AtomicU64,
+    /// Bytes this connection carried **in both directions**: what its source
+    /// gave the group plus what the group delivered to its destination.
+    ///
+    /// The move's trigger reads this, not `written`: "how much has this
+    /// connection carried" is a property of both directions, and a trigger that
+    /// reads one of them is blind to half the workloads — measured on the bench's
+    /// `cost` stage, where the bulk spine ran in the direction the receiving end
+    /// does not count, 2 569 managed groups crossed a megabyte and the trigger
+    /// never saw it (0 `proved this service bulk`, 0 offers, 0 moves).
+    carried: std::sync::atomic::AtomicU64,
     /// Epoch milliseconds when this group first read a byte from its source, and
     /// whether the first byte has been written back since — together they are the
     /// visitor's first round trip, which is what the churn cell prices.
@@ -1022,17 +1039,13 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
                     write_dest(&mut dest, &bytes).await?;
                     note_turnaround_release(&frames);
                     note_first_reply(&frames);
-                    frames
-                        .written
-                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    note_delivered(&frames, bytes.len());
                     activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                     next += 1;
                     while let Some(bytes) = pending.remove(&next) {
                         write_dest(&mut dest, &bytes).await?;
                         note_first_reply(&frames);
-                        frames
-                            .written
-                            .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        note_delivered(&frames, bytes.len());
                         activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                         next += 1;
                     }
@@ -1075,6 +1088,17 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
     }
     note_recv_finished(group, next, &frames, &final_seq);
     Ok(dest)
+}
+
+/// Count one delivered chunk into the group's own tallies.
+fn note_delivered(frames: &Frames, bytes: usize) {
+    let bytes = bytes as u64;
+    frames
+        .written
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    frames
+        .carried
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One line per receive direction that ended, with what it delivered.
@@ -2162,6 +2186,38 @@ mod tests {
         drop(src);
         drop(dest);
         task.await.expect("the supervisor ended");
+    }
+
+    /// **What a connection carried is both directions, not one.**
+    ///
+    /// The move's trigger reads `Frames::moved`. Reading only the receive
+    /// direction made it blind to every workload whose bytes arrive on the send
+    /// one — measured on the bench's `cost` stage, where 2 569 managed groups
+    /// crossed a megabyte and the trigger saw none of it (0 offers, 0 moves).
+    #[tokio::test]
+    async fn the_move_trigger_counts_both_directions() {
+        let (mut src_w, src_r) = tokio::io::duplex(1 << 16);
+        let (dest_w, _dest_r) = tokio::io::duplex(1 << 16);
+        let (channel, mut peer) = tokio::io::duplex(1 << 16);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(11));
+
+        // Only the source produces: nothing is ever delivered to the destination.
+        src_w
+            .write_all(&vec![7u8; 65_536])
+            .await
+            .expect("source write");
+        let mut header = [0u8; STRIPE_HEADER_LEN];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let len = usize::from(u16::from_be_bytes(header[8..10].try_into().expect("len")));
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        assert!(
+            control.frames.moved() >= u64::try_from(STRIPE_CHUNK_SIZE).unwrap(),
+            "the trigger did not count the bytes the send direction carried: {}",
+            control.frames.moved()
+        );
+        let _ = &mut peer;
+        task.abort();
     }
 
     /// **A drain that cannot empty is not a move.**

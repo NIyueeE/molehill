@@ -3358,7 +3358,41 @@ Three things that cost a round each to find:
   reports `s/Gbit` — the CPU-per-byte half of the claim — beside the staged
   `rtt_p99_ms`.
 
-**The clean pairing ran, and it measured a dormant capability (2026-12-08).** The
+**Correction: the first clean pairing measured a trigger bug, not a dormant
+capability (2026-12-08, later the same day).** The conclusion below ("the
+capability cannot engage in any shipped configuration") was **wrong in its
+mechanism** and is kept only as the record of how it was reached. The capability
+does engage with the shipped one-channel pairing — `pair_striped_group` is called
+for *every* visitor with `stripe_count = initial_stripes()`, so K = 1 still
+builds a managed group of one channel. What the first run actually measured was
+that **the move's trigger counted only one direction**: `Frames::moved()` read
+`written` (bytes delivered *out of* the group), so a workload whose bytes arrive
+on the send direction never tripped it. A DEBUG probe of the same stage found
+2 569 managed groups, 2 567 continuation lookups, and **0 offers** — the trigger
+never fired. `Frames::carried` now counts both directions, and the same probe
+gives **4 prepare-to-moves, 4 consented drains and 4 re-pairs in one 63 s stage**.
+
+With that fixed, the clean A/B (`stage`, 4 rounds + warm-up, `molehill` against
+the same build with `MOLEHILL_STREAM_MIGRATION=1`, plus the A/A twin) shows:
+
+| arm | CPU per Gbit (median [range]) |
+|---|---|
+| molehill (A) | 0.8455 – 0.8688 (four rounds) |
+| **molehill~b** (migration on) | **0.5414 [0.5364..0.5888]** |
+| molehill~aa (A/A twin) | 0.8568 – 0.8638 |
+
+The run's verdict: `molehill vs molehill~b cpu_s_per_gbit` **+60.1 % in the
+migration arm's favour** (CI 0.277..0.341 s/Gbit, no zero crossing, threshold
+15 %), `cpu_cores` **+21.8 %**, and the A/A twin stays at the default's level —
+i.e. a ~35 % cut in CPU per bit that the same-build twin does not produce. The
+model still labels it **directional, not a claim**: with n = 4 paired rounds the
+smallest attainable p is 0.125 and the rule asks for more (`p 0.125 vs alpha_eff
+0.125`). Throughput on this cell is **not resolved** (CI spans zero) — this is a
+CPU-per-byte win, not the 14.54-against-8.64 throughput win, which the objective
+also asks for. Next: 6–8 rounds on the same cell to turn CPU into a claim, then
+`loss5`/`loss1` and the capacity ramp.
+
+**The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
 `control / molehill / l3 / molehill~b / molehill~aa` (the last two are the same
 binary with `MOLEHILL_STREAM_MIGRATION=1` and the run's own A/A twin). Medians
