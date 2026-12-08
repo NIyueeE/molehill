@@ -4144,6 +4144,10 @@ impl<C> ChannelQueue<C> {
                 Ok(None) => {}
                 Err(()) => {
                     self.unclaim(group);
+                    debug!(
+                        group,
+                        "the channel queue is closed: this pairing cannot be served"
+                    );
                     return None;
                 }
             }
@@ -4163,11 +4167,18 @@ impl<C> ChannelQueue<C> {
                             Self::note_taken(group);
                         }
                         self.unclaim(group);
-                        // `None` here means the claim was withdrawn by a
-                        // delivery that could not hand the channel over; the
-                        // shared queue is then the only source left, and losing
-                        // this pairing would drop a visitor for nothing.
-                        return item.or_else(|| None);
+                        // **A withdrawn claim is not a lost visitor.** `None` here
+                        // means the claim was taken off the map by a delivery that
+                        // could not hand the channel over — that channel is in the
+                        // shared queue, and this pairing can still take it. Returning
+                        // `None` dropped the pairing instead, and the caller reads
+                        // that answer as "stop this pool": measured, a carrier move
+                        // answered exactly that two milliseconds after a clean drain
+                        // and took the whole session down with it.
+                        if item.is_some() {
+                            return item;
+                        }
+                        claim = None;
                     }
                     () = notified => note_resume(),
                 }
@@ -4881,6 +4892,10 @@ where
                     .send(stripe_request(group_bytes, index, stripes))
                     .is_err()
                 {
+                    debug!(
+                        group,
+                        "the pairing's request sink is closed: stopping the pool"
+                    );
                     return Ok(true);
                 }
             }
@@ -4935,6 +4950,7 @@ where
                         // channel parked per attempt. Short next to the budget it replaces.
                         time::sleep(PAIR_RETRY_GRACE).await;
                         if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
+                            debug!(group, "the gather cannot ask for the stripes it lacks: stopping the pool");
                             return Ok(true);
                         }
                         continue;
@@ -4976,6 +4992,10 @@ where
                 };
                 let Some(mut ch) = next else {
                     data_ch_rx.unclaim(group);
+                    debug!(
+                        group,
+                        "the channel wait returned nothing: stopping the pool"
+                    );
                     return Ok(true);
                 };
                 if first_take_us.is_none() {

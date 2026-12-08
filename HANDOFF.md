@@ -3132,6 +3132,25 @@ refusal path and its own stop flag; a single log at each answers it, and then th
 fix is to make the migration path answer `false` (the visitor is not done — it is
 being re-paired) while leaving every genuine stop returning `true`.
 
+**`take_for` answers "nothing" and the caller reads it as "stop the pool"
+(2026-12-08).** Instrumenting the gather's three stop-the-pool returns names the
+one that fires:
+
+```
+the channel wait returned nothing: stopping the pool group=1
+visitor forwarding returned stop_pool=true
+```
+
+`ChannelQueue::take_for` returns `None`, and on this path `None` means **stop the
+whole pool**. Two fixes went in and neither closed it: a withdrawn claim now falls
+back to the shared queue instead of returning `None` (correct on its own — a claim
+taken off the map is not a lost visitor), and the queue-closed path now logs. The
+run still shows `take_for` returning nothing, and **neither of its `None` paths
+logs**, so the answer comes from somewhere this function's own code does not
+explain — the next session should read the `select!` that wraps it (a branch
+disabled by its guard, or a cancelled future, can surface as `None`) rather than
+the function body.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
