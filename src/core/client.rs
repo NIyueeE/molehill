@@ -1857,6 +1857,14 @@ async fn run_mux_data_channel(
         let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
         return Err(error);
     }
+    // **The client's own end of the hop the server never sees.** A prologue written
+    // and a channel the server never delivered are two very different faults, and
+    // only this line separates them.
+    debug!(
+        group,
+        tunnel = stream.tunnel_id(),
+        "mhd channel prologue written"
+    );
     let ready_us = u64::try_from(opening.elapsed().as_micros()).unwrap_or(u64::MAX);
     // From the command leaving the control loop to the prologue being written:
     // the only interval in an arrival that no other instrument covers.

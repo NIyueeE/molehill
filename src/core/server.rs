@@ -3974,6 +3974,7 @@ impl<C> ChannelQueue<C> {
     /// `notify_waiters` rather than `notify_one`: each waiter re-reads the queue,
     /// so the wake-up is a hint that the state changed, not a hand-off of one item.
     async fn push(&self, group: u32, channel: C) -> Result<(), ()> {
+        debug!(group, "queueing a data channel");
         self.tx.send((group, channel)).await.map_err(|_| ())?;
         // Stamped here as well as in the claim path: on an `mhd` lane a visitor's
         // channel is a direct stream and arrives through this one, so a window

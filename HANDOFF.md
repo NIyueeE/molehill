@@ -2966,6 +2966,23 @@ budget: after it there is still a bench pairing, a capacity ramp and a full
 documentation pass. The branch keeps the mechanism, the instruments and this record
 so the next attempt starts where this one stopped instead of at the beginning.
 
+**The last hop, instrumented from both ends (2026-12-08).** Adding the client's
+own end to the queue instrument narrows the fault to a single observation:
+
+```
+49.825  a pairing waits for its channel group=1     <- the re-pair
+49.826  mhd channel prologue written group=1 tunnel=2   <- the client wrote it
+        (no "delivering a data channel group=1" ever follows)
+```
+
+So the client **does** open a channel for the re-paired group and **does** write
+its prologue, on tunnel 2 — and the server's lane reader never parses it, so the
+channel never reaches the queue. The fault is therefore at the **stream/tunnel
+level**, not in the group registry, the queue or the control plane: a prologue
+written on a tunnel that the server is not reading it from. The next instrument is
+one line in the lane's stream reader, naming the group it parsed (or the fact that
+it parsed none).
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
