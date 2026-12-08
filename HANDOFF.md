@@ -3195,6 +3195,16 @@ triggers — `re_register`, a session rebuild, or the service slot being replace
 and make a channel that ended for a move not look like a failure. Every layer below
 this one is now cleared with an instrument.
 
+**Who shuts the session down (2026-12-08).** The server's control loop has five
+ways to end, and its own line names the one that fires: `Control session ended: The
+session was shut down` is the `session_shutdown_rx.recv()` arm — a broadcast the
+**server** owns, not the client's socket. So the question is no longer "what does the
+client do" but "who fires that broadcast at the moment of a move": the arms that
+remain are the server's own shutdown path, a session command that returned a reason,
+and a writer failure. One log at the broadcast's sender answers it, and it is the
+last uninstrumented link in the chain — every other one now has a line that says what
+it did.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
