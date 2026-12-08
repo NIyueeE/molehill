@@ -2906,13 +2906,20 @@ client asked for a stripe               2   (only the two first pairings)
 Stripe group N complete                 2
 ```
 
-With the send counter un-gated, one run reads **4 requests sent, 3 received**: the
-server does re-run the gather and asks, and exactly **one** control request is lost
-between the two ends. So the fault is neither group ids, nor tombstones, nor
-continuations — it is one dropped control command, and the next instrument is the
-one that says which: the client's control loop drops a command in three places (a
-`select!` arm that loses a race, a dispatch that fails, and the drain path), each
-one line away from being logged.
+With both counters un-gated and keyed by group, the reconciliation is exact and it
+**clears the control plane**:
+
+```
+server sent:      group=0 x2, group=1 x2
+client dispatched: group=0 x1, group=1 x2
+```
+
+The missing request belongs to **group 0 — the probe visitor**, not the moved one.
+The re-pair's request (group 1, second one) **does arrive and is dispatched**. So
+the control plane is fine, and the failure is one step further out: the client asks
+for the stripe, and the group never completes — no data channel reaches the server,
+so the re-pair's gather finds nothing to pair. The next instrument is on that hop:
+the channel open's outcome, and whether the server's gather takes a channel at all.
 
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:

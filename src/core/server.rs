@@ -3774,18 +3774,18 @@ impl ControlChannel {
                             // The arrival's first hop, stamped on the wall clock
                             // so it can be joined to the client's own line for
                             // the same group (see `stats::epoch_us`).
-                            if crate::transport::stats::enabled() {
+                            // Unconditional at DEBUG: a request that is sent and never
+                            // dispatched is invisible without this counter beside the
+                            // client's own, and that is exactly the gap a carrier move
+                            // has to close.
+                            {
                                 let group = match &request {
                                     DataChannelRequest::Stripe { group, .. } => {
                                         u32::from_be_bytes(*group)
                                     }
                                     _ => 0,
                                 };
-                                debug!(
-                                    group,
-                                    at_us = crate::transport::stats::epoch_us(),
-                                    "channel request sent to the client"
-                                );
+                                debug!(group, "channel request sent to the client");
                             }
                             if let Err(e) = self.sink.send(framed) {
                                 // The client is gone: one session's end. Its
