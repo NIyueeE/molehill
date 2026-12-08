@@ -3454,11 +3454,34 @@ so the engine has no way to declare that pair a changed configuration; that is a
 limitation of the analysis path, and the numbers above are the evidence the pair
 produced.
 
-**What is left before the merge decision.** (1) `--condition loss5` and `loss1`
-against the same A/B (in flight, and the objective asks for a significant gain
-there); (2) the `capacity` ramp at 8/8 with `slo_broken` 0 in every cell; (3) the
-docs pass (CHANGELOG, benchmarks both languages) and the merge into
-`feat/v1.0.0`.
+**loss5: the CPU win holds, the throughput does not move, the tail is
+unresolved (2026-12-08).** The same A/B, `--condition loss5`, 4 rounds + warm-up,
+medians over the run's five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 1.006 Gbit/s | 1.010 | 1.098 |
+| CPU per Gbit | 0.921 s/Gbit | **0.594** | 0.914 |
+| rtt p99 | 1 464.6 ms | 2 078.6 | 1 905.7 |
+| udp_loss_pct | 8.41 % | 14.71 | 10.87 |
+| offered | 0.947 Gbit/s | 0.952 | 1.020 |
+
+The CPU effect is the same ~35 % cut as on the clean cell and the same
+direction. **Throughput is identical** — loss5's path is loss-limited at about
+1 Gbit/s, so the carrier is not what the cell prices; the objective's "loss5
+significantly up" is **not** delivered by this capability. The tail is where the
+honesty matters: `rtt_p99` reads 1 465 against 2 079 ms, but the A/A twin sits
+between them at 1 906, and the verdict's CI spans zero — the cell cannot separate
+the arms. `udp_loss_pct` reads +6.3 pp against A/A's +2.5 pp, and the verdict
+gives it a CI of −7.53..−1.4 (p 0.125 at n = 4): a *possible* loss regression
+that 4 rounds cannot confirm. **More rounds are required before any statement
+about loss5 beyond "CPU per bit is better", in either direction.**
+
+**What is left before the merge decision.** (1) the `capacity` ramp at 8/8 with
+`slo_broken` 0 in every cell (in flight); (2) `loss1`, and enough rounds on
+`loss5` to resolve the tail/loss signal above; (3) the docs pass (CHANGELOG,
+benchmarks both languages) and the merge into `feat/v1.0.0` — which the objective
+gates on those cells being clean, so no merge until they are.
 
 **The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
