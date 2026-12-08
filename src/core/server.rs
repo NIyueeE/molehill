@@ -2054,6 +2054,13 @@ where
                 );
             }
             if delivered.is_err() {
+                // **This ends the tunnel.** A channel whose delivery failed takes the
+                // whole accept loop with it, so every later stream on this connection
+                // is never read — logged because that is otherwise invisible.
+                debug!(
+                    group,
+                    "a tunnel's accept loop ends: a channel could not be delivered"
+                );
                 break;
             }
         }

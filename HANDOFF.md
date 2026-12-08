@@ -3052,6 +3052,19 @@ dropped. That is a defect worth fixing on its own merit (it is reachable by any
 misbehaving client), and it is **not** what breaks the move: with the bound in
 place the end-to-end test still stops at 5 079 040 of 16 777 216 bytes.
 
+**The tunnel's accept loop is not fed (2026-12-08).** Two more candidates died in
+one run. The loop's `break` on a failed delivery — which would end a tunnel's accept
+path for good — is now logged, and it **never fires**. The prologue read is bounded
+now, so a stalled read would log a failed read; the run logs two successful reads
+and nothing after. So the loop is neither broken nor blocked: it is **not being
+fed** — `bridge_rx.recv()` never yields the client's re-pair stream, which puts the
+fault on the yamux accept side of the tunnel: the client opens a stream that the
+server's session never surfaces.
+
+That is where the next session starts, with every layer above it now instrumented
+and cleared: group, control plane, queue, delivery, prologue, and the accept loop's
+own exit.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
