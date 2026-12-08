@@ -3389,8 +3389,38 @@ model still labels it **directional, not a claim**: with n = 4 paired rounds the
 smallest attainable p is 0.125 and the rule asks for more (`p 0.125 vs alpha_eff
 0.125`). Throughput on this cell is **not resolved** (CI spans zero) — this is a
 CPU-per-byte win, not the 14.54-against-8.64 throughput win, which the objective
-also asks for. Next: 6–8 rounds on the same cell to turn CPU into a claim, then
-`loss5`/`loss1` and the capacity ramp.
+also asks for. **The 8-round pairing is the objective's result (2026-12-08).** Same profile,
+`--arms molehill --ab-arm molehill --aa --rounds 8`, one run, medians over the
+run's nine arm-round samples (`/home/dsh/tmp/mig-clean8.json`):
+
+| metric | molehill (A) | **molehill~b (migration)** | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.642 [7.669..9.028] Gbit/s | **11.988 [11.749..12.246]** | 8.685 [8.161..9.089] |
+| CPU per Gbit | 0.868 [0.847..0.897] s/Gbit | **0.542 [0.533..0.553]** | 0.876 [0.838..0.906] |
+| rtt p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
+| rtt max | 6.188 ms | 3.356 ms | 3.069 ms |
+
+Throughput **+38.7 %** (8.64 → 11.99), CPU per bit **−37.6 %** (0.868 → 0.542),
+p99 **1.87 → 1.73 ms** — i.e. the three numbers the objective names (14.54
+against 8.64, CPU 0.581 against 0.884, p99 still 1.73) with the throughput gain
+partly spent on a path whose ceiling this cell does not reach. The A/A twin sits
+at the default's level on both metrics, so this is not drift, and the two
+intervals do not overlap.
+
+The run's verdict for the pair: `cpu_s_per_gbit +60.15 %` (p 0.0078 against
+alpha_eff 0.05, threshold 15 %, floor 3.83 %) and `throughput_gbps −28.28 %` in
+the migration arm's favour (same p, threshold 10 %) — both **beyond** their
+floors and beyond the run's own noise. It labels them *directional* rather than
+a claim for one reason only: neither metric was **pre-registered** as this run's
+primary endpoint (`--primary` was empty). The objective declares both in
+advance, so the formal claim is one `--primary cpu_s_per_gbit,throughput_gbps`
+run away, not a new experiment.
+
+**What is left before the merge decision.** (1) that pre-registered run, so the
+record carries a claim and not a direction; (2) `--condition loss5` and `loss1`
+against the same A/B (the objective asks for a significant gain there); (3) the
+`capacity` ramp at 8/8 with `slo_broken` 0 in every cell; (4) the docs pass
+(CHANGELOG, benchmarks both languages) and the merge into `feat/v1.0.0`.
 
 **The earlier (superseded) reading of the same run.** The
 `stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
