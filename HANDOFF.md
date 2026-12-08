@@ -3543,11 +3543,36 @@ carrier. The 6.04 band is therefore confirmed as *what the kernel carrier does
 under this loss* (the move happens; the carrier is slower), not as an artefact of
 the move's cost.
 
-The next attempt needs the **measured** share for a clean path and for `loss1`
-(a probe with the carrier-rule line at DEBUG, or the delivery deficit the rule
-already computes) before choosing a threshold — a gate tuned by guess is how a
-lossy-path guard silently disables the clean-path win. Until that number exists,
-the gate is inert and the merge gate's `loss1` condition stays **unmet**.
+**The probes say the client-side share cannot gate this (2026-12-08).** Two
+one-round probes at DEBUG, one per condition, reading the only per-tunnel ARQ
+line the client emits (`tunnel health recorded ... summed=Some((out, resent))`):
+
+```
+clean 64 s stage: 180 samples, median re-send share 0.0 %, max 0.0 %
+loss1 64 s stage:  95 samples, median 1.23 %, max 1.41 %
+```
+
+— and the *volumes* behind those medians are the point: the clean stage's client
+had emitted ~200 datagrams when it sampled and `loss1` ~72 000. The metric is
+therefore dominated by **which end is carrying the bytes** (this is a
+downstream-stage workload: the client's tunnels carry ACKs, the server's carry
+bulk), not by the path's loss. On the two conditions it came out *backwards*
+(0.0 % on the lossy path, 1.2 % on the clean one), so a threshold on it would
+either be inert or disable the clean-path win — which is exactly what a guess
+would do.
+
+**What that means.** The instruments the client has cannot separate "this path
+is losing datagrams" from "this end is not the one sending", so `prepare_move`
+cannot be gated on them. Three ways forward, in order of cost: (1) gate on the
+**server's** ARQ counters, which carry the bulk — it is the end that sees the
+loss, and it already sends `TunnelHealth` reports that the client aggregates
+(`TunnelCounters::health_counts` sums both ends; the client's problem is the
+*local* leg is empty, not that the peer's numbers are missing), so the fix may be
+as small as computing the share from the peer's counters alone rather than from
+the sum; (2) put the decision on the server, which owns both the path evidence
+and the visitor; (3) declare the capability clean-path-only by construction and
+never merge it into a release. Until one of them is measured, **the merge gate's
+`loss1` condition stays unmet** and the branch does not merge.
 
 **The obvious next design, and why it is the right one.** The pool already
 carries the evidence that would prevent this: per-tunnel retransmit share and
