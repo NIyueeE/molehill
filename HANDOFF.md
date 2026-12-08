@@ -2983,6 +2983,21 @@ written on a tunnel that the server is not reading it from. The next instrument 
 one line in the lane's stream reader, naming the group it parsed (or the fact that
 it parsed none).
 
+**The server never reads the stream at all (2026-12-08).** One more grep of the
+instrumented run rules out the next candidate: the server's tunnel-stream path logs
+`Dropped a tunnel stream with no prologue` when a read fails, and that line appears
+**zero times** after the move. So the server does not read a prologue and reject
+it — it **never attempts the read**: the stream the client opened on tunnel 2 is
+not accepted on the server side at all.
+
+That moves the suspect from the channel/queue layer to the tunnel's own accept
+path: after the move, a stream opened on the client's tunnel 2 is either opened on a
+tunnel whose server-side accept loop is no longer running, or on a tunnel that
+belongs to a pool the server does not have this service on. The next instrument is
+the one that names it: log in the client's `open_stripe_stream` which pool and which
+tunnel instance the stream was opened on, beside the server's per-tunnel accept
+line, and compare the two identities.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
