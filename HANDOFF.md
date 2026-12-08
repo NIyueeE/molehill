@@ -3525,6 +3525,30 @@ identical, tail unresolved), loss1 ⚠️ (CPU better, throughput probably worse
 The merge condition "`loss1`/`loss5` 相对默认不倒退" is therefore **not met**, and
 no merge happens on this record.
 
+**The path-loss gate, first attempt: it did not fire (2026-12-08).** The gate is
+in (`4481e94`): `TunnelPool::path_resent_pct` sums the datagram tunnels' ARQ
+counters from both ends and `prepare_move` declines above
+`MOVE_MAX_PATH_RESENT_PCT = 1.0`. A 4-round loss1 re-run with the gate in place
+reads the same as without it:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.718 [7.881..10.871] | **6.041 [5.966..6.080]** | 8.953 [8.736..10.775] |
+| CPU per Gbit | 0.888 | 0.577 | 0.849 |
+
+and the client logged **0** `declined, this path is re-sending` lines: on this
+path the ARQ re-send share is **below 1 %** even at 1 % of loss — mhd recovers
+most of it — so the threshold never trips and the bulk still moves to the kernel
+carrier. The 6.04 band is therefore confirmed as *what the kernel carrier does
+under this loss* (the move happens; the carrier is slower), not as an artefact of
+the move's cost.
+
+The next attempt needs the **measured** share for a clean path and for `loss1`
+(a probe with the carrier-rule line at DEBUG, or the delivery deficit the rule
+already computes) before choosing a threshold — a gate tuned by guess is how a
+lossy-path guard silently disables the clean-path win. Until that number exists,
+the gate is inert and the merge gate's `loss1` condition stays **unmet**.
+
 **The obvious next design, and why it is the right one.** The pool already
 carries the evidence that would prevent this: per-tunnel retransmit share and
 delivery ratio, from both ends. A move should be **refused when the carrier it
