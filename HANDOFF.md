@@ -3168,6 +3168,33 @@ instrument is therefore one line per arm: which arm completes the select on the
 re-pair. That is a ten-line question now, and it is the last one between this branch
 and a working move.
 
+**The `None` is the session-teardown arm, and the teardown is the client's
+(2026-12-08).** The `select!` that wraps `take_for` has two arms *before* it:
+
+```rust
+_ = stops.shutdown.recv()  => None,
+_ = stops.control.changed() => None,
+```
+
+and `None` from either one is the "stop this pool" answer. So the re-pair is not
+waiting for a channel at all: **the server believes the session is going away.** The
+server's own log then shows the order, and it is the reverse of what one would
+expect — `stop_pool=true` is printed *before* `Control channel shutdown`:
+
+```
+54.xxx  visitor forwarding returned stop_pool=true
+54.xxx  Control channel shutdown
+54.xxx  Control session ended: The session was shut down
+```
+
+So something bumped the control watch *first*, and the only candidate is the client:
+when the move ends its data channel, this end re-registers the service (or rebuilds
+its session), which the server sees as "the control channel changed". The next step
+is therefore on the **client**: find what a deliberately-ended data channel
+triggers — `re_register`, a session rebuild, or the service slot being replaced —
+and make a channel that ended for a move not look like a failure. Every layer below
+this one is now cleared with an instrument.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
