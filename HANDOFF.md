@@ -3205,6 +3205,24 @@ and a writer failure. One log at the broadcast's sender answers it, and it is th
 last uninstrumented link in the chain — every other one now has a line that says what
 it did.
 
+**A contradiction worth recording, because it is the next lead (2026-12-08).** The
+session loop has exactly three senders for the shutdown broadcast it subscribes to:
+`SessionHandle::shutdown` (called only *after* the loop breaks, at the session's
+cleanup), the `deregister` path (a session command — and the run logs **no**
+`Deregistered service`), and the server's global shutdown (`INFO "Shutdown"`, which
+in this test happens at the end). None of them can have run at the move, yet the
+loop's own line says that arm is what ended it:
+
+```
+Control session ended: The session was shut down
+```
+
+So one of three things is true, and each is one grep from here: a fourth clone of
+the sender exists outside this file's three sites; the log line is attached to the
+wrong arm; or the session ended earlier for another reason and this line is a
+later, unrelated print. Until that is answered, the client-side suspicion from the
+previous round stays withdrawn.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
