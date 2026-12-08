@@ -1105,6 +1105,61 @@ const MAX_TRACKED_STRIPE_GROUPS: usize = 64;
 
 /// The placement state of one service's stripe groups (D24 structural).
 ///
+/// Whether the client keeps local connections across a carrier move.
+///
+/// The same switch the server reads (`MOLEHILL_STREAM_MIGRATION=1`): both ends of a
+/// move have to agree, and one env var is what makes an arm's name true of both.
+fn stream_migration_enabled() -> bool {
+    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
+}
+
+/// A local connection a carrier move left behind: the backend socket the group was
+/// forwarding to, kept so the server's next pairing of the same visitor continues
+/// on it instead of opening a second one.
+type Continuation = (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+);
+
+static CONTINUATIONS: std::sync::Mutex<Vec<(u32, String, std::time::Instant, Continuation)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How long an unclaimed continuation is kept, and how many are kept.
+const CONTINUATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_CONTINUATIONS: usize = 64;
+
+/// How long a completed group waits for the connection its move left behind.
+///
+/// The server pairs again as soon as its own group has drained, so the wait only
+/// has to cover this end's teardown of the old one — milliseconds on any path.
+const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Park a connection whose group just ended, for the server's next pairing.
+fn park_continuation(group: u32, local: &str, halves: Continuation) {
+    let mut parked = CONTINUATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    parked.retain(|(_, _, at, _)| now.duration_since(*at) < CONTINUATION_TTL);
+    if parked.len() >= MAX_CONTINUATIONS {
+        parked.remove(0);
+    }
+    parked.push((group, local.to_owned(), now, halves));
+}
+
+/// Take the connection a group left behind, if it is still within its TTL.
+fn take_continuation(group: u32, local: &str) -> Option<Continuation> {
+    let mut parked = CONTINUATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    parked.retain(|(_, _, at, _)| now.duration_since(*at) < CONTINUATION_TTL);
+    let index = parked
+        .iter()
+        .position(|(id, addr, _, _)| *id == group && addr == local)?;
+    Some(parked.remove(index).3)
+}
+
 /// The server names the group in every `CreateDataChannelForStripe`, so the
 /// client knows what the placement rule alone never could: which of its opens
 /// belong together. It remembers the tunnels a group's stripes already took and
@@ -2005,22 +2060,63 @@ async fn forward_data_channel(
                 // The group is complete: one local connection, shared by
                 // every stripe of the group.
                 debug!("Stripe group {group} complete with {count} stripes");
-                let local = TcpStream::connect(&done.local_addr)
-                    .await
-                    .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
-                done.sock_opts.apply(&local);
-                let (read, write) = local.into_split();
+                // **Wait briefly for a continuation.** The server stops its own
+                // group and pairs again immediately, so this end's old group may be
+                // milliseconds from parking its socket when the new stripes arrive;
+                // opening a fresh backend connection in that window would strand the
+                // one the visitor is actually using. Migration path only, bounded.
+                let continued = if stream_migration_enabled() {
+                    let deadline = std::time::Instant::now() + CONTINUATION_WAIT;
+                    let mut found = take_continuation(group, &done.local_addr);
+                    while found.is_none() && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        found = take_continuation(group, &done.local_addr);
+                    }
+                    found
+                } else {
+                    None
+                };
+                let (read, write) = if let Some(halves) = continued {
+                    halves
+                } else {
+                    let local = TcpStream::connect(&done.local_addr)
+                        .await
+                        .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
+                    done.sock_opts.apply(&local);
+                    local.into_split()
+                };
                 // The client does not size groups: no plan, so a stall here
                 // reports to nobody.
                 // The protocol's group id, not this end's own counter: the two
                 // ends' stamp lines can only be joined if they name the same group.
-                crate::stripe::spawn_group_tagged(
-                    read,
-                    write,
-                    done.streams,
-                    None,
-                    u64::from(group),
-                );
+                if stream_migration_enabled() {
+                    // **Managed, so the local connection survives a carrier move.**
+                    // The group ends when the server stops its own and drops the
+                    // channels; the halves are parked under this group's identity and
+                    // the server's next pairing of the same visitor continues on them.
+                    let (task, control) = crate::stripe::spawn_managed(
+                        read,
+                        write,
+                        done.streams,
+                        None,
+                        Some(u64::from(group)),
+                    );
+                    let local = done.local_addr.clone();
+                    tokio::spawn(async move {
+                        let _ = task.await;
+                        if let Ok((read, write)) = control.halves.await {
+                            park_continuation(group, &local, (read, write));
+                        }
+                    });
+                } else {
+                    crate::stripe::spawn_group_tagged(
+                        read,
+                        write,
+                        done.streams,
+                        None,
+                        u64::from(group),
+                    );
+                }
             }
         }
         DataChannelCmd::StartForwardTransparent(wire) => {

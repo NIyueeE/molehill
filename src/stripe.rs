@@ -924,10 +924,12 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
         // been delivered.** `final_seq` is written once, at the sender's last frame
         // boundary, so this is an exact drain: no timeout, no guess, and nothing
         // left in the reorder buffer when the caller takes the socket back.
-        if *stop.borrow()
-            && pending.is_empty()
-            && next >= final_seq.load(std::sync::atomic::Ordering::Acquire)
-        {
+        // **The receive direction ends when its peer closes the channels.** The two
+        // directions have independent sequence spaces, so `final_seq` — this end's
+        // own last frame — says nothing about the peer's in-flight frames; gating on
+        // it ended this direction mid-transfer and lost those bytes (measured: an
+        // 11 264-byte shortfall in a 16 MB move).
+        if *stop.borrow() && pending.is_empty() && rx.is_closed() {
             break;
         }
         // While frames are parked, the wait gets a deadline. A sequence number
@@ -1030,6 +1032,7 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
         frames = next,
         seen = frames.highest.load(std::sync::atomic::Ordering::Relaxed),
         written = frames.written.load(std::sync::atomic::Ordering::Relaxed),
+        final_seq = final_seq.load(std::sync::atomic::Ordering::Acquire),
         "stripe receive direction finished"
     );
     Ok(dest)
@@ -1998,8 +2001,11 @@ mod tests {
             .expect("reply delivered");
         assert_eq!(&echoed, b"reply");
 
-        // Stop, and take the socket back.
+        // **Stop, and close the peer.** The receive direction now ends when its peer
+        // closes the channels — the two directions' sequence spaces are independent,
+        // so only the peer's close says it has nothing left in flight.
         control.stop.send(true).expect("stop sent");
+        drop(peer);
         let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
             .await
             .expect("the group stopped inside the budget")

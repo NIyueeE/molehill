@@ -4823,6 +4823,14 @@ where
     // The visitor connection, which a **carrier move** hands back and pairs again.
     let mut visitor = incoming;
     let mut migrations = 0u32;
+    // **One group id per visitor, not per pairing.** The client keys the local
+    // connection a carrier move leaves behind by this id, so a re-pair has to ask
+    // again under the same name: a fresh id would open a second backend connection
+    // and strand the first. The gather's own retries already share this id for the
+    // same reason (`HANDOFF.md` §0).
+    let group = GROUP_IDS.fetch_add(1, Ordering::Relaxed);
+    let group_bytes = group.to_be_bytes();
+    let cmds = stripe_cmds(group_bytes, stripes)?;
     'pair: loop {
         // Each iteration is one gather attempt under a fresh group id.
         // **One group per visitor, not per attempt.** The group is the name this end's
@@ -4830,9 +4838,6 @@ where
         // never receive a channel the previous attempt had already asked the client for:
         // it arrived at a slot this end had just released and fell through to the shared
         // queue (`HANDOFF.md` §0).
-        let group = GROUP_IDS.fetch_add(1, Ordering::Relaxed);
-        let group_bytes = group.to_be_bytes();
-        let cmds = stripe_cmds(group_bytes, stripes)?;
         'gather: loop {
             // One striped request per stripe, before the first wait: the
             // unstriped path asks for its channel this way, and a striped gather
