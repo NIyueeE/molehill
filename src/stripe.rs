@@ -895,7 +895,7 @@ fn spawn_group_monitor(
 async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
     reads: Vec<R>,
     mut dest: W,
-    stop: tokio::sync::watch::Receiver<bool>,
+    _stop: tokio::sync::watch::Receiver<bool>,
     final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
     frames: std::sync::Arc<Frames>,
@@ -929,7 +929,12 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
         // own last frame — says nothing about the peer's in-flight frames; gating on
         // it ended this direction mid-transfer and lost those bytes (measured: an
         // 11 264-byte shortfall in a 16 MB move).
-        if *stop.borrow() && pending.is_empty() && rx.is_closed() {
+        // **Peer-driven, not flag-driven.** The receive direction ends when the peer
+        // has closed the channels — never on this end's own stop — because a stop on
+        // both ends at once would have each direction waiting for a close that only
+        // happens when the *other* direction ends, and the half-close grace would
+        // break the tie by aborting one of them mid-frame.
+        if pending.is_empty() && rx.is_closed() {
             break;
         }
         // While frames are parked, the wait gets a deadline. A sequence number

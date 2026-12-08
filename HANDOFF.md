@@ -2835,6 +2835,21 @@ structural rather than a bug:
 Nothing here is wrong about the design; the flag is simply one phase short. Until
 it has two, the capability stays off and the end-to-end test stays parked.
 
+**The drain is peer-driven now, and the truncation is somewhere else
+(2026-12-08).** The receive direction no longer waits on either end's stop flag: it
+ends when the peer closes the channels and nothing is parked, which is symmetric
+and cannot deadlock. With that and the prepare-to-move command in place the 16 MB
+test still stops around **6 381 568 bytes** — so the frames the drain was supposed
+to save were not the whole story, and the truncated size is large enough (~10 MB)
+that the visitor's stream is being *restarted* rather than clipped.
+
+The next step is therefore not another design change but an instrument: log, on
+both ends, whether a re-pair found its continuation (`take_continuation` hit or
+miss), which group id each side paired under, and how many bytes each group
+carried. One run of the 16 MB test with those three lines answers whether the
+client is continuing the backend connection or quietly opening a second one —
+which is the only remaining candidate that explains a 10 MB loss.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
