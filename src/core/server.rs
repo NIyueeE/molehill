@@ -2322,9 +2322,18 @@ async fn route_tunnel_stream<S>(
 where
     S: AsyncRead + Unpin,
 {
-    let prologue = read_tunnel_prologue(stream).await;
+    // **A stream that never writes its prologue must not hold the tunnel.** This
+    // loop is per tunnel and reads each stream's prologue before the next one, so an
+    // open whose prologue never arrives stops every later stream on that connection
+    // — every visitor of the service that rides it. Bounded like every other
+    // prologue on this path (`PROLOGUE_BUDGET`); a stream that misses it is dropped.
+    let prologue = tokio::time::timeout(
+        crate::common::constants::PROLOGUE_BUDGET,
+        read_tunnel_prologue(stream),
+    )
+    .await;
     debug!(ok = prologue.is_ok(), "a tunnel stream's prologue was read");
-    let Ok((service_id, tunnel, group)) = prologue else {
+    let Ok(Ok((service_id, tunnel, group))) = prologue else {
         // The stream ended before naming a service (a client that opened it
         // and hung up): nothing to route it to.
         debug!("Dropped a tunnel stream with no prologue");

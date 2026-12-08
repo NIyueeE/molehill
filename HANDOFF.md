@@ -3043,6 +3043,15 @@ that visitor. The next session should start at the server's **tunnel accept loop
 service whose pairing is waiting — with the two ends' instruments already in place
 to confirm each step.
 
+**One robustness bug found on the way, and it is not the move's (2026-12-08).**
+The per-tunnel accept loop reads each stream's prologue **before** the next stream,
+and that read had no bound: a client that opens a stream and never writes its
+prologue stops every later stream on that tunnel — every visitor of the service
+riding it. It is now bounded by `PROLOGUE_BUDGET` and a stream that misses it is
+dropped. That is a defect worth fixing on its own merit (it is reachable by any
+misbehaving client), and it is **not** what breaks the move: with the bound in
+place the end-to-end test still stops at 5 079 040 of 16 777 216 bytes.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
