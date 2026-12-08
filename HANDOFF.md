@@ -3020,6 +3020,29 @@ The next instrument is the server's lane liveness: one line when a lane's pump
 stops, with the lane id, compared against the client's tunnel ids. That is the last
 fork on this path.
 
+**The fault is carrier-independent, and that is the finding to hand over
+(2026-12-08).** Running the same end-to-end move with `MOLEHILL_DATA_CARRIER=tcp` —
+so every channel is a yamux stream instead of an mhd lane stream — reproduces the
+failure at 8 395 776 of 16 777 216 bytes, and the instruments say the same thing in
+the same order:
+
+```
+44.276  a pairing waits for its channel group=0
+44.304  a tunnel stream's prologue was read ok=true      <- delivered
+44.635  a pairing waits for its channel group=1
+44.636  a tunnel stream's prologue was read ok=true      <- delivered
+44.741  a pairing waits for its channel group=1          <- the re-pair
+        (no prologue is ever read again)
+```
+
+So this is **not** an mhd-lane defect, and it is not the group registry, the queue,
+the control plane or the transport: after a move the client opens a channel and
+writes its prologue, and the server's accept path never reads a stream again for
+that visitor. The next session should start at the server's **tunnel accept loop**
+(the task that calls `route_tunnel_stream`) and ask why it stops accepting for a
+service whose pairing is waiting — with the two ends' instruments already in place
+to confirm each step.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

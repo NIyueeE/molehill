@@ -2322,7 +2322,9 @@ async fn route_tunnel_stream<S>(
 where
     S: AsyncRead + Unpin,
 {
-    let Ok((service_id, tunnel, group)) = read_tunnel_prologue(stream).await else {
+    let prologue = read_tunnel_prologue(stream).await;
+    debug!(ok = prologue.is_ok(), "a tunnel stream's prologue was read");
+    let Ok((service_id, tunnel, group)) = prologue else {
         // The stream ended before naming a service (a client that opened it
         // and hung up): nothing to route it to.
         debug!("Dropped a tunnel stream with no prologue");
