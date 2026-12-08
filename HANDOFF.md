@@ -3223,6 +3223,26 @@ wrong arm; or the session ended earlier for another reason and this line is a
 later, unrelated print. Until that is answered, the client-side suspicion from the
 previous round stays withdrawn.
 
+**The contradiction resolves: the service's control channel ends first (2026-12-08).**
+The run logs, in this order, two milliseconds after the move:
+
+```
+INFO  handle{service=echo}:run: Control channel shutdown
+DEBUG Control session ended: The session was shut down
+```
+
+The `INFO` is the **service's** control task ending, and the session follows it. So
+nothing mysterious ends the session: `stops.control` is the watch on *that service's*
+control channel, and when it ends the gather's `select!` takes its `None` arm, the
+visitor answers `stop_pool=true`, and the session is torn down behind it. No fourth
+sender, no mislabelled log — the session's line is simply the last of a chain that
+starts one level lower.
+
+The one question left is therefore narrow and final: **what ends the service's
+control task at the move** — its own shutdown signal, its writer, or the visitor
+accept loop it runs returning. The task's exit is one `debug!` away, and every link
+below it is now instrumented.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
