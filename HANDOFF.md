@@ -2873,6 +2873,29 @@ That is the next concrete thing to fix — park the connection when the group's
 *send* direction ends rather than when the whole group does — and it is a smaller
 change than any of the last three. One line of evidence, one line of fix.
 
+**The client's half does stop and drain — and the re-pair never completes
+(2026-12-08).** The group-end line answers the last open question:
+
+```
+10.594  carrier move: prepare-to-move arrived group=1 running=true
+10.595  stripe group ended group=1 stopped=true send_clean=true recv_clean=true
+10.596  carrier move: the visitor is paired again so its class can place it group=1
+```
+
+So the client's group **does** stop on the command, **does** drain cleanly, and
+**does** return its halves — the park is no longer the problem. What is: the log
+carries exactly two `Stripe group N complete` lines, for the probe and the first
+pairing, and **never a third**. The server re-pairs under the same group id and
+asks the client for a stripe, and the client never assembles a complete group for
+it — so no second data channel is ever handed to the server, no `local` connection
+is created, and the visitor's stream dies at that point (4.7 MB in this run).
+
+The next thing to look at is therefore the client's group registry on a **repeated
+id**: whether the second `StartForwardStripedTcp` with an id the registry has
+already seen is dropped (a tombstone, or a release the server sent when it
+abandoned a gather), parked, or completes. One line at `StripeGroups::register`
+would say which.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

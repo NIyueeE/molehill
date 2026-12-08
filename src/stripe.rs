@@ -1353,9 +1353,19 @@ where
         // frames may be missing, and handing it back would move a truncated
         // visitor to a new carrier rather than leaving it where it was.
         let stopped = *stop_seen.borrow();
-        let clean = matches!(&send_res, Some(Ok(Ok(_)))) && matches!(&recv_res, Some(Ok(Ok(_))));
+        let send_clean = matches!(&send_res, Some(Ok(Ok(_))));
+        let recv_clean = matches!(&recv_res, Some(Ok(Ok(_))));
+        // **Why a move did or did not hand its socket back.** A direction that ended
+        // in an error, or that the half-close grace aborted, cannot return its half;
+        // the caller then has nothing to continue on. Without this line the failure is
+        // invisible on the end that never received the halves.
+        debug!(
+            group = group_id,
+            stopped, send_clean, recv_clean, "stripe group ended"
+        );
         if stopped
-            && clean
+            && send_clean
+            && recv_clean
             && let (Some(Ok(Ok(src))), Some(Ok(Ok(dest)))) = (send_res, recv_res)
         {
             let _ = halves_tx.send((src, dest));
