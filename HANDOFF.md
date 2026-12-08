@@ -2933,6 +2933,39 @@ with no failure. The gap is therefore inside the client's open — between "disp
 a stripe request" and "a channel appears at the server" — which is the one hop left,
 and it is instrumented at neither end yet.
 
+**Where the carrier-move branch stands, and the decision about it
+(2026-12-08, `feat/stream-migration`).** The branch is a **research branch**:
+everything in it is off by default behind `MOLEHILL_STREAM_MIGRATION=1`, the
+shipped path is byte-identical, and it does not merge into `feat/v1.0.0` in this
+round. What it contains, and what each part cost:
+
+| piece | state |
+|---|---|
+| `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained exactly, and hand its socket back | **working**, unit-tested |
+| `ControlChannelCmd::PrepareMove` (tag 9) — the two ends agree to stop | **working**, proven delivered and dispatched |
+| server re-pair under the same group id, with the visitor's socket reunited | **working**, logged end to end |
+| client keeps the backend connection across the move | wired; never exercised, because the move never completes |
+| first pairing does not wait for a continuation | **a real fix** (it had delayed every ordinary visitor by the whole budget) |
+| end-to-end: a 16 MB transfer survives a move | **not working** — it stops at ~4.8 MB |
+| six DEBUG instruments covering every hop of the path | working, and they are what produced the trail below |
+
+The trail, in the order it was established (each line is a measurement, not an
+inference): the server stops and drains; the client receives the cue, stops,
+drains and returns its halves; the control plane delivers the re-pair's request and
+the client dispatches an open; the server then **waits for a channel on the moved
+group and no channel is ever delivered**, with no failure logged at either end.
+So the gap is inside the client's open — between "dispatch a stripe request" and "a
+channel appears at the server".
+
+**Why this stops here rather than merging.** Eleven rounds of instrument-and-fix
+have each removed one hypothesis and left the next in place, and the remaining one
+sits inside the pool's striped placement (a path whose own comments record two
+earlier silent-failure modes). Closing it is real work with a real chance of
+success, but it is not work that can be *validated* inside this version's remaining
+budget: after it there is still a bench pairing, a capacity ramp and a full
+documentation pass. The branch keeps the mechanism, the instruments and this record
+so the next attempt starts where this one stopped instead of at the beginning.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
