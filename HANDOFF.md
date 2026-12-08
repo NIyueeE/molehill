@@ -3543,6 +3543,35 @@ carrier. The 6.04 band is therefore confirmed as *what the kernel carrier does
 under this loss* (the move happens; the carrier is slower), not as an artefact of
 the move's cost.
 
+**The loss is on the WRONG LEG, and that invalidates the gate and the mechanism
+(2026-12-08).** Every loss run in this thread used the bench's default
+`--condition-leg visitor`: the loss is applied to the **visitor↔server** leg,
+while the carrier the move changes is the **client↔server tunnel** leg. The
+client's tunnel ARQ then sees a clean path — its own tunnels report
+`summed=Some((219, 0))`, `(212, 0)`, `(99, 0)` over 184 health reports, i.e.
+essentially **zero re-sends** — so no threshold on that share can ever fire, and
+`path_resent_pct` returning `None`/small is correct, not a bug. (The peer-leg
+accessor added alongside this note is still a real improvement: on a downstream
+workload the local leg's volume made the summed share meaningless. It simply has
+nothing to say on these cells.)
+
+Two consequences, and they are the important ones:
+
+1. **The `loss1` throughput drop (8.72 → 6.04 Gbit/s) has no established
+   mechanism.** "The kernel carrier collapses under loss" was an inference from
+   these numbers and it does **not** hold here: the tunnel leg is clean, so the
+   move crosses no lossy link. The drop is real and reproduced, but the cause is
+   open (a TCP-carrier rate limit on this topology, an interaction with the
+   lossy visitor leg's backpressure, or the move's own cost under a stalled
+   sender — all three fit the numbers so far).
+2. **The objective's loss cells are `@tunnel`** — `loss5@tunnel` is named in its
+   own target numbers (kernel 0.401 against the default's 0.0002). Every loss
+   measurement in this thread so far has been on the visitor leg, so **none of
+   them is the cell the objective asks about**. The next measurement is
+   `--condition loss5 --condition-leg tunnel` (and `loss1` likewise), and until
+   it exists the loss half of the merge gate is not measured at all — not
+   failed, not passed.
+
 **The probes say the client-side share cannot gate this (2026-12-08).** Two
 one-round probes at DEBUG, one per condition, reading the only per-tunnel ARQ
 line the client emits (`tunnel health recorded ... summed=Some((out, resent))`):

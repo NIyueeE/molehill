@@ -362,6 +362,19 @@ impl TunnelCounters {
         ))
     }
 
+    /// The peer's own ARQ counters for this tunnel: what its session emitted and
+    /// re-sent, as it reported them.
+    ///
+    /// Separate from [`Self::health_counts`] because the two legs are not the same
+    /// measurement: on a downstream workload this end emits almost nothing (ACKs),
+    /// and a share computed from the sum is then dominated by whichever leg has
+    /// volume. Measured on `loss1`: the client's own tunnels had emitted under a
+    /// megabyte when the move was offered, so a gate that required that volume
+    /// read `None` and stayed inert while the peer had carried gigabytes.
+    pub(crate) fn peer_health_counts(&self) -> Option<(u64, u64)> {
+        self.peer.lock().map_or_default(|peer| peer.counters)
+    }
+
     /// Add the peer's report for this tunnel to this end's totals.
     ///
     /// The three numbers are **deltas** since the peer's previous report: the
@@ -2590,7 +2603,10 @@ impl TunnelPool {
             if entry.carrier != Carrier::Mhd {
                 continue;
             }
-            if let Some((o, r)) = entry.tunnel.counters().health_counts() {
+            // **The peer's leg, not the sum.** The end that carries the bytes is
+            // the end that sees the path's loss; this end's tiny emission volume
+            // (ACKs on a downstream workload) made a summed share read `None`.
+            if let Some((o, r)) = entry.tunnel.counters().peer_health_counts() {
                 out = out.saturating_add(o);
                 resent = resent.saturating_add(r);
             }
