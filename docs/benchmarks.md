@@ -1488,8 +1488,8 @@ cells; medians over the run's samples.
 | `clean` interactive p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
 | `clean` throughput, second run | 8.844 | **11.974** | 8.795 |
 | `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
-| `loss1@tunnel` throughput | 0.876 | **1.901** | 0.517 |
-| `loss1@tunnel` CPU per carried Gbit | 2.222 | **0.648** | 1.898 |
+| `loss1@tunnel` throughput | 0.639 | **1.891** | 0.291 |
+| `loss1@tunnel` CPU per carried Gbit | 2.853 | **0.636** | 3.577 |
 | `loss5@tunnel` throughput | 0.0007 | **0.0594** | 0.0225 |
 | `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
 

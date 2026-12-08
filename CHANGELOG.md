@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same visitor socket, the same backend connection, no byte replayed.
   Measured on the bench model in paired runs with the run's own A/A twin: clean
   8.64 → 11.99 Gbit/s and 0.868 → 0.542 s/Gbit (two independent 8-round runs),
-  `loss1@tunnel` 0.876 → 1.901 Gbit/s, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s in
+  `loss1@tunnel` 0.639 → 1.891 Gbit/s, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s in
   the paired run. The capacity ramp is unchanged at 8 of 8 with the SLO intact at
   every level. The method and the caveats — a bimodal `loss5@tunnel` default,
   and a throughput drop on the visitor-leg loss cells that is real and
