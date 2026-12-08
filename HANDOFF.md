@@ -2906,11 +2906,13 @@ client asked for a stripe               2   (only the two first pairings)
 Stripe group N complete                 2
 ```
 
-The server does re-run the gather and **asks** for a channel; the client **never
-issues** one. So nothing about group ids, tombstones or continuations is at fault
-here: the control command for the re-pair does not arrive at the service's stripe
-handler at all. That is now the single open question on this path, and it is a
-control-plane question, not a data-plane one.
+With the send counter un-gated, one run reads **4 requests sent, 3 received**: the
+server does re-run the gather and asks, and exactly **one** control request is lost
+between the two ends. So the fault is neither group ids, nor tombstones, nor
+continuations — it is one dropped control command, and the next instrument is the
+one that says which: the client's control loop drops a command in three places (a
+`select!` arm that loses a race, a dispatch that fails, and the drain path), each
+one line away from being logged.
 
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
