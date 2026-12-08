@@ -3111,6 +3111,27 @@ into a dead session.
 The next step is one grep wide: which return on the migration path yields `true`,
 and what the original code did there before the branch added a second pairing.
 
+**The signal is `stop_pool`, and it is returned by the re-pair itself (2026-12-08).**
+The server's own line, at the instant the tunnels close:
+
+```
+44.743  visitor forwarding returned stop_pool=true
+44.743  Control channel shutdown
+44.743  Control session ended: The session was shut down
+44.743  Data tunnel ended with its session      (x4, then each tunnel closes)
+```
+
+So the re-pair does not merely fail to get a channel — it **returns `true` from
+`pair_striped_group`, the "stop this pool" answer**, and that shuts the session down
+under it. The pool the move needs is killed by the move's own control flow, two
+milliseconds after a perfect drain.
+
+The next step is exactly one question: which of the gather's `return Ok(true)` paths
+fires on the second iteration. The candidates are its request-sink failure, its
+refusal path and its own stop flag; a single log at each answers it, and then the
+fix is to make the migration path answer `false` (the visitor is not done — it is
+being re-paired) while leaving every genuine stop returning `true`.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
