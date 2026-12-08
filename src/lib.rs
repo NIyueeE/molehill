@@ -78,6 +78,8 @@ pub use transport::carrier::Carrier;
 #[cfg(feature = "multiplex")]
 #[doc(hidden)]
 pub use transport::multiplex::live_pools;
+#[doc(hidden)]
+pub use transport::stats::stream_migrations;
 #[cfg(feature = "noise")]
 #[doc(hidden)]
 pub use transport::{AddrMaybeCached, NoiseStream, NoiseTransport, Transport};

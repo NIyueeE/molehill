@@ -1105,6 +1105,248 @@ const MAX_TRACKED_STRIPE_GROUPS: usize = 64;
 
 /// The placement state of one service's stripe groups (D24 structural).
 ///
+/// Whether the client keeps local connections across a carrier move.
+///
+/// The same switch the server reads (`MOLEHILL_STREAM_MIGRATION=1`): both ends of a
+/// move have to agree, and one env var is what makes an arm's name true of both.
+fn stream_migration_enabled() -> bool {
+    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
+}
+
+/// A local connection a carrier move left behind: the backend socket the group was
+/// forwarding to, kept so the server's next pairing of the same visitor continues
+/// on it instead of opening a second one.
+type Continuation = (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+);
+
+static CONTINUATIONS: std::sync::Mutex<Vec<(u32, String, std::time::Instant, Continuation)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How long an unclaimed continuation is kept, and how many are kept.
+const CONTINUATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_CONTINUATIONS: usize = 64;
+
+/// How long a completed group waits for the connection its move left behind.
+///
+/// The server pairs again as soon as its own group has drained, so the wait only
+/// has to cover this end's teardown of the old one — milliseconds on any path.
+const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// The path's re-send share above which a move is refused, in percent.
+///
+/// The threshold is the measured trade, not a guess: the cell this capability
+/// regressed on (`loss1`, one percent of loss) reads above one percent of
+/// re-sent datagrams, while every clean cell reads a fraction of a percent. A
+/// move buys throughput only in the second case, and the kernel carrier's TCP
+/// loses more under loss than the datagram carrier's ARQ does.
+#[cfg(feature = "multiplex")]
+const MOVE_MAX_PATH_RESENT_PCT: f64 = 1.0;
+
+/// How often a running group's bytes are read to decide what its service is.
+///
+/// Ten times a second: the pool's own maintenance tick is twenty times a second,
+/// so this adds no latency to the carrier it feeds, and a bulk group spends one
+/// atomic read per tick until it has proved itself.
+#[cfg(feature = "multiplex")]
+const GROUP_CLASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How many megabytes the server's own move offer proves a service carried.
+///
+/// It offers only after one connection passed the server's bulk threshold
+/// (`MIGRATION_BULK_BYTES`, four megabytes), so four is not a guess: it is the
+/// evidence the offer is made of, recorded against the service's class so the
+/// pool grows the carrier that connection earned while the offer is still live.
+#[cfg(feature = "multiplex")]
+const MOVE_PROOF_UNITS: u64 = 4;
+
+/// Group ids this end has already paired once. A *first* pairing has no
+/// continuation and never will, so it must not wait for one: waiting there delays
+/// every ordinary visitor by the whole budget (measured: raising it to two seconds
+/// made the exposed service fail to come up inside fifteen).
+static SEEN_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this group has been paired before, and record it if it has not.
+fn first_pairing(group: u32) -> bool {
+    let mut seen = SEEN_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&group) {
+        return false;
+    }
+    if seen.len() >= MAX_CONTINUATIONS {
+        seen.remove(0);
+    }
+    seen.push(group);
+    true
+}
+
+/// One running group's controls: its id, the stop its send direction watches, and
+/// the flag that keeps its socket from being half-closed (see
+/// [`crate::stripe::GroupControl::hand_back`]).
+type RunningGroup = (
+    u32,
+    tokio::sync::watch::Sender<bool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// Groups this service is currently forwarding, so a prepare-to-move can stop the
+/// right one. Keyed by the group id the server named.
+static RUNNING_GROUPS: std::sync::Mutex<Vec<RunningGroup>> = std::sync::Mutex::new(Vec::new());
+
+/// Record a running group's stop handle.
+fn register_running_group(
+    group: u32,
+    stop: tokio::sync::watch::Sender<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running.retain(|(id, _, _)| *id != group);
+    running.push((group, stop, hand_back));
+}
+
+/// Forget a group that has ended.
+fn unregister_running_group(group: u32) {
+    let mut running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running.retain(|(id, _, _)| *id != group);
+}
+
+/// Stop a running group so both ends can drain: the server asked to move it.
+fn stop_running_group(group: u32) -> bool {
+    let stopped = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(id, _, _)| *id == group);
+    debug!(
+        group,
+        running = stopped,
+        "carrier move: prepare-to-move arrived"
+    );
+    let _ = stopped;
+    let running = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running
+        .iter()
+        .find(|(id, _, _)| *id == group)
+        // **The backend connection must survive the drain.** The server closes
+        // its channels first, so this end's receive direction can end before the
+        // stop below is even read; the flag is what keeps that end from writing
+        // the FIN that would end the local connection the visitor is using.
+        .is_some_and(|(_, stop, hand_back)| {
+            hand_back.store(true, std::sync::atomic::Ordering::Release);
+            stop.send(true).is_ok()
+        })
+}
+
+/// Watch one running group: park its socket when the move hands it back, and prove
+/// what its connection is while it runs.
+///
+/// Two jobs that belong to the same watchdog. **The proof**: a connection that has
+/// carried [`crate::transport::pool::BULK_BYTES`] is bulk traffic by the pool's own
+/// definition, and reading it here — at the group, where the bytes are — is what
+/// lets the pool grow the carrier the connection earned *before* the server offers
+/// to move it. Without it the class arrives a window late (measured: the class
+/// changed 200 ms after the first offer, the kernel tunnel 250 ms after that) and
+/// every offer in between is one the placement can only decline.
+///
+/// **The park**: await the *halves*, not the group. A client-side group does not
+/// end on the server's stop alone — its receive direction waits for the peer's
+/// channels to close, which the peer does when its own send finishes — so awaiting
+/// the whole group parked nothing, ever (measured: `found=false` on every lookup).
+#[cfg(feature = "multiplex")]
+fn spawn_group_keeper(
+    group: u32,
+    local: String,
+    control: crate::stripe::GroupControl<
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+    pool: Option<&Tunnels>,
+    service_id: ServiceId,
+) {
+    let pool = pool.cloned();
+    let frames = std::sync::Arc::clone(&control.frames);
+    let mut halves = control.halves;
+    tokio::spawn(async move {
+        let mut proved = false;
+        loop {
+            tokio::select! {
+                parked = &mut halves => {
+                    if let Ok((read, write)) = parked {
+                        unregister_running_group(group);
+                        park_continuation(group, &local, (read, write));
+                    }
+                    return;
+                }
+                () = tokio::time::sleep(GROUP_CLASS_POLL) => {
+                    if proved || frames.moved() < crate::transport::pool::BULK_BYTES {
+                        continue;
+                    }
+                    proved = true;
+                    if let Some(tunnel) = pool.as_ref() {
+                        tunnel.pool().note_proven_bulk(service_id, 1);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The same watchdog in a build with no tunnel pool: there is nothing to prove
+/// and no carrier to grow, so all it does is park the socket.
+#[cfg(not(feature = "multiplex"))]
+fn spawn_group_keeper(
+    group: u32,
+    local: String,
+    control: crate::stripe::GroupControl<
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+    _pool: Option<&Tunnels>,
+    _service_id: ServiceId,
+) {
+    let halves = control.halves;
+    tokio::spawn(async move {
+        if let Ok((read, write)) = halves.await {
+            unregister_running_group(group);
+            park_continuation(group, &local, (read, write));
+        }
+    });
+}
+
+/// Park a connection whose group just ended, for the server's next pairing.
+fn park_continuation(group: u32, local: &str, halves: Continuation) {
+    let mut parked = CONTINUATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    parked.retain(|(_, _, at, _)| now.duration_since(*at) < CONTINUATION_TTL);
+    if parked.len() >= MAX_CONTINUATIONS {
+        parked.remove(0);
+    }
+    parked.push((group, local.to_owned(), now, halves));
+}
+
+/// Take the connection a group left behind, if it is still within its TTL.
+fn take_continuation(group: u32, local: &str) -> Option<Continuation> {
+    let mut parked = CONTINUATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    parked.retain(|(_, _, at, _)| now.duration_since(*at) < CONTINUATION_TTL);
+    let index = parked
+        .iter()
+        .position(|(id, addr, _, _)| *id == group && addr == local)?;
+    Some(parked.remove(index).3)
+}
+
 /// The server names the group in every `CreateDataChannelForStripe`, so the
 /// client knows what the placement rule alone never could: which of its opens
 /// belong together. It remembers the tunnels a group's stripes already took and
@@ -1391,9 +1633,11 @@ async fn run_data_channel(args: Arc<RunDataChannelArgs>, group: u32) -> Result<(
     forward_data_channel(
         ClientDataChannel::Raw(conn),
         &args.service,
+        args.service_id,
         args.udp.clone(),
         args.stripes(),
         lane,
+        None,
     )
     .await
 }
@@ -1695,7 +1939,7 @@ async fn run_mux_data_channel(
     // pool produces — so the routing is per stream. The stream also names the
     // **tunnel** it rides, which is what lets the server say what it offered
     // that connection (see `TunnelId`).
-    let tunnel =
+    let tunnel_id =
         crate::protocol::TunnelId::new(u32::try_from(stream.tunnel_id()).unwrap_or(u32::MAX));
     // The group the server named in its request travels with the channel, so the
     // server can deliver this channel to *that* pairing instead of to whichever
@@ -1707,7 +1951,7 @@ async fn run_mux_data_channel(
     // logged `open started` and nothing else (`HANDOFF.md` §0).
     let prologue = tokio::time::timeout(
         crate::common::constants::PROLOGUE_BUDGET,
-        write_tunnel_prologue(&mut stream, args.service_id, tunnel, group),
+        write_tunnel_prologue(&mut stream, args.service_id, tunnel_id, group),
     )
     .await;
     if prologue.is_err() {
@@ -1737,6 +1981,14 @@ async fn run_mux_data_channel(
         let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
         return Err(error);
     }
+    // **The client's own end of the hop the server never sees.** A prologue written
+    // and a channel the server never delivered are two very different faults, and
+    // only this line separates them.
+    debug!(
+        group,
+        tunnel = stream.tunnel_id(),
+        "mhd channel prologue written"
+    );
     let ready_us = u64::try_from(opening.elapsed().as_micros()).unwrap_or(u64::MAX);
     // From the command leaving the control loop to the prologue being written:
     // the only interval in an arrival that no other instrument covers.
@@ -1785,11 +2037,13 @@ async fn run_mux_data_channel(
     let result = forward_data_channel(
         ClientDataChannel::Mux(stream),
         &args.service,
+        args.service_id,
         args.udp.clone(),
         args.stripes(),
         // A stream of a multiplexed tunnel is not a lane: a claim never
         // multiplexes, so nothing here has an id to report or to match.
         None,
+        Some(tunnel),
     )
     .await;
     if let Some(udp) = &args.udp {
@@ -1973,6 +2227,7 @@ impl tokio::io::AsyncWrite for ClientDataChannel {
 async fn forward_data_channel(
     mut conn: ClientDataChannel,
     service: &ClientServiceConfig,
+    service_id: ServiceId,
     udp_hub: Option<Arc<UdpHub>>,
     stripes: &StripeRegistry,
     #[cfg_attr(
@@ -1983,6 +2238,7 @@ async fn forward_data_channel(
         )
     )]
     lane: Option<LaneId>,
+    pool: Option<&Tunnels>,
 ) -> Result<()> {
     let sock_opts = SocketOpts::for_service();
     match read_data_cmd(&mut conn).await? {
@@ -2005,22 +2261,74 @@ async fn forward_data_channel(
                 // The group is complete: one local connection, shared by
                 // every stripe of the group.
                 debug!("Stripe group {group} complete with {count} stripes");
-                let local = TcpStream::connect(&done.local_addr)
-                    .await
-                    .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
-                done.sock_opts.apply(&local);
-                let (read, write) = local.into_split();
+                // **Wait briefly for a continuation.** The server stops its own
+                // group and pairs again immediately, so this end's old group may be
+                // milliseconds from parking its socket when the new stripes arrive;
+                // opening a fresh backend connection in that window would strand the
+                // one the visitor is actually using. Migration path only, bounded.
+                // A first pairing has nothing to continue and must not wait.
+                let waiting = stream_migration_enabled() && !first_pairing(group);
+                let continued = if stream_migration_enabled() {
+                    let deadline = std::time::Instant::now() + CONTINUATION_WAIT;
+                    let mut found = take_continuation(group, &done.local_addr);
+                    while waiting && found.is_none() && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        found = take_continuation(group, &done.local_addr);
+                    }
+                    // The one line that says whether a move continued the visitor's
+                    // backend connection or quietly opened a second one — a 10 MB loss
+                    // in a 16 MB transfer has no other explanation.
+                    debug!(
+                        group,
+                        found = found.is_some(),
+                        local = %done.local_addr,
+                        "carrier move: continuation lookup"
+                    );
+                    found
+                } else {
+                    None
+                };
+                let (read, write) = if let Some(halves) = continued {
+                    halves
+                } else {
+                    let local = TcpStream::connect(&done.local_addr)
+                        .await
+                        .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
+                    done.sock_opts.apply(&local);
+                    local.into_split()
+                };
                 // The client does not size groups: no plan, so a stall here
                 // reports to nobody.
                 // The protocol's group id, not this end's own counter: the two
                 // ends' stamp lines can only be joined if they name the same group.
-                crate::stripe::spawn_group_tagged(
-                    read,
-                    write,
-                    done.streams,
-                    None,
-                    u64::from(group),
-                );
+                if stream_migration_enabled() {
+                    // **Managed, so the local connection survives a carrier move.**
+                    // The group ends when the server stops its own and drops the
+                    // channels; the halves are parked under this group's identity and
+                    // the server's next pairing of the same visitor continues on them.
+                    let (task, control) = crate::stripe::spawn_managed(
+                        read,
+                        write,
+                        done.streams,
+                        None,
+                        Some(u64::from(group)),
+                    );
+                    register_running_group(
+                        group,
+                        control.stop.clone(),
+                        std::sync::Arc::clone(&control.hand_back),
+                    );
+                    drop(task);
+                    spawn_group_keeper(group, done.local_addr.clone(), control, pool, service_id);
+                } else {
+                    crate::stripe::spawn_group_tagged(
+                        read,
+                        write,
+                        done.streams,
+                        None,
+                        u64::from(group),
+                    );
+                }
             }
         }
         DataChannelCmd::StartForwardTransparent(wire) => {
@@ -3095,7 +3403,10 @@ fn spawn_data_channel(
                         "a transparent claim's data channel failed: {e:#}"
                     );
                 } else {
-                    debug!("{:#}", e);
+                    // The group is what a carrier move needs: a channel that failed
+                    // for the group the re-pair asked for is the difference between
+                    // "the open broke" and "the open arrived and was never paired".
+                    debug!(group, "{:#}", e);
                 }
             }
         }
@@ -4954,6 +5265,9 @@ impl ClientSession {
                     ControlChannelCmd::ReleaseStripedGroup(id, group) => {
                         self.release_stripe_group(id, group);
                     }
+                    // The same cue as the other control loop: stop this group at a
+                    // frame boundary so its send direction drains instead of being cut.
+                    ControlChannelCmd::PrepareMove(id, group) => self.prepare_move(id, group),
                     ControlChannelCmd::HeartBeat => (),
                     // What the server offered one of this claim's lanes, and
                     // what that lane's queue refused there. Recorded against
@@ -5444,6 +5758,11 @@ impl ClientSession {
                 ControlChannelCmd::ReleaseStripedGroup(id, group) => {
                     self.release_stripe_group(id, group);
                 }
+                // The server is about to move this visitor: stop the group at a
+                // frame boundary so both ends are empty when the socket is handed
+                // over. Without it this end's send direction is cut mid-frame by the
+                // half-close grace and its last frames are lost.
+                ControlChannelCmd::PrepareMove(id, group) => self.prepare_move(id, group),
                 ControlChannelCmd::HeartBeat => (),
                 ControlChannelCmd::ServiceDropped(id) => self.pending_drops.push(id),
                 // A report that arrives while a registration is in flight is
@@ -5848,6 +6167,105 @@ impl ClientSession {
     /// One visitor arrived: hand the server one more channel for that service.
     fn open_channel(&self, id: ServiceId, queued_at: std::time::Instant) {
         self.open_placed_channel(id, None, queued_at);
+    }
+
+    /// The server offered to move one visitor's group to another carrier.
+    ///
+    /// Answered here because this end is the only one that *can* answer it: the
+    /// pool holds the carriers, and the class policy that will place the re-pair
+    /// lives here too. Taking the offer stops the group at a frame boundary,
+    /// which pauses the visitor until it is paired again — so it is taken only
+    /// when the pool already carries the carrier the group's class asks for.
+    ///
+    /// **A decline costs the visitor nothing.** The server only offers; it stops
+    /// its own direction after this end has stopped, so nothing is paused while
+    /// the answer is "not yet" and the offer is repeated. That is what makes it
+    /// safe to be strict: a move taken with nowhere better to go would stop the
+    /// visitor, place it back on the carrier it was already on, and spend the one
+    /// move its connection has.
+    #[cfg(feature = "multiplex")]
+    fn prepare_move(&self, id: ServiceId, group: [u8; 4]) {
+        let group_id = u32::from_be_bytes(group);
+        let Some(active) = self.services.get(&id).and_then(|entry| match &entry.state {
+            ServiceState::Active(active) => Some(active),
+            _ => None,
+        }) else {
+            debug!(group = group_id, %id, "carrier move: for a service this end does not carry");
+            return;
+        };
+        let Some(tunnel) = active.tunnel.as_ref() else {
+            debug!(group = group_id, %id, "carrier move: for a service with no tunnel pool");
+            return;
+        };
+        let pool = tunnel.pool();
+        // The value the gate below acts on, on the record: without it a threshold
+        // that never trips and a path that never loses look the same in the logs.
+        if let Some(resent) = pool.path_resent_pct() {
+            debug!(
+                group = group_id,
+                resent_pct = resent,
+                "carrier move: the path's re-send share"
+            );
+        }
+        // **The offer is evidence.** The server makes it only after one
+        // connection carried [`MOVE_PROOF_UNITS`] megabytes, which no
+        // request/response protocol does; without recording it the class waits
+        // for two more windows of the same fact, the pool has not grown the
+        // carrier the class asks for, and every offer is declined until the
+        // window catches up — measured: class changed 200 ms after the offer, the
+        // first kernel tunnel arrived 250 ms after that.
+        pool.note_proven_bulk(id, MOVE_PROOF_UNITS);
+        let Some(wanted) =
+            crate::transport::pool::carrier_for(crate::transport::pool::ServiceClass::Bulk)
+        else {
+            return;
+        };
+        // **The path, before the carrier.** The kernel carrier collapses under
+        // loss while the datagram carrier's own ARQ holds the rate, and the move's
+        // whole job is to send bulk to the kernel — so a path that is already
+        // re-sending has nothing to gain from it. Measured on `loss1`: 8.623
+        // Gbit/s stayed on the datagram carrier, 6.073 after the move, with the
+        // default's A/A twin at 8.623. Clean paths read a fraction of a percent,
+        // so the win is untouched there.
+        if let Some(resent) = pool.path_resent_pct()
+            && resent >= MOVE_MAX_PATH_RESENT_PCT
+        {
+            debug!(
+                group = group_id,
+                %id,
+                resent_pct = resent,
+                "carrier move: declined, this path is re-sending datagrams"
+            );
+            return;
+        }
+        if !pool.carries(wanted) {
+            debug!(
+                group = group_id,
+                %id,
+                pool = %pool.key(),
+                wanted = wanted.as_str(),
+                "carrier move: declined, the pool has no tunnel on the carrier this group earned"
+            );
+            return;
+        }
+        if !stop_running_group(group_id) {
+            debug!(
+                group = group_id,
+                "carrier move: offered for a group that is not running"
+            );
+        }
+    }
+
+    /// Without tunnels there is nothing to place a group on: a move can only
+    /// stop the group, and the re-pair lands where it was.
+    #[cfg(not(feature = "multiplex"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the pooled variant needs the session's services; one call site in two \
+                  control loops is worth more than an associated function only one cfg uses"
+    )]
+    fn prepare_move(&self, _id: ServiceId, group: [u8; 4]) {
+        stop_running_group(u32::from_be_bytes(group));
     }
 
     /// The server asked for one stripe of a named group

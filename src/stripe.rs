@@ -439,14 +439,77 @@ fn anchor_turnaround(frames: &Frames, n: usize) {
     );
 }
 
+/// The controls a **managed** group hands back to whoever started it.
+///
+/// A group is otherwise fire-and-forget: it ends when its visitor does. A
+/// managed group can be told to stop, and hands its socket back when it has —
+/// which is what makes a carrier move possible without moving a byte between
+/// channels: the caller stops the group, gets the same visitor connection back,
+/// and pairs it again over the other carrier.
+impl Frames {
+    /// Bytes this group has carried, both directions:
+    /// what its source gave it plus what it wrote to its destination.
+    ///
+    /// This is the number a caller reads to decide whether a connection is
+    /// bulk — the one property of a visitor that is visible on the server's side
+    /// of the carrier, where the service class is not.
+    pub(crate) fn moved(&self) -> u64 {
+        self.carried.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+pub struct GroupControl<R, D> {
+    /// Set to stop the group. It takes effect at a frame boundary; the send
+    /// direction then records the last sequence number it produced, and the
+    /// receive direction ends only after delivering every frame up to it.
+    pub stop: tokio::sync::watch::Sender<bool>,
+    /// The group's two ends, once it has stopped **and** drained.
+    pub halves: tokio::sync::oneshot::Receiver<(R, D)>,
+    /// The group's own counters, for a caller watching how much the connection
+    /// has carried (see [`Frames::moved`]).
+    pub frames: std::sync::Arc<Frames>,
+    /// Resolves when the group's **receive** direction ended cleanly.
+    ///
+    /// This is the only thing that tells a caller its *peer* has stopped: the
+    /// receive direction ends when the peer's channels close, so a carrier move
+    /// asks the peer first and waits here for the answer. A peer that declines
+    /// leaves this pending, which is what makes a declined move leave the
+    /// visitor running instead of stopping it half way.
+    pub peer_done: tokio::sync::oneshot::Receiver<()>,
+    /// Whether this group's destination is to be **handed back open** when the
+    /// receive direction ends, instead of half-closed with a FIN.
+    ///
+    /// A group that ends normally has finished its visitor's connection, and the
+    /// FIN is how it says so. A group being moved has not: the same visitor
+    /// continues on another channel, so the FIN would end it at the drain point
+    /// (measured: the transfer stopped at the last byte the group wrote, and the
+    /// client lost the backend connection the move exists to keep).
+    ///
+    /// It is a flag of its own, rather than a read of `stop`, because the *peer*
+    /// closes first in a consented move: this end's receive direction ends before
+    /// this end has been told to stop, so a decision taken at that moment has to
+    /// have been taken earlier — before the move was offered.
+    pub hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the send direction's whole state: source, group, stop signal, \n              final sequence, activity and source counters, frames, group id"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one direction's whole loop: read, frame, send, and the stop check that \n              makes a carrier move truncate nothing; the diagnostics are half of it"
+)]
 async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut src: R,
     mut sender: StripeSender<W>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
     sourced: std::sync::Arc<std::sync::atomic::AtomicU64>,
     frames: std::sync::Arc<Frames>,
     group: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<R> {
     let started = std::time::Instant::now();
     let mut sent = 0u64;
     let mut seq = 0u64;
@@ -457,6 +520,13 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // received nothing, so the difference is upstream of it.
     let sampled = crate::transport::stats::enabled();
     loop {
+        // **A stop takes effect at a frame boundary and nowhere else.** A frame
+        // that has begun on a channel finishes on it, so `final_seq` always counts
+        // whole frames — which is what lets the caller move the visitor to another
+        // group without a byte of it being truncated or repeated.
+        if *stop.borrow_and_update() {
+            break;
+        }
         let mut frame = BytesMut::with_capacity(STRIPE_HEADER_LEN + STRIPE_CHUNK_SIZE);
         // Reserve the header room; the read appends behind it.
         frame.resize(STRIPE_HEADER_LEN, 0);
@@ -464,10 +534,17 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // A read that never returns is the one failure that logs nothing: every
         // "read waited" line is written *after* the call comes back. A deadline turns
         // silence into a sentence — which flow, how long, how far it had got.
-        let n =
-            match tokio::time::timeout(std::time::Duration::from_secs(2), src.read_buf(&mut frame))
-                .await
-            {
+        // **The stop races the read**, or a group whose source is quiet would take
+        // up to the read's own deadline to notice — and a carrier move that waits
+        // two seconds to begin is not a move, it is an outage. `biased` checks the
+        // stop first so a stop that arrives with a byte is honoured.
+        let reading_fut =
+            tokio::time::timeout(std::time::Duration::from_secs(2), src.read_buf(&mut frame));
+        tokio::pin!(reading_fut);
+        let n = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            outcome = &mut reading_fut => match outcome {
                 Err(_) => {
                     crate::transport::stats::note_group_park(reading.elapsed());
                     debug!(
@@ -493,10 +570,18 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         anyhow::bail!("stripe source read failed: {e}");
                     }
                 },
-            };
+            },
+        };
         // What the source has given this group, which is the number that says
         // whether a stalled group stopped because its source stopped producing.
         sourced.fetch_add(
+            u64::try_from(n).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // The other half of what this connection carried: a trigger that read only
+        // the receive direction was blind to every workload whose bytes arrive on
+        // this one (see [`Frames::carried`]).
+        frames.carried.fetch_add(
             u64::try_from(n).unwrap_or(0),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -548,6 +633,9 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         seq += 1;
         sent += n as u64;
     }
+    // What the receive direction must deliver before the group may end: every
+    // frame this direction produced, and not one more.
+    final_seq.store(seq, std::sync::atomic::Ordering::Release);
     sender.finish().await;
     // The group's own tally, then one line that says which direction ended and
     // how much it carried. Both survive the merge of the parked sealing patch:
@@ -561,7 +649,7 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         bytes = sent,
         "stripe send direction finished"
     );
-    Ok(())
+    Ok(src)
 }
 
 /// One frame from one stripe, or the news that the stripe broke.
@@ -669,11 +757,21 @@ static GROUP_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Frames seen, and frames delivered in order, for one group's receive direction.
 #[derive(Default)]
-struct Frames {
+pub(crate) struct Frames {
     highest: std::sync::atomic::AtomicU64,
     delivered: std::sync::atomic::AtomicU64,
     /// Bytes handed to the destination, which is the number the peer can check.
     written: std::sync::atomic::AtomicU64,
+    /// Bytes this connection carried **in both directions**: what its source
+    /// gave the group plus what the group delivered to its destination.
+    ///
+    /// The move's trigger reads this, not `written`: "how much has this
+    /// connection carried" is a property of both directions, and a trigger that
+    /// reads one of them is blind to half the workloads — measured on the bench's
+    /// `cost` stage, where the bulk spine ran in the direction the receiving end
+    /// does not count, 2 569 managed groups crossed a megabyte and the trigger
+    /// never saw it (0 `proved this service bulk`, 0 offers, 0 moves).
+    carried: std::sync::atomic::AtomicU64,
     /// Epoch milliseconds when this group first read a byte from its source, and
     /// whether the first byte has been written back since — together they are the
     /// visitor's first round trip, which is what the churn cell prices.
@@ -833,13 +931,27 @@ fn spawn_group_monitor(
     })
 }
 
+/// The two signals a receive direction needs in order to know how to end.
+///
+/// Bundled rather than passed apart because they are one decision: `stop` is this
+/// end's own frame boundary, `hand_back` is whether the socket continues on
+/// another channel — and only the second may keep the destination from being
+/// half-closed (see [`GroupControl::hand_back`]).
+struct DrainSignals {
+    stop: tokio::sync::watch::Receiver<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
     reads: Vec<R>,
     mut dest: W,
+    drain: DrainSignals,
+    final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
     frames: std::sync::Arc<Frames>,
     group: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<W> {
+    let DrainSignals { stop, hand_back } = drain;
     let (tx, mut rx) = mpsc::channel::<StripeEvent>(STRIPE_REORDER_QUEUE);
     // The readers are owned by a guard for this direction's whole life. An
     // abort (the send direction failed, or the half-close grace expired) drops
@@ -859,6 +971,18 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
     let mut next = 0u64;
     let mut pending: BTreeMap<u64, Bytes> = BTreeMap::new();
     loop {
+        // **The group may end only when everything the send direction produced has
+        // been delivered.** `final_seq` is written once, at the sender's last frame
+        // boundary, so this is an exact drain: no timeout, no guess, and nothing
+        // left in the reorder buffer when the caller takes the socket back.
+        // **The receive direction ends when its peer closes the channels.** The two
+        // directions have independent sequence spaces, so `final_seq` — this end's
+        // own last frame — says nothing about the peer's in-flight frames; gating on
+        // it ended this direction mid-transfer and lost those bytes (measured: an
+        // 11 264-byte shortfall in a 16 MB move).
+        if *stop.borrow() && pending.is_empty() && rx.is_closed() {
+            break;
+        }
         // While frames are parked, the wait gets a deadline. A sequence number
         // that has not arrived cannot arrive later if the stripe that owed it is
         // gone, and without this the loop waits for ever: everything behind the
@@ -915,17 +1039,13 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
                     write_dest(&mut dest, &bytes).await?;
                     note_turnaround_release(&frames);
                     note_first_reply(&frames);
-                    frames
-                        .written
-                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    note_delivered(&frames, bytes.len());
                     activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                     next += 1;
                     while let Some(bytes) = pending.remove(&next) {
                         write_dest(&mut dest, &bytes).await?;
                         note_first_reply(&frames);
-                        frames
-                            .written
-                            .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        note_delivered(&frames, bytes.len());
                         activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                         next += 1;
                     }
@@ -953,15 +1073,49 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
             pending.len()
         );
     }
-    dest.shutdown().await?;
+    // **A moved group hands its destination back open.** This shutdown is the FIN
+    // that tells a visitor its reply is complete — right for a group whose peer
+    // finished, wrong for one being moved: half-closing it here ends the connection
+    // the move exists to keep. Measured, the drain point itself truncated the
+    // transfer, and the visitor read EOF at the last frame the group wrote.
+    if hand_back.load(std::sync::atomic::Ordering::Acquire) {
+        debug!(
+            group,
+            "stripe receive ended on a move: the destination stays open"
+        );
+    } else {
+        dest.shutdown().await?;
+    }
+    note_recv_finished(group, next, &frames, &final_seq);
+    Ok(dest)
+}
+
+/// Count one delivered chunk into the group's own tallies.
+fn note_delivered(frames: &Frames, bytes: usize) {
+    let bytes = bytes as u64;
+    frames
+        .written
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    frames
+        .carried
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One line per receive direction that ended, with what it delivered.
+fn note_recv_finished(
+    group: u64,
+    next: u64,
+    frames: &Frames,
+    final_seq: &std::sync::atomic::AtomicU64,
+) {
     debug!(
         group,
         frames = next,
         seen = frames.highest.load(std::sync::atomic::Ordering::Relaxed),
         written = frames.written.load(std::sync::atomic::Ordering::Relaxed),
+        final_seq = final_seq.load(std::sync::atomic::Ordering::Acquire),
         "stripe receive direction finished"
     );
-    Ok(())
 }
 
 async fn write_dest<W: AsyncWrite + Unpin>(dest: &mut W, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1083,10 +1237,6 @@ async fn wait_until_idle(alive: std::sync::Arc<std::sync::atomic::AtomicU64>, mu
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one group's whole life: spawn, join both directions, grace, telemetry. \n              The two stamps that say which direction ended first put it five over the \n              limit; splitting it is a refactor for its own commit."
-)]
 fn spawn_inner<R, D, S>(
     src: R,
     dest: D,
@@ -1099,7 +1249,51 @@ where
     D: AsyncWrite + Unpin + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    spawn_managed(src, dest, streams, plan, tag).0
+}
+
+/// The same, handing back the controls that let the caller **stop the group and
+/// take its socket back** (see [`GroupControl`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one group's whole life: spawn, join both directions, grace, telemetry, \n              and the drain that hands its socket back. Splitting it is a refactor for \n              its own commit."
+)]
+pub(crate) fn spawn_managed<R, D, S>(
+    src: R,
+    dest: D,
+    streams: Vec<S>,
+    plan: Option<std::sync::Arc<StripePlan>>,
+    tag: Option<u64>,
+) -> (tokio::task::JoinHandle<()>, GroupControl<R, D>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    D: AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (halves_tx, halves_rx) = tokio::sync::oneshot::channel();
+    // Held in an `Option` inside the task: `oneshot::Sender::send` consumes the
+    // sender, and the receive direction's end is reached from inside a loop.
+    let (peer_done_tx, peer_done_rx) = tokio::sync::oneshot::channel();
+    let mut peer_done_tx = Some(peer_done_tx);
+    let hand_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hand_back_for_recv = std::sync::Arc::clone(&hand_back);
+    let hand_back_for_task = std::sync::Arc::clone(&hand_back);
+    let final_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop_seen = stop_tx.clone();
+    // The group's counters are created here, not inside the task, so the caller's
+    // control can read them: how much a connection has carried is the one property
+    // of a visitor the server can see, and it is what decides whether moving it is
+    // worth anything.
+    let group_id =
+        tag.unwrap_or_else(|| GROUP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let frames = std::sync::Arc::new(Frames {
+        group: group_id,
+        spawned_us: crate::transport::stats::epoch_us(),
+        ..Frames::default()
+    });
+    let frames_for_control = std::sync::Arc::clone(&frames);
+    let task = tokio::spawn(async move {
         let started = std::time::Instant::now();
         let mut reads = Vec::with_capacity(streams.len());
         let mut writes = Vec::with_capacity(streams.len());
@@ -1109,8 +1303,6 @@ where
             writes.push(w);
         }
         let stripes = writes.len();
-        let group_id =
-            tag.unwrap_or_else(|| GROUP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         debug!(
             group = group_id,
             "stripe group started with {stripes} stripes"
@@ -1125,15 +1317,13 @@ where
         // Created before either loop: the send loop stamps the visitor's first
         // byte and the receive loop notes the first reply, so the two share one
         // set of counters (see `note_first_reply`).
-        let frames = std::sync::Arc::new(Frames {
-            group: group_id,
-            spawned_us: crate::transport::stats::epoch_us(),
-            ..Frames::default()
-        });
+
         crate::transport::stats::note_task_spawned();
         let mut send = tokio::spawn(send_loop(
             src,
             StripeSender::new(writes, plan),
+            stop_rx.clone(),
+            std::sync::Arc::clone(&final_seq),
             activity.clone(),
             sourced,
             std::sync::Arc::clone(&frames),
@@ -1149,6 +1339,11 @@ where
         let mut recv = tokio::spawn(recv_loop(
             reads,
             dest,
+            DrainSignals {
+                stop: stop_rx,
+                hand_back: hand_back_for_recv,
+            },
+            std::sync::Arc::clone(&final_seq),
             activity.clone(),
             std::sync::Arc::clone(&frames),
             group_id,
@@ -1199,6 +1394,15 @@ where
                         debug!("stripe receive direction failed: {e:#}");
                         send.abort();
                     }
+                    // The peer's side of this group is finished: every channel it
+                    // held has closed and every frame it sent has been delivered.
+                    // A caller waiting to start a carrier move takes this as the
+                    // peer's consent; a caller whose peer never closes sees nothing.
+                    if matches!(&res, Ok(Ok(_)))
+                        && let Some(tx) = peer_done_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
                     recv_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     recv_res = Some(res);
                 }
@@ -1242,7 +1446,44 @@ where
             lived_ms = u64::try_from(lived.as_millis()).unwrap_or(u64::MAX),
             "stripe group finished"
         );
-    })
+        // **The halves go back only when they are wanted and both directions
+        // ended cleanly.** A group that ended because a channel broke has no
+        // socket worth re-pairing: its last frames may be missing, and handing it
+        // back would move a truncated visitor to a new carrier rather than
+        // leaving it where it was.
+        //
+        // `hand_back` rather than `stopped` is the condition, because in a
+        // consented move the *peer* stops first: this end's group can end, both
+        // directions clean, before the caller has been told to stop — and with
+        // the stop as the gate that socket was dropped here, which is a move that
+        // neither completed nor left the visitor running.
+        let stopped = *stop_seen.borrow();
+        let send_clean = matches!(&send_res, Some(Ok(Ok(_))));
+        let recv_clean = matches!(&recv_res, Some(Ok(Ok(_))));
+        // **Why a move did or did not hand its socket back.** A direction that ended
+        // in an error, or that the half-close grace aborted, cannot return its half;
+        // the caller then has nothing to continue on. Without this line the failure is
+        // invisible on the end that never received the halves.
+        debug!(
+            group = group_id,
+            stopped, send_clean, recv_clean, "stripe group ended"
+        );
+        if hand_back_for_task.load(std::sync::atomic::Ordering::Acquire)
+            && send_clean
+            && recv_clean
+            && let (Some(Ok(Ok(src))), Some(Ok(Ok(dest)))) = (send_res, recv_res)
+        {
+            let _ = halves_tx.send((src, dest));
+        }
+    });
+    let control = GroupControl {
+        stop: stop_tx,
+        halves: halves_rx,
+        frames: std::sync::Arc::clone(&frames_for_control),
+        peer_done: peer_done_rx,
+        hand_back,
+    };
+    (task, control)
 }
 
 /// Wall-clock milliseconds, the stripe group's activity clock.
@@ -1368,6 +1609,13 @@ impl<S> StripeGroups<S> {
         // dropped here: parking it would hold its channel until the TTL, and
         // nobody is going to complete the group.
         if state.released.iter().any(|(id, _)| *id == group) {
+            // **A stripe for a group the server released is dropped**, and it never
+            // completes: nobody is going to fill the rest. Logged because a re-pair
+            // that reuses an id the server once released dies exactly here, silently.
+            debug!(
+                group,
+                index, count, "stripe dropped: the group is tombstoned"
+            );
             return Ok(None);
         }
         let entry = state.groups.entry(group).or_insert_with(|| PartialGroup {
@@ -1842,6 +2090,195 @@ mod tests {
     /// A future adaptive width would have to move frames between channels, which
     /// reorders them — so if someone wires growth back in, this test fails and
     /// the reordering question has to be answered first.
+    /// **A group that is told to stop hands its socket back, and it has not lost a
+    /// byte.**
+    ///
+    /// This is the invariant a carrier move rests on: the caller stops the group,
+    /// takes the same visitor connection back, and pairs it again over the other
+    /// carrier. If the stop could truncate a frame, or the halves could come back
+    /// with frames still parked in the reorder buffer, the move would corrupt the
+    /// visitor's stream — which is why this is a test and not a comment.
+    #[tokio::test]
+    async fn a_stopped_group_hands_its_socket_back_with_nothing_in_flight() {
+        let (mut src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, mut dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(7));
+
+        // One frame in each direction: the send loop frames whatever the source
+        // gives it, and the receive loop delivers whatever the peer sends.
+        src_w.write_all(b"hello").await.expect("source write");
+        let mut header = [0u8; STRIPE_HEADER_LEN];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let seq = u64::from_be_bytes(header[..8].try_into().expect("seq"));
+        let len = usize::from(u16::from_be_bytes(header[8..10].try_into().expect("len")));
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        assert_eq!((seq, payload.as_slice()), (0, b"hello".as_slice()));
+
+        let back = frame_bytes(0, b"reply");
+        peer.write_all(&back).await.expect("reply");
+        let mut echoed = [0u8; 5];
+        dest_r
+            .read_exact(&mut echoed)
+            .await
+            .expect("reply delivered");
+        assert_eq!(&echoed, b"reply");
+
+        // **Stop, and close the peer.** The receive direction now ends when its peer
+        // closes the channels — the two directions' sequence spaces are independent,
+        // so only the peer's close says it has nothing left in flight.
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+        control.stop.send(true).expect("stop sent");
+        drop(peer);
+        let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
+            .await
+            .expect("the group stopped inside the budget")
+            .expect("the group handed its halves back");
+        drop(src);
+        drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **The peer closing first is the consent a carrier move waits for.**
+    ///
+    /// A consented move reverses the order: the peer stops its own direction
+    /// first, so this end's receive direction ends before the caller has been
+    /// told to stop. Two things have to hold for that to be a move rather than a
+    /// truncation — the caller is told (`peer_done`), and the socket comes back
+    /// (`hand_back`) even though `stop` was never sent.
+    #[tokio::test]
+    async fn a_peer_that_closes_first_reports_consent_and_keeps_the_socket() {
+        let (src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, mut dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(8));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // The peer says one thing and then closes its side.
+        peer.write_all(&frame_bytes(0, b"reply"))
+            .await
+            .expect("reply");
+        let mut echoed = [0u8; 5];
+        dest_r
+            .read_exact(&mut echoed)
+            .await
+            .expect("reply delivered");
+        assert_eq!(&echoed, b"reply");
+        drop(peer);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), control.peer_done)
+            .await
+            .expect("the peer's close was not reported")
+            .expect("the consent sender was dropped");
+
+        // The source then ends, and the group ends on its own: no stop was ever
+        // sent, and the socket still comes back.
+        drop(src_w);
+        let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
+            .await
+            .expect("the group ended inside the budget")
+            .expect("the group handed its halves back");
+        drop(src);
+        drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **What a connection carried is both directions, not one.**
+    ///
+    /// The move's trigger reads `Frames::moved`. Reading only the receive
+    /// direction made it blind to every workload whose bytes arrive on the send
+    /// one — measured on the bench's `cost` stage, where 2 569 managed groups
+    /// crossed a megabyte and the trigger saw none of it (0 offers, 0 moves).
+    #[tokio::test]
+    async fn the_move_trigger_counts_both_directions() {
+        let (mut src_w, src_r) = tokio::io::duplex(1 << 16);
+        let (dest_w, _dest_r) = tokio::io::duplex(1 << 16);
+        let (channel, mut peer) = tokio::io::duplex(1 << 16);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(11));
+
+        // Only the source produces: nothing is ever delivered to the destination.
+        src_w
+            .write_all(&vec![7u8; 65_536])
+            .await
+            .expect("source write");
+        let mut header = [0u8; STRIPE_HEADER_LEN];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let len = usize::from(u16::from_be_bytes(header[8..10].try_into().expect("len")));
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        assert!(
+            control.frames.moved() >= u64::try_from(STRIPE_CHUNK_SIZE).unwrap(),
+            "the trigger did not count the bytes the send direction carried: {}",
+            control.frames.moved()
+        );
+        let _ = &mut peer;
+        task.abort();
+    }
+
+    /// **A drain that cannot empty is not a move.**
+    ///
+    /// The caller waits one second for the halves, and what it gets them from is a
+    /// receive direction its peer's close ends. A peer that keeps its channels open
+    /// after the stop never delivers them, so the move is abandoned and the visitor
+    /// stays where it is. This is the safe direction: a move that *reported* success
+    /// without the bytes would re-pair a truncated visitor.
+    #[tokio::test]
+    async fn a_drain_that_cannot_empty_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, _peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(10));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+        control.stop.send(true).expect("stop sent");
+
+        // The peer never closes its side, so the receive direction cannot end and
+        // the halves cannot come back.
+        let halves =
+            tokio::time::timeout(std::time::Duration::from_millis(300), control.halves).await;
+        assert!(
+            halves.is_err(),
+            "a group that could not drain handed its halves back"
+        );
+        task.abort();
+    }
+
+    /// **Losing a channel during the drain hands back nothing.**
+    ///
+    /// A truncated visitor on another carrier is worse than the carrier it was
+    /// already on, so a group whose receive direction broke must not offer its
+    /// socket for a re-pair.
+    #[tokio::test]
+    async fn a_channel_lost_mid_drain_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(9));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // A frame header promising 32 bytes, three of them, and then the channel
+        // dies: the reader's early EOF is the frame the move would have lost.
+        peer.write_all(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 1, 2, 3])
+            .await
+            .expect("partial frame");
+        drop(peer);
+
+        let halves = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves).await;
+        assert!(
+            matches!(halves, Ok(Err(_))),
+            "a broken drain handed its socket back"
+        );
+        task.await.expect("the supervisor ended");
+    }
+
     #[test]
     fn the_width_never_adapts_to_a_stalled_group() {
         let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

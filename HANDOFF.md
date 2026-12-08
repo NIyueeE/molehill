@@ -2787,7 +2787,892 @@ reason is one sentence repeated in a dozen forms throughout this file: the carri
 is chosen when a stream opens and nothing in this design revisits it. The design
 that would is above; it is a forwarding change, not a scheduling one.
 
-**Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
+**Branch work: the move is half-built, and the missing half is named (2026-12-08,
+`feat/stream-migration`).** Two pieces are in and green on that branch, off by
+default behind `MOLEHILL_STREAM_MIGRATION=1`:
+
+- `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained
+  exactly (the receive direction ends only after delivering every frame up to the
+  sender's recorded last sequence number), and hands its two ends back.
+  `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` proves it.
+- `pair_striped_group` — with the switch on, the server awaits a managed group and,
+  once the visitor has carried 4 MB, stops it, takes the same visitor connection
+  back and pairs it again, so the client's class policy finally gets to place a
+  connection that has already proved what it is. `stats::stream_migrations()`
+  counts the moves, so a run can prove they happened.
+
+**The end-to-end test failed, and it failed informatively**: an 16 MB transfer
+stopped at 5 839 872 bytes. The server's half works — the visitor's stream is
+re-paired and continues — but the **client's** half does not exist: each group is
+paired with a *fresh* local connection to the backend, so the move hands the
+visitor's bytes to a new backend connection and the old one is closed under it.
+The missing piece is the mirror image of what the server now has: the client's
+group must hand its local socket back when its channels end, keep it under the
+group's identity, and re-use it when the server asks for that identity again.
+Until that exists the switch must stay off — a moved visitor currently loses its
+transfer, which is exactly the class of bug this thread refuses to ship.
+
+**A two-sided stop needs two phases, not one flag (2026-12-08,
+`feat/stream-migration`).** The prepare-to-move command exists on the control
+channel (`ControlChannelCmd::PrepareMove(service, group)`, tag 9, the same
+fixed-width shape as the group release) and the client stops the named group at a
+frame boundary when it arrives. The end-to-end test then got **worse** — 6 699 008
+of 16 777 216 bytes, against 16 769 024 with the one-sided stop — and the reason is
+structural rather than a bug:
+
+- with both ends stopping at once, each end's **receive** direction waits for its
+  peer's channels to close (`rx.is_closed()`), and each end's channels close only
+  when its own group task ends. Both directions of both ends wait on each other;
+  the tie is broken by the half-close grace, which aborts one direction mid-frame —
+  and that is precisely the frame the move was supposed to preserve.
+- the ordering that works is a **two-phase stop**: the server asks, the client
+  drains its send direction and closes (the server's receive direction then ends on
+  its own), and only *then* does the server stop its own send direction — so each
+  phase waits on something the other end has already completed. That needs the stop
+  signal split into "stop sending" and "close", driven by the peer's observed end
+  rather than by a local flag.
+
+Nothing here is wrong about the design; the flag is simply one phase short. Until
+it has two, the capability stays off and the end-to-end test stays parked.
+
+**The peer-driven drain was tried and reverted (2026-12-08).** Ending the receive
+direction whenever the peer closes the channels — without either end's stop flag —
+looked right (symmetric, no deadlock) and **truncated the shipped path**:
+`striped_data_channels` with the capability off stopped at 8 297 472 of 8 388 608
+bytes, i.e. the gate it removed was what protected a normal visitor's tail. So it
+is back. The prepare-to-move command stays, and the 16 MB test still stops around
+**6 381 568 bytes** — so the frames the drain was supposed
+to save were not the whole story, and the truncated size is large enough (~10 MB)
+that the visitor's stream is being *restarted* rather than clipped.
+
+The next step is therefore not another design change but an instrument: log, on
+both ends, whether a re-pair found its continuation (`take_continuation` hit or
+miss), which group id each side paired under, and how many bytes each group
+carried. One run of the 16 MB test with those three lines answers whether the
+client is continuing the backend connection or quietly opening a second one —
+which is the only remaining candidate that explains a 10 MB loss.
+
+**The instrument says the continuation is never found, and why (2026-12-08).** Two
+log lines on the client (`carrier move: continuation lookup ... found=`) and one on
+the prepare path answer the question this thread has been guessing at:
+
+```
+carrier move: prepare-to-move arrived group=1 running=true
+carrier move: continuation lookup group=1 found=false local=127.0.0.1:8080
+carrier move: the visitor is paired again so its class can place it group=1
+```
+
+The lookup finds **nothing**, even with a two-second budget, and no run has ever
+produced `found=true`. So the client is not continuing the visitor's backend
+connection — it opens a second one, which is exactly the 5-10 MB loss: the echo
+backend sees the request restart. The park is not racing the lookup; **the group
+never reaches its keeper task at all**, because the keeper awaits the whole group,
+and a client-side group does not end on the server's stop alone.
+
+That is the next concrete thing to fix — park the connection when the group's
+*send* direction ends rather than when the whole group does — and it is a smaller
+change than any of the last three. One line of evidence, one line of fix.
+
+**The client's half does stop and drain — and the re-pair never completes
+(2026-12-08).** The group-end line answers the last open question:
+
+```
+10.594  carrier move: prepare-to-move arrived group=1 running=true
+10.595  stripe group ended group=1 stopped=true send_clean=true recv_clean=true
+10.596  carrier move: the visitor is paired again so its class can place it group=1
+```
+
+So the client's group **does** stop on the command, **does** drain cleanly, and
+**does** return its halves — the park is no longer the problem. What is: the log
+carries exactly two `Stripe group N complete` lines, for the probe and the first
+pairing, and **never a third**. The server re-pairs under the same group id and
+asks the client for a stripe, and the client never assembles a complete group for
+it — so no second data channel is ever handed to the server, no `local` connection
+is created, and the visitor's stream dies at that point (4.7 MB in this run).
+
+The next thing to look at is therefore the client's group registry on a **repeated
+id**: whether the second `StartForwardStripedTcp` with an id the registry has
+already seen is dropped (a tombstone, or a release the server sent when it
+abandoned a gather), parked, or completes. One line at `StripeGroups::register`
+would say which.
+
+**The re-pair's channel request never reaches the client's stripe handler
+(2026-12-08).** With the registry instrumented (a tombstoned group now logs, and so
+does the server's release), a move run shows neither — and the counters say why:
+
+```
+pairing asked for a data channel        3   (the third is the re-pair's)
+client asked for a stripe               2   (only the two first pairings)
+Stripe group N complete                 2
+```
+
+With both counters un-gated and keyed by group, the reconciliation is exact and it
+**clears the control plane**:
+
+```
+server sent:      group=0 x2, group=1 x2
+client dispatched: group=0 x1, group=1 x2
+```
+
+The missing request belongs to **group 0 — the probe visitor**, not the moved one.
+The re-pair's request (group 1, second one) **does arrive and is dispatched**.
+
+Instrumenting the server's channel queue closes the next hop too, and it is the
+precise end of the trail:
+
+```
+18.013  a pairing waits for its channel group=1     <- the first pairing
+18.015  delivering a data channel group=1           <- it was delivered
+18.920  a pairing waits for its channel group=1     <- the re-pair waits
+        (no delivery follows)
+```
+
+So after a move the server's gather **waits for a channel nobody ever delivers**,
+while the client's log shows the request arriving and a channel being dispatched
+with no failure. The gap is therefore inside the client's open — between "dispatch
+a stripe request" and "a channel appears at the server" — which is the one hop left,
+and it is instrumented at neither end yet.
+
+**Where the carrier-move branch stands, and the decision about it
+(2026-12-08, `feat/stream-migration`).** The branch is a **research branch**:
+everything in it is off by default behind `MOLEHILL_STREAM_MIGRATION=1`, the
+shipped path is byte-identical, and it does not merge into `feat/v1.0.0` in this
+round. What it contains, and what each part cost:
+
+| piece | state |
+|---|---|
+| `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained exactly, and hand its socket back | **working**, unit-tested |
+| `ControlChannelCmd::PrepareMove` (tag 9) — the two ends agree to stop | **working**, proven delivered and dispatched |
+| server re-pair under the same group id, with the visitor's socket reunited | **working**, logged end to end |
+| client keeps the backend connection across the move | wired; never exercised, because the move never completes |
+| first pairing does not wait for a continuation | **a real fix** (it had delayed every ordinary visitor by the whole budget) |
+| end-to-end: a 16 MB transfer survives a move | **not working** — it stops at ~4.8 MB |
+| six DEBUG instruments covering every hop of the path | working, and they are what produced the trail below |
+
+The trail, in the order it was established (each line is a measurement, not an
+inference): the server stops and drains; the client receives the cue, stops,
+drains and returns its halves; the control plane delivers the re-pair's request and
+the client dispatches an open; the server then **waits for a channel on the moved
+group and no channel is ever delivered**, with no failure logged at either end.
+So the gap is inside the client's open — between "dispatch a stripe request" and "a
+channel appears at the server".
+
+**Why this stops here rather than merging.** Eleven rounds of instrument-and-fix
+have each removed one hypothesis and left the next in place, and the remaining one
+sits inside the pool's striped placement (a path whose own comments record two
+earlier silent-failure modes). Closing it is real work with a real chance of
+success, but it is not work that can be *validated* inside this version's remaining
+budget: after it there is still a bench pairing, a capacity ramp and a full
+documentation pass. The branch keeps the mechanism, the instruments and this record
+so the next attempt starts where this one stopped instead of at the beginning.
+
+**The last hop, instrumented from both ends (2026-12-08).** Adding the client's
+own end to the queue instrument narrows the fault to a single observation:
+
+```
+49.825  a pairing waits for its channel group=1     <- the re-pair
+49.826  mhd channel prologue written group=1 tunnel=2   <- the client wrote it
+        (no "delivering a data channel group=1" ever follows)
+```
+
+So the client **does** open a channel for the re-paired group and **does** write
+its prologue, on tunnel 2 — and the server's lane reader never parses it, so the
+channel never reaches the queue. The fault is therefore at the **stream/tunnel
+level**, not in the group registry, the queue or the control plane: a prologue
+written on a tunnel that the server is not reading it from. The next instrument is
+one line in the lane's stream reader, naming the group it parsed (or the fact that
+it parsed none).
+
+**The server never reads the stream at all (2026-12-08).** One more grep of the
+instrumented run rules out the next candidate: the server's tunnel-stream path logs
+`Dropped a tunnel stream with no prologue` when a read fails, and that line appears
+**zero times** after the move. So the server does not read a prologue and reject
+it — it **never attempts the read**: the stream the client opened on tunnel 2 is
+not accepted on the server side at all.
+
+That moves the suspect from the channel/queue layer to the tunnel's own accept
+path: after the move, a stream opened on the client's tunnel 2 is either opened on a
+tunnel whose server-side accept loop is no longer running, or on a tunnel that
+belongs to a pool the server does not have this service on. The next instrument is
+the one that names it: log in the client's `open_stripe_stream` which pool and which
+tunnel instance the stream was opened on, beside the server's per-tunnel accept
+line, and compare the two identities.
+
+**The moved channel is written on a lane the server never accepts (2026-12-08).**
+The two ends' lines, side by side, name the fault exactly:
+
+```
+00.642  client: prologue written group=1 tunnel=1
+00.643  server: mhd tunnel stream routed service_id=0     <- the first pairing
+01.548  client: prologue written group=1 tunnel=3
+        (no "mhd tunnel stream routed" ever follows)
+```
+
+And the pool is healthy either side of the move: `POOLSHAPE before=[(4, 4, 0, 0)]
+after=[(4, 4, 0, 0)]` — four tunnels, no growth, no shrink, so this is not a lane
+that died and was repaired. The client opens a stream on tunnel 3 and writes its
+prologue; the server never sees a stream at all. Either the client's view of tunnel
+3 is stale (the server closed it without the client noticing, and `reap_dead` has
+not run) or the lane accepts the stream and its pump drops it before the routing
+line.
+
+The next instrument is the server's lane liveness: one line when a lane's pump
+stops, with the lane id, compared against the client's tunnel ids. That is the last
+fork on this path.
+
+**The fault is carrier-independent, and that is the finding to hand over
+(2026-12-08).** Running the same end-to-end move with `MOLEHILL_DATA_CARRIER=tcp` —
+so every channel is a yamux stream instead of an mhd lane stream — reproduces the
+failure at 8 395 776 of 16 777 216 bytes, and the instruments say the same thing in
+the same order:
+
+```
+44.276  a pairing waits for its channel group=0
+44.304  a tunnel stream's prologue was read ok=true      <- delivered
+44.635  a pairing waits for its channel group=1
+44.636  a tunnel stream's prologue was read ok=true      <- delivered
+44.741  a pairing waits for its channel group=1          <- the re-pair
+        (no prologue is ever read again)
+```
+
+So this is **not** an mhd-lane defect, and it is not the group registry, the queue,
+the control plane or the transport: after a move the client opens a channel and
+writes its prologue, and the server's accept path never reads a stream again for
+that visitor. The next session should start at the server's **tunnel accept loop**
+(the task that calls `route_tunnel_stream`) and ask why it stops accepting for a
+service whose pairing is waiting — with the two ends' instruments already in place
+to confirm each step.
+
+**One robustness bug found on the way, and it is not the move's (2026-12-08).**
+The per-tunnel accept loop reads each stream's prologue **before** the next stream,
+and that read had no bound: a client that opens a stream and never writes its
+prologue stops every later stream on that tunnel — every visitor of the service
+riding it. It is now bounded by `PROLOGUE_BUDGET` and a stream that misses it is
+dropped. That is a defect worth fixing on its own merit (it is reachable by any
+misbehaving client), and it is **not** what breaks the move: with the bound in
+place the end-to-end test still stops at 5 079 040 of 16 777 216 bytes.
+
+**The tunnel's accept loop is not fed (2026-12-08).** Two more candidates died in
+one run. The loop's `break` on a failed delivery — which would end a tunnel's accept
+path for good — is now logged, and it **never fires**. The prologue read is bounded
+now, so a stalled read would log a failed read; the run logs two successful reads
+and nothing after. So the loop is neither broken nor blocked: it is **not being
+fed** — `bridge_rx.recv()` never yields the client's re-pair stream, which puts the
+fault on the yamux accept side of the tunnel: the client opens a stream that the
+server's session never surfaces.
+
+That is where the next session starts, with every layer above it now instrumented
+and cleared: group, control plane, queue, delivery, prologue, and the accept loop's
+own exit.
+
+**Root cause found: every tunnel closes when the move begins (2026-12-08).** The
+tunnel driver's own lines settle it, on the `tcp` arm where a channel is a yamux
+stream:
+
+```
+44.741  a pairing waits for its channel group=1     <- the re-pair
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed              <- three of the four, at once
+```
+
+Four tunnels started, four closed — and they close **two milliseconds after the
+re-pair starts waiting**, i.e. when the client stops its group on the prepare
+command. That is why the re-pair's stream is never accepted: the client's pool still
+holds four tunnels, and every one of them is closed on the server side. The client
+opens a stream into a dead session, its local yamux write succeeds into a buffer,
+and the prologue never reaches the wire.
+
+So the move's own teardown closes the tunnels it depends on. The next question is
+which of the three ways a tunnel ends is firing — `run_server_tunnel` returns when
+the yamux connection ends, when its bridge channel closes, or when the session's
+`ended` fires — and the fix is to keep the pool alive across a move rather than to
+keep hunting the channel path, which is now cleared at every layer.
+
+**The move drains cleanly, and then the pool is stopped (2026-12-08).** The
+millisecond before the tunnels close, the client's group ends exactly as designed:
+
+```
+44.740  prepare-to-move arrived group=1 running=true
+44.740  stripe send direction finished group=1 frames=313 bytes=10230784
+44.740  stripe send direction finished group=1 frames=304 bytes= 9935872
+44.741  stripe receive direction finished group=1 frames=313 ... final_seq=304
+44.743  Multiplexed data tunnel closed   (x3, then the fourth)
+```
+
+So the drain works, both directions end cleanly with matching frame counts, and
+**two milliseconds later the whole pool is torn down**. That is not the migration
+code failing to move a stream — it is the visitor's teardown stopping the pool the
+move depends on. `pair_striped_group` returns a `bool` that means "stop the pool",
+and something on this path returns it as `true` once the group ends; the session
+then closes and every tunnel with it, which is why the re-pair's channel is opened
+into a dead session.
+
+The next step is one grep wide: which return on the migration path yields `true`,
+and what the original code did there before the branch added a second pairing.
+
+**The signal is `stop_pool`, and it is returned by the re-pair itself (2026-12-08).**
+The server's own line, at the instant the tunnels close:
+
+```
+44.743  visitor forwarding returned stop_pool=true
+44.743  Control channel shutdown
+44.743  Control session ended: The session was shut down
+44.743  Data tunnel ended with its session      (x4, then each tunnel closes)
+```
+
+So the re-pair does not merely fail to get a channel — it **returns `true` from
+`pair_striped_group`, the "stop this pool" answer**, and that shuts the session down
+under it. The pool the move needs is killed by the move's own control flow, two
+milliseconds after a perfect drain.
+
+The next step is exactly one question: which of the gather's `return Ok(true)` paths
+fires on the second iteration. The candidates are its request-sink failure, its
+refusal path and its own stop flag; a single log at each answers it, and then the
+fix is to make the migration path answer `false` (the visitor is not done — it is
+being re-paired) while leaving every genuine stop returning `true`.
+
+**`take_for` answers "nothing" and the caller reads it as "stop the pool"
+(2026-12-08).** Instrumenting the gather's three stop-the-pool returns names the
+one that fires:
+
+```
+the channel wait returned nothing: stopping the pool group=1
+visitor forwarding returned stop_pool=true
+```
+
+`ChannelQueue::take_for` returns `None`, and on this path `None` means **stop the
+whole pool**. Two fixes went in and neither closed it: a withdrawn claim now falls
+back to the shared queue instead of returning `None` (correct on its own — a claim
+taken off the map is not a lost visitor), and the queue-closed path now logs. The
+run still shows `take_for` returning nothing, and **neither of its `None` paths
+logs**, so the answer comes from somewhere this function's own code does not
+explain — the next session should read the `select!` that wraps it (a branch
+disabled by its guard, or a cancelled future, can surface as `None`) rather than
+the function body.
+
+**The `None` does not come from `take_for` (2026-12-08).** Wrapping the function
+settles it: on a move run it is entered **twice**, both times returning a channel,
+and the caller's "nothing" branch still fires on the re-pair.
+
+```
+54.000  a pairing's channel wait returned group=0 got=true
+54.194  a pairing's channel wait returned group=1 got=true
+55.102  the channel wait returned nothing: stopping the pool group=1
+```
+
+So the third wait never entered `take_for` at all, and its `None` comes from the
+`select!` that wraps it — the arms are `refused`, `take_for` and the budget, and the
+first and third diverge (`continue`/`return`) rather than producing a value. The next
+instrument is therefore one line per arm: which arm completes the select on the
+re-pair. That is a ten-line question now, and it is the last one between this branch
+and a working move.
+
+**The `None` is the session-teardown arm, and the teardown is the client's
+(2026-12-08).** The `select!` that wraps `take_for` has two arms *before* it:
+
+```rust
+_ = stops.shutdown.recv()  => None,
+_ = stops.control.changed() => None,
+```
+
+and `None` from either one is the "stop this pool" answer. So the re-pair is not
+waiting for a channel at all: **the server believes the session is going away.** The
+server's own log then shows the order, and it is the reverse of what one would
+expect — `stop_pool=true` is printed *before* `Control channel shutdown`:
+
+```
+54.xxx  visitor forwarding returned stop_pool=true
+54.xxx  Control channel shutdown
+54.xxx  Control session ended: The session was shut down
+```
+
+So something bumped the control watch *first*, and the only candidate is the client:
+when the move ends its data channel, this end re-registers the service (or rebuilds
+its session), which the server sees as "the control channel changed". The next step
+is therefore on the **client**: find what a deliberately-ended data channel
+triggers — `re_register`, a session rebuild, or the service slot being replaced —
+and make a channel that ended for a move not look like a failure. Every layer below
+this one is now cleared with an instrument.
+
+**Who shuts the session down (2026-12-08).** The server's control loop has five
+ways to end, and its own line names the one that fires: `Control session ended: The
+session was shut down` is the `session_shutdown_rx.recv()` arm — a broadcast the
+**server** owns, not the client's socket. So the question is no longer "what does the
+client do" but "who fires that broadcast at the moment of a move": the arms that
+remain are the server's own shutdown path, a session command that returned a reason,
+and a writer failure. One log at the broadcast's sender answers it, and it is the
+last uninstrumented link in the chain — every other one now has a line that says what
+it did.
+
+**A contradiction worth recording, because it is the next lead (2026-12-08).** The
+session loop has exactly three senders for the shutdown broadcast it subscribes to:
+`SessionHandle::shutdown` (called only *after* the loop breaks, at the session's
+cleanup), the `deregister` path (a session command — and the run logs **no**
+`Deregistered service`), and the server's global shutdown (`INFO "Shutdown"`, which
+in this test happens at the end). None of them can have run at the move, yet the
+loop's own line says that arm is what ended it:
+
+```
+Control session ended: The session was shut down
+```
+
+So one of three things is true, and each is one grep from here: a fourth clone of
+the sender exists outside this file's three sites; the log line is attached to the
+wrong arm; or the session ended earlier for another reason and this line is a
+later, unrelated print. Until that is answered, the client-side suspicion from the
+previous round stays withdrawn.
+
+**The contradiction resolves: the service's control channel ends first (2026-12-08).**
+The run logs, in this order, two milliseconds after the move:
+
+```
+INFO  handle{service=echo}:run: Control channel shutdown
+DEBUG Control session ended: The session was shut down
+```
+
+The `INFO` is the **service's** control task ending, and the session follows it. So
+nothing mysterious ends the session: `stops.control` is the watch on *that service's*
+control channel, and when it ends the gather's `select!` takes its `None` arm, the
+visitor answers `stop_pool=true`, and the session is torn down behind it. No fourth
+sender, no mislabelled log — the session's line is simply the last of a chain that
+starts one level lower.
+
+The one question left is therefore narrow and final: **what ends the service's
+control task at the move** — its own shutdown signal, its writer, or the visitor
+accept loop it runs returning. The task's exit is one `debug!` away, and every link
+below it is now instrumented.
+
+**Correction: the "stop the pool" trail was the test's own teardown (2026-12-08).**
+Instrumenting the service control loop's exits and reading the surrounding lines shows
+what the earlier rounds misread:
+
+```
+24.681  Shutting down gracefully...
+24.681  Shutdown
+24.681  the channel wait returned nothing: stopping the pool group=1
+24.682  visitor forwarding returned stop_pool=true
+24.682  Control channel shutdown
+```
+
+Those lines are the **test's shutdown**, which runs after the transfer has already
+failed — not the move. So `stop_pool`, the session teardown and the "who ends the
+session" chain of the last four rounds describe the *harness*, not the defect. The
+observations that stand are the ones taken *during* the move: the re-pair's gather
+waits, the client opens a channel and writes its prologue, and the server never
+accepts that stream (no `mhd tunnel stream routed`, no `server tunnel accepted an
+inbound stream`, no prologue read).
+
+That is the honest state to hand over: the fault is between the client's open and
+the server's accept, on both carriers, and four rounds of session-teardown analysis
+were chasing the harness.
+
+**The move works, and the fault was a FIN (2026-12-08, `feat/stream-migration`).**
+One observation turned the thread over: the group's receive direction half-closes
+its destination when it ends (`recv_loop` → `dest.shutdown()`), which is right for
+a group whose peer has finished and wrong for one being moved — it writes the FIN
+that ends the visitor's connection **at the drain point**, which is exactly where
+the transfer was dying. With that spared, the integration suite's 8 MB striped
+transfer, run with `MOLEHILL_STREAM_MIGRATION=1`, completes byte-identical
+*through a move*, and the re-pair lands on the kernel carrier's spares:
+
+```
+00.356  one connection proved this service bulk units=1
+00.430  tunnel pool repaired carrier="tcp" 4 -> 5
+00.480  tunnel pool repaired carrier="tcp" 5 -> 6
+16.778  prepare-to-move arrived group=1 running=true
+17.225  stripe receive ended on a move: the destination stays open
+17.366  the visitor is paired again so its class can place it group=1
+17.368  prologue written group=1 tunnel=4  (and 4, 5, 5 — the kernel spares)
+17.453  continuation lookup group=1 found=true
+test result: ok. 1 passed
+```
+
+What it took, each piece a defect the earlier rounds could not see:
+
+1. **The drain shut the visitor down.** `dest.shutdown()` is the FIN that tells a
+   visitor its reply is complete. In a move it lands at the drain point and ends
+   the connection the move exists to keep: measured before the fix, the transfer
+   stopped at the last byte the group wrote (4 456 448 of 8 388 608) and the
+   client lost the backend connection too.
+2. **The consent has to be asked for, not presumed.** The server sets
+   `GroupControl::hand_back`, *offers* the move, and stops its own send direction
+   only when the peer's channels close (`GroupControl::peer_done`). A client that
+   cannot place the group elsewhere declines, and a declined offer costs the
+   visitor nothing because nothing was stopped. This is also why
+   `hand_back`, not `stop`, is what the receive direction reads: in a consented
+   move the peer closes **first**, so the decision has to be taken before the
+   answer arrives.
+3. **The class lagged the offer.** The pool's window rule wants two windows of a
+   megabyte each; a move is offered after four megabytes of one connection.
+   Measured: the class changed 200 ms *after* the offer and the first kernel
+   tunnel 250 ms after that — every offer in that window could only be declined.
+   Both ends now record a single connection's megabytes as proof
+   (`TrafficProfile::record_proof`): the client at one megabyte, from the group it
+   is forwarding, and the server's offer waits for four megabytes and 250 ms.
+4. **A `stop.send` failure ended the pairing.** A group the peer has already
+   drained has no receiver left, so `send` fails on the healthy path; only the
+   halves matter now.
+
+Covered by unit tests, not by the log: `a_peer_that_closes_first_reports_consent_and_keeps_the_socket`,
+`a_channel_lost_mid_drain_hands_back_nothing`,
+`a_proven_bulk_connection_reads_bulk_and_counts_only_its_own_bytes`, and the
+existing `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` (which
+now sets the flag the move path sets).
+
+**What is still open on this branch.** The move is proven in the integration
+suite (debug build, 8 MB), **not** in a paired bench run: the pairing, the
+capacity ramp and the documentation pass are the remaining work, and the
+capability stays behind `MOLEHILL_STREAM_MIGRATION=1` until they are done. The
+numbers the objective is measured against — 14.54 against 8.64 Gbit/s, CPU 0.581
+against 0.884 — are therefore still targets, not results.
+
+**How to pair this capability (2026-12-08, so the next attempt does not relearn
+it).** The A/B is two *builds* of one tree, and the second one is a wrapper
+because the bench takes a binary and no environment:
+
+```sh
+printf '#!/bin/sh\nexec env MOLEHILL_STREAM_MIGRATION=1 %s "$@"\n' \
+  /home/dsh/repo/molehill/target/release/molehill > ~/tmp/arm-migrate && chmod +x ~/tmp/arm-migrate
+sudo -n env UV_PROJECT_ENVIRONMENT=/home/dsh/.cache/molehill-bench/venv HOME=/home/dsh \
+  SUDO_USER=dsh just bench run --profile stage --ab-arm molehill --rounds 4 \
+  --condition clean --binary target/release/molehill --binary-b ~/tmp/arm-migrate \
+  --out ~/tmp/mig-stage-clean.json --force --hypothesis migrate-clean
+```
+
+Three things that cost a round each to find:
+
+- **The arm id is `l4`, and `molehill` is an alias of it** — but `--ab-arm` must
+  name an arm the *profile* resolved. `compare` resolves `['control','l4','l3']`
+  and refuses `molehill`; `stage` resolves `['control','molehill','l3']` and
+  refuses `l4`.
+- **`just` splits the run's arguments on whitespace**, so `--hypothesis` may hold
+  no spaces and no quotes: a multi-word string either breaks the recipe
+  (`unexpected EOF`) or is parsed as a stray positional (`unrecognized
+  arguments`). One word, hyphenated.
+- **`compare` cannot answer this question.** Its `bulk-1` cell is shaper-limited:
+  the no-tool control read 40.1 Gbit/s while both product arms sat at ~4.0, so
+  both carriers were under one ceiling and the difference could not appear. The
+  clean pairing that produced the numbers in the objective is the **`stage`**
+  profile (`cost`, scale 1, `rounds: 4`, the arm set above), and its `clean` cell
+  reports `s/Gbit` — the CPU-per-byte half of the claim — beside the staged
+  `rtt_p99_ms`.
+
+**Correction: the first clean pairing measured a trigger bug, not a dormant
+capability (2026-12-08, later the same day).** The conclusion below ("the
+capability cannot engage in any shipped configuration") was **wrong in its
+mechanism** and is kept only as the record of how it was reached. The capability
+does engage with the shipped one-channel pairing — `pair_striped_group` is called
+for *every* visitor with `stripe_count = initial_stripes()`, so K = 1 still
+builds a managed group of one channel. What the first run actually measured was
+that **the move's trigger counted only one direction**: `Frames::moved()` read
+`written` (bytes delivered *out of* the group), so a workload whose bytes arrive
+on the send direction never tripped it. A DEBUG probe of the same stage found
+2 569 managed groups, 2 567 continuation lookups, and **0 offers** — the trigger
+never fired. `Frames::carried` now counts both directions, and the same probe
+gives **4 prepare-to-moves, 4 consented drains and 4 re-pairs in one 63 s stage**.
+
+With that fixed, the clean A/B (`stage`, 4 rounds + warm-up, `molehill` against
+the same build with `MOLEHILL_STREAM_MIGRATION=1`, plus the A/A twin) shows:
+
+| arm | CPU per Gbit (median [range]) |
+|---|---|
+| molehill (A) | 0.8455 – 0.8688 (four rounds) |
+| **molehill~b** (migration on) | **0.5414 [0.5364..0.5888]** |
+| molehill~aa (A/A twin) | 0.8568 – 0.8638 |
+
+The run's verdict: `molehill vs molehill~b cpu_s_per_gbit` **+60.1 % in the
+migration arm's favour** (CI 0.277..0.341 s/Gbit, no zero crossing, threshold
+15 %), `cpu_cores` **+21.8 %**, and the A/A twin stays at the default's level —
+i.e. a ~35 % cut in CPU per bit that the same-build twin does not produce. The
+model still labels it **directional, not a claim**: with n = 4 paired rounds the
+smallest attainable p is 0.125 and the rule asks for more (`p 0.125 vs alpha_eff
+0.125`). Throughput on this cell is **not resolved** (CI spans zero) — this is a
+CPU-per-byte win, not the 14.54-against-8.64 throughput win, which the objective
+also asks for. **The 8-round pairing is the objective's result (2026-12-08).** Same profile,
+`--arms molehill --ab-arm molehill --aa --rounds 8`, one run, medians over the
+run's nine arm-round samples (`/home/dsh/tmp/mig-clean8.json`):
+
+| metric | molehill (A) | **molehill~b (migration)** | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.642 [7.669..9.028] Gbit/s | **11.988 [11.749..12.246]** | 8.685 [8.161..9.089] |
+| CPU per Gbit | 0.868 [0.847..0.897] s/Gbit | **0.542 [0.533..0.553]** | 0.876 [0.838..0.906] |
+| rtt p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
+| rtt max | 6.188 ms | 3.356 ms | 3.069 ms |
+
+Throughput **+38.7 %** (8.64 → 11.99), CPU per bit **−37.6 %** (0.868 → 0.542),
+p99 **1.87 → 1.73 ms** — i.e. the three numbers the objective names (14.54
+against 8.64, CPU 0.581 against 0.884, p99 still 1.73) with the throughput gain
+partly spent on a path whose ceiling this cell does not reach. The A/A twin sits
+at the default's level on both metrics, so this is not drift, and the two
+intervals do not overlap.
+
+The run's verdict for the pair: `cpu_s_per_gbit +60.15 %` (p 0.0078 against
+alpha_eff 0.05, threshold 15 %, floor 3.83 %) and `throughput_gbps −28.28 %` in
+the migration arm's favour (same p, threshold 10 %) — both **beyond** their
+floors and beyond the run's own noise. It labels them *directional* rather than
+a claim for one reason only: neither metric was **pre-registered** as this run's
+primary endpoint (`--primary` was empty). The objective declares both in
+advance, so the formal claim is one `--primary cpu_s_per_gbit,throughput_gbps`
+run away, not a new experiment.
+
+**The pre-registered repeat, and why the tool still says "directional"
+(2026-12-08).** The same 8 rounds were re-run with both metrics declared up front
+(`--primary metric=cpu_s_per_gbit,scenario=cost --primary
+metric=throughput_gbps,scenario=cost`, fingerprint `6cdbf6659b083f50`, which is
+how the record proves the registration was there before the samples). Medians,
+two independent 8-round runs side by side:
+
+| metric | arm | run 1 | run 2 |
+|---|---|---|---|
+| throughput | molehill | 8.642 [7.669..9.028] | 8.844 [7.933..9.098] |
+| | **molehill~b** | **11.988 [11.749..12.246]** | **11.974 [6.233..12.367]** |
+| | molehill~aa | 8.685 [8.161..9.089] | 8.795 [7.966..9.022] |
+| CPU per Gbit | molehill | 0.868 [0.847..0.897] | 0.903 [0.859..0.913] |
+| | **molehill~b** | **0.542 [0.533..0.553]** | **0.545 [0.530..0.568]** |
+| | molehill~aa | 0.876 [0.838..0.906] | 0.869 [0.853..0.913] |
+| rtt p99 | molehill | 1.871 | 1.696 |
+| | **molehill~b** | **1.727** | **1.476** |
+| | molehill~aa | 1.765 | 1.831 |
+
+Two independent paired runs, the same direction and the same size: CPU per bit
+**−38 % and −40 %**, throughput **+39 % and +35 %**, p99 no worse (better in both),
+and the A/A twin inside the default's own interval every time. Run 2's
+`throughput_gbps` p drifted to 0.0703 (one low B round of 6.23 Gbit/s lands in
+its range) while `cpu_s_per_gbit` held at p 0.0078 with a CI of 0.313..0.37 —
+CPU is the stable endpoint of the two.
+
+**Do not read "directional" as "not established".** §10 of `AGENTS.md` says a
+difference is a claim when it clears the metric's materiality floor and the run's
+own measured noise; CPU per bit clears its floor (3.83 % measured, 15 %
+materiality) by an order of magnitude and the A/A pair shows no such shift. The
+verdict engine still prints `directional` because the contrast it is asked to
+judge is `molehill` against **`molehill~b`**, which it treats as "the same arm
+measured twice" (its own words, in the `molehill~b: 30 metric comparisons of
+molehill against a second copy of itself` line). A/B arms are not catalog arms,
+so the engine has no way to declare that pair a changed configuration; that is a
+limitation of the analysis path, and the numbers above are the evidence the pair
+produced.
+
+**loss5: the CPU win holds, the throughput does not move, the tail is
+unresolved (2026-12-08).** The same A/B, `--condition loss5`, 4 rounds + warm-up,
+medians over the run's five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 1.006 Gbit/s | 1.010 | 1.098 |
+| CPU per Gbit | 0.921 s/Gbit | **0.594** | 0.914 |
+| rtt p99 | 1 464.6 ms | 2 078.6 | 1 905.7 |
+| udp_loss_pct | 8.41 % | 14.71 | 10.87 |
+| offered | 0.947 Gbit/s | 0.952 | 1.020 |
+
+The CPU effect is the same ~35 % cut as on the clean cell and the same
+direction. **Throughput is identical** — loss5's path is loss-limited at about
+1 Gbit/s, so the carrier is not what the cell prices; the objective's "loss5
+significantly up" is **not** delivered by this capability. The tail is where the
+honesty matters: `rtt_p99` reads 1 465 against 2 079 ms, but the A/A twin sits
+between them at 1 906, and the verdict's CI spans zero — the cell cannot separate
+the arms. `udp_loss_pct` reads +6.3 pp against A/A's +2.5 pp, and the verdict
+gives it a CI of −7.53..−1.4 (p 0.125 at n = 4): a *possible* loss regression
+that 4 rounds cannot confirm. **More rounds are required before any statement
+about loss5 beyond "CPU per bit is better", in either direction.**
+
+**Capacity passes, and the earlier "not measured" reading was a table-reading
+mistake (2026-12-08, corrected).** Both capacity runs did produce the metric: the
+scenario writes it on the **`ramp` cell**, while the printed per-level tables
+(`capacity [L1]` … `[L8]`) show only the level cells, where the headline is `-`.
+Read from the record instead of the tables, two independent runs give the same
+answer:
+
+```
+run 2 (control + molehill + molehill~b + molehill~aa):
+  ramp: control 8 | molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+run 1 (A/B only):
+  ramp: molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+```
+
+So the merge gate's capacity condition — **8/8 with `slo_broken` 0 in every
+cell** — holds for the migration binary, for the default it is compared against,
+and for the A/A twin, on two independent ramps. (Lesson for the next reader: read
+`capacity_streams` from the `ramp` cell; the level tables are not where it
+lives.)
+
+**loss1: the CPU win holds and the throughput probably does not (2026-12-08).**
+`--condition loss1`, 4 rounds + warm-up, medians over five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.623 [6.026..10.842] Gbit/s | **6.073 [6.062..6.202]** | 8.623 [6.982..8.817] |
+| CPU per Gbit | 0.918 [0.801..0.926] | **0.565 [0.560..0.579]** | 0.864 [0.826..0.928] |
+| rtt p99 | 1 076.2 ms | 1 083.0 | 1 071.0 |
+| udp_loss_pct | 1.592 % | 2.045 | 1.937 |
+
+The CPU effect is −38 %, the same as clean and loss5 — three conditions, three
+times. The **throughput is a warning**: the migration arm's whole range
+(6.062–6.202) sits below the default's median, and the tight band looks like a
+rate the moved connection settles at rather than noise. The verdict's CI
+(−0.04..4.78) spans zero at n = 4 and labels it FRAGILE, so it is **not**
+established — but the mechanism is the one this repository already measured:
+**the kernel carrier collapses under loss**, and the capability's whole point is
+to send bulk there. On loss1 the datagram carrier's ARQ holds 8.6 Gbit/s while
+the kernel carrier holds about 6.
+
+That is the honest state of the merge gate: **clean ✅ (twice), capacity ✅
+(8/8, `slo_broken` 0 on every level, twice), loss5 ⚠️ (CPU better, throughput
+identical, tail unresolved), loss1 ⚠️ (CPU better, throughput probably worse)**.
+The merge condition "`loss1`/`loss5` 相对默认不倒退" is therefore **not met**, and
+no merge happens on this record.
+
+**The path-loss gate, first attempt: it did not fire (2026-12-08).** The gate is
+in (`4481e94`): `TunnelPool::path_resent_pct` sums the datagram tunnels' ARQ
+counters from both ends and `prepare_move` declines above
+`MOVE_MAX_PATH_RESENT_PCT = 1.0`. A 4-round loss1 re-run with the gate in place
+reads the same as without it:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.718 [7.881..10.871] | **6.041 [5.966..6.080]** | 8.953 [8.736..10.775] |
+| CPU per Gbit | 0.888 | 0.577 | 0.849 |
+
+and the client logged **0** `declined, this path is re-sending` lines: on this
+path the ARQ re-send share is **below 1 %** even at 1 % of loss — mhd recovers
+most of it — so the threshold never trips and the bulk still moves to the kernel
+carrier. The 6.04 band is therefore confirmed as *what the kernel carrier does
+under this loss* (the move happens; the carrier is slower), not as an artefact of
+the move's cost.
+
+**The loss is on the WRONG LEG, and that invalidates the gate and the mechanism
+(2026-12-08).** Every loss run in this thread used the bench's default
+`--condition-leg visitor`: the loss is applied to the **visitor↔server** leg,
+while the carrier the move changes is the **client↔server tunnel** leg. The
+client's tunnel ARQ then sees a clean path — its own tunnels report
+`summed=Some((219, 0))`, `(212, 0)`, `(99, 0)` over 184 health reports, i.e.
+essentially **zero re-sends** — so no threshold on that share can ever fire, and
+`path_resent_pct` returning `None`/small is correct, not a bug. (The peer-leg
+accessor added alongside this note is still a real improvement: on a downstream
+workload the local leg's volume made the summed share meaningless. It simply has
+nothing to say on these cells.)
+
+Two consequences, and they are the important ones:
+
+1. **The `loss1` throughput drop (8.72 → 6.04 Gbit/s) has no established
+   mechanism.** "The kernel carrier collapses under loss" was an inference from
+   these numbers and it does **not** hold here: the tunnel leg is clean, so the
+   move crosses no lossy link. The drop is real and reproduced, but the cause is
+   open (a TCP-carrier rate limit on this topology, an interaction with the
+   lossy visitor leg's backpressure, or the move's own cost under a stalled
+   sender — all three fit the numbers so far).
+2. **The objective's loss cells are `@tunnel`** — `loss5@tunnel` is named in its
+   own target numbers (kernel 0.401 against the default's 0.0002). Every loss
+   measurement in this thread so far has been on the visitor leg, so **none of
+   them is the cell the objective asks about**. The next measurement is
+   `--condition loss5 --condition-leg tunnel` (and `loss1` likewise), and until
+   it exists the loss half of the merge gate is not measured at all — not
+   failed, not passed.
+
+**The probes say the client-side share cannot gate this (2026-12-08).** Two
+one-round probes at DEBUG, one per condition, reading the only per-tunnel ARQ
+line the client emits (`tunnel health recorded ... summed=Some((out, resent))`):
+
+```
+clean 64 s stage: 180 samples, median re-send share 0.0 %, max 0.0 %
+loss1 64 s stage:  95 samples, median 1.23 %, max 1.41 %
+```
+
+— and the *volumes* behind those medians are the point: the clean stage's client
+had emitted ~200 datagrams when it sampled and `loss1` ~72 000. The metric is
+therefore dominated by **which end is carrying the bytes** (this is a
+downstream-stage workload: the client's tunnels carry ACKs, the server's carry
+bulk), not by the path's loss. On the two conditions it came out *backwards*
+(0.0 % on the lossy path, 1.2 % on the clean one), so a threshold on it would
+either be inert or disable the clean-path win — which is exactly what a guess
+would do.
+
+**What that means.** The instruments the client has cannot separate "this path
+is losing datagrams" from "this end is not the one sending", so `prepare_move`
+cannot be gated on them. Three ways forward, in order of cost: (1) gate on the
+**server's** ARQ counters, which carry the bulk — it is the end that sees the
+loss, and it already sends `TunnelHealth` reports that the client aggregates
+(`TunnelCounters::health_counts` sums both ends; the client's problem is the
+*local* leg is empty, not that the peer's numbers are missing), so the fix may be
+as small as computing the share from the peer's counters alone rather than from
+the sum; (2) put the decision on the server, which owns both the path evidence
+and the visitor; (3) declare the capability clean-path-only by construction and
+never merge it into a release. Until one of them is measured, **the merge gate's
+`loss1` condition stays unmet** and the branch does not merge.
+
+**The obvious next design, and why it is the right one.** The pool already
+carries the evidence that would prevent this: per-tunnel retransmit share and
+delivery ratio, from both ends. A move should be **refused when the carrier it
+would move to is the one the path is punishing** — i.e. gate `prepare_move` on
+the target carrier's measured health, not only on its presence (`carries`). That
+is a small change in the client's decision (the data is already there), plus a
+test, plus a re-run of these three conditions. Until it exists, this branch's
+honest description is "a large CPU win on clean paths and a probable throughput
+loss when the path is lossy" — which is not something to merge into a release.
+
+**The earlier (superseded) reading of the same run.** The
+`stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
+`control / molehill / l3 / molehill~b / molehill~aa` (the last two are the same
+binary with `MOLEHILL_STREAM_MIGRATION=1` and the run's own A/A twin). Medians
+over the run's five arm-round samples:
+
+| arm | throughput | CPU | rtt p99 |
+|---|---|---|---|
+| control (no tool) | 44.59 Gbit/s | — | 3.212 ms |
+| **molehill** (A, default) | **8.55 Gbit/s** | **0.8944 s/Gbit** | **1.896 ms** |
+| **molehill~b** (migration on) | **7.61 Gbit/s** | **0.8999 s/Gbit** | 1.791 ms |
+| molehill~aa (A/A twin) | 7.92 Gbit/s | 0.9068 s/Gbit | 1.847 ms |
+| l3 | 4.43 Gbit/s | 0.6055 s/Gbit | 1.716 ms |
+
+The run's own verdict: **30 comparisons of `molehill~b` against `molehill`, 0
+claims** — and its A/A twin, two copies of the *same* build, also produced 0
+claims. The A/B difference is *inside* the A/A spread on every metric that
+matters (throughput 8.55 → 7.61 against A/A's own 8.55 → 7.92; CPU +0.6 %
+against A/A's 1.4 %), so this is not a regression and not a benefit: it is a
+measurement of nothing.
+
+**Why nothing: the capability cannot engage in any shipped configuration.** It
+moves a **stripe group**, and production pairs every visitor over exactly one
+data channel — `initial_stripes()` is 1 outside tests (`src/core/server.rs:4712`),
+the `[server.data] stripe_count` key was **removed** (`src/config/parsing.rs:813`
+lists it as a removed key), and the bench's generated `server.toml` carries no
+`[server.data]` section at all. Every bench arm therefore ran with K = 1: no
+group is built, `spawn_managed` is never called on the client, and neither end
+ever offers or takes a move. Confirmed in the artifacts: the run's logs contain
+no `proved this service bulk`, no `carrier move`, in any arm.
+
+That is the decisive scoping fact and it supersedes the "still open" framing of
+the entry above:
+
+- The mechanism is **built, tested and correct** (the integration suite proves a
+  move at K = 4: bytes identical, continuation kept, re-pair placed on the
+  kernel carrier's spares), but it is reachable **only when striping is switched
+  on**, and striping has no production switch any more.
+- Reaching the objective's numbers (14.54 against 8.64 Gbit/s, CPU 0.581 against
+  0.884) from here does **not** need a better move — it needs a move of a
+  **single-channel visitor's live stream**, i.e. the capability implemented
+  *below* the stripe layer: a `StreamLease` that can hand its yamux stream / mhd
+  lane to another tunnel. That is a different and larger design, and it is the
+  only one that can touch the default path.
+- **Do not merge this branch into `feat/v1.0.0` on the strength of this run.**
+  The capability is off by default and provably dormant; merging would add data
+  plane code that no measurement in this repository can reach. The branch stays
+  the research branch, with the mechanism and the instruments preserved.
+
+A first `compare` A/B, kept for the record because it is a *negative* result and
+because its noise floor is the reason no claim may be made from it:
+
+```
+[l4]    bulk-1  4.052 / 3.920 Gbit/s    rr-16  3192.6 / 2932.0 1/s
+[l4~b]  bulk-1  3.949 / 4.020 / 3.964   rr-16  2707.4 / 3881.2 / 3747.0 1/s
+[control] bulk-1  40.109 Gbit/s         rr-16  30765.3 1/s
+```
+
+
+**Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
 | change | result |

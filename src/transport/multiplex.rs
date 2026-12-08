@@ -362,6 +362,19 @@ impl TunnelCounters {
         ))
     }
 
+    /// The peer's own ARQ counters for this tunnel: what its session emitted and
+    /// re-sent, as it reported them.
+    ///
+    /// Separate from [`Self::health_counts`] because the two legs are not the same
+    /// measurement: on a downstream workload this end emits almost nothing (ACKs),
+    /// and a share computed from the sum is then dominated by whichever leg has
+    /// volume. Measured on `loss1`: the client's own tunnels had emitted under a
+    /// megabyte when the move was offered, so a gate that required that volume
+    /// read `None` and stayed inert while the peer had carried gigabytes.
+    pub(crate) fn peer_health_counts(&self) -> Option<(u64, u64)> {
+        self.peer.lock().map_or_default(|peer| peer.counters)
+    }
+
     /// Add the peer's report for this tunnel to this end's totals.
     ///
     /// The three numbers are **deltas** since the peer's previous report: the
@@ -1231,6 +1244,29 @@ impl PoolShared {
                 crate::transport::pool::ServiceClass::Conversational,
                 crate::transport::pool::TrafficProfile::class,
             )
+    }
+
+    /// Record megabytes one connection carried as proof of the service's traffic.
+    ///
+    /// A service already read as bulk is left alone: the weights would only
+    /// repeat what the class already says.
+    fn note_proven_bulk(&self, service: crate::protocol::ServiceId, units: u64) {
+        let mut profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let profile = profiles.entry(service).or_default();
+        if profile.class() == crate::transport::pool::ServiceClass::Bulk {
+            return;
+        }
+        profile.record_proof(units);
+        drop(profiles);
+        tracing::info!(
+            pool = %self.key,
+            service = ?service,
+            units,
+            "pool-stats: one connection proved this service bulk"
+        );
     }
 
     /// Whether any service this session has watched is **not** bulk.
@@ -2529,6 +2565,75 @@ impl TunnelPool {
     #[must_use]
     pub fn size(&self) -> usize {
         self.inner.state.lock().entries.len()
+    }
+
+    /// Whether the pool currently holds a tunnel on `carrier`.
+    ///
+    /// This is what a carrier move is worth checking before it is taken: the
+    /// placement rule can only *ask* for a carrier, and a pool that holds none
+    /// of them answers by putting the stream back where it came from. A move
+    /// taken in that state stops a visitor, re-pairs it on the same carrier and
+    /// spends the one move its connection has.
+    #[must_use]
+    pub(crate) fn carries(&self, carrier: Carrier) -> bool {
+        self.inner
+            .state
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| entry.carrier == carrier)
+    }
+
+    /// The share of the datagram carrier's emissions this path had to **re-send**,
+    /// in percent, over the pool's mhd tunnels; `None` until they have carried
+    /// enough to mean anything.
+    ///
+    /// This is what a carrier move should read before it sends bulk traffic to the
+    /// kernel: the path is the same for both carriers, and the kernel's TCP
+    /// collapses under loss while the datagram carrier's ARQ holds. Measured on
+    /// `loss1`: bulk on the datagram carrier 8.623 Gbit/s, the same traffic moved
+    /// onto the kernel carrier 6.073, with the default arm's own A/A twin at
+    /// 8.623. A clean path reads a fraction of a percent here; one percent of loss
+    /// is an order of magnitude above it.
+    pub(crate) fn path_resent_pct(&self) -> Option<f64> {
+        const MIN_EMITTED: u64 = 1024 * 1024;
+        let state = self.inner.state.lock();
+        let (mut out, mut resent) = (0u64, 0u64);
+        for entry in &state.entries {
+            if entry.carrier != Carrier::Mhd {
+                continue;
+            }
+            // **The peer's leg, not the sum.** The end that carries the bytes is
+            // the end that sees the path's loss; this end's tiny emission volume
+            // (ACKs on a downstream workload) made a summed share read `None`.
+            if let Some((o, r)) = entry.tunnel.counters().peer_health_counts() {
+                out = out.saturating_add(o);
+                resent = resent.saturating_add(r);
+            }
+        }
+        drop(state);
+        if out < MIN_EMITTED {
+            return None;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a window's datagram counts are far below 2^53, the point where an f64 stops counting integers exactly"
+        )]
+        Some(100.0 * resent as f64 / out as f64)
+    }
+
+    /// Record megabytes a **single connection** carried, as proof of what the
+    /// service's traffic is (see [`crate::transport::pool::TrafficProfile::record_proof`]).
+    ///
+    /// The carrier move is what asks: its offer arrives only after one
+    /// connection has carried megabytes, which is evidence the window rule would
+    /// otherwise need two windows of. Without this the class lags the offer, the
+    /// pool has not grown the carrier the class asks for, and the move is
+    /// declined — measured on the integration suite, where the class changed
+    /// 200 ms after the offer and the pool's first kernel tunnel arrived 250 ms
+    /// after that.
+    pub(crate) fn note_proven_bulk(&self, service: crate::protocol::ServiceId, units: u64) {
+        self.inner.shared.note_proven_bulk(service, units);
     }
 
     /// A consistent view of the pool: the telemetry line's content, and what
