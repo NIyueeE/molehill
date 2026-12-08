@@ -2179,10 +2179,16 @@ async fn forward_data_channel(
                     );
                     register_running_group(group, control.stop.clone());
                     let local = done.local_addr.clone();
+                    // **Park on the halves, not on the group.** The keeper used to
+                    // await the whole group first, and a client-side group does not
+                    // end on the server's stop alone: its receive direction waits for
+                    // the peer's channels to close, which the peer does when *its* send
+                    // finishes — so awaiting the group parked nothing, ever (measured:
+                    // `found=false` on every lookup, in every run).
+                    drop(task);
                     tokio::spawn(async move {
-                        let _ = task.await;
-                        unregister_running_group(group);
                         if let Ok((read, write)) = control.halves.await {
+                            unregister_running_group(group);
                             park_continuation(group, &local, (read, write));
                         }
                     });
