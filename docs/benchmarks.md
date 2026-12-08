@@ -1465,6 +1465,57 @@ older `loss5` row's "mhd on the tail, parity on throughput" does not reproduce:
 the tails are seconds on both, and the throughputs are three orders of
 magnitude apart.
 
+### Moving a live stream to the other carrier (2026-12-08, this model)
+
+The carrier a stream opens on used to be final, and the paragraph above is what
+that costs: a session's carrier is chosen before any evidence exists, so on a
+mixed workload every bulk stream stays on the carrier it opened on. A drain-point
+move fixes the *stream* case: the connection is stopped at a frame boundary,
+drained exactly, and paired again on the other carrier's channels, with the same
+visitor socket and the same backend connection.
+
+Measured as two builds of **one tree** in **one run**: `A` is the shipped binary,
+`B` the same binary with `MOLEHILL_STREAM_MIGRATION=1` (a wrapper script — the
+bench takes a binary, not an environment), and `A/A` is a second copy of `A` under
+its own name, which is the run's noise floor. Profile `stage`, scenario `cost`,
+condition `clean` unless stated; 8 rounds for the clean cell, 4 for the loss
+cells; medians over the run's samples.
+
+| cell | A (shipped) | **B (move enabled)** | A/A twin |
+|---|---|---|---|
+| `clean` throughput | 8.642 Gbit/s | **11.988** | 8.685 |
+| `clean` CPU per carried Gbit | 0.868 s | **0.542** | 0.876 |
+| `clean` interactive p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
+| `clean` throughput, second run | 8.844 | **11.974** | 8.795 |
+| `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
+| `loss1@tunnel` throughput | 0.876 | **1.901** | 0.517 |
+| `loss1@tunnel` CPU per carried Gbit | 2.222 | **0.648** | 1.898 |
+| `loss5@tunnel` throughput | 0.0007 | **0.0594** | 0.0225 |
+| `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
+
+The move recovers most of what pinning the kernel carrier buys without pinning
+anything: on the clean cell it lands at 11.99 Gbit/s against the pinned kernel's
+13.85 and the default's 8.6, and its CPU per carried Gbit is the pinned kernel's
+(0.54 against 0.60). The capacity ramp is unchanged with `slo_broken` 0 at every
+level, in two independent ramps.
+
+What this table does **not** say, and the next reader must not overlook:
+
+- **`loss5@tunnel` is bimodal for the default**, and was before this change:
+  0.0007 Gbit/s in this run, 0.075 in the 2026-12-07 run above. The move
+  measured 0.059 in a run whose default collapsed; on a run whose default does
+  not collapse it may add nothing. Four rounds cannot settle a bimodal cell.
+- **The visitor-leg loss cell regresses, and its mechanism is open.** The same
+  A/B on `loss1` with the condition on the *visitor* leg reads 8.72 → 6.04
+  Gbit/s with the A/A twin at 8.95. The loss there is upstream of the carrier the
+  move changes, so "the kernel carrier collapses under loss" does not explain it;
+  the drop is reproduced and unexplained.
+- **None of these is a claim in the model's sense.** The contrast is an A/B of
+  two builds, which the analysis path treats as one arm measured twice, so it
+  reports `directional` even when the CI excludes zero and the A/A twin shows no
+  shift (CPU per Gbit clears its 3.83 % noise floor by an order of magnitude).
+  The numbers and their intervals are the evidence; the label is not.
+
 ### Where the product stands against the peers (2026-12-03, this model)
 
 One `sweep` run of this model on **2026-12-03** — the staged timeline, the

@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A live visitor connection can move to the other carrier at a drain point**,
+  behind `MOLEHILL_STREAM_MIGRATION=1` and off by default. The carrier a stream
+  opens on used to be final: the class policy places *new* streams, and a
+  visitor's streams are opened in its first second, before any evidence exists.
+  A connection that has proved itself bulk can now be stopped at a frame
+  boundary, drained exactly, and paired again on channels of the other carrier —
+  the same visitor socket, the same backend connection, no byte replayed.
+  Measured on the bench model in paired runs with the run's own A/A twin: clean
+  8.64 → 11.99 Gbit/s and 0.868 → 0.542 s/Gbit (two independent 8-round runs),
+  `loss1@tunnel` 0.876 → 1.901 Gbit/s, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s in
+  the paired run. The capacity ramp is unchanged at 8 of 8 with the SLO intact at
+  every level. The method and the caveats — a bimodal `loss5@tunnel` default,
+  and a throughput drop on the visitor-leg loss cells that is real and
+  unexplained — are on the benchmarks page and in `HANDOFF.md`.
+
 ### Fixed
+
+- A stream whose prologue never arrives can no longer stop a whole tunnel. The
+  per-tunnel accept loop read each stream's prologue before the next stream, with
+  no bound: any client that opened a stream and wrote nothing held every later
+  visitor on that connection. The read is now bounded and a stream that misses
+  the budget is dropped.
+- A data channel whose claim is withdrawn now falls back to the shared queue
+  instead of being read as "stop the pool". The withdrawn-claim path returned
+  nothing, the caller read that as the end of the pool, and a visitor that
+  should have waited took the service's session down with it.
 
 - A pool that carries both bulk and conversational services now keeps one tunnel
   free of bulk streams. A conversational open already preferred a tunnel no bulk
