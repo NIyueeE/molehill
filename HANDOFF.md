@@ -2896,6 +2896,22 @@ already seen is dropped (a tombstone, or a release the server sent when it
 abandoned a gather), parked, or completes. One line at `StripeGroups::register`
 would say which.
 
+**The re-pair's channel request never reaches the client's stripe handler
+(2026-12-08).** With the registry instrumented (a tombstoned group now logs, and so
+does the server's release), a move run shows neither — and the counters say why:
+
+```
+pairing asked for a data channel        3   (the third is the re-pair's)
+client asked for a stripe               2   (only the two first pairings)
+Stripe group N complete                 2
+```
+
+The server does re-run the gather and **asks** for a channel; the client **never
+issues** one. So nothing about group ids, tombstones or continuations is at fault
+here: the control command for the re-pair does not arrive at the service's stripe
+handler at all. That is now the single open question on this path, and it is a
+control-plane question, not a data-plane one.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

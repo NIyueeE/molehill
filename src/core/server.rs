@@ -4905,7 +4905,8 @@ where
                             debug!("Refused {attempts} times; dropping the visitor");
                             crate::transport::stats::note_pairing_unfed();
                             data_ch_rx.unclaim(group);
-                            let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
+                            debug!(group = u32::from_be_bytes(group_bytes), "released a stripe group");
+                let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
                             return Ok(false);
                         }
                         // The refusal says the pool had nothing **now**, not that it never

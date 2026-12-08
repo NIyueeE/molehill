@@ -1502,6 +1502,13 @@ impl<S> StripeGroups<S> {
         // dropped here: parking it would hold its channel until the TTL, and
         // nobody is going to complete the group.
         if state.released.iter().any(|(id, _)| *id == group) {
+            // **A stripe for a group the server released is dropped**, and it never
+            // completes: nobody is going to fill the rest. Logged because a re-pair
+            // that reuses an id the server once released dies exactly here, silently.
+            debug!(
+                group,
+                index, count, "stripe dropped: the group is tombstoned"
+            );
             return Ok(None);
         }
         let entry = state.groups.entry(group).or_insert_with(|| PartialGroup {
