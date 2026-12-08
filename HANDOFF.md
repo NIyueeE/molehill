@@ -2998,6 +2998,28 @@ the one that names it: log in the client's `open_stripe_stream` which pool and w
 tunnel instance the stream was opened on, beside the server's per-tunnel accept
 line, and compare the two identities.
 
+**The moved channel is written on a lane the server never accepts (2026-12-08).**
+The two ends' lines, side by side, name the fault exactly:
+
+```
+00.642  client: prologue written group=1 tunnel=1
+00.643  server: mhd tunnel stream routed service_id=0     <- the first pairing
+01.548  client: prologue written group=1 tunnel=3
+        (no "mhd tunnel stream routed" ever follows)
+```
+
+And the pool is healthy either side of the move: `POOLSHAPE before=[(4, 4, 0, 0)]
+after=[(4, 4, 0, 0)]` — four tunnels, no growth, no shrink, so this is not a lane
+that died and was repaired. The client opens a stream on tunnel 3 and writes its
+prologue; the server never sees a stream at all. Either the client's view of tunnel
+3 is stale (the server closed it without the client noticing, and `reap_dead` has
+not run) or the lane accepts the stream and its pump drops it before the routing
+line.
+
+The next instrument is the server's lane liveness: one line when a lane's pump
+stops, with the lane id, compared against the client's tunnel ids. That is the last
+fork on this path.
+
 **Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.****Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
