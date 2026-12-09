@@ -1519,7 +1519,17 @@ What this table does **not** say, and the next reader must not overlook:
   path carries a thousandth of that in a whole stage. What the cell needs is a
   move that can fire on a connection that is *slow* rather than large, which is a
   different trigger from the one this feature has.
-- **The visitor-leg loss cell is unresolved, not a regression.** On `loss1` with
+- **The visitor-leg loss cell is the one condition this feature costs, and it is a
+  pool-level effect, not a per-connection one.** On `loss1` with the condition on the
+  visitor leg the move is worth **−26 %** of the bulk throughput over six rounds
+  (6.31 against 8.49 Gbit/s, the A/A twin at 6.26), with the interactive p99 level
+  (1078 against 1073 ms). The moved connection itself is *faster* than the one it left
+  (317-420 MB/s against 265-280 at a twelve-second recheck), so the loss comes from the
+  pool converging on the kernel carrier and other visitors' channels sharing those
+  tunnels — which is why no per-connection test can decide it. An operator whose loss
+  is on the **visitor** side sets `MOLEHILL_STREAM_MIGRATION=0` on both ends.
+- **The earlier reading of this cell ("unresolved") was superseded** by the six-round
+  run; the numbers above are the current ones. On `loss1` with
   the condition on the *visitor* leg the moved arm sits at **5.96–6.05 Gbit/s**
   in two independent runs while the default's own readings are **6.54–10.93** —
   including its A/A twin at **10.77** in the second run. The moved connection is

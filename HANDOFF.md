@@ -3833,6 +3833,29 @@ temporary dual-carrier stripe), then move only if it wins. The K=2 cross-carrier
 stripe was already measured on this tree and gave no throughput, so that route needs a
 different framing than "stripe for speed".
 
+**Sixth attempt: the moved connection is not slower at any window (2026-12-09).**
+The undo was rebuilt twice more and probed on the cell it exists for:
+
+| variant | reference | recheck | moves | rechecks | regressed |
+|---|---|---|---|---|---|
+| 2 s window / 2 s age | best 2 s | 2 s | 4 | 4 | 0 (158 vs 331 MB/s) |
+| 2 s reference / 10 s window | best 2 s | 12 s | 4 | 4 | **0 (265-280 vs 317-420 MB/s)** |
+
+The second row is the decisive one: at twelve seconds into a moved connection on the
+visitor-loss cell, the new carrier reads **317-420 MB/s where the old one sustained
+265-280** — the moved connection is *faster* per connection, while the cell's
+stage-average throughput is 26 % worse (6.31 against 8.49 Gbit/s over six rounds).
+
+So the regression is **not a property of the moved connection at all**. It has to be an
+aggregate effect: with the move enabled, the pool converges towards the kernel carrier
+(the class policy's mix target), so *other* visitors' channels share the kernel tunnels
+with the bulk transfer, and TCP's head-of-line behaviour costs the bulk cells on this
+condition. That is consistent with an older measurement on this tree ("the kernel
+carrier as the default triples the interactive tail") and it means:
+
+- no per-connection signal can gate the move, because per connection the move is right;
+- the lever is the **pool's carrier mix under a lossy visitor leg**, not the move.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
