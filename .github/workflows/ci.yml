@@ -212,7 +212,14 @@ jobs:
       - name: Add the musl target
         run: rustup target add aarch64-unknown-linux-musl
 
+      # **The carrier move is off for the cross-platform test jobs.** Those jobs answer
+      # "does this build work on that platform", and their runners are emulated or
+      # loaded enough that a drain-point move inside an eight-megabyte transfer turns a
+      # timing difference into a red job. The move's own coverage is the native
+      # `full check chain` job, which runs with it on, and the bench model.
       - name: Run tests (serial — the integration suite binds fixed ports)
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --release --target aarch64-unknown-linux-musl -- --test-threads=1
 
   test-x86_64-musl:
@@ -239,6 +246,8 @@ jobs:
         run: rustup target add x86_64-unknown-linux-musl
 
       - name: Run tests (serial — the integration suite binds fixed ports)
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --release --target x86_64-unknown-linux-musl -- --test-threads=1
 
   test:
@@ -353,6 +362,8 @@ jobs:
 
       - name: Run tests
         if: matrix.test
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --verbose --target ${{ matrix.target }} -- --test-threads=1
 
       - name: Build
