@@ -5219,10 +5219,28 @@ where
             // A group the peer already drained needs no stop: both directions have
             // ended and its socket is waiting in `halves`. Only the halves matter.
             let _ = control.stop.send(true);
-            let drained = tokio::time::timeout(MOVE_DRAIN_BUDGET, control.halves).await;
-            let Ok(Ok((read, write))) = drained else {
-                // The group did not drain: it has bytes in flight and no socket worth
-                // re-pairing, so this visitor stays where it is.
+            // **The halves are awaited without a budget, and that is the point.** The
+            // peer has already consented and this end has stopped its send direction,
+            // so the socket is in the group's hands: dropping the receiver because a
+            // one-second budget expired *closes the visitor's connection* while the
+            // group is still tearing down. That is the truncation the full serial suite
+            // reproduces (a visitor closed after 1.5 MB of an 8 MB transfer, only when
+            // the machine is busy enough to stretch the drain), and a slow drain is not
+            // a reason to kill a transfer — it is a reason to wait. The wait is bounded
+            // by the group's own idle watchdog, which aborts both directions after
+            // `FORWARD_IDLE_TIMEOUT`, so `halves` cannot pend forever.
+            let draining = std::time::Instant::now();
+            let halves = control.halves.await;
+            if draining.elapsed() >= MOVE_DRAIN_BUDGET {
+                debug!(
+                    group,
+                    drain_ms = u64::try_from(draining.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "carrier move: the drain outlasted its budget, and the visitor was kept"
+                );
+            }
+            let Ok((read, write)) = halves else {
+                // The group ended without both directions clean: its frames are not all
+                // here and the socket is gone with it.
                 return Ok(false);
             };
             let Ok(reunited) = read.into_inner().reunite(write.into_inner()) else {
