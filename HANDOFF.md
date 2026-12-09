@@ -3880,6 +3880,27 @@ five cells and the move that realises it is not yet safe to run by default**, be
 one drain can still cut a connection. The next work is that timing, not another
 placement rule.
 
+**The visitor-leg "cost" was the truncation, and it is gone with the bug
+(2026-12-09).** The −26 % this branch had been carrying as a trade was measured on a
+tree where a slow drain *closed the visitor's connection*: the one-second
+`MOVE_DRAIN_BUDGET` dropped the halves receiver after the peer had already consented,
+and that truncation lowered the stage average while the moved connection was faster at
+every window. With the drain awaiting the halves instead, on the same cell
+(`loss1`, condition on the visitor leg, 4 rounds):
+
+| arm | throughput |
+|---|---|
+| default (move on) | **11.125** [10.85..11.66] Gbit/s |
+| **pinned kernel carrier** (`MOLEHILL_DATA_CARRIER=tcp`) | **11.785** [11.70..11.98] |
+| A/A twin of the default | 11.378 [11.29..11.52] |
+
+The kernel carrier is *not* slower there — it is the fastest arm — so "this cell needs
+mhd" was an artefact of the truncation, not a property of the carriers. The cell is
+still bimodal across runs (a later pairing caught a 0.013 Gbit/s outlier in one round
+of the default arm while its A/A twin read 11.3), so a claim about it needs far more
+rounds than four; what the evidence supports now is **"no separation from the other
+arms"**, which is the opposite of the −26 % the page used to state.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
