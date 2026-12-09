@@ -340,9 +340,15 @@ mod max_tunnels_tests {
     }
 }
 
-/// How long a channel's prologue write may wait for room in its send buffer.
+/// How long one channel's prologue may take, on either end.
 ///
-/// A stream's first write has no pump that could have drained it yet, so a full
-/// buffer there is a wait with no end (`HANDOFF.md` §0).
-#[cfg(all(feature = "client", feature = "multiplex"))]
+/// **One bound, both directions.** The client's write has no pump that could have
+/// drained it yet, so a full buffer there is a wait with no end; the server's read
+/// holds the tunnel's accept loop while it waits, so a stream that opens and never
+/// names itself stops every later stream on that connection. Both are the same
+/// interval from opposite ends, so they are the same constant — and it belongs to
+/// whichever end is compiled in, which is why the gate is `multiplex` alone: a
+/// `server`-only build reads the prologue too, and a constant that exists only in
+/// a `server,client` build is a powerset failure waiting to happen (it was one).
+#[cfg(feature = "multiplex")]
 pub const PROLOGUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);

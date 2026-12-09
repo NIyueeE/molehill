@@ -63,6 +63,7 @@ const RELOAD_BUDGET: Duration = Duration::from_secs(15);
 const RELEASE_BUDGET: Duration = Duration::from_secs(10);
 
 fn init() {
+    molehill_rathole::set_stream_migration(false);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from("info")),

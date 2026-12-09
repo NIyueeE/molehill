@@ -4833,7 +4833,7 @@ fn note_waits(
 /// where the moved connection sat on the kernel carrier's ceiling — turns it off
 /// with one variable on both ends.
 fn stream_migration_enabled() -> bool {
-    !std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "0")
+    crate::stripe::stream_migration_enabled()
 }
 
 /// How much a connection must have carried before moving it is considered.

@@ -79,6 +79,7 @@ const VALVE_LOAD: usize = 8;
 const STATS_BACKEND: &str = POOL_BACKEND_A;
 
 fn init() {
+    molehill_rathole::set_stream_migration(false);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from("info")),

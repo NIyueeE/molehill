@@ -1111,7 +1111,7 @@ const MAX_TRACKED_STRIPE_GROUPS: usize = 64;
 /// `MOLEHILL_STREAM_MIGRATION=0` is set on **both** ends. Both ends have to agree,
 /// and one variable is what makes an operator's answer true of both.
 fn stream_migration_enabled() -> bool {
-    !std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "0")
+    crate::stripe::stream_migration_enabled()
 }
 
 /// A local connection a carrier move left behind: the backend socket the group was

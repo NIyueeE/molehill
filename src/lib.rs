@@ -69,6 +69,7 @@ pub use config::{MaskedString, NoiseConfig, TransportConfig, TransportType};
 #[cfg(any(feature = "client", feature = "server"))]
 #[doc(hidden)]
 pub use stripe::set_initial_stripes;
+pub use stripe::set_stream_migration;
 #[cfg(feature = "carrier")]
 #[doc(hidden)]
 pub use transport::carrier::Carrier;

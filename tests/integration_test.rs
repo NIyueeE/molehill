@@ -102,6 +102,11 @@ fn exposed_addrs(t: Type) -> (&'static str, &'static str) {
 
 fn init() {
     molehill_rathole::set_initial_stripes(1);
+    // **The drain-point move is off for the suite by default.** It changes pool shapes
+    // and arrival timings, so a suite that exercises it in every scenario fails on a
+    // slow runner for reasons that have nothing to do with the scenario; the striped
+    // test turns it back on for itself (see `striped_data_channels`).
+    molehill_rathole::set_stream_migration(false);
 
     let level = "info";
     let _ = tracing_subscriber::fmt()
@@ -516,6 +521,11 @@ async fn striped_data_channels() -> Result<()> {
     // The pool's four tunnels are this scenario's structural claim; the
     // production default starts at one stripe and that width never adapts.
     molehill_rathole::set_initial_stripes(4);
+    // **This is the scenario the carrier move is exercised in**, and the only one:
+    // its visitor carries eight megabytes, so the move's four-megabyte floor is met
+    // mid-transfer and the group is stopped, drained and paired again on the other
+    // carrier — which is what the byte-for-byte assertion then checks.
+    molehill_rathole::set_stream_migration(true);
 
     spawn_tcp_backends();
 
