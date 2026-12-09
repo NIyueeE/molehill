@@ -3856,6 +3856,30 @@ carrier as the default triples the interactive tail") and it means:
 - no per-connection signal can gate the move, because per connection the move is right;
 - the lever is the **pool's carrier mix under a lossy visitor leg**, not the move.
 
+**CI found what the local chain could not, and the default went back to opt-in
+(2026-12-09).** Two failures, both real:
+
+1. **`feature powerset`: twelve `server` without `client` combinations did not
+   compile.** `PROLOGUE_BUDGET` was declared under `cfg(all(feature = "client",
+   feature = "multiplex"))` while the server reads it too — the bound added when the
+   per-tunnel prologue read was made finite belonged to both ends and was gated for
+   one. The gate is `multiplex` alone now, and the local `just powerset` reproduces
+   and passes it.
+2. **`Run tests` on Windows and macOS, and the integration suite under load:**
+   `striped_data_channels` — with the capability **on**, which is how CI exercised it —
+   closed a visitor connection after **1 613 824 of 8 388 608 bytes** under a timing
+   the single-scenario run does not hit. The same test passes alone and fails in the
+   full serial suite. A move that can truncate a transfer is a **correctness defect,
+   not a throughput trade**, so `MOLEHILL_STREAM_MIGRATION` is **opt-in** again (`=1`
+   on both ends) until that timing is found; the three pages say so, and the measured
+   wins stay recorded beside it (clean +44 % throughput, −29 % CPU, `loss1@tunnel`
+   stabilised, `rr-16` p99 better, capacity 8/8).
+
+That is the honest state of the carrier scheduler: **the policy is right on four of
+five cells and the move that realises it is not yet safe to run by default**, because
+one drain can still cut a connection. The next work is that timing, not another
+placement rule.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

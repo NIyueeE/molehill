@@ -206,7 +206,14 @@ pub fn set_initial_stripes(n: usize) {
 /// transfer is a correctness defect, not a throughput trade, so the switch is opt-in
 /// (`MOLEHILL_STREAM_MIGRATION=1`) until that is found and fixed.
 pub(crate) fn stream_migration_enabled() -> bool {
-    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
+    migration_enabled_for(std::env::var("MOLEHILL_STREAM_MIGRATION").ok().as_deref())
+}
+
+/// The same decision, on the value rather than on the environment, so the default is
+/// testable without a process-wide write (the crate denies `unsafe`, and
+/// `std::env::set_var` is unsafe in edition 2024).
+fn migration_enabled_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// The initial stripe target for a new server.
@@ -2232,6 +2239,23 @@ mod tests {
         );
         let _ = &mut peer;
         task.abort();
+    }
+
+    /// **The move ships off, and this pins it.** It was on; the integration suite
+    /// closed a visitor connection after 1.6 MB of an 8 MB transfer under a timing the
+    /// single-scenario run does not hit, and a move that can truncate a transfer is a
+    /// defect rather than a trade. This fails if the default is flipped back without
+    /// that timing being found.
+    #[test]
+    fn the_drain_point_move_is_opt_in() {
+        assert!(
+            !migration_enabled_for(None),
+            "unset must leave the move off: a truncating move is opt-in"
+        );
+        assert!(!migration_enabled_for(Some("0")));
+        assert!(!migration_enabled_for(Some("false")));
+        assert!(migration_enabled_for(Some("1")));
+        assert!(migration_enabled_for(Some(" 1 ")));
     }
 
     /// **A drain that cannot empty is not a move.**
