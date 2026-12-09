@@ -4843,20 +4843,10 @@ fn stream_migration_enabled() -> bool {
 /// move; a visitor that never reaches it pays nothing but a counter read.
 const MIGRATION_BULK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// How many times a running group's move is offered to the client.
+/// How often a move that is waiting for its peer says so.
 ///
-/// A decline is not a refusal of the *principle*: the client moves a group only
-/// when its pool holds a tunnel on the carrier the group's class asks for, and
-/// that tunnel arrives one pool tick after the class changes. Four offers over
-/// [`MOVE_ASK_PAUSE`] cover that tick with room to spare, and each of them is one
-/// control frame — a bulk visitor that never becomes movable pays four small
-/// writes and nothing else.
-const MOVE_ASKS: u32 = 2;
-
-/// The pause between two offers of a move.
-///
-/// A quarter of a second: the pool's own tick is of that order, so a shorter
-/// pause would spend the offers before the tunnel it waits for exists.
+/// A quarter of a second: the pool's own tick is of that order, so this is the scale
+/// on which a wait is worth a line rather than a flood.
 const MOVE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a **consented** drain may take before it says so.
