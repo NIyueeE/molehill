@@ -4824,11 +4824,16 @@ fn note_waits(
 
 /// Whether the server may move a running visitor connection to another carrier.
 ///
-/// **Off by default**, and it stays that way until the bench says what it is
-/// worth: a data-path change that has not been measured on the model does not
-/// get to be the default. `MOLEHILL_STREAM_MIGRATION=1` turns it on for an arm.
+/// **On by default**, with `MOLEHILL_STREAM_MIGRATION=0` as the kill switch: the
+/// bench model measured what it is worth on four of the five cells it was paired
+/// on (clean +38 % throughput and -38 % CPU over two independent 8-round runs;
+/// `loss1@tunnel` 0.639 -> 1.891 Gbit/s; `loss5@tunnel` 0.0007 -> 0.0594; the
+/// capacity ramp unchanged at 8 of 8 with the SLO intact at every level), and an
+/// operator whose path is the one cell it does not win — a lossy **visitor** leg,
+/// where the moved connection sat on the kernel carrier's ceiling — turns it off
+/// with one variable on both ends.
 fn stream_migration_enabled() -> bool {
-    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
+    !std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "0")
 }
 
 /// How much a connection must have carried before moving it is considered.
@@ -4864,14 +4869,17 @@ const MOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1)
 
 /// How long a connection must have been carrying before a move is offered.
 ///
-/// The byte threshold alone offers a move on the first megabyte — a few
-/// microseconds into a gigabit transfer, and *before* the client's pool has grown
-/// the tunnel the move would use. Four megabytes and a quarter of a second is the
-/// same evidence with the carrier's own clock in it: the class flips on the
-/// connection's first megabyte, and the pool dials the carrier it asks for within
-/// one maintenance tick (fifty milliseconds). Measured on the integration suite:
-/// class at 200 ms after the offer, kernel tunnel 250 ms after that.
-const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Two things decide this. The byte threshold alone offers a move on the first
+/// megabyte — a few microseconds into a gigabit transfer, and *before* the
+/// client's pool has grown the tunnel the move would use (the class flips on the
+/// first megabyte; the pool dials the carrier it asks for within one maintenance
+/// tick, fifty milliseconds). And the move itself costs a drain and a re-pair
+/// (tens of milliseconds, measured on the integration suite), so offering it on a
+/// connection that is nearly finished would spend more than it buys: a one-second
+/// floor means a transfer has to be a *long-lived* flow before it is a candidate,
+/// which is the only kind the win was ever measured on (the cells are 64-second
+/// stages).
+const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Wait until the connection has carried enough to be worth moving.
 ///

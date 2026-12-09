@@ -1107,10 +1107,11 @@ const MAX_TRACKED_STRIPE_GROUPS: usize = 64;
 ///
 /// Whether the client keeps local connections across a carrier move.
 ///
-/// The same switch the server reads (`MOLEHILL_STREAM_MIGRATION=1`): both ends of a
-/// move have to agree, and one env var is what makes an arm's name true of both.
+/// The same switch the server reads: on by default, off when
+/// `MOLEHILL_STREAM_MIGRATION=0` is set on **both** ends. Both ends have to agree,
+/// and one variable is what makes an operator's answer true of both.
 fn stream_migration_enabled() -> bool {
-    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
+    !std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "0")
 }
 
 /// A local connection a carrier move left behind: the backend socket the group was

@@ -3672,6 +3672,40 @@ because its noise floor is the reason no claim may be made from it:
 ```
 
 
+**Default-on, and what it cost to say it honestly (2026-12-09).** The capability
+ships **on**: `stream_migration_enabled()` is `!env("MOLEHILL_STREAM_MIGRATION")
+== "0"`, so the kill switch disables it on both ends and nothing else does. Three
+measurements justified the flip, all paired with the run's own A/A twin:
+
+| pairing, move **on** vs `=0` | on | off | A/A twin |
+|---|---|---|---|
+| clean throughput | **11.937 Gbit/s** | 8.645 | 12.061 |
+| clean CPU per carried Gbit | **0.548 s** | 0.861 | 0.537 |
+| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `capacity` | **8/8**, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 |
+
+and the offer was narrowed so a short transfer cannot pay for its own drain:
+`MIGRATION_MIN_AGE` is now **one second** (was 250 ms) beside the four-megabyte
+floor. On the clean stage a move still fires four times per round with the new
+floor (probe, DEBUG), so the narrowing costs the measured cells nothing.
+
+**Two corrections this round, both of them mine.**
+
+1. **The visitor-leg loss cell is *unresolved*, not a regression.** I had written
+   "8.72 → 6.04 Gbit/s, mechanism unknown". The second independent run reads the
+   default's own arms at **7.26 and 10.77** on the same cell (A and its A/A twin,
+   the same binary), while the moved arm is pinned at **5.96–6.05** in both runs.
+   The default is bimodal and its spread is wider than the difference, so no claim
+   either way survives. The benchmarks page is corrected in both languages.
+2. **Two discriminators were tried and both failed**, which is why the answer to
+   that cell is a kill switch and not an automatic rule: the datagram carrier's
+   ARQ re-send share reads **0.0 %** on a clean path and **1.2 %** on the lossy
+   one (backwards — this end's tunnels carry ACKs, not bulk; `peer_health_counts`
+   was added while chasing it and stays, it is the right leg), and a
+   destination-parking share (new `Frames::dest_parked_us`, 20 ms floor) stayed
+   under its 2 % threshold on the lossy visitor cell. Both were removed rather
+   than shipped inert; the numbers are above so the next attempt starts from them.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 

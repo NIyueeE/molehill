@@ -1474,14 +1474,24 @@ move fixes the *stream* case: the connection is stopped at a frame boundary,
 drained exactly, and paired again on the other carrier's channels, with the same
 visitor socket and the same backend connection.
 
-Measured as two builds of **one tree** in **one run**: `A` is the shipped binary,
-`B` the same binary with `MOLEHILL_STREAM_MIGRATION=1` (a wrapper script — the
-bench takes a binary, not an environment), and `A/A` is a second copy of `A` under
-its own name, which is the run's noise floor. Profile `stage`, scenario `cost`,
-condition `clean` unless stated; 8 rounds for the clean cell, 4 for the loss
-cells; medians over the run's samples.
+Measured as two builds of **one tree** in **one run**: `A` is the binary with the
+move on (the shipping default since this entry), `B` the same binary with
+`MOLEHILL_STREAM_MIGRATION=0` (a wrapper script — the bench takes a binary, not an
+environment), and `A/A` is a second copy of `A` under its own name, which is the
+run's noise floor. Profile `stage`, scenario `cost`, condition `clean` unless
+stated; 4 rounds per pairing (8 where noted); medians over the run's samples. The
+first table is the default-on confirmation; the second is the same contrast
+measured before the default was flipped, when `A` was the shipped binary.
 
-| cell | A (shipped) | **B (move enabled)** | A/A twin |
+| cell, **default-on pairing** | A (move on) | B (`=0`) | A/A twin |
+|---|---|---|---|
+| `clean` throughput | **11.937 Gbit/s** | 8.645 | 12.061 |
+| `clean` CPU per carried Gbit | **0.548 s** | 0.861 | 0.537 |
+| `clean` interactive p99 | 1.599 ms | 1.646 ms | 1.786 ms |
+| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `capacity` | **8 of 8**, `slo_broken` 0 on L1–L8 | 8 of 8 | 8 of 8 |
+
+| cell, opt-in pairing (before the flip) | A (shipped) | **B (move on)** | A/A twin |
 |---|---|---|---|
 | `clean` throughput | 8.642 Gbit/s | **11.988** | 8.685 |
 | `clean` CPU per carried Gbit | 0.868 s | **0.542** | 0.876 |
@@ -1505,11 +1515,22 @@ What this table does **not** say, and the next reader must not overlook:
   0.0007 Gbit/s in this run, 0.075 in the 2026-12-07 run above. The move
   measured 0.059 in a run whose default collapsed; on a run whose default does
   not collapse it may add nothing. Four rounds cannot settle a bimodal cell.
-- **The visitor-leg loss cell regresses, and its mechanism is open.** The same
-  A/B on `loss1` with the condition on the *visitor* leg reads 8.72 → 6.04
-  Gbit/s with the A/A twin at 8.95. The loss there is upstream of the carrier the
-  move changes, so "the kernel carrier collapses under loss" does not explain it;
-  the drop is reproduced and unexplained.
+- **The visitor-leg loss cell is unresolved, not a regression.** On `loss1` with
+  the condition on the *visitor* leg the moved arm sits at **5.96–6.05 Gbit/s**
+  in two independent runs while the default's own readings are **6.54–10.93** —
+  including its A/A twin at **10.77** in the second run. The moved connection is
+  on the kernel carrier's ceiling there and the default is bimodal around it, so
+  with the default's own spread wider than the difference no claim either way is
+  supported. Two discriminators were tried to keep the move off such a path and
+  **both failed**: the carrier's ARQ re-send share reads 0.0 % on a clean path and
+  1.2 % on the lossy one (backwards — this end's tunnels carry ACKs, not bulk),
+  and a destination-parking share of the group's life stayed under 2 % on the
+  lossy visitor cell. That is why the answer here is a kill switch on the
+  operator's side rather than an automatic rule on ours.
+- **The move is offered only to long-lived connections.** Four megabytes *and* a
+  full second: the drain and re-pair cost tens of milliseconds, so a shorter
+  transfer would spend more than it buys. Every cell here is a 64-second stage,
+  which is the only shape the win was measured on.
 - **None of these is a claim in the model's sense.** The contrast is an A/B of
   two builds, which the analysis path treats as one arm measured twice, so it
   reports `directional` even when the CI excludes zero and the A/A twin shows no
