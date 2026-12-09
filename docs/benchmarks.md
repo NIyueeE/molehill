@@ -1500,7 +1500,7 @@ measured before the default was flipped, when `A` was the shipped binary.
 | `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
 | `loss1@tunnel` throughput | 0.639 | **1.891** | 0.291 |
 | `loss1@tunnel` CPU per carried Gbit | 2.853 | **0.636** | 3.577 |
-| `loss5@tunnel` throughput | 0.0007 | **0.0594** | 0.0225 |
+| `loss5@tunnel` throughput | 0.0007 [0.0001..0.0657] | 0.0594 | 0.0225 |
 | `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
 
 The move recovers most of what pinning the kernel carrier buys without pinning
@@ -1511,10 +1511,14 @@ level, in two independent ramps.
 
 What this table does **not** say, and the next reader must not overlook:
 
-- **`loss5@tunnel` is bimodal for the default**, and was before this change:
-  0.0007 Gbit/s in this run, 0.075 in the 2026-12-07 run above. The move
-  measured 0.059 in a run whose default collapsed; on a run whose default does
-  not collapse it may add nothing. Four rounds cannot settle a bimodal cell.
+- **The `loss5@tunnel` row is not attributable to the move, and a later probe
+  says why.** The default arm's own range in that run was **0.0001–0.0657
+  Gbit/s**, so the "gain" sits inside its own spread — and a DEBUG probe on this
+  cell shows the mechanism never engages: **0 class proofs, 0 offers, 0 moves**,
+  because a move needs the connection to have carried four megabytes and this
+  path carries a thousandth of that in a whole stage. What the cell needs is a
+  move that can fire on a connection that is *slow* rather than large, which is a
+  different trigger from the one this feature has.
 - **The visitor-leg loss cell is unresolved, not a regression.** On `loss1` with
   the condition on the *visitor* leg the moved arm sits at **5.96–6.05 Gbit/s**
   in two independent runs while the default's own readings are **6.54–10.93** —

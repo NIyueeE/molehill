@@ -21,11 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Re-measured with the move on by default against a build with the kill switch
   set, in one run, with the run's own A/A twin: clean **8.65 → 11.94 Gbit/s**
   and **0.861 → 0.548 s/Gbit** (the twin 12.06 / 0.537), `loss1@tunnel`
-  **0.488 → 2.789 Gbit/s**, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s, and the
-  capacity ramp unchanged at **8 of 8** with the SLO intact at all eight levels.
-  The caveats are on the benchmarks page and in `HANDOFF.md`: `loss5@tunnel` is
-  bimodal for the *default* carrier, and the move does not win when the loss is
-  on the **visitor** side — the one case the kill switch is for.
+  **0.488 → 2.789 Gbit/s** (the twin 1.865), and the capacity ramp unchanged at
+  **8 of 8** with the SLO intact at all eight levels.
+  The caveats are on the benchmarks page and in `HANDOFF.md`, and one of them is
+  a limit of the mechanism rather than of the measurement: **a move needs the
+  connection to have carried four megabytes**, so on a path that carries a
+  thousandth of that in a stage (`loss5@tunnel`) no move fires at all — that cell
+  is bimodal for the default and this feature does not change it. The move also
+  does not win when the loss is on the **visitor** side, which is the case the
+  kill switch is for.
 
 ### Fixed
 

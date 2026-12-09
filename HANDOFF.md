@@ -3706,6 +3706,18 @@ floor (probe, DEBUG), so the narrowing costs the measured cells nothing.
    under its 2 % threshold on the lossy visitor cell. Both were removed rather
    than shipped inert; the numbers are above so the next attempt starts from them.
 
+**Third correction, and it shrinks the result (2026-12-09).** The `loss5@tunnel`
+"84×" I had been quoting (`0.0007 -> 0.0594`) is **not the capability's**: a
+DEBUG probe on that cell counts **0 class proofs, 0 offers, 0 moves**, and the
+default arm's own range *within the same run* was **0.0001-0.0657**, so the
+"gain" is the default's bimodality. The reason is structural rather than
+accidental: a move needs the connection to have carried **four megabytes**, and
+a path that carries a thousandth of that in a 64-second stage can never offer
+one. So the mechanism's reach is "long-lived *and* substantial", which is the
+clean cell and `loss1@tunnel` — not `loss5@tunnel`. Both pages and the CHANGELOG
+say so now; what that cell needs is a trigger keyed on a connection being *slow*
+rather than *large*, which this feature does not have.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
