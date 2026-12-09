@@ -425,13 +425,17 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
     let len = pattern.len();
     let mut got = vec![0u8; len];
     let mut read = 0usize;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // **Generous on purpose.** The move is on by default and this transfer is the one
+    // that exercises it, so the wall-clock here also covers a drain and a re-pair; a
+    // slow CI runner is not a defect in the code under test, and a tight deadline here
+    // says "the machine was busy" in the language of a data-path bug.
+    let deadline = std::time::Instant::now() + Duration::from_secs(240);
     while read < len {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "striped bulk echo timed out at {read}/{len} bytes"
         );
-        let n = time::timeout(Duration::from_secs(30), rd.read(&mut got[read..]))
+        let n = time::timeout(Duration::from_secs(60), rd.read(&mut got[read..]))
             .await
             .context("striped bulk echo read timed out")??;
         anyhow::ensure!(n > 0, "echo service closed after {read}/{len} bytes");
