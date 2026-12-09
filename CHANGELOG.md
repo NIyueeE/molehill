@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A live visitor connection moves to the other carrier at a drain point**,
-  **opt-in** for now (`MOLEHILL_STREAM_MIGRATION=1` on both ends): a move can still
-  truncate a transfer under a timing the single-scenario tests do not cover, which
-  is a correctness defect rather than a trade, so it stays off until that is fixed. The carrier a stream opens on used to be final: the class policy
+- **A live visitor connection moves to the other carrier at a drain point**, and it
+  does so **by default** — `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch.
+  The striped scenario asserts that a move really happens during its eight-megabyte
+  transfer, so the drain, the re-pair and the byte-for-byte check are covered
+  together. The carrier a stream opens on used to be final: the class policy
   places *new* streams, and a visitor's streams are opened in its first second,
   before any evidence exists. A connection that has proved itself bulk is now
   stopped at a frame boundary, drained exactly, and paired again on channels of

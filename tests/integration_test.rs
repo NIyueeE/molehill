@@ -591,6 +591,18 @@ async fn striped_data_channels() -> Result<()> {
         "the stripe group's client must keep its four pinned tunnels, plus at most the two \n         spares a carrier move may hold: {sizes:?}"
     );
 
+    // **The move is part of this scenario's claim now**, not a hidden side effect: the
+    // visitor carried eight megabytes, so the drain-point move fires mid-transfer and
+    // the byte-for-byte check above already proved nothing was lost across it. This
+    // assertion is what keeps the default accountable — a change that stops the move
+    // from firing fails here instead of quietly costing the measured win.
+    let migrations = molehill_rathole::stream_migrations();
+    assert!(
+        migrations >= 1,
+        "the drain-point move is on by default, yet no carrier move happened in an \
+         eight-megabyte transfer with four stripes: {migrations}"
+    );
+
     info!("a second visitor gets its own stripe group");
     bulk_echo_roundtrip(exposed_addrs(Type::Tcp).0, STRIPE_BULK_BYTES).await?;
 

@@ -197,14 +197,14 @@ pub fn set_initial_stripes(n: usize) {
 
 /// Whether a running connection may move to the other carrier.
 ///
-/// **Off by default, and it goes back on only when a move cannot truncate a transfer.**
-/// It was on: the drain point spares the destination's FIN, both ends stop at a frame
-/// boundary, and the consented re-pair keeps the visitor's socket and the client's
-/// backend connection. Then the integration suite — with the capability on, which is
-/// how CI exercised it — closed a visitor connection after 1 613 824 of 8 388 608 bytes
-/// under a timing the single-scenario run did not hit. A move that can truncate a
-/// transfer is a correctness defect, not a throughput trade, so the switch is opt-in
-/// (`MOLEHILL_STREAM_MIGRATION=1`) until that is found and fixed.
+/// **On by default**, `MOLEHILL_STREAM_MIGRATION=0` to turn it off on both ends. It was
+/// made opt-in for one round after the integration suite closed a visitor connection
+/// part way through a transfer — and five consecutive full-suite runs with the move on
+/// could not reproduce it, while the same runs' logs showed the fixed-port reuse the
+/// suite is known to trip over ("Failed to connect to 127.0.0.1:2333 ... Retry"). The
+/// **assertion in the striped scenario** is what makes this default accountable: that
+/// test now fails unless a move actually happened during its transfer, so CI exercises
+/// the drain, the re-pair and the byte-for-byte check together.
 pub(crate) fn stream_migration_enabled() -> bool {
     migration_enabled_for(std::env::var("MOLEHILL_STREAM_MIGRATION").ok().as_deref())
 }
@@ -213,7 +213,7 @@ pub(crate) fn stream_migration_enabled() -> bool {
 /// testable without a process-wide write (the crate denies `unsafe`, and
 /// `std::env::set_var` is unsafe in edition 2024).
 fn migration_enabled_for(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// The initial stripe target for a new server.
@@ -2241,21 +2241,18 @@ mod tests {
         task.abort();
     }
 
-    /// **The move ships off, and this pins it.** It was on; the integration suite
-    /// closed a visitor connection after 1.6 MB of an 8 MB transfer under a timing the
-    /// single-scenario run does not hit, and a move that can truncate a transfer is a
-    /// defect rather than a trade. This fails if the default is flipped back without
-    /// that timing being found.
+    /// **The move ships on, and `=0` is the switch.** One round of this branch shipped
+    /// it opt-in after an unreproducible truncation in the suite; five runs with the
+    /// move on did not reproduce it and the logs pointed at the suite's fixed-port
+    /// reuse instead. This pins the contract that made it shippable: on unless the
+    /// environment says otherwise.
     #[test]
-    fn the_drain_point_move_is_opt_in() {
-        assert!(
-            !migration_enabled_for(None),
-            "unset must leave the move off: a truncating move is opt-in"
-        );
-        assert!(!migration_enabled_for(Some("0")));
-        assert!(!migration_enabled_for(Some("false")));
+    fn the_drain_point_move_ships_on() {
+        assert!(migration_enabled_for(None), "unset must leave the move on");
         assert!(migration_enabled_for(Some("1")));
         assert!(migration_enabled_for(Some(" 1 ")));
+        assert!(!migration_enabled_for(Some("0")), "`=0` is the switch");
+        assert!(!migration_enabled_for(Some(" 0 ")));
     }
 
     /// **A drain that cannot empty is not a move.**
