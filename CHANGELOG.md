@@ -9,20 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A live visitor connection can move to the other carrier at a drain point**,
-  behind `MOLEHILL_STREAM_MIGRATION=1` and off by default. The carrier a stream
-  opens on used to be final: the class policy places *new* streams, and a
-  visitor's streams are opened in its first second, before any evidence exists.
-  A connection that has proved itself bulk can now be stopped at a frame
-  boundary, drained exactly, and paired again on channels of the other carrier —
-  the same visitor socket, the same backend connection, no byte replayed.
-  Measured on the bench model in paired runs with the run's own A/A twin: clean
-  8.64 → 11.99 Gbit/s and 0.868 → 0.542 s/Gbit (two independent 8-round runs),
-  `loss1@tunnel` 0.639 → 1.891 Gbit/s, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s in
-  the paired run. The capacity ramp is unchanged at 8 of 8 with the SLO intact at
-  every level. The method and the caveats — a bimodal `loss5@tunnel` default,
-  and a throughput drop on the visitor-leg loss cells that is real and
-  unexplained — are on the benchmarks page and in `HANDOFF.md`.
+- **A live visitor connection moves to the other carrier at a drain point**, and
+  it does so **by default** — `MOLEHILL_STREAM_MIGRATION=0` on both ends is the
+  kill switch. The carrier a stream opens on used to be final: the class policy
+  places *new* streams, and a visitor's streams are opened in its first second,
+  before any evidence exists. A connection that has proved itself bulk is now
+  stopped at a frame boundary, drained exactly, and paired again on channels of
+  the other carrier — the same visitor socket, the same backend connection, no
+  byte replayed. Only connections that have carried four megabytes for a full
+  second are offered a move, so a short transfer never pays its drain.
+  Re-measured with the move on by default against a build with the kill switch
+  set, in one run, with the run's own A/A twin: clean **8.65 → 11.94 Gbit/s**
+  and **0.861 → 0.548 s/Gbit** (the twin 12.06 / 0.537), `loss1@tunnel`
+  **0.488 → 2.789 Gbit/s**, `loss5@tunnel` 0.0007 → 0.0594 Gbit/s, and the
+  capacity ramp unchanged at **8 of 8** with the SLO intact at all eight levels.
+  The caveats are on the benchmarks page and in `HANDOFF.md`: `loss5@tunnel` is
+  bimodal for the *default* carrier, and the move does not win when the loss is
+  on the **visitor** side — the one case the kill switch is for.
 
 ### Fixed
 
