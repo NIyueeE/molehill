@@ -3796,6 +3796,43 @@ the rate the group is already achieving. That is ~10 ms of a second-long connect
 rather than 8 seconds of a 64-second stage, it needs no new wire command, and it is
 the same shape as the lane probe the transparent claim already uses.
 
+**A move cannot be judged from inside the connection (2026-12-09, fifth round).**
+The undo was rebuilt with a *rolling* window (the first version compared against the
+connection's lifetime average, which includes its own ramp) and measured on the cell it
+is for:
+
+| window / recheck | moves | rechecks | judged regressed |
+|---|---|---|---|
+| 1.5 s / 2 s | 4 | 4 | **0** |
+| 4 s / 6 s | 0 offered (floor not reached in the run's window) | — | — |
+
+At 2 s into the move the two carriers' short-window rates are indistinguishable
+(`before_bps=158057669 now_bps=331067247`), while the *stage averages* of the two
+builds differ by 26 % (6.31 against 8.49 over six rounds). So the regression is a
+long-run property of the pipeline, not a rate that any short window exposes — and a
+window long enough to see it (tens of seconds of a 64-second stage) costs more than
+undoing it recovers.
+
+**That is the structural result of this round, and it closes the "discriminator"
+question.** Five signals were tried and all failed for the same underlying reason:
+the difference between "the carrier is the limit" and "the far endpoint is the limit"
+lives in a *sustained throughput* that is only observable after committing — and the
+act of committing is what changes it.
+
+```
+ARQ re-send share      → backwards (this end carries ACKs)
+destination parking    → never fires (socket buffers absorb a slow reader)
+parking as a share     → diluted by a long connection
+source-vs-channel backlog → TCP self-limits; no backlog exists
+post-move rate window  → indistinguishable at 2 s, useless when long enough
+```
+
+What remains for a future round is not a threshold but a design: measure the other
+carrier with **real data before committing** (a second channel carrying a slice, or a
+temporary dual-carrier stripe), then move only if it wins. The K=2 cross-carrier
+stripe was already measured on this tree and gave no throughput, so that route needs a
+different framing than "stripe for speed".
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
