@@ -487,10 +487,18 @@ async fn wait_for_a_stream_on_every_stripe_tunnel(deadline: Duration) -> Result<
             .iter()
             .map(|pool| (pool.size, pool.tunnels.clone()))
             .collect();
+        // **At least four tunnels carry a stream**, not exactly four: the drain-point
+        // move is on by default, and the class proof it rests on makes the pool dial
+        // spares for the carrier the group's traffic has earned — so a pool that is
+        // still doing its job reads six, not four. Requiring exactly four was the
+        // assertion that failed intermittently, one check after the spares were dialed.
         let spread = observed.iter().any(|(size, tunnels)| {
-            *size == 4
-                && tunnels.len() == 4
-                && tunnels.iter().all(|(streams, _, _, _)| *streams >= 1)
+            *size >= 4
+                && tunnels
+                    .iter()
+                    .filter(|(streams, _, _, _)| *streams >= 1)
+                    .count()
+                    >= 4
         });
         if spread {
             return Ok(());
