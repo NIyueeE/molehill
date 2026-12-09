@@ -3718,6 +3718,84 @@ clean cell and `loss1@tunnel` — not `loss5@tunnel`. Both pages and the CHANGEL
 say so now; what that cell needs is a trigger keyed on a connection being *slow*
 rather than *large*, which this feature does not have.
 
+**Fourth and fifth corrections: the trigger was 3 % short, and a precondition
+cannot see a bottleneck (2026-12-09).** Two measurements reset this round's work.
+
+1. **The four-megabyte floor missed the cell that needed the move most, by three
+   percent.** A DEBUG probe of `loss5@tunnel` counted, per bulk group:
+   `sourced=15965 channelled=14537` over a 73-second stage — and the largest
+   `sourced` in the whole run was **4 141 997 bytes against a 4 194 304-byte
+   floor**. So the trigger was never reached: 0 offers, 0 moves, on a cell whose
+   default carries 0.0007 Gbit/s. Measured, not guessed: the floor is now
+   **1 MB**, still paired with the one-second age floor that keeps a short
+   transfer from paying its drain.
+2. **The third discriminator died, for a reason worth writing down.** The idea was
+   "decline the move when this end's writes into its visitor are parked". On
+   `loss1` with the condition on the *visitor* leg, `dest_parked_us` reads **0**
+   for the whole stage: a slow visitor does not park the server's writes (the
+   socket buffer absorbs them), it only lowers the rate. So no precondition
+   available at the decision point separates "the carrier is the limit" from "the
+   far endpoint is the limit" — the first two attempts (the carrier's ARQ re-send
+   share, and parking as a *share* of the group's life) failed the same way.
+
+**So the move measures itself, and undoes what did not pay.** After a move the new
+carrier is measured for `MIGRATION_RECHECK_AGE` (8 s) against the rate the old one
+was carrying; below `MOVE_REGRESS_RATIO` (three quarters) the connection is moved
+**back**, and a visitor connection may move twice and no more. The client does the
+placement: a second `PrepareMove` for the same group asks for the carrier the group
+was last placed on, negated — the class policy cannot express "back", and this needs
+no wire change because the group id survives the move. Probe on `loss1@visitor`:
+
+```
+5 re-pairs, 5 rechecks: 3 regressed=false (kept), 2 regressed=true (undone)
+before_bps=255487914 now_bps=191413719 regressed=true
+```
+
+Which is the answer to the cell this feature made worse: the connection returns to
+the carrier that was better rather than staying on the one the class asked for.
+
+**The round's verdict: reverted, with the numbers (2026-12-09).** Every change above
+was measured in a four-cell pairing (`--rounds 4`, A = the build with the changes,
+B = the same binary with `MOLEHILL_STREAM_MIGRATION=0`, A/A = a second copy of A),
+and **two of the five acceptance conditions fail**, so the code is reverted rather
+than merged. What each cell read:
+
+| cell | A | B (off) | A/A | verdict |
+|---|---|---|---|---|
+| `clean` throughput | **12.22** [10.92..12.95] | 8.656 | 11.886 | **CLAIM +44.4 %** |
+| `clean` CPU per Gbit | 0.601 | 0.867 | 0.601 | **CLAIM −28.8 %** |
+| `clean` interactive p99 | 2.009 [1.48..7.90] | 1.596 [1.45..1.80] | 1.984 [1.61..7.97] | point estimate worse, CI spans zero |
+| `loss1@tunnel` throughput | **1.975** [1.83..1.99] | 1.117 [0.04..1.97] | 2.000 | on stable, off bimodal; CPU **CLAIM −62 %** |
+| `loss5@tunnel` throughput | 0.0314 | 0.0116 | 0.0654 | **not the required ≥0.1**; the cell needs 315 rounds to resolve |
+| `loss1@visitor` throughput | 7.976 [6.42..11.32] | **10.907** | 6.630 | **still worse**; the return move did not recover it |
+| `capacity` | 8/8, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 | holds |
+
+Three findings worth more than the code:
+
+1. **The stall trigger is dead for the same reason the discriminator is.** It wanted
+   "the source offers more than the channels take", and on `loss5@tunnel` the
+   measurement is `sourced=15965 channelled=14537` — TCP self-limits the source, so
+   there is no backlog to observe. A slow carrier shows up as a **lower rate**, never
+   as a queue.
+2. **The measure-and-undo move fires but does not recover the visitor-leg cell.**
+   The probe found it working (2 of 5 moves undone), yet the paired run still reads
+   7.98 against 10.91: by the time the regression is visible (8 s) and undone, the
+   stage has spent its best window on the wrong carrier, and the recheck compares
+   against a rate that included the connection's own ramp.
+3. **The four-megabyte floor was not what kept `loss5@tunnel` dead** — lowering it to
+   one megabyte made moves fire (probe: 2 offers, 1 completed) and the cell still
+   reads 0.03 Gbit/s. The move cannot carry a connection whose *source* is already
+   rate-limited to 56 KB/s by the same path.
+
+**The next design, and it is the one the failures point at.** Every discriminator
+tried here decides *after* committing the connection to the new carrier, or from a
+signal the path does not expose. The one that would decide before committing is a
+**probe**: open one short-lived channel on the other carrier (a few kilobytes, one
+RTT), measure it, and move the group only when the probe is materially faster than
+the rate the group is already achieving. That is ~10 ms of a second-long connection
+rather than 8 seconds of a 64-second stage, it needs no new wire command, and it is
+the same shape as the lane probe the transparent claim already uses.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
