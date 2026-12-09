@@ -5144,7 +5144,7 @@ where
             // gets the carrier its class asked for — without a byte moving between
             // channels and without the interactive connections ever leaving the
             // datagram carrier.
-            let (task, mut control) = crate::stripe::spawn_managed(
+            let (mut task, mut control) = crate::stripe::spawn_managed(
                 first,
                 echo,
                 gathered,
@@ -5153,7 +5153,7 @@ where
             );
             let carried = std::sync::Arc::clone(&control.frames);
             tokio::select! {
-                _ = task => return Ok(false),
+                _ = &mut task => return Ok(false),
                 () = wait_for_bulk(carried, pairing_started) => {}
             }
             // One move per visitor: a second would only prove the fit is wrong, and a
@@ -5175,42 +5175,41 @@ where
             // repeat exists because a decline has a reason with a clock on it — the pool
             // grows the tunnel of the carrier the class asks for within a tick — and the
             // second ask is what turns a declined move into a taken one.
-            let mut agreed = false;
-            // Set **before** the first offer: the peer closes its channels the
-            // moment it consents, and this end's receive direction ends with
-            // them — so the decision not to half-close the visitor has to be
-            // taken before the answer can arrive.
+            // Set **before** the offer: the peer closes its channels the moment it
+            // consents, and this end's receive direction ends with them — so the
+            // decision not to half-close the visitor has to be taken before the answer
+            // can arrive.
             control
                 .hand_back
                 .store(true, std::sync::atomic::Ordering::Release);
-            for attempt in 1..=MOVE_ASKS {
-                let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
+            let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
+            // **A move that has been offered is never abandoned.** The peer stops its
+            // own send direction when it accepts, and a server that gave up waiting
+            // would leave a stopped peer, a live visitor and a cleared `hand_back`
+            // behind — which is a visitor connection closed mid-transfer. Measured: the
+            // full serial suite lost a transfer at 1.4 MB of 8 MB exactly this way, two
+            // offers 250 ms apart and a decline at 500 ms on a loaded machine.
+            //
+            // So this waits for one of two things and nothing else: the peer's consent
+            // (`peer_done`), or the group ending on its own — which is what a *declined*
+            // offer looks like, because a peer that declines never stops and the
+            // visitor's own connection then runs to its end while this waits.
+            let mut waited = std::time::Duration::ZERO;
+            loop {
                 tokio::select! {
-                    _ = &mut control.peer_done => {
-                        agreed = true;
-                        break;
+                    _ = &mut control.peer_done => break,
+                    _ = &mut task => {
+                        // The group ended with nothing to re-pair: the offer was
+                        // declined, or the visitor finished. Nothing was stopped here,
+                        // and the socket went with the group.
+                        debug!(group, waited_ms = waited.as_millis(), "carrier move: the group ended while the offer was outstanding");
+                        return Ok(false);
                     }
                     () = time::sleep(MOVE_ASK_PAUSE) => {
-                        debug!(group, attempt, "carrier move: offered, and not taken yet");
+                        waited += MOVE_ASK_PAUSE;
+                        debug!(group, waited_ms = waited.as_millis(), "carrier move: waiting for the peer to stop");
                     }
                 }
-            }
-            // One last look before giving up: a consent that landed while the last
-            // pause was expiring would otherwise be cleared away with the flag, and
-            // the visitor's own FIN would then be lost when it ends. `try_recv` is
-            // what makes the two orderings distinguishable — the flag is cleared
-            // here only when the peer has *not* stopped.
-            if !agreed && control.peer_done.try_recv().is_err() {
-                // Nothing was stopped: the group is still carrying this visitor, so
-                // clearing the flag cannot race a move that has begun.
-                control
-                    .hand_back
-                    .store(false, std::sync::atomic::Ordering::Release);
-                debug!(
-                    group,
-                    MOVE_ASKS, "carrier move: declined; the visitor stays where it is"
-                );
-                return Ok(false);
             }
             // **Stop our own direction too.** Closing our channels is the only other
             // signal the client gets, and that is abrupt: its send direction is cut
