@@ -4859,13 +4859,14 @@ const MOVE_ASKS: u32 = 2;
 /// pause would spend the offers before the tunnel it waits for exists.
 const MOVE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long a **consented** move may take to drain.
+/// How long a **consented** drain may take before it says so.
 ///
-/// The peer has already stopped by the time this clock starts, so the wait is
-/// this end's own last frames. A second is two orders of magnitude above the
-/// observed drain (tens of milliseconds) and still short enough that a visitor
-/// whose group cannot empty is re-paired rather than held.
-const MOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Not a budget: the halves are awaited however long they take, because dropping the
+/// receiver after consent closes the visitor's connection while the group is still
+/// tearing down — the truncation the serial suite used to reproduce. This clock only
+/// decides when the drain is worth a line; the wait itself is bounded by the group's
+/// idle watchdog.
+const MOVE_DRAIN_COMPLAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a connection must have been carrying before a move is offered.
 ///
@@ -5231,7 +5232,7 @@ where
             // `FORWARD_IDLE_TIMEOUT`, so `halves` cannot pend forever.
             let draining = std::time::Instant::now();
             let halves = control.halves.await;
-            if draining.elapsed() >= MOVE_DRAIN_BUDGET {
+            if draining.elapsed() >= MOVE_DRAIN_COMPLAIN_AFTER {
                 debug!(
                     group,
                     drain_ms = u64::try_from(draining.elapsed().as_millis()).unwrap_or(u64::MAX),
