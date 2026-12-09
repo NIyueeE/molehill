@@ -195,7 +195,6 @@ enum ControlCmd {
 // --- fixtures --------------------------------------------------------------
 
 fn init() {
-    molehill_rathole::set_stream_migration(false);
     molehill_rathole::set_initial_stripes(1);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(

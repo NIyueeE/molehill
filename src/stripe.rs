@@ -195,27 +195,18 @@ pub fn set_initial_stripes(n: usize) {
     );
 }
 
-/// Whether a running connection may move to the other carrier, settable in process.
+/// Whether a running connection may move to the other carrier.
 ///
-/// Production reads the environment (on unless `MOLEHILL_STREAM_MIGRATION=0`); a test
-/// that starts a server and a client in one process sets this instead, because the
-/// move changes pool shapes and arrival timings and a suite that exercises it
-/// everywhere is a suite that fails on a slow runner. The dedicated striped test turns
-/// it on again for itself.
-static STREAM_MIGRATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Turn the drain-point carrier move on or off for this process.
-#[doc(hidden)]
-pub fn set_stream_migration(enabled: bool) {
-    STREAM_MIGRATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether this process may move a running connection to another carrier.
+/// **Off by default, and it goes back on only when a move cannot truncate a transfer.**
+/// It was on: the drain point spares the destination's FIN, both ends stop at a frame
+/// boundary, and the consented re-pair keeps the visitor's socket and the client's
+/// backend connection. Then the integration suite — with the capability on, which is
+/// how CI exercised it — closed a visitor connection after 1 613 824 of 8 388 608 bytes
+/// under a timing the single-scenario run did not hit. A move that can truncate a
+/// transfer is a correctness defect, not a throughput trade, so the switch is opt-in
+/// (`MOLEHILL_STREAM_MIGRATION=1`) until that is found and fixed.
 pub(crate) fn stream_migration_enabled() -> bool {
-    match std::env::var("MOLEHILL_STREAM_MIGRATION") {
-        Ok(value) => !value.trim().eq("0"),
-        Err(_) => STREAM_MIGRATION.load(std::sync::atomic::Ordering::Relaxed),
-    }
+    std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The initial stripe target for a new server.

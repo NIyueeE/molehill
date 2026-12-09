@@ -34,7 +34,6 @@ async fn status_request(request: &str) -> Result<(String, String)> {
 
 #[tokio::test]
 async fn the_status_api_answers_the_token_and_refuses_everybody_else() -> Result<()> {
-    molehill_rathole::set_stream_migration(false);
     // The local service the fixture forwards to (the same backends the main
     // suite spawns; each test binary is its own process, so this one starts
     // its own).
@@ -117,7 +116,6 @@ async fn the_status_api_answers_the_token_and_refuses_everybody_else() -> Result
 /// its pools state their configured width honestly.
 #[tokio::test]
 async fn the_report_carries_the_pool_registry() -> Result<()> {
-    molehill_rathole::set_stream_migration(false);
     tokio::spawn(common::tcp::pingpong_server("127.0.0.1:8080"));
     let (server_tx, server_rx) = broadcast::channel(1);
     let (client_tx, client_rx) = broadcast::channel(1);
