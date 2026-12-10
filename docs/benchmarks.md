@@ -1485,11 +1485,12 @@ measured before the default was flipped, when `A` was the shipped binary.
 
 | cell, **default-on pairing** | A (move on) | B (`=0`) | A/A twin |
 |---|---|---|---|
-| `clean` throughput | **11.937 Gbit/s** | 8.645 | 12.061 |
-| `clean` CPU per carried Gbit | **0.548 s** | 0.861 | 0.537 |
-| `clean` interactive p99 | 1.599 ms | 1.646 ms | 1.786 ms |
+| `clean` throughput | **12.213 Gbit/s** | 8.264 | 12.142 |
+| `clean` CPU per carried Gbit | **0.537 s** | 0.882 | 0.539 |
+| `clean` interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms |
 | `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
 | `capacity` | **8 of 8**, `slo_broken` 0 on L1–L8 | 8 of 8 | 8 of 8 |
+| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms |
 
 | cell, opt-in pairing (before the flip) | A (shipped) | **B (move on)** | A/A twin |
 |---|---|---|---|

@@ -3901,6 +3901,25 @@ of the default arm while its A/A twin read 11.3), so a claim about it needs far 
 rounds than four; what the evidence supports now is **"no separation from the other
 arms"**, which is the opposite of the −26 % the page used to state.
 
+**Acceptance on the shipped tree, and CI green at last (2026-12-09/10).**
+`feat/v1.0.0` = `17118c4`, GitHub Actions **23/23 success** — the first green run of
+this work, after `PROLOGUE_BUDGET`'s feature gate, the drain that closed visitors, the
+never-abandoned offer, the placement observation and the cross-platform tasks were
+fixed one by one. The same tree, same run, A/B with its own A/A twin:
+
+| cell | move on | `=0` | A/A | verdict |
+|---|---|---|---|---|
+| clean throughput | **12.213** [11.74..12.33] | 8.264 [7.25..9.02] | 12.142 | **CLAIM +44.15 %** |
+| clean CPU per Gbit | **0.537** | 0.882 | 0.539 | **CLAIM −39.51 %** |
+| clean interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms | level |
+| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms | **no regression** |
+| `capacity` | 8/8, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 | holds |
+
+with `loss1@tunnel` stable (1.98 against a bimodal 0.04–1.97 without the move),
+`loss5@tunnel` 0.031 against 0.012 (unresolved, and below the 0.1 the earlier goal
+hoped for), and the visitor-leg cell showing **no separation** (11.1 against 11.8)
+once the truncation was fixed.
+
 **Where that leaves the carrier scheduler.** Four changes were built and
 measured, and the default beat or matched every one inside the noise:
 
