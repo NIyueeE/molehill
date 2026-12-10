@@ -1551,6 +1551,51 @@ What this table does **not** say, and the next reader must not overlook:
   shift (CPU per Gbit clears its 3.83 % noise floor by an order of magnitude).
   The numbers and their intervals are the evidence; the label is not.
 
+### Against a pinned carrier, in one run (2026-12-10, this model)
+
+The tables above compare the move against the kill switch. The question a
+reader actually asks is whether the scheduler beats simply pinning the faster
+carrier, so this run puts three arms on one rotation: the shipping default, the
+**same build with `MOLEHILL_DATA_CARRIER=tcp`** — no policy at all, every stream
+on the kernel carrier — and the default again as the run's A/A twin. Profile
+`stage`, scenario `cost`, condition `clean`, four rounds, medians.
+
+| cell, `clean` | default (moves) | kernel carrier, pinned | A/A twin |
+|---|---|---|---|
+| throughput | 12.197 Gbit/s | **14.167** | 12.282 |
+| CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
+| interactive p99 | **1.590 ms** | 2.324 ms | 1.701 ms |
+| peak CPU cores | **6.46** | 8.20 | 6.47 |
+
+Pinning is 14 % faster and pays for it on the other two axes: the tail is 46 %
+worse and it burns 27 % more cores. The default is not buying speed with CPU
+either — 0.536 s/Gbit against the pin's 0.582 — and against the datagram carrier
+alone (the kill-switch arm: 8.264 Gbit/s at p99 1.738 ms) it is ahead on both
+axes at once. Under this project's ordering — latency first, then throughput,
+then CPU — the default is the only arm no single carrier dominates.
+
+**Where the bytes went.** `MOLEHILL_POOL_STATS` with `MOLEHILL_TUNNEL_STATS` on
+the same cell shows the default's pool ending as **three kernel tunnels and two
+datagram tunnels**: the transfer is split over two of the kernel ones (46.2 GB
+and 46.1 GB of the 93 GB the window moved), 0.7 GB rides the datagram lanes, and
+the third kernel tunnel carries 167 KB. On `loss1@tunnel` the split is sharper —
+24.5 GB through two kernel tunnels, 8.8 MB on the two datagram lanes, which
+re-sent **57 % and 61 %** of their datagrams to carry it. Whatever costs the
+14 %, it is not bulk left behind on mhd.
+
+**What the pool does while it decides**, in the same window: `4 → 5 → 6 → 5 → 6
+→ 5` — it grows a kernel tunnel on the class proof, hands the spare back when the
+mix converges, and grows again, twice in 63 seconds. Each retire re-pairs the
+streams it held, and one of the three kernel tunnels ends up idle. That cycle is
+the first candidate for the next release: a policy question, not a carrier one.
+
+None of these rows is a claim in the model's sense. Three arms in one rotation
+analyse as one arm measured twice, so the contrast reads `directional`: the
+throughput difference clears its 10 % materiality floor and its interval
+excludes zero (2.3-1.86 Gbit/s), and four rounds cannot reach the significance
+the run's own scatter needs (p 0.125 against alpha_eff 0.125). The numbers and
+their intervals are the evidence; the label is not.
+
 ### Where the product stands against the peers (2026-12-03, this model)
 
 One `sweep` run of this model on **2026-12-03** — the staged timeline, the
