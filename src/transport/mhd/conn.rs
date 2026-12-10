@@ -265,6 +265,23 @@ const GAIN_DEN: u64 = 4;
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
 
+/// How recently the peer must have acknowledged for its repairs to outrank the
+/// budget.
+///
+/// [`REPAIR_LIMIT`] refuses a repair after sixty-four of them without the
+/// acknowledged base moving, and its reason is a peer that *retired* the stream:
+/// such a peer drops what arrives and acknowledges nothing. A peer that is
+/// **still acknowledging** is the opposite case — its reader is parked on
+/// exactly the range being repaired — and there the budget is a deadlock: the
+/// repair is refused, so the hole never fills, so the base never moves, so the
+/// budget never refreshes. Measured 2026-12-10 on the bench's `l3-stall`
+/// profile: a 130-byte hole in one stream parked its reader with bytes held,
+/// that claim's forwarding stopped for the rest of the stage, and the stage
+/// carried no bulk at all (`HANDOFF.md` §4.548). Two seconds is three round
+/// trips on the slowest path this bench shapes, and a peer that has stopped
+/// acknowledging for that long is the one the budget was written for.
+const PEER_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long one full round of **repeat** reports takes.
 ///
 /// A report can be lost to the path, and the stream it named then goes quiet, so
@@ -1078,6 +1095,13 @@ pub(crate) struct Conn {
     last_ack_bits: u64,
     /// The highest packet number the peer reports having seen.
     last_ack_largest: u32,
+    /// When any acknowledgement from the peer last arrived.
+    ///
+    /// The one liveness fact a repair decision needs, and cheaper than deriving it
+    /// from the counters: a peer that is still acknowledging has *not* retired the
+    /// stream it is parked on, so refusing its repairs is a deadlock rather than
+    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF.md` §4.548).
+    last_ack_at: Option<std::time::Instant>,
     /// Declared-loss ranges that covered a stream's frontier, and those that sat
     /// above it. Only the first kind can unblock a stalled stream.
     repairs_at_base: u64,
@@ -1440,6 +1464,7 @@ impl Conn {
             last_ack_below: 0,
             last_ack_bits: 0,
             last_ack_largest: 0,
+            last_ack_at: None,
             repairs_at_base: 0,
             repairs_above: 0,
             stall_rescues: 0,
@@ -3164,6 +3189,11 @@ impl Conn {
             self.abandon_stuck_streams();
         }
         let cursor = self.cursor;
+        // One read, before the closure: whether the peer has acknowledged inside
+        // its budget, which is what outranks a spent repair budget below.
+        let peer_alive = self
+            .last_ack_at
+            .is_some_and(|at| at.elapsed() <= PEER_ACK_BUDGET);
         let eligible = |(id, state): (&u32, &StreamState)| {
             // `Finished` ends the peer's *write* direction, not the stream: the
             // other direction is still ours to use (that is what half-close
@@ -3179,7 +3209,12 @@ impl Conn {
             // that retired the stream drops what arrives and acks nothing, so the
             // repairs would be re-queued for ever and every other stream on the lane
             // would wait behind them (see [`REPAIR_LIMIT`]).
-            let stuck = state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
+            // **Except when the peer is still talking.** The budget's premise is a
+            // peer that retired the stream and acknowledges nothing; a peer that
+            // keeps acknowledging is waiting for this very range, so its repairs
+            // are admitted however many have been posted (see [`PEER_ACK_BUDGET`]).
+            let stuck = !peer_alive
+                && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
             if !stuck && let Some((offset, len)) = state.send.next_repair(MAX_STREAM_PAYLOAD) {
                 return Some(Pick {
                     id: *id,
@@ -4521,6 +4556,7 @@ impl Conn {
         self.last_ack_below = ack.below;
         self.last_ack_bits = ack.bits;
         self.last_ack_largest = ack.largest;
+        self.last_ack_at = Some(now);
         let ack_timing = stats::Timing::start(sampled);
         let acked = self.recovery.on_ack(now, ack);
         for sent in acked.newly {
@@ -8185,6 +8221,51 @@ mod tests {
         assert!(
             repaired > 0,
             "and it does repair before the budget is spent"
+        );
+    }
+
+    /// A repair is not refused while the peer is still acknowledging.
+    ///
+    /// The budget's premise is a peer that retired the stream; a peer that keeps
+    /// acknowledging is parked on the very range being repaired, and refusing its
+    /// repairs leaves the hole unfilled, the base unmoved and the budget unspent
+    /// for ever. Measured 2026-12-10: a 130-byte hole parked a lane's reader with
+    /// bytes held and the claim carried nothing for the rest of the stage
+    /// (`HANDOFF.md` §4.548).
+    #[test]
+    fn a_stream_whose_peer_keeps_acknowledging_keeps_repairing() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(1));
+        conn.cwnd = 1024 * 1024;
+        let stream = conn.open();
+        let bytes = payload(8 * 1024);
+        assert_eq!(conn.write(stream.id, &bytes), bytes.len());
+        let now = Instant::now();
+        let mut buf = Vec::new();
+        for _ in 0..64 {
+            let _ = conn.poll_transmit(now, &mut buf);
+        }
+        let _ = conn.on_timeout(now + Duration::from_millis(500));
+        let mut repaired = 0usize;
+        for _ in 0..4_000 {
+            // The peer is alive: it acknowledged just now, which is the fact the
+            // budget must not outrank.
+            conn.last_ack_at = Some(Instant::now());
+            let before = conn.streams[&stream.id].repairs_sent;
+            if conn
+                .poll_transmit(now + Duration::from_millis(600), &mut buf)
+                .is_none()
+            {
+                let _ = conn.on_timeout(now + Duration::from_millis(600));
+                continue;
+            }
+            if conn.streams[&stream.id].repairs_sent > before {
+                repaired += 1;
+            }
+        }
+        assert!(
+            repaired > usize::try_from(REPAIR_LIMIT).unwrap() + 1,
+            "a live peer's repairs are admitted past the budget, posted {repaired}"
         );
     }
 
