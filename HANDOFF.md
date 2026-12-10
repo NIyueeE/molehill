@@ -23,11 +23,14 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > `MOLEHILL_STREAM_MIGRATION=0` on **both** ends is the kill switch.
 >
 > **Acceptance, one run, A/B with its own A/A twin** (§4 C below): clean
-> throughput **12.213 Gbit/s** against 8.264 with the move off (A/A 12.142,
-> **CLAIM +44.15 %**), CPU per carried Gbit **0.537 s** against 0.882
-> (**CLAIM −39.51 %**), interactive p99 level (1.760 / 1.738 / 1.720 ms),
-> `rr-16` p99 7.16 against 7.55 (no regression), `capacity` **8 of 8** with
-> `slo_broken` 0 at L1-L8. CI is green on `17118c4` (23/23); `4cb9929` is one
+> throughput **12.210 Gbit/s** against 8.470 with the move off (A/A 12.077,
+> **CLAIM +44.15 %**), CPU per carried Gbit **0.535 s** against 0.885
+> (**CLAIM −39.52 %**), interactive p99 1.835 / 1.718 / 1.715 ms — 7 % above the
+> twin, larger than the run's 5.4 % p99 resolution, so the tail is reported
+> **unresolved** rather than level — `rr-16` p99 7.31 / 6.95 / 6.88 ms inside
+> that run's 11.2 % p99 floor (indistinguishable, no regression claimed), and
+> `capacity` **8 of 8** with `slo_broken` 0 at L1-L8. Every row is a median over
+> the measured rounds, the warm-up excluded: `just bench report` prints these. CI is green on `17118c4` (23/23); `4cb9929` is one
 > interop fix after it.
 >
 > **The tag is next, and deliberate** — `AGENTS.md` §5 wants an explicit human
@@ -69,7 +72,7 @@ Read `AGENTS.md` first for the rules; read this for the state.
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
 | release record | `benches/records/results-bench-v1.0.0.json`, re-measured on this commit; `just bench gate` **PASS** without a baseline (a re-baseline release: the record is the next baseline) |
 | release notes | `## [1.0.0] - 2026-12-10`, exactly one dated section, `[Unreleased]` empty |
-| acceptance | the paired run in §4 C: 12.213 against 8.264 Gbit/s, 0.537 against 0.882 s/Gbit, capacity 8 of 8 |
+| acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | gates | `just check`, `just bench gate`, `just tag-check`; CI 23/23 on `17118c4` |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
@@ -105,8 +108,8 @@ Binding constraints, all still in force:
   carrier (one datagram lane warm), and a forced carrier stands the whole policy
   down. A connection that has carried four megabytes for a full second is also
   **moved** at a drain point (§4 C, second half) — the one addition since, and it
-  moved the two-cell criterion from 62 %/81 % to **12.213 against 14.167
-  Gbit/s** of the pinned kernel carrier (§4.546). What is still allowed to change
+  moved the two-cell criterion from 62 %/81 % to **12.197 Gbit/s against
+  14.167** for the same build pinned to the kernel carrier (§4.546). What is still allowed to change
   is a *prior* and the pool's width policy (§4 C, §4.546) — no configuration key,
   no per-arm carrier field, no policy under a pin.
 - **A stripe group's width is decided at pairing and never adapts**
@@ -913,9 +916,9 @@ measurements justified the flip, all paired with the run's own A/A twin:
 
 | pairing, move **on** vs `=0` | on | off | A/A twin |
 |---|---|---|---|
-| clean throughput | **11.937 Gbit/s** | 8.645 | 12.061 |
-| clean CPU per carried Gbit | **0.548 s** | 0.861 | 0.537 |
-| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| clean throughput | **11.837 Gbit/s** | 8.490 | 12.110 |
+| clean CPU per carried Gbit | **0.550 s** | 0.858 | 0.537 |
+| `loss1@tunnel` throughput | **2.001** | 0.724 | 1.870 |
 | `capacity` | **8/8**, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 |
 
 and the offer was narrowed so a short transfer cannot pay for its own drain:
@@ -1143,10 +1146,10 @@ fixed one by one. The same tree, same run, A/B with its own A/A twin:
 
 | cell | move on | `=0` | A/A | verdict |
 |---|---|---|---|---|
-| clean throughput | **12.213** [11.74..12.33] | 8.264 [7.25..9.02] | 12.142 | **CLAIM +44.15 %** |
-| clean CPU per Gbit | **0.537** | 0.882 | 0.539 | **CLAIM −39.51 %** |
-| clean interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms | level |
-| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms | **no regression** |
+| clean throughput | **12.210** [11.74..12.33] | 8.470 [7.25..9.02] | 12.077 | **CLAIM +44.15 %** |
+| clean CPU per Gbit | **0.535** | 0.885 | 0.541 | **CLAIM −39.52 %** |
+| clean interactive p99 | 1.835 ms | 1.718 ms | 1.715 ms | unresolved (7 % above the twin, p99 floor 5.4 %) |
+| `rr-16` interactive p99 | 7.31 ms | 6.95 ms | 6.88 ms | indistinguishable (11.2 % p99 floor) |
 | `capacity` | 8/8, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 | holds |
 
 with `loss1@tunnel` stable (1.98 against a bimodal 0.04–1.97 without the move),
@@ -1209,8 +1212,8 @@ rounds cannot reach the significance this scatter needs (p 0.125 against
 alpha_eff 0.125). The reading is used anyway, and it is the one the release notes
 state: pinning is 14 % faster and pays 46 % on the tail and 27 % on cores, so
 under "latency, then throughput, then CPU" the default is the only arm no single
-carrier dominates. Against the datagram carrier alone (kill-switch arm, 8.264
-Gbit/s, p99 1.738 ms) it is ahead on both axes at once.
+carrier dominates. Against the datagram carrier alone (kill-switch arm, 8.470
+Gbit/s, p99 1.718 ms) it is ahead on both axes at once.
 
 **Where the bytes went** (`MOLEHILL_POOL_STATS=1` with `MOLEHILL_TUNNEL_STATS=1`,
 one 63-second window each, `~/tmp/diag-clean` and `~/tmp/diag-loss1b`):

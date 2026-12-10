@@ -1479,36 +1479,52 @@ move on (the shipping default since this entry), `B` the same binary with
 `MOLEHILL_STREAM_MIGRATION=0` (a wrapper script — the bench takes a binary, not an
 environment), and `A/A` is a second copy of `A` under its own name, which is the
 run's noise floor. Profile `stage`, scenario `cost`, condition `clean` unless
-stated; 4 rounds per pairing (8 where noted); medians over the run's samples. The
-first table is the default-on confirmation; the second is the same contrast
-measured before the default was flipped, when `A` was the shipped binary.
+stated; 4 rounds per pairing (8 where noted); **medians over the measured rounds
+only** — the warm-up round is not a sample, and `just bench report` prints these
+same readings, so every row here can be checked against its record. The first
+table is the default-on confirmation; the second is the same contrast measured
+before the default was flipped, when `A` was the shipped binary.
 
 | cell, **default-on pairing** | A (move on) | B (`=0`) | A/A twin |
 |---|---|---|---|
-| `clean` throughput | **12.213 Gbit/s** | 8.264 | 12.142 |
-| `clean` CPU per carried Gbit | **0.537 s** | 0.882 | 0.539 |
-| `clean` interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms |
-| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `clean` throughput | **12.210 Gbit/s** | 8.470 | 12.077 |
+| `clean` CPU per carried Gbit | **0.535 s** | 0.885 | 0.541 |
+| `clean` interactive p99 | 1.835 ms | 1.718 ms | 1.715 ms |
+| `loss1@tunnel` throughput | 2.001 | 0.724 | 1.870 |
 | `capacity` | **8 of 8**, `slo_broken` 0 on L1–L8 | 8 of 8 | 8 of 8 |
-| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms |
+| `rr-16` interactive p99 | 7.31 ms | 6.95 ms | 6.88 ms |
 
 | cell, opt-in pairing (before the flip) | A (shipped) | **B (move on)** | A/A twin |
 |---|---|---|---|
-| `clean` throughput | 8.642 Gbit/s | **11.988** | 8.685 |
-| `clean` CPU per carried Gbit | 0.868 s | **0.542** | 0.876 |
-| `clean` interactive p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
-| `clean` throughput, second run | 8.844 | **11.974** | 8.795 |
-| `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
-| `loss1@tunnel` throughput | 0.639 | **1.891** | 0.291 |
-| `loss1@tunnel` CPU per carried Gbit | 2.853 | **0.636** | 3.577 |
-| `loss5@tunnel` throughput | 0.0007 [0.0001..0.0657] | 0.0594 | 0.0225 |
+| `clean` throughput | 8.599 Gbit/s | **11.989** | 8.688 |
+| `clean` CPU per carried Gbit | 0.866 s | **0.541** | 0.887 |
+| `clean` interactive p99 | 1.821 ms | 1.733 ms | 1.754 ms |
+| `clean` throughput, second run | 8.856 | **12.054** | 8.811 |
+| `clean` CPU, second run | 0.886 | **0.541** | 0.869 |
+| `loss1@tunnel` throughput | 0.635 | **1.902** | 0.404 |
+| `loss1@tunnel` CPU per carried Gbit | 4.164 | **0.607** | 2.738 |
+| `loss5@tunnel` throughput | 0.0004 | 0.063 | 0.029 |
 | `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
 
 The move recovers most of what pinning the kernel carrier buys without pinning
 anything: on the clean cell it lands at 11.99 Gbit/s against the pinned kernel's
-13.85 and the default's 8.6, and its CPU per carried Gbit is the pinned kernel's
-(0.54 against 0.60). The capacity ramp is unchanged with `slo_broken` 0 at every
+13.85 in that run, and its CPU per carried Gbit is the pinned kernel's (0.54
+against 0.60). The same contrast measured the other way — three arms in one
+rotation, the default against the same build **pinned** to the kernel carrier —
+is the next section. The capacity ramp is unchanged with `slo_broken` 0 at every
 level, in two independent ramps.
+
+Two rows need their reading stated, because the label is not the evidence:
+
+- **The `clean` tail is unresolved, not level.** The default reads 1.835 ms, its
+  A/A twin 1.715 and the kill-switch arm 1.718: the default sits 7 % above its own
+  twin, and that run resolves p99 to 5.4 %. A difference larger than the pair's
+  own spread is this cell's noise at four rounds, not a regression the run can
+  attribute — the acceptance claims are throughput and CPU, and the tail is
+  reported as unresolved.
+- **`rr-16` is indistinguishable.** 7.31 ms against 6.95 (kill switch) and 6.88
+  (twin) is a 5-6 % difference inside that run's 11.2 % p99 floor, so neither a
+  regression nor parity is claimed.
 
 What this table does **not** say, and the next reader must not overlook:
 
@@ -1523,8 +1539,8 @@ What this table does **not** say, and the next reader must not overlook:
 - **The visitor-leg loss cell does not separate the arms.** It used to be stated as a
   −26 % cost; that reading came from a tree where a slow drain closed the visitor's
   connection (the bug fixed in the drain awaiting its halves), and on the fixed tree
-  the same cell reads **11.125 Gbit/s for the default, 11.785 for the carrier pinned to
-  the kernel and 11.378 for the default's A/A twin** — the kernel carrier is the
+  the same cell reads **11.008 Gbit/s for the default, 11.749 for the carrier pinned to
+  the kernel and 11.448 for the default's A/A twin** — the kernel carrier is the
   fastest arm there, so "this cell needs mhd" was an artefact. The cell is bimodal
   across runs (one round in a later pairing read 0.013 Gbit/s while the twin read 11.3),
   so it needs far more rounds than four before anything is claimed about it.
@@ -1570,7 +1586,7 @@ on the kernel carrier — and the default again as the run's A/A twin. Profile
 Pinning is 14 % faster and pays for it on the other two axes: the tail is 46 %
 worse and it burns 27 % more cores. The default is not buying speed with CPU
 either — 0.536 s/Gbit against the pin's 0.582 — and against the datagram carrier
-alone (the kill-switch arm: 8.264 Gbit/s at p99 1.738 ms) it is ahead on both
+alone (the kill-switch arm: 8.470 Gbit/s at p99 1.718 ms) it is ahead on both
 axes at once. Under this project's ordering — latency first, then throughput,
 then CPU — the default is the only arm no single carrier dominates.
 

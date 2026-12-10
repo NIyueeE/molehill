@@ -17,14 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the datagram carrier. The drain point is what bridges the rest: a
   connection that has proved itself bulk is stopped at a frame boundary and
   paired again on the other carrier, so the transfer finishes there. What the
-  gap still costs is measurable on the same build: the clean cell reads
-  **12.213 Gbit/s against 14.167** with the carrier pinned to the kernel, and
-  **8.264** on the datagram carrier alone — so the move recovers most of what
-  pinning buys without pinning anything, and a deployment that knows its
-  traffic is bulk can still pin `MOLEHILL_DATA_CARRIER=tcp` and take the last
-  14 %. Four rounds, directional:
-  [Benchmarks](docs/benchmarks.md#moving-a-live-stream-to-the-other-carrier-2026-12-08-this-model)
-  owns the method and the row.
+  gap still costs is measurable on the same build, in two pairings of four
+  rounds each: against its own kill switch the clean cell reads **12.210
+  Gbit/s against 8.470**, and against the same build **pinned to the kernel
+  carrier** — a separate three-arm rotation — it reads **12.197 against
+  14.167**. So the move recovers most of what pinning buys without pinning
+  anything, and a deployment that knows its traffic is bulk can still pin
+  `MOLEHILL_DATA_CARRIER=tcp` and take the last 14 %. Both are directional;
+  [Benchmarks](docs/benchmarks.md#against-a-pinned-carrier-in-one-run-2026-12-10-this-model)
+  owns the method and the rows.
 
 - The pool's **width** is where the remaining throughput is lost, not the
   carrier's speed. A session that proves itself bulk grows a kernel tunnel,
@@ -96,10 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   byte replayed. Only connections that have carried four megabytes for a full
   second are offered a move, so a short transfer never pays its drain.
   Re-measured with the move on by default against the same build with the kill
-  switch set, in one run, with the run's own A/A twin: clean **8.264 →
-  12.213 Gbit/s** and **0.882 → 0.537 s/Gbit** (the twin 12.142 / 0.539),
-  `loss1@tunnel` **0.488 → 2.789 Gbit/s** (the twin 1.865), and the capacity
-  ramp unchanged at **8 of 8** with the SLO intact at all eight levels. Against
+  switch set, in one run, with the run's own A/A twin: clean **8.470 →
+  12.210 Gbit/s** and **0.885 → 0.535 s/Gbit** (the twin 12.077 / 0.541),
+  `loss1@tunnel` **0.724 → 2.001 Gbit/s** (the twin 1.870), and the capacity
+  ramp unchanged at **8 of 8** with the SLO intact at all eight levels. Every
+  row is a median over the measured rounds; `just bench report` on the record
+  prints the same readings. Against
   the same build with the carrier **pinned** to the kernel rather than moved,
   the clean cell reads 14.167 Gbit/s at p99 2.32 ms where the default reads
   12.197 at 1.59 — the pin buys throughput and pays the tail, which is the
