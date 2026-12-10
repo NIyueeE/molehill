@@ -1250,7 +1250,7 @@ names the one key that differs and why collapsing it hides the config error.
 `just interop` reads 3 passed, 0 failed against v0.11.2 — both refusal directions
 and the unknown-dialect case.
 
-### §4.548 The l3 arm's bulk holes: a rebuild storm, and a wedge underneath (2026-12-10, open)
+### §4.548 The l3 arm's bulk holes: a rebuild storm and an unrepaired hole (2026-12-10, fixed)
 
 The release sweep's `l3` arm produced no bulk throughput on two of eighteen
 stages — `rtt100@tunnel` and `loss1@tunnel` — while control and `molehill` had
@@ -1293,23 +1293,27 @@ this needs. It also explains the 12-03 record: the storm's rebuilds were
 *accidentally* recovering wedges, which is why removing the storm makes the
 arm's shaped cells worse until the wedge itself is fixed.
 
-**The next instrument, and the shape of the fix.** The sender side already has a
-rule for this (`conn.rs`, `abandon_stuck_streams`): after [`REPAIR_LIMIT`]
-repairs without the acknowledged base moving, and no new bytes, a stream is
-named a reset — which ends the claim's data channel and lets it rebuild. The
-refusal beside it is what leaves the wedge: a repair is refused as *stuck* for a
-peer that retired the stream, and a peer that is **alive and parked on exactly
-that range** is indistinguishable by that test. The candidate is to make
-admission follow the peer's own liveness — a connection whose acknowledgements
-are still arriving has not retired anything, so a repair behind its frontier is
-admitted regardless of the budget — and to verify it on `transport-loss` (the
-harness's own drop box, no product setting) before `l3-stall`, then the sweep.
+**Cause 2, fixed in `6a74e3b`: the repair budget was refusing the one packet
+that could unblock the peer.** `REPAIR_LIMIT` refuses a stream's repair after
+sixty-four of them without the acknowledged base moving, and its premise is a
+peer that *retired* the stream (it drops what arrives and acknowledges nothing).
+A peer that keeps acknowledging is the opposite case — its reader is parked on
+exactly the range being repaired — and there the budget is a deadlock by
+construction: the repair is refused, the hole never fills, the base never moves,
+the budget never refreshes.
 
-**What the release does about it**: nothing yet. The tag waits; the sweep must
-not be re-run until a cell that carries this wedge (a) fails, and (b) passes
-after the fix, in the same profile. `l3-stall` is the cheap instrument for both
-halves: it reproduced the storm deterministically and the wedge in two runs of
-six.
+The connection now records when any acknowledgement last arrived, and a repair
+is admitted past the budget while that is inside **two seconds** (three round
+trips on the slowest path the bench shapes). The silent-peer protection is
+unchanged and still has its test; the new half is tested by asserting that a
+live peer's repairs keep being posted past the budget.
+
+**Verified on the reproducer before any sweep.** `--profile l3-stall` (clean 30 s,
+`loss5@tunnel` 120 s, `udp_throttled@tunnel` 120 s, clean 30 s) failed
+`loss5@tunnel` in two runs of two before the change and reads **4 of 4 cells
+green** after it; `--profile l3-pair` (clean, `loss1@tunnel`, clean, for both
+product arms) reads **6 of 6 green**, which is the `loss1@tunnel` shape the
+sweep failed on. The release sweep was then re-run on `6a74e3b`.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 

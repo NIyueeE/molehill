@@ -334,6 +334,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A lane whose peer is still acknowledging keeps repairing its lost range. A
+  stream's repair was refused after sixty-four of them without the acknowledged
+  base moving, which protects against a peer that retired the stream — but a peer
+  that keeps acknowledging is waiting for exactly that range, so the refusal was
+  a deadlock: the hole never filled, the base never moved, and the budget never
+  refreshed. Measured on the bench's `l3-stall` profile: a 130-byte hole parked a
+  lane's reader with bytes held, that claim's forwarding stopped for the rest of
+  the stage, and the stage carried no bulk — which is what made two of the
+  release sweep's eighteen `l3` stages produce no throughput at all. The
+  connection now records when an acknowledgement last arrived, and two seconds of
+  silence is what the budget needs before it applies.
+
 - A claim is no longer rebuilt for being *unheard from*. The recovery judges
   "every lane is fed and silent" from the peer's reported `offered` counter, and
   that counter reads as a constant zero when the peer has not reported at all —
