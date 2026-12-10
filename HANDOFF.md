@@ -1201,7 +1201,7 @@ again as the run's A/A twin. `stage` / `cost` / `clean`, four rounds,
 | throughput | 12.197 Gbit/s | **14.167** | 12.282 |
 | CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
 | interactive p99 | **1.590 ms** | 2.324 | 1.701 |
-| peak CPU cores | **6.46** | 8.20 | 6.47 |
+| cores used (mean over the window) | **6.46** | 8.20 | 6.47 |
 
 The run's verdict is `directional` for both the throughput and the tail: each
 difference clears its materiality floor and its interval excludes zero, but four

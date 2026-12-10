@@ -1565,7 +1565,7 @@ on the kernel carrier — and the default again as the run's A/A twin. Profile
 | throughput | 12.197 Gbit/s | **14.167** | 12.282 |
 | CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
 | interactive p99 | **1.590 ms** | 2.324 ms | 1.701 ms |
-| peak CPU cores | **6.46** | 8.20 | 6.47 |
+| cores used (mean over the window) | **6.46** | 8.20 | 6.47 |
 
 Pinning is 14 % faster and pays for it on the other two axes: the tail is 46 %
 worse and it burns 27 % more cores. The default is not buying speed with CPU
