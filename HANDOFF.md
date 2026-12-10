@@ -1250,6 +1250,67 @@ names the one key that differs and why collapsing it hides the config error.
 `just interop` reads 3 passed, 0 failed against v0.11.2 — both refusal directions
 and the unknown-dialect case.
 
+### §4.548 The l3 arm's bulk holes: a rebuild storm, and a wedge underneath (2026-12-10, open)
+
+The release sweep's `l3` arm produced no bulk throughput on two of eighteen
+stages — `rtt100@tunnel` and `loss1@tunnel` — while control and `molehill` had
+zero holes and the gate treats a subject arm's absence as a failure. The
+`iperf3` artifacts name the shape: `"unable to connect to server"` on one and
+`"unable to connect stream"` on the other, both after ~133 s of retries. The
+same arm's holes in the 2026-12-03 record were at *different* cells
+(`loss5@tunnel`, `udp_throttled@tunnel`), so this is not two broken stages but
+a defect that lands somewhere in the tunnel-leg half of the schedule each run.
+
+**Cause 1, fixed here: a claim rebuilt every few seconds.** The client's claim
+recovery judges "every lane is fed and silent" from the peer's reported
+`offered` counter, and `offered` reads as a constant zero when the peer has not
+reported at all — so a claim that was busy and merely not being heard from
+satisfied the window. Six rebuilds of one claim in thirty minutes on the
+sweep's log, at 12:10:26, 12:18:53, 12:33:55, 12:36:10, 12:39:22 and 12:40:19,
+each a control-channel shutdown, a re-registration and a fresh lane dial, and
+each re-pairing the visitor's streams. The fix (this commit): a lane with no
+report cannot be silent (its window is dropped), the budget is 30 s because a
+TCP stream on a lossy path legitimately stands its peer still for seconds and
+the stages that need the recovery are 120 s, the silence path spends the same
+per-claim cooldown the stall triggers do, and the verdict logs its inputs at
+DEBUG. Reproduced and re-verified on `--profile l3-stall`: the rebuilds are gone
+from `loss5@tunnel`.
+
+**Cause 2, open, and it is what still fails the cell.** With the storm gone the
+stage still carries no bulk, and the client's own DEBUG line names why:
+
+```
+mhd reader parked with bytes held stream=1 held=66 hole=Some((153258, 153258, 1, Some(153388)))
+```
+
+A 130-byte hole in an mhd stream is never repaired; the reader parks with bytes
+held behind it, and that claim's forwarding stops for the rest of the stage —
+measured: 88 000 frame events in the stage's first minute, then **4**, while
+`iperf3` spent 133 s failing to open its data streams. This is the carrier
+wedge class of `HANDOFF-archive.md` §4.339 and the "wandering wedge" thread,
+and one of the mechanisms that thread rejected (`idle_builds`) is the shape
+this needs. It also explains the 12-03 record: the storm's rebuilds were
+*accidentally* recovering wedges, which is why removing the storm makes the
+arm's shaped cells worse until the wedge itself is fixed.
+
+**The next instrument, and the shape of the fix.** The sender side already has a
+rule for this (`conn.rs`, `abandon_stuck_streams`): after [`REPAIR_LIMIT`]
+repairs without the acknowledged base moving, and no new bytes, a stream is
+named a reset — which ends the claim's data channel and lets it rebuild. The
+refusal beside it is what leaves the wedge: a repair is refused as *stuck* for a
+peer that retired the stream, and a peer that is **alive and parked on exactly
+that range** is indistinguishable by that test. The candidate is to make
+admission follow the peer's own liveness — a connection whose acknowledgements
+are still arriving has not retired anything, so a repair behind its frontier is
+admitted regardless of the budget — and to verify it on `transport-loss` (the
+harness's own drop box, no product setting) before `l3-stall`, then the sweep.
+
+**What the release does about it**: nothing yet. The tag waits; the sweep must
+not be re-run until a cell that carries this wedge (a) fails, and (b) passes
+after the fix, in the same profile. `l3-stall` is the cheap instrument for both
+halves: it reproduced the storm deterministically and the wedge in two runs of
+six.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift

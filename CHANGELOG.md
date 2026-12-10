@@ -334,6 +334,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A claim is no longer rebuilt for being *unheard from*. The recovery judges
+  "every lane is fed and silent" from the peer's reported `offered` counter, and
+  that counter reads as a constant zero when the peer has not reported at all —
+  so a busy claim on a lossy path satisfied the five-second window and was
+  rebuilt, which re-pairs every visitor stream on it. Measured on the bench's
+  release sweep: six rebuilds of one transparent claim in thirty minutes on a
+  1 %-loss tunnel leg, and two of the `l3` arm's eighteen stages carried no bulk
+  as a result. A lane with no report cannot be silent now, the window is 30 s
+  (a TCP stream on a lossy path legitimately stands its peer still for seconds,
+  and the recovery still fires inside a 120 s stage), and the silence path
+  spends the same per-claim cooldown the other stall triggers do. This is one
+  of two causes in that cell; the carrier wedge underneath it is open and
+  recorded in `HANDOFF.md` §4.548, which is why the release is not tagged.
+
 - A stream whose prologue never arrives can no longer stop a whole tunnel. The
   per-tunnel accept loop read each stream's prologue before the next stream, with
   no bound: any client that opened a stream and wrote nothing held every later
