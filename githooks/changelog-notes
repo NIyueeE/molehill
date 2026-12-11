@@ -40,7 +40,12 @@ notes="$(printf '%s\n' "$content" | awk -v prefix="$prefix" '
   index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { insec = 1; next }
   insec && /^## / { exit }
   insec { print }')"
-if ! printf '%s\n' "$notes" | grep -E '^[^#[:space:]]' >/dev/null; then
+# `awk`, not `grep`: a reader that exits at its first match gives the writer an
+# EPIPE, and under `pipefail` that fails the release for a CHANGELOG that is only
+# big enough for the race to be lost — measured on CI in the v1.0.0 run, where
+# this line failed the pre-release check with `printf: Broken pipe` while the same
+# script passed locally.
+if ! printf '%s\n' "$notes" | awk '/^[^#[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }'; then
   printf "the '## [%s]' section has no prose (headings only)\n" "$version" >&2
   exit 1
 fi
@@ -48,7 +53,7 @@ fi
 if printf '%s\n' "$content" | awk '
   /^## \[Unreleased\]/ { insec = 1; next }
   insec && /^## / { exit }
-  insec { print }' | grep -E '^[^[:space:]]' >/dev/null; then
+  insec && /^[^[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }'; then
   echo "'## [Unreleased]' still has content; move it into the dated section before tagging" >&2
   exit 1
 fi
