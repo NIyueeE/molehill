@@ -1588,6 +1588,32 @@ prime suspects, none of them yet excluded:
 * and the mhd lane state of §4.552, which the new repair now bounds but does not
   cure — a replacement lane wedges the same way under the same conditions.
 
+**The claim carried nothing at all while it failed (third run, measured).** The
+per-frame trace settles what "refuses new connections" means: during `loss5`
+(10:52:33–10:54:46) and `rate20` (10:56:30–10:58:44) claim 2402 carried **10, 2,
+0, 18, 2, 6** frames per minute on each end, while the stage before it carried
+**640 324** and the stage after it **132 512–331 439**. So it is not a claim that
+serves what it holds and refuses the rest — for two minutes it carried nothing in
+either direction, and then resumed by itself. Three candidate paths are excluded
+by the same log:
+
+* `l3 device frame unclaimed` (the drop a frame takes when the claim has no live
+  slot) fired **25** times in the whole run for claim 2402, not the thousands a
+  refusal would produce;
+* no TUN reader died (`TUN read ended` appears **zero** times on both ends), so
+  the device kept being drained;
+* no drain was in force (`peer_draining`) and no lend was pending at the time.
+
+What is left is either a frame that never reached the hub's routing at all, or one
+that reached it and was dropped by a path with **no log line**: `route_frame`'s
+`frame_info` failure is counted as a `DropReason` and returns silently, and the
+`wire_format == None` branch counts `no_channel` and returns silently too. On the
+far end, a frame that arrives on a lane and is never injected into the device has
+no trace either (`trace_frame` covers device→lane only, and the per-lane
+`injected` counter is not in any log). **Those three paths are what the next
+instrument must count** — one counter and one rate-limited line each, so a stage
+that carries nothing says where it stopped instead of leaving three answers.
+
 **And the diagnostic's own rate is not trustworthy (measured the same day).**
 The third run took **1 h 47 min** against the ~55 min the schedule needs, and the
 runner's stage-level cache release fired with the group at **13 311 MiB of
