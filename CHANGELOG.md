@@ -342,6 +342,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A carrier lane whose **acknowledged byte prefix stops moving** for fifteen
+  seconds while it holds bytes is now **ended**, so the pool replaces it instead
+  of keeping it. Such a lane is not distinguishable from a working one by
+  anything else: it stays in the claim's member set, it accepts writes, and it
+  answers keepalives, so the peer counts as alive while the claim delivers
+  nothing. Measured on a diagnostic run of the eighteen-stage schedule, one lane
+  starved for **67 s** with **14 167 453** retransmissions on one stream and the
+  application's last 13 KiB never handed to the wire at all, and nothing replaced
+  it (`HANDOFF.md` §4.552). The prefix is what separates a wedged lane from a busy
+  one: a lane in a legitimate repair storm moves it, and is never ended. A lane
+  blocked on the peer's credit is excluded too — that is the far end's reader,
+  and a fresh lane inherits the same one.
+
+- The transparent client's "every lane is fed and silent" verdict now counts the
+  frames its lanes **refused**, not only the ones they accepted. A lane's queue
+  is a burst buffer that drops what it cannot take, and it is the answer for a
+  transfer above the carrier's rate — so the accepted count stops moving exactly
+  while the claim is worst, and the verdict could not be reached in the state it
+  exists for. The verdict's own log line reports the accepted and refused counts
+  apart, because they are the same silence to the peer and different repairs
+  here.
+
 - A claim that has just been rebuilt no longer loses its only lane to the
   allocator. A rebuild throws the claim's flow table away, so "no flows,
   therefore a spare lane" describes the rebuild and not the traffic: the pool

@@ -1416,7 +1416,7 @@ its log, so the next occurrence is a reading rather than a mystery.
 Nothing about the measurements changes: the topology, the tool and the schedule
 are identical, and the cache is reclaimed in the same way for every arm.
 
-### §4.552 The l3 refusal is a late-run state, and its surface is two visitor shapes (2026-12-11, open)
+### §4.552 The l3 refusal: a claim that answers nothing while both ends read it as healthy (2026-12-11, mitigated; mechanism open)
 
 The 2026-12-11 release sweep lost two of the l3 arm's eighteen stages to
 `unable to connect to server` — `jitter` and `loss1_rate100`, 135 s of connect
@@ -1481,6 +1481,59 @@ before a stage, 0.7 before an arm), and a sample that dies leaves the
 container's own reading of the kill (`kill.txt`: the signal's name, the cgroup's
 `memory.events`, and the parent's pid — `exit -9` alone named no killer, which
 is what cost the hour in §4.551).
+
+**What the next run established, and what it did not (2026-12-11).** The same
+eighteen-stage schedule with both daemons at `RUST_LOG=molehill=debug` shows the
+state the outage needs, and it is *not* the drop line this entry first reached
+for:
+
+```
+grep "l3 frame dropped with no lane" server.log      ->  25 500 lines
+   all claim 10.99.0.1:2402, lane_absent=false, in four bursts
+   58 09:15 | 864+5688 09:16 | 9639+3849+1244 09:20-09:21 | 2756 09:29
+```
+
+`lane_absent=false` means the lane was there and its **queue was full** — and
+that is the hub's queue working as designed: 128 batches, "to absorb a burst
+while the channel is busy, not to buffer a second of traffic", so a transfer
+above the carrier's rate drops at the door and the visitor's TCP is what backs
+off. It happens on healthy bulk stages in both runs, so it is **not** evidence of
+the outage and this entry no longer claims it is.
+
+What *is* new is the lane behind it: the same windows carry `mhd stalled` lines
+on both ends — 686 on the client and 97 on the server in the first run — with
+`unsent_ms` climbing past **19 s** there and to **67 s** on the second run, where
+one lane's single stream showed **14 167 453** retransmissions while the
+application's last 13 KiB never reached the wire. That lane answers keepalives
+and accepts writes throughout, so every signal the claim above it has says the
+lane is healthy. The two fixes below therefore enforce invariants that hold
+whether or not this is the mechanism §4.552's outage ran on:
+
+1. **`mhd` ends such a lane** (`STALL_DEAD_AFTER`, fifteen seconds: above the
+   twelve this carrier has been measured to recover a genuine stall in, below the
+   twenty after which `DEAD_AFTER` would call the peer gone — which it cannot,
+   because the peer answers keepalives). The measurement is the **acknowledged
+   byte prefix**, not "nothing was sent": the 67 s lane was emitting repairs the
+   whole time, and only the prefix says whether a lane is moving. A lane blocked
+   on the peer's *credit* is excluded: that is the far end's reader and a fresh
+   lane inherits it. In the second diagnostic run, before this bound existed, one
+   lane stalled for 53 consecutive samples past fifteen seconds and none of the
+   others passed 204 ms — the state is rare and unambiguous.
+2. **The claim's silence verdict counts refused frames**, not only accepted ones.
+   `fed` stops moving exactly while a full queue refuses — the case above — so
+   the verdict could not be reached in the state it exists for. The line reports
+   `fed`/`refused` apart.
+
+**Still open.** No run has yet reproduced the 5 min 45 s outage, so its mechanism
+is *bounded and repaired*, not explained: the acceptance criterion for the
+release is the eighteen-stage schedule green end to end with no cell that cannot
+open a connection, and this entry stays open until one such run exists. Two
+measured non-defects are worth keeping: the allocator's `shortfall` is
+`talking_flows - lanes`, so a claim probed by a 20-flow/s request/response series
+(`10.99.0.1:2401` under the staged `interactive` probe) looks short for ever and
+borrows a lane from a neighbour once per `LEND_COOLDOWN` for the length of the
+stage; and a legitimate mhd stall under 1 % loss reaches `unsent_ms ≈ 7 s`, which
+is why the new bound is fifteen and not five.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 

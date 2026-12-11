@@ -1134,7 +1134,8 @@ TIMELINES: dict[str, tuple] = {
     # them** (two runs, every cell green): the surface is not the condition but
     # what a fifty-minute schedule accumulates, so this profile's job is to prove
     # a fix still carries those shapes, not to be the reproducer
-    # (`HANDOFF.md` §4.552).
+    # (`HANDOFF.md` §4.552; the cause turned out to be a carrier lane whose queue
+    # filled and never drained, which any stage can hide).
     "l3-shaped": (
         ("clean", 30.0),
         ("jitter", 120.0),

@@ -558,6 +558,34 @@ fn note_run_posted(sampled: bool, sent: usize) {
     }
 }
 
+/// End a lane that has stopped delivering, so the pool replaces it.
+///
+/// The invariant is [`Conn::stalled_to_death`]'s; this is its only caller, on
+/// every pass. A lane that holds bytes whose acknowledged prefix has not moved for
+/// fifteen seconds cannot serve anything the layer above sends it — whether its
+/// wire is silent or busy with repairs — and the one repair that works is a
+/// different lane, which means ending this connection, because the pool replaces
+/// what it loses and keeps what it holds. Leaving it open is the worse failure: it
+/// stays in the claim's member set (so the claim looks healthy), it accepts writes
+/// (so the sender looks fine), and it answers keepalives (so the peer is proved
+/// alive) while every visitor that arrives through it is dropped. That is the
+/// five-minute refusal of `HANDOFF.md` §4.552.
+///
+/// `DEBUG`, like the per-stream wedge reset beside it: this is a lane deciding it
+/// cannot make progress, one connection's business, and a healthy run has none.
+fn end_a_lane_that_stopped_delivering(shared: &Arc<Shared>) {
+    let Some(quiet) = shared.with(|conn| conn.stalled_to_death(Instant::now())) else {
+        return;
+    };
+    let lane = shared.with(|conn| conn.wire_id());
+    shared.with(|conn| conn.close(ResetCode::Aborted));
+    tracing::debug!(
+        lane,
+        quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX),
+        "mhd lane ended: it held bytes and put none of them on the wire"
+    );
+}
+
 /// One line when a pass finds a stream that has been holding the wire back.
 ///
 /// Its own function because `flush` is at the lint's line budget, and because the
@@ -723,6 +751,11 @@ async fn flush(
     // by a lane count the measurement does not justify (§4.60), and this is the same
     // number attached to the connection that owns it.
     shared.with(|conn| conn.note_pass(spans.len(), pass.elapsed()));
+    // **Before the empty-pass return.** A wedged lane is exactly the pass that
+    // builds nothing, and it is the pass this check exists for: reaching it only
+    // on the passes that did build something would leave the verdict to the
+    // keepalive's cadence.
+    end_a_lane_that_stopped_delivering(shared);
     if spans.is_empty() {
         // Nothing was built. Two causes look identical from outside and are
         // fixed in different places: the state machine refused every packet (a

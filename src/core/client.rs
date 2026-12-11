@@ -3809,7 +3809,7 @@ const CLAIM_RATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3)
 /// What a lane's peer last reported and what this end last handed it, for the
 /// claim-wide silence test.
 #[cfg(mh_l3_client)]
-type LaneSilence = (u64, u64, std::time::Instant);
+type LaneSilence = (u64, u64, u64, std::time::Instant);
 
 /// One lane's evidence in a claim's silence window.
 #[cfg(mh_l3_client)]
@@ -3829,11 +3829,27 @@ struct SilenceWindow {
     offered: Option<u64>,
     /// Packets this end has enqueued into the lane, cumulative over its life.
     fed: u64,
+    /// Packets this end **could not** enqueue into the lane, cumulative over its
+    /// life: the lane was there and refused them (a full queue), or its member
+    /// was gone.
+    ///
+    /// The second half of "this end kept handing the lane packets": a lane whose
+    /// queue is full refuses them at the door, so `fed` stops moving and a
+    /// verdict built on `fed` alone goes **blind exactly when the lane is worst**
+    /// — measured 2026-12-11, 25 500 frames of one claim refused in four bursts
+    /// across a release sweep while the claim looked healthy from both ends
+    /// (`HANDOFF.md` §4.552).
+    refused: u64,
 }
 
 /// Whether **every** lane of one claim has been fed into a void for
 /// [`CLAIM_SILENT_BUDGET`]: this end kept handing the lane packets while the
 /// peer's own `offered` counter did not move.
+///
+/// "Handing" includes the packets the lane **refused**: a full queue is the same
+/// fact as a queue that takes them and delivers nothing — the peer's counts do
+/// not move either way — and reading only the accepted ones made the verdict
+/// unreachable in precisely the state it exists for.
 ///
 /// A lane the peer has never reported is not evidence either way and keeps the
 /// verdict false; its window is dropped rather than kept, so a report that
@@ -3851,17 +3867,18 @@ fn claim_silent(
             all = false;
             continue;
         };
-        if let Some((seen_offered, seen_fed, since)) = seen.get(&window.key).copied() {
-            if offered != seen_offered || window.fed < seen_fed {
-                seen.insert(window.key, (offered, window.fed, now));
+        if let Some((seen_offered, seen_fed, seen_refused, since)) = seen.get(&window.key).copied()
+        {
+            if offered != seen_offered || window.fed < seen_fed || window.refused < seen_refused {
+                seen.insert(window.key, (offered, window.fed, window.refused, now));
                 all = false;
-            } else if window.fed == seen_fed
+            } else if (window.fed == seen_fed && window.refused == seen_refused)
                 || now.saturating_duration_since(since) < CLAIM_SILENT_BUDGET
             {
                 all = false;
             }
         } else {
-            seen.insert(window.key, (offered, window.fed, now));
+            seen.insert(window.key, (offered, window.fed, window.refused, now));
             all = false;
         }
     }
@@ -4870,6 +4887,7 @@ impl LanePool {
                     key: (endpoint, member.slot),
                     offered: member.remote.map(|remote| u64::from(remote.offered)),
                     fed: member.counters.enqueued_packets,
+                    refused: member.no_channel,
                 })
                 .collect();
             let all_silent = claim_silent(&windows, &mut silence, now);
@@ -4879,19 +4897,24 @@ impl LanePool {
             }
             // The verdict's own inputs, at one line: which slots were judged,
             // what the peer last reported for each, and how much this end had
-            // fed it. `no report` is not silence — it is a lane that cannot be
-            // judged, and a verdict made of those is the one this line exists to
-            // make impossible to reach again.
+            // fed it — accepted and refused apart, because a lane that is
+            // refusing its frames and one that is taking them into a void are
+            // the same silence and different repairs. `no report` is not silence
+            // — it is a lane that cannot be judged, and a verdict made of those
+            // is the one this line exists to make impossible to reach again.
             debug!(
                 "Claim {endpoint}: every lane fed and silent ({})",
                 windows
                     .iter()
                     .map(|window| match window.offered {
                         Some(offered) => format!(
-                            "slot {}: peer offered {offered}, fed {}",
-                            window.key.1, window.fed
+                            "slot {}: peer offered {offered}, fed {}, refused {}",
+                            window.key.1, window.fed, window.refused
                         ),
-                        None => format!("slot {}: no report, fed {}", window.key.1, window.fed),
+                        None => format!(
+                            "slot {}: no report, fed {}, refused {}",
+                            window.key.1, window.fed, window.refused
+                        ),
                     })
                     .collect::<Vec<_>>()
                     .join("; ")
@@ -6584,6 +6607,7 @@ mod tests {
             key,
             offered: None,
             fed: 1_000,
+            refused: 0,
         }];
         assert!(!claim_silent(&unreported, &mut seen, t0));
         assert!(
@@ -6592,6 +6616,7 @@ mod tests {
                     key,
                     offered: None,
                     fed: 9_000,
+                    refused: 0,
                 }],
                 &mut seen,
                 t0 + CLAIM_SILENT_BUDGET * 4
@@ -6607,6 +6632,7 @@ mod tests {
                 key,
                 offered: Some(7),
                 fed: 1_000,
+                refused: 0,
             }],
             &mut seen,
             t0
@@ -6617,6 +6643,7 @@ mod tests {
                     key,
                     offered: Some(7),
                     fed: 1_500,
+                    refused: 0,
                 }],
                 &mut seen,
                 t0 + CLAIM_SILENT_BUDGET / 2
@@ -6628,6 +6655,7 @@ mod tests {
                 key,
                 offered: Some(7),
                 fed: 2_000,
+                refused: 0,
             }],
             &mut seen,
             t0 + CLAIM_SILENT_BUDGET * 2
@@ -6639,10 +6667,51 @@ mod tests {
                 key,
                 offered: Some(8),
                 fed: 2_500,
+                refused: 0,
             }],
             &mut seen,
             t0 + CLAIM_SILENT_BUDGET * 3
         ));
+    }
+
+    /// A lane whose queue **refuses** this end's frames is as silent as one that
+    /// takes them into a void, and it is the state the verdict was blind to.
+    ///
+    /// Measured on the 2026-12-11 release sweep: one claim's frames were refused
+    /// 25 500 times in four bursts (`lane_absent=false` — the lane was there and
+    /// full) and the claim never repaired, because `fed` stops moving exactly
+    /// while the queue refuses and the verdict only read `fed`. The peer's own
+    /// counters do not move either way: from the far end a full queue and a
+    /// delivering lane's silence are the same fact (`HANDOFF.md` §4.552).
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_claim_whose_lanes_refuse_its_frames_is_silent_too() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let endpoint = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 2)), 2402);
+        let key = (endpoint, 0usize);
+        let mut seen = HashMap::new();
+        let t0 = std::time::Instant::now();
+        // Fed nothing (the queue refused it all) and the peer reporting nothing
+        // new: this is the black hole, and the refusal is the only evidence.
+        let mut refused = |fed: u64, refused: u64, at: std::time::Instant| {
+            let windows = [SilenceWindow {
+                key,
+                offered: Some(7),
+                fed,
+                refused,
+            }];
+            claim_silent(&windows, &mut seen, at)
+        };
+        assert!(!refused(0, 1_000, t0));
+        assert!(
+            !refused(0, 1_500, t0 + CLAIM_SILENT_BUDGET / 2),
+            "inside the budget a refused frame is not yet a verdict"
+        );
+        assert!(
+            refused(0, 2_000, t0 + CLAIM_SILENT_BUDGET * 2),
+            "refusals the peer never answers are silence, with nothing accepted at all"
+        );
     }
 
     /// Services start in name order, so which service starts a session — and
