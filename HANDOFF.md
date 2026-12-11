@@ -1761,6 +1761,26 @@ fixed commit twice; and a *local* pass of a hook proves nothing about the runner
 when the hook contains a pipeline whose reader can exit early — the failure mode
 is a race over buffer space, not a logic error.
 
+**The last leg is GitHub's, not ours (open at hand-off).** With the extractor
+fixed, the release reached the build matrix and every leg but one went green; the
+**aarch64 macOS** leg was cancelled twice with
+
+```
+The job was not acquired by Runner of type hosted even after multiple attempts
+Due to capacity constraints, jobs targeting macOS arm64 runners may experience
+longer queue times.
+```
+
+so no artifact was uploaded for it, and `every artifact built` failed the run with
+`the build matrix finished cancelled`. Two operational facts from it: the
+`macos-arm64-retry` leg (`if: always() && needs.macos-arm64.result == 'cancelled'`)
+**did not fire** on either cancelled attempt — it was skipped in 0 s — so the
+remedy that works is a **full** re-run of the workflow (`gh run rerun <id>`), since
+`--failed` does not revisit a job the first attempt skipped; and the fix for the
+missing artifact is capacity on GitHub's arm64 macOS pool, which no change here
+can supply. Everything on this side is done: tag `v1.0.0` pushed on `3f3886d`,
+`main` level with the branch, the record and charts committed, the chain green.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
