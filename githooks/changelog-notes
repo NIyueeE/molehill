@@ -16,6 +16,15 @@
 # local review and the release cannot drift apart, and the heading is matched
 # by literal prefix, not by a regex built from the version: a version is data,
 # not a pattern.
+#
+# **Every awk below reads a here-string, never a pipe.** An awk that stops at
+# the end of the section (`insec && /^## /`) is a short-lived reader, and a
+# `printf` writing a kilobyte-long CHANGELOG into one gets an EPIPE the moment
+# it exits: with `pipefail` that turns a correct CHANGELOG into a failed
+# release, and whether it happens depends only on how much the pipe buffer
+# absorbed. Measured twice on the v1.0.0 release run — `line 42: printf: Broken
+# pipe`, while the same script passed locally — which is why no awk in this file
+# is fed through a pipe any more.
 set -euo pipefail
 
 version="${1:-}"
@@ -28,32 +37,27 @@ prefix="## [$version] - "
 content="$(cat)"
 
 # One dated section, counted by literal prefix plus a fixed date shape.
-sections="$(printf '%s\n' "$content" | awk -v prefix="$prefix" '
+sections="$(awk -v prefix="$prefix" '
   index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { n++ }
-  END { print n + 0 }')"
+  END { print n + 0 }' <<<"$content")"
 if [ "$sections" -ne 1 ]; then
   printf "CHANGELOG.md needs exactly one dated '## [%s] - YYYY-MM-DD' section (found %s)\n" "$version" "$sections" >&2
   exit 1
 fi
 
-notes="$(printf '%s\n' "$content" | awk -v prefix="$prefix" '
+notes="$(awk -v prefix="$prefix" '
   index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { insec = 1; next }
   insec && /^## / { exit }
-  insec { print }')"
-# `awk`, not `grep`: a reader that exits at its first match gives the writer an
-# EPIPE, and under `pipefail` that fails the release for a CHANGELOG that is only
-# big enough for the race to be lost — measured on CI in the v1.0.0 run, where
-# this line failed the pre-release check with `printf: Broken pipe` while the same
-# script passed locally.
-if ! printf '%s\n' "$notes" | awk '/^[^#[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+  insec { print }' <<<"$content")"
+if ! awk '/^[^#[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }' <<<"$notes"; then
   printf "the '## [%s]' section has no prose (headings only)\n" "$version" >&2
   exit 1
 fi
 
-if printf '%s\n' "$content" | awk '
+if awk '
   /^## \[Unreleased\]/ { insec = 1; next }
   insec && /^## / { exit }
-  insec && /^[^[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+  insec && /^[^[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }' <<<"$content"; then
   echo "'## [Unreleased]' still has content; move it into the dated section before tagging" >&2
   exit 1
 fi
