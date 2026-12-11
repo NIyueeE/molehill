@@ -1612,17 +1612,29 @@ far end, a frame that arrives on a lane and is never injected into the device ha
 no trace either (`trace_frame` covers device→lane only, and the per-lane
 `injected` counter is in no log line at all).
 
-**The instrument the next run needs is INFO-level, and it is cheap.** The
-per-frame trace costs ~500 MB a stage, which is what made the third run's rate
-untrustworthy, and it is emitted by the same target as the drop lines
-(`molehill::transparent`), so `RUST_LOG` cannot keep one and drop the other. So
-the counters have to become lines instead of a trace: **per claim, once a second,
-`read` / `unclaimed` / `no_wire` / `malformed` / `enqueued` / `refused` on each
-end, plus the per-lane `injected` count.** A stage that carries nothing then says
-which column stopped, at a cadence that costs nothing and does not change what is
-being measured. Two of those six already exist as counters
-(`enqueued`, `refused`/`no_channel`) and `injected` is per lane; `read`,
-`unclaimed` and `malformed` are global today and need the per-claim split.
+**The instrument for the next run already exists, and it is INFO-level.**
+`spawn_stats_reporter` (`src/transparent/hub.rs`) prints, **once a second and at
+`INFO`**, exactly the breakdown this needs — per end (`role=client|server`):
+`forwarded`, `dropped(not_ip, malformed, unclaimed, no_channel)`, channel errors,
+`read_gap_max_ms` / `write_gap_max_ms` / `queue_wait_max_ms`, and the
+offered/forwarded rates. It is gated on `MOLEHILL_MHD_STATS=1` and needs no
+`RUST_LOG` at all, so a diagnostic can keep realistic timing (the per-frame trace
+is what made the third run's rate untrustworthy) and still say which column
+stopped:
+
+```
+wrapper:  exec env MOLEHILL_MHD_STATS=1 target/release/molehill "$@"
+```
+
+* `dropped(malformed)` climbing ⇒ the frame never parsed (format/segment);
+* `dropped(unclaimed)` climbing ⇒ no live slot, or no claim in the table;
+* `dropped(no_channel)` climbing with `lane_absent=false` ⇒ the lane's queue;
+* `forwarded` frozen while `offered_per_s > 0` ⇒ read and then lost inside;
+* `read_gap_max_ms` large ⇒ the device stopped handing frames over, and the owner
+  is the kernel or the routing rather than this tool.
+
+That is the next measurement, and it needs no code change: one eighteen-stage run
+at INFO with the switch set.
 
 **And the diagnostic's own rate is not trustworthy (measured the same day).**
 The third run took **1 h 47 min** against the ~55 min the schedule needs, and the
