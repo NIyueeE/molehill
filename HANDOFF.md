@@ -1610,9 +1610,19 @@ that reached it and was dropped by a path with **no log line**: `route_frame`'s
 `wire_format == None` branch counts `no_channel` and returns silently too. On the
 far end, a frame that arrives on a lane and is never injected into the device has
 no trace either (`trace_frame` covers device→lane only, and the per-lane
-`injected` counter is not in any log). **Those three paths are what the next
-instrument must count** — one counter and one rate-limited line each, so a stage
-that carries nothing says where it stopped instead of leaving three answers.
+`injected` counter is in no log line at all).
+
+**The instrument the next run needs is INFO-level, and it is cheap.** The
+per-frame trace costs ~500 MB a stage, which is what made the third run's rate
+untrustworthy, and it is emitted by the same target as the drop lines
+(`molehill::transparent`), so `RUST_LOG` cannot keep one and drop the other. So
+the counters have to become lines instead of a trace: **per claim, once a second,
+`read` / `unclaimed` / `no_wire` / `malformed` / `enqueued` / `refused` on each
+end, plus the per-lane `injected` count.** A stage that carries nothing then says
+which column stopped, at a cadence that costs nothing and does not change what is
+being measured. Two of those six already exist as counters
+(`enqueued`, `refused`/`no_channel`) and `injected` is per lane; `read`,
+`unclaimed` and `malformed` are global today and need the per-claim split.
 
 **And the diagnostic's own rate is not trustworthy (measured the same day).**
 The third run took **1 h 47 min** against the ~55 min the schedule needs, and the
