@@ -1702,6 +1702,16 @@ absolute terms (`loss5@tunnel` at 0.01 Gbit/s against the L4 arm's 0.38), which
 is a *throughput* statement about a 5 %-loss tunnel rather than a hole, and it is
 the benchmark page's to report, not this file's.
 
+**One cell needed the retry the method allows, and the record says so.** The
+`udp_throttled@tunnel` stage's first attempt hit the harness bound (286 s, the
+client still transferring) and its post-failure dial probe answered nothing; the
+retry carried **22.45 Gbit/s** at **0 %** UDP loss and p99 4.0 ms, and that is
+the sample the cell reports (`retried_after` keeps the first attempt's reason in
+its evidence). So the arm is 29 of 29 with **one retried cell**, which is the
+documented remedy (`AGENTS.md` §10) rather than a hole — and it is the honest
+count: a run that needs a retry on one stage in eighteen is not the same claim as
+one that never does.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
