@@ -304,7 +304,15 @@ jobs:
     needs: [macos-arm64]
     # `cancelled` is the stranded job — no runner, no step, no verdict. A real
     # failure is not retried: it is the answer.
-    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
+    #
+    # **`skipped` too, and that is measured, not defensive.** A first attempt
+    # whose runner never arrived reports `cancelled` on the job and `skipped` to
+    # its dependents, so the `cancelled`-only condition this leg shipped with
+    # never fired: on the v1.0.0 release both stranded attempts (2026-12-11,
+    # 15 m each, "not acquired by Runner of type hosted") left this job skipped
+    # in 0 s, three runs in a row. A leg whose whole purpose is the second
+    # attempt must accept both spellings of "the first one never ran".
+    if: ${{ always() && (needs.macos-arm64.result == 'cancelled' || needs.macos-arm64.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 45
     steps:
