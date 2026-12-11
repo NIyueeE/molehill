@@ -38,6 +38,7 @@ from pathlib import Path
 
 from bench import instruments as inst
 from bench import iperf, model, paths, topology
+from bench.utils import pressure
 
 HERE = Path(__file__).resolve().parent
 RR_PROBE = HERE / "probes" / "rr.py"
@@ -1889,12 +1890,23 @@ def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
     what the sample carries; the first one's reason travels in its evidence.
     """
     _label, condition, _secs, leg = stage
+    # **A long single-arm run accumulates its artifacts inside one arm**, so the
+    # arm boundary is not the only place the container's page cache can reach the
+    # group's limit: the 18-stage release timeline writes for fifty minutes on one
+    # arm, and the sample that dies is the instrument, not the path
+    # (`HANDOFF.md` §4.551). The stage boundary is the cheap moment to drop it —
+    # the leg is about to be re-shaped and re-dialled anyway.
+    released = pressure.release(
+        threshold=pressure.STAGE_THRESHOLD, why=f"before stage {_label}"
+    )
     # The stage's own leg: a schedule that shapes the visitor for one stage and
     # the tunnel for the next is two experiments in one run, and imposing both on
     # the run's leg would silently measure the second as a repeat of the first.
     ctx.topo.set_condition(leg, model.CONDITIONS[condition])
     with _RestoresCondition(ctx, leg):
         cell = _measure_stage(ctx, stage, params, logs)
+        if released is not None:
+            cell.evidence["page_cache_released"] = released
         # What the instrument said, whether it took the whole cell down with it or
         # only `throughput_gbps`: a stage measured leniently still deserves the
         # number it lost, and the reason to retry is the instrument's, not the
@@ -1906,7 +1918,7 @@ def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
         # **What the path looks like at the moment it failed**, before the retry
         # changes it: whether the tool still answers on the port it just failed to
         # carry on. A stage that fails and is still reachable is a carrier that
-        # stopped forwardting; one that is unreachable is a tool that died or a
+        # stopped forwarding; one that is unreachable is a tool that died or a
         # listener that went away, and the two want different investigations.
         cell.evidence["reachable_after_failure"] = wait_dial_port(
             ctx, topology.IPERF_PORT, 5.0
@@ -1921,6 +1933,8 @@ def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
             again.evidence["reachable_after_failure"] = cell.evidence[
                 "reachable_after_failure"
             ]
+        if "page_cache_released" in cell.evidence:
+            again.evidence["page_cache_released"] = cell.evidence["page_cache_released"]
         return again
 
 

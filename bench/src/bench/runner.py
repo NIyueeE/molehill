@@ -45,6 +45,7 @@ from bench import analysis, hostinfo, model, paths, topology, workloads
 from bench import instruments as inst
 from bench.targets import adapter_for, peer_version
 from bench.targets.base import DeploymentContext, Ports
+from bench.utils import pressure
 
 #: The results file's schema version. It changes when the *shape* of a file
 #: changes — the analysis version (`method.analysis_version`) covers the
@@ -697,58 +698,6 @@ def _log(*a) -> None:
     print(*a, flush=True)
 
 
-def _release_page_cache() -> None:
-    """Drop the filesystem's page cache before an arm, and say what it freed.
-
-    Not a measurement knob: the topology, the tool and the schedule are
-    untouched. It exists because **the run's own artifacts pin the container's
-    memory limit**. Measured 2026-12-11: `memory.current` reached 13.18 GB of a
-    13.96 GB cgroup limit with **12.0 GB of it page cache** — 29 GB of logs and
-    per-sample artifacts written under the work directory — and the kernel then
-    killed the largest process in the group for an anonymous-memory spike. That
-    process is the sample's `iperf3`, so the record showed `exit -9` on cells
-    whose path was fine, on the *control* arm as readily as on the product
-    (`HANDOFF.md` §4.551). The same cell that had been dying at 126 s read
-    `exit 0` in 152.07 s once the cache was dropped.
-
-    Best effort and silent when it cannot run: a bench that is not root simply
-    does not drop anything, and the failure it prevents is reported by the retry
-    in `workloads` instead.
-    """
-    current = None
-    limit = None
-    with contextlib.suppress(OSError, ValueError):
-        current = Path("/sys/fs/cgroup/memory.current").read_text().strip()
-        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-    # Only when it is actually a problem: dropping a cache that is nowhere near
-    # the limit costs every later process start its cold pages, and the arms are
-    # timed.
-    near_limit = (
-        current is not None
-        and limit is not None
-        and limit.isdigit()
-        and int(current) >= int(limit) * 7 // 10
-    )
-    if not near_limit:
-        return
-    sync = shutil.which("sync")
-    if sync:
-        with contextlib.suppress(OSError):
-            subprocess.run([sync], check=False, timeout=30)
-    with contextlib.suppress(OSError):
-        Path("/proc/sys/vm/drop_caches").write_text("3\n")
-    after = None
-    with contextlib.suppress(OSError, ValueError):
-        after = Path("/sys/fs/cgroup/memory.current").read_text().strip()
-    if current is not None and after is not None:
-        before_mib = int(current) // (1 << 20)
-        after_mib = int(after) // (1 << 20)
-        _log(
-            "bench: page cache released before this arm "
-            f"(cgroup memory {before_mib} MiB -> {after_mib} MiB)"
-        )
-
-
 def run_campaign(camp: Campaign) -> dict:
     args = camp.args
     _log(f"bench: profile {camp.profile_name} — {camp.profile['what']}")
@@ -772,7 +721,9 @@ def run_campaign(camp: Campaign) -> dict:
             f"{' -> '.join(a.id for a in order)}"
         )
         for arm in order:
-            _release_page_cache()
+            pressure.release(
+                threshold=pressure.ARM_THRESHOLD, why=f"before arm {arm.id}"
+            )
             samples = arm_turn(camp, arm, rnd, warmup)
             camp.results["samples"].extend(samples)
             camp.save()
