@@ -1853,6 +1853,11 @@ INSTRUMENT_FAILURE_REASONS = (
     "connection refused",
     "port may not be available",
     "unable to receive cookie",
+    # A sample the kernel killed (SIGKILL) carried nothing: `exit -9` is the
+    # container's memory limit or a supervisor, never the arm (`HANDOFF.md`
+    # §4.551). The runner drops page cache before each arm so it should not
+    # happen at all; this covers the spike inside an arm.
+    "exit -9",
 )
 
 
