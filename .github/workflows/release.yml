@@ -117,7 +117,7 @@ jobs:
             cross: false
             # Full default feature set: static musl binary.
             # Used as the linux/amd64 container image artifact.
-            features: server,client,noise,hot-reload,multiplex,kcp,transparent
+            features: server,client,noise,hot-reload,multiplex,mhd,transparent
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             exe: molehill
@@ -130,7 +130,7 @@ jobs:
             # image artifact is feature-consistent with linux/amd64. Built on
             # an arm64 runner, so its tests run natively instead of under
             # qemu.
-            features: server,client,noise,hot-reload,multiplex,kcp,transparent
+            features: server,client,noise,hot-reload,multiplex,mhd,transparent
           - os: ubuntu-latest
             target: arm-unknown-linux-musleabi
             exe: molehill
@@ -148,14 +148,11 @@ jobs:
             features: embedded
 
           # Native runner per architecture: the x86_64 leg is not a
-          # cross-build run on an arm64 host.
+          # cross-build run on an arm64 host. The arm64 macOS leg is its own job
+          # below — it is the one whose runner pool GitHub does not guarantee,
+          # so it carries an automatic second attempt.
           - os: macos-26-intel
             target: x86_64-apple-darwin
-            exe: molehill
-            cross: false
-
-          - os: macos-26
-            target: aarch64-apple-darwin
             exe: molehill
             cross: false
 
@@ -223,6 +220,14 @@ jobs:
           files: target/${{ matrix.target }}/release/${{ matrix.exe }}
           args: -q --best --lzma
 
+      - name: Smoke test the packed binary
+        # The build's own smoke test ran before UPX. Compression is optional
+        # (hence `continue-on-error` above), but a packed binary that will not
+        # start must fail the leg rather than ship.
+        if: startsWith(matrix.os, 'ubuntu') && matrix.cross == false
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.exe }} --help
+
       - name: Package
         shell: bash
         run: |
@@ -248,9 +253,122 @@ jobs:
             molehill-*.zip
           if-no-files-found: error
 
+  # **The arm64 macOS artifact, with one automatic second attempt.** A queued
+  # job whose runner never arrives is cancelled before it starts — that is not
+  # a verdict about the artifact, and no step inside the job can retry it
+  # because the job never ran. Nothing is weakened: the attempt that produced
+  # no result is repeated, and an attempt that ran and failed fails the
+  # release. Measured on 2026-12-04: the arm64 pool cancelled every attempt
+  # through US business hours while the Intel pool ran each time (HANDOFF.md,
+  # "a stranded leg"). Both attempts call the same
+  # `.github/actions/macos-arm64`, so the repeat cannot drift from what it
+  # repeats.
+  macos-arm64:
+    name: build aarch64-apple-darwin
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/macos-arm64
+        with:
+          cache-key: aarch64-apple-darwin-release
+          profile: release
+
+      - name: Package
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          name="molehill-${tag}-aarch64-apple-darwin"
+          mkdir -p "$name"
+          cp "target/aarch64-apple-darwin/release/molehill" "$name/"
+          # A release artifact carries its licence and both READMEs: fail here
+          # rather than publish an archive without them.
+          cp LICENSE README.md README.zh.md "$name/"
+          tar czf "${name}.tar.gz" "$name"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aarch64-apple-darwin
+          path: |
+            molehill-*.tar.gz
+            molehill-*.zip
+          if-no-files-found: error
+
+  macos-arm64-retry:
+    name: build aarch64-apple-darwin (second attempt)
+    needs: [macos-arm64]
+    # `cancelled` is the stranded job — no runner, no step, no verdict. A real
+    # failure is not retried: it is the answer.
+    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/macos-arm64
+        with:
+          cache-key: aarch64-apple-darwin-release
+          profile: release
+
+      - name: Package
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          name="molehill-${tag}-aarch64-apple-darwin"
+          mkdir -p "$name"
+          cp "target/aarch64-apple-darwin/release/molehill" "$name/"
+          cp LICENSE README.md README.zh.md "$name/"
+          tar czf "${name}.tar.gz" "$name"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aarch64-apple-darwin
+          path: |
+            molehill-*.tar.gz
+            molehill-*.zip
+          if-no-files-found: error
+
+  # One name for "every artifact exists", so the three publishing jobs state a
+  # single dependency instead of repeating the retry's outcome. Nothing is
+  # published unless both the matrix and the arm64 macOS leg produced their
+  # archives: a partial release is worse than a late one.
+  artifacts:
+    name: every artifact built
+    needs: [build, macos-arm64, macos-arm64-retry]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every leg produced its artifact
+        env:
+          MATRIX: ${{ needs.build.result }}
+          MACOS: ${{ needs.macos-arm64.result }}
+          MACOS_RETRY: ${{ needs.macos-arm64-retry.result }}
+        run: |
+          set -euo pipefail
+          if [ "$MATRIX" != success ]; then
+            echo "::error::the build matrix finished $MATRIX"
+            exit 1
+          fi
+          # Satisfied by either attempt: the retry only ever runs for one that
+          # produced no result at all.
+          if [ "$MACOS" != success ] && [ "$MACOS_RETRY" != success ]; then
+            echo "::error::macOS arm64: first attempt $MACOS, second attempt $MACOS_RETRY"
+            exit 1
+          fi
+          echo "every leg produced its artifact (matrix $MATRIX, macOS arm64 $MACOS/$MACOS_RETRY)"
+
   release:
     name: Create GitHub Release
-    needs: build
+    needs: artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -277,7 +395,12 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS 2>/dev/null || true
+          # One archive per artifact leg (ten: the nine-leg matrix plus the
+          # arm64 macOS job). A missing one has
+          # to fail here — before the release exists — rather than leave a list
+          # that verifies whatever happened to be there.
+          test "$(ls -1 *.tar.gz *.zip | wc -l)" -eq 10
+          sha256sum *.tar.gz *.zip > SHA256SUMS
 
       # Published directly — there is no draft stage. The human checkpoint is
       # the tag push itself (AGENTS.md §5): the local pre-tag review
@@ -297,7 +420,7 @@ jobs:
 
   docker:
     name: Publish to GHCR (scratch image from build artifacts)
-    needs: build
+    needs: artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -347,7 +470,7 @@ jobs:
 
   publish-crate:
     name: Publish to crates.io
-    needs: build
+    needs: artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

@@ -42,7 +42,7 @@ from bench import instruments as inst
 from bench.targets import adapter_for, peer_version
 from bench.targets.peers import PEERS
 from bench.targets.peers import main as peers_main
-from bench.utils import interop, udp_stress
+from bench.utils import interop, observe, phases, udp_stress
 
 HERE = paths.PACKAGE_DIR
 
@@ -68,6 +68,21 @@ def cmd_list(args) -> int:
             f"  {name:<12} kind={arm.kind:<8} "
             f"carrier={arm.data_carrier or '-':<5} "
             f"pool_cap={arm.pool_cap or 'default':<8} txqueuelen={arm.txqueuelen}"
+        )
+    print("\ntimelines (a staged schedule is the run's coverage contract):")
+    for name in model.TIMELINES:
+        stages = model.timeline_for(name)
+        print(
+            f"  {name:<8} {len(stages)} stages, "
+            f"{sum(hold for _, hold, _ in stages):.0f}s of holds, "
+            f"legs: {', '.join(sorted({leg for _, _, leg in stages}))}"
+        )
+        print(
+            "      "
+            + " -> ".join(
+                condition if leg == model.DEFAULT_LEG else f"{condition}@{leg}"
+                for condition, _, leg in stages
+            )
         )
     print("\nprofiles (a profile is a time budget with a method attached):")
     for name, profile in model.PROFILES.items():
@@ -169,14 +184,12 @@ def cmd_compare(args) -> int:
 
 
 def cmd_plot(rest: list[str]) -> int:
-    """Render charts/tables, importing matplotlib only when asked for."""
-    try:
-        # Lazy on purpose: the model runs without the plot extra installed.
-        from bench import plot  # noqa: PLC0415
-    except ImportError as exc:
-        print(f"bench plot: matplotlib is unavailable ({exc})", file=sys.stderr)
-        print("run it through the project extra: just bench plot ...", file=sys.stderr)
-        return 1
+    """Render charts/tables; the backend is bound by `plot.main` on first use."""
+    # Local on purpose: `plot` is the output surface, not part of a run, so a
+    # campaign never loads it — and it imports nothing from matplotlib until a
+    # figure is asked for, which is what keeps the model free of the plot extra.
+    from bench import plot  # noqa: PLC0415 - loaded only when a chart is wanted
+
     return plot.main(rest)
 
 
@@ -222,6 +235,14 @@ def cmd_mux(rest: list[str]) -> int:
     ).returncode
 
 
+def cmd_phases(rest: list[str]) -> int:
+    return phases.main(rest)
+
+
+def cmd_observe(rest: list[str]) -> int:
+    return observe.main(rest)
+
+
 #: Tools that keep their own command line. Dispatch happens before the model's
 #: parser, so their `--help` is the tool's, not the dispatcher's.
 UTILITY_COMMANDS = {
@@ -232,6 +253,8 @@ UTILITY_COMMANDS = {
     "l3": cmd_l3,
     "l3-census": cmd_l3_census,
     "mux": cmd_mux,
+    "phases": cmd_phases,
+    "observe": cmd_observe,
 }
 
 
@@ -536,6 +559,40 @@ def _check_arms(c: Checker) -> None:
             spec = f"id={kind},txqueuelen={model.DEEP_TXQUEUELEN}"
             parsed = model.parse_arm_spec(spec)
             c.equal(f"arm spec {kind} txqueuelen", parsed.txqueuelen, 10000)
+    # **The tables the release notes are pasted from.** A scenario with one cell
+    # writes it with an empty name, and the table has to label the column with the
+    # scenario while looking the reading up under the name the record stored — the
+    # two were one value, and the half-close table printed `-` for every arm while
+    # the record carried 65 536 bytes (`HANDOFF.md` §4 I). The check renders a
+    # synthetic record, so it costs nothing and cannot drift from the file format.
+    # Imported here, not at module level: `plot` is the output surface and a run
+    # never needs it. Its tables are pure — the backend is bound on first use by
+    # the figures — so this needs no plot extra.
+    from bench import plot  # noqa: PLC0415 - the output surface, not the model
+
+    synthetic = plot.Run(
+        results={"samples": []},
+        meta={
+            "arms": [{"id": "a"}],
+            "scenarios": [{"id": "half-close", "headline": "half_close_bytes"}],
+        },
+        summary={
+            "cells": [
+                {
+                    "scenario": "half-close",
+                    "cell": "",
+                    "arms": {"a": {"metrics": {"half_close_bytes": {"median": 65536}}}},
+                }
+            ]
+        },
+    )
+    table = "\n".join(plot.headline_section(synthetic))
+    c.check(
+        "a single-cell scenario's table reads its own value",
+        "| a | 65536 |" in table,
+        table,
+    )
+
     # A carrier is *not* an arm key (the product chooses one at runtime, so the
     # contrast is the `udp_blocked` condition); the *shape* is derived from the
     # service type (a forwarding service multiplexes, a claim never does), so an
@@ -573,8 +630,8 @@ def _check_arms(c: Checker) -> None:
     )
     c.check(
         "arm spec refuses a carrier key",
-        _refused(model.parse_arm_spec, "id=l3,force_carrier=kcp"),
-        "force_carrier=kcp was accepted (the carrier is chosen at runtime)",
+        _refused(model.parse_arm_spec, "id=l3,force_carrier=mhd"),
+        "force_carrier=mhd was accepted (the carrier is chosen at runtime)",
     )
     c.check(
         "unknown arm key is refused",
@@ -1375,6 +1432,65 @@ def _check_probes(c: Checker) -> None:
         "a threshold at or below the budget makes one unanswered attempt a wedge",
     )
 
+    # The staged probe set is declared once, in `model.STAGED_SERIES`, and every
+    # name in it must be a mode the probe actually implements: a name the probe
+    # does not know would start a process that exits immediately, and the stage
+    # would then report a series that produced nothing rather than a typo.
+    c.check(
+        "every staged series is a mode the probe implements",
+        set(model.STAGED_SERIES) <= set(series.MODES),
+        f"declared {sorted(model.STAGED_SERIES)}, probe has {sorted(series.MODES)}",
+    )
+    c.check(
+        "the staged scenarios start every series by default",
+        all(
+            tuple(model.SCENARIOS[name].params.get("series", ()))
+            == tuple(model.STAGED_SERIES)
+            for name in ("timeline", "soak", "cost")
+        ),
+        "a staged scenario that defaults to fewer series cannot be gated",
+    )
+    # A subset is a diagnostic, and both ways of naming a bad one are refused
+    # before a namespace is created. The empty list is the one that looks
+    # harmless: it starts no probe at all and every metric reads absent.
+    for refused in (
+        {"series": ("interactive", "churnn")},
+        {"series": ()},
+    ):
+        try:
+            workloads.staged_series(refused)
+            ok = False
+        except SystemExit:
+            ok = True
+        c.check(
+            f"a staged run refuses series {refused['series']!r}",
+            ok,
+            "a bad probe set must fail before the run, not measure nothing",
+        )
+    c.check(
+        "a staged run with no series named starts all of them",
+        workloads.staged_series({}) == tuple(model.STAGED_SERIES),
+        str(workloads.staged_series({})),
+    )
+
+    # A stage that dialed bulk and moved no byte is a failure, not a fast stage.
+    # This is the hole §4.49 found five times in six: the emptiest stage reports
+    # `ok=True` with `throughput_gbps: 0.0` and its latency is the best of the run.
+    for streams, carried, want in (
+        (4, 0.0, True),
+        (4, 0.001, False),
+        (4, 0.0197, False),  # `rate20` carrying its shaper: not a failure
+        (0, 0.0, False),  # a run that asked for no bulk cannot fail for having none
+        (4, None, False),  # a typed absence carries its own reason
+    ):
+        got = workloads._carried_nothing(streams, {"throughput_gbps": carried})
+        c.check(
+            f"a stage with {streams} stream(s) at {carried} Gbit/s is "
+            f"{'a failure' if want else 'not a failure'}",
+            got == want,
+            f"got {got}",
+        )
+
 
 #: What [`_check_wedges`]'s silent sample must report: two unanswered attempts,
 #: the first starting at 105.0 and the last ending at 115.6 — so a silence is
@@ -1382,6 +1498,131 @@ def _check_probes(c: Checker) -> None:
 #: samples around it (which would be 5.1 or 10.5 and would read as a different
 #: metric's answer).
 WEDGE_SAMPLE_SPAN_S = 10.6
+
+
+#: The staged-series selfcheck's own sample values. Named because they are
+#: *compared*: a bare literal inside a check is a number whose meaning a reader
+#: has to reconstruct from the sample it was planted in.
+SERIES_INTERACTIVE_MS = 4.0
+SERIES_DATAGRAM_MS = 900.0
+SERIES_CHURN_SETUP_MS = 700.0
+SERIES_CHURN_CONNECT_MS = 1.0
+SERIES_CHURN_ECHO_MS = 699.0
+SERIES_CHURN_OFFERED_PER_S = 16
+#: A window in which every attempt failed: the error rate is total.
+SERIES_TOTAL_ERROR_PCT = 100.0
+
+
+def _check_staged_series(c: Checker) -> None:
+    """A staged cell's numbers come from the series that owns them, and only it.
+
+    Two mistakes this pins, both of which happened:
+
+    1. **pooling the series.** `rtt_p99_ms` is the interactive series' own
+       percentile. Handing churn's or the datagram probe's `rtt_ms` samples to
+       the same computation produces a number no metric declares, and the
+       agreement of such a number with a cell's reading is then a coincidence
+       (HANDOFF §4.39).
+    2. **an unmeasured window read as a measurement.** A window with no sample
+       has no error rate, no percentile and no SLO verdict; a window in which
+       every attempt failed has a total error rate and no percentile. Writing
+       `0.0` for either turns "nothing arrived" into "everything was fine".
+    """
+    span = workloads.Span(
+        since=0.0,
+        seconds=10.0,
+        params={"churn_per_s": SERIES_CHURN_OFFERED_PER_S},
+    )
+    all_series = tuple(model.STAGED_SERIES)
+
+    def sample(metric: str, value: float, **extra) -> dict:
+        return {"t": 1.0, "metric": metric, "v": value} | extra
+
+    # One sample from each series: only the interactive one may reach the p99.
+    interaction = [sample("rtt_ms", SERIES_INTERACTIVE_MS)]
+    datagrams = [sample("rtt_ms", SERIES_DATAGRAM_MS)]
+    churn = [
+        sample(
+            "setup_ms",
+            SERIES_CHURN_SETUP_MS,
+            connect_ms=SERIES_CHURN_CONNECT_MS,
+            echo_ms=SERIES_CHURN_ECHO_MS,
+        )
+    ]
+    metrics, evidence, _ = workloads._stage_metrics(
+        interaction, datagrams, churn, span, all_series
+    )
+    c.equal(
+        "a staged p99 is the interactive series' own",
+        metrics["rtt_p99_ms"],
+        SERIES_INTERACTIVE_MS,
+    )
+    c.check(
+        "neither a datagram nor a churn sample can reach the staged p99",
+        metrics["rtt_p99_ms"] not in (SERIES_DATAGRAM_MS, SERIES_CHURN_SETUP_MS),
+        f"p99 {metrics['rtt_p99_ms']}",
+    )
+    c.check(
+        "the churn series states its own shape as evidence",
+        (evidence["churn_setup"] or {}).get("p99") == SERIES_CHURN_SETUP_MS
+        and (evidence["churn_echo"] or {}).get("max") == SERIES_CHURN_ECHO_MS,
+        str(evidence["churn_setup"]),
+    )
+
+    # An empty window: nothing measured, nothing invented.
+    empty, _, absent = workloads._stage_metrics([], [], [], span, all_series)
+    c.equal("an empty window has no error rate", empty["rtt_error_rate_pct"], None)
+    c.equal("an empty window has no p99", empty["rtt_p99_ms"], None)
+    c.equal(
+        "an empty window has no SLO verdict",
+        workloads._breaks_slo(empty),
+        None,
+    )
+    c.check(
+        "an empty window is absent with a reason, not absent silently",
+        bool(absent),
+        str(absent),
+    )
+
+    # Every attempt failed: the error rate is total, the percentile is not
+    # invented, and the absence names the attempts.
+    failed = [sample("error", 1, why="TimeoutError: timed out") for _ in range(3)]
+    broken, _, broken_absent = workloads._stage_metrics(
+        failed, [], [], span, all_series
+    )
+    c.equal(
+        "a fully failed window is all errors",
+        broken["rtt_error_rate_pct"],
+        SERIES_TOTAL_ERROR_PCT,
+    )
+    c.equal("a fully failed window has no p99", broken["rtt_p99_ms"], None)
+    c.check(
+        "a fully failed window's absence names the attempts",
+        "failed" in str(broken_absent.get("rtt_p99_ms", "")),
+        str(broken_absent),
+    )
+
+    # A run that started only some series reports the others as absent, and a
+    # churn rate it never offered never appears.
+    churn_only = ("churn",)
+    _, only_evidence, only_absent = workloads._stage_metrics(
+        [], [], churn, span, churn_only
+    )
+    c.check(
+        "a run without the interactive series says so",
+        "not started" in str(only_absent.get("rtt_p99_ms", "")),
+        str(only_absent),
+    )
+    interactive_only, _, _ = workloads._stage_metrics(
+        interaction, [], [], span, ("interactive",)
+    )
+    c.check(
+        "a run without the churn series reports no churn rate",
+        interactive_only["churn_per_s"] is None
+        and only_evidence["churn_offered_per_s"] == SERIES_CHURN_OFFERED_PER_S
+        and only_evidence["churn_setup"]["n"] == 1,
+        str(only_evidence.get("churn_offered_per_s")),
+    )
 
 
 def _check_wedges(c: Checker) -> None:
@@ -1419,6 +1660,95 @@ def _check_wedges(c: Checker) -> None:
         "a silence is reported even when the attempts around it answered",
         inst.wedges(silent[1:])["count"] == 1,
         "the run starts at the first failure, not at the first attempt",
+    )
+    # **Where it was.** The count and the length cannot say whether the tool failed
+    # on a stage it was measured on or spent the stretch between two stages adapting,
+    # and reading the two as one number sent an investigation to the wrong stage
+    # three sweeps in a row (`HANDOFF.md` §4 I.2).
+    span = (wedged.get("spans") or [{}])[0]
+    # The run's own edges: the first failure's start and the last one's end.
+    first, last = silent[2]["started_at"], silent[3]["t"]
+    c.check(
+        "a silence carries the stretch of the series it covered",
+        span.get("start") == first and span.get("end") == last,
+        f"span {span} (want {first} -> {last})",
+    )
+    inside = workloads.Cell(
+        "clean", ok=True, evidence={"window_start": 104.0, "window_end": 120.0}
+    )
+    later = workloads.Cell(
+        "loss5", ok=True, evidence={"window_start": 130.0, "window_end": 140.0}
+    )
+    placed = workloads._place_silences(wedged["spans"], [inside, later])
+    c.check(
+        "a silence inside a stage is attributed to that stage",
+        bool(placed) and placed[0]["where"] == "inside clean",
+        f"placed {placed}",
+    )
+    between = workloads._place_silences(wedged["spans"], [later])
+    c.check(
+        "a silence before every stage is attributed to the boundary, not to a stage",
+        bool(between) and between[0]["where"] == "between the start and loss5",
+        f"placed {between}",
+    )
+    # **The verdict follows the location.** A silence inside a stage is the tool on a
+    # path it was measured on and fails the run; the same silence between two stages is
+    # the harness changing the path and is reported only, because judging it made the
+    # axis a coin flip (`HANDOFF.md` §4 I.2).
+    placed_record = {
+        "samples": [
+            {
+                "arm": "molehill",
+                "cell": "run",
+                "scenario": "timeline",
+                "evidence": {"wedge_spans": placed},
+            }
+        ]
+    }
+    summary = {
+        "scenario": "timeline",
+        "arms": {
+            "molehill": {
+                "metrics": {
+                    "wedge_count": {"median": 1},
+                    "wedge_max_s": {"median": 15.0},
+                }
+            }
+        },
+    }
+    said: list = []
+    inside_failures = analysis._judge_wedges(placed_record, summary, "molehill", said)
+    c.check(
+        "a silence inside a stage fails the run",
+        len(inside_failures) == 1 and "inside a stage" in inside_failures[0],
+        f"failures {inside_failures}",
+    )
+    beside_record = {
+        "samples": [
+            {
+                "arm": "molehill",
+                "cell": "run",
+                "scenario": "timeline",
+                "evidence": {"wedge_spans": between},
+            }
+        ]
+    }
+    said = []
+    beside_failures = analysis._judge_wedges(beside_record, summary, "molehill", said)
+    c.check(
+        "a silence between two stages is reported, not judged",
+        beside_failures == [] and any("between stages" in line for line in said),
+        f"failures {beside_failures}, said {said}",
+    )
+    legacy = {
+        "samples": [
+            {"arm": "molehill", "cell": "run", "scenario": "timeline", "evidence": {}}
+        ]
+    }
+    c.check(
+        "a record without locations keeps the verdict it always had",
+        len(analysis._judge_wedges(legacy, summary, "molehill", [])) == 1,
+        "an unknown location is not an excuse",
     )
 
 
@@ -1598,6 +1928,222 @@ def _check_qdisc_parse(c: Checker) -> None:
     )
 
 
+def _check_series_argv(c: Checker) -> None:
+    """A profile's churn payload reaches the probe; the SLO's series keep theirs."""
+    chatty = {"churn_per_s": 200, "churn_size": 8192}
+    churn = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, chatty)
+    c.equal("the churn series carries the profile's payload", churn[-1], "8192")
+    c.equal("the churn series carries the profile's rate", churn[-3], "200")
+    interactive = workloads._series_argv(
+        "interactive", "10.10.0.254:2334", 60.0, chatty
+    )
+    c.equal(
+        "the interactive series keeps the ping's size whatever the churn does",
+        interactive[-1],
+        "64",
+    )
+    default = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, {})
+    c.equal("a profile that says nothing measures 64 B", default[-1], "64")
+
+
+def _check_carrier_evidence(c: Checker) -> None:
+    """The carrier instrument reads a decision the way the daemon wrote it.
+
+    The lines are the real ones from a release run's `client.log`: a pool
+    established on mhd, a fallback at a stage's first second, the reap and the
+    repair that followed, and the reachability line that put the endpoint back.
+    The window covers the last three, so the instrument has to replay the
+    establishment (outside it) to answer the window's starting state.
+    """
+
+    def stamp_line(*parts: str) -> str:
+        return "".join(parts)
+
+    log = Path(tempfile.mkdtemp(prefix="bench-carrier-")) / "client.log"
+    lines = [
+        stamp_line(
+            "2026-12-03T09:00:00.000000Z  INFO  pool-stats: tunnel pool established ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" tunnels=4 established=4',
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295161Z  INFO  mhd could not be established to ",
+            "10.10.0.254:2400 (the lane is gone); using TCP for it and retrying ",
+            "mhd in 60s.",
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295195Z  INFO  pool-stats: tunnel pool reaped ",
+            'dead tunnels pool=session:10.10.0.254:2400 carrier="mhd" ',
+            'reason="dead" from=4 to=3',
+        ),
+        stamp_line(
+            "2026-12-03T09:30:57.546271Z  INFO  pool-stats: tunnel pool repaired ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" reason="repair" ',
+            "from=3 to=4",
+        ),
+        stamp_line(
+            "2026-12-03T09:31:00.000000Z  INFO  mhd is reachable again at ",
+            "10.10.0.254:2400; using it",
+        ),
+        stamp_line(
+            "2026-12-03T09:29:00.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=10 held_mean_ms="2.5" ',
+            'held_max_ms="12.0"',
+        ),
+        stamp_line(
+            "2026-12-03T09:29:01.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=30 held_mean_ms="4.5" ',
+            'held_max_ms="20.0"',
+        ),
+        stamp_line(
+            "2026-12-03T09:40:00.000000Z  INFO  mhd lane handshake completed lane=9"
+        ),
+    ]
+    log.write_text("\n".join(lines) + "\n")
+
+    def epoch(stamp: str) -> float:
+        value = inst._epoch(stamp)
+        if value is None:
+            raise ValueError(f"unparsable stamp {stamp!r}")
+        return value
+
+    since = epoch("2026-12-03T09:28:50.000000")
+    until = epoch("2026-12-03T09:31:30.000000")
+    evidence = inst.carrier_events([log], since, until)
+    c.equal(
+        "carrier: the endpoint's state before the window is replayed",
+        evidence["endpoint_carrier"]["start"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: a reachability event puts the endpoint back",
+        evidence["endpoint_carrier"]["end"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: the window's own events are counted by kind",
+        evidence["events"],
+        {"fallback": 1, "reachable": 1},
+    )
+    c.equal(
+        "carrier: a line after the window is not counted",
+        evidence["lines"],
+        6,
+    )
+    # The end-to-end outcome per carrier: the window's streams and how long they
+    # were held, weighted by their count rather than by the per-second means.
+    c.equal(
+        "carrier: streams that ended are summed per carrier",
+        evidence["stream_ms"]["mhd"]["done"],
+        40,
+    )
+    c.equal(
+        "carrier: the mean hold is weighted over the window",
+        evidence["stream_ms"]["mhd"]["mean_ms"],
+        round((10 * 2.5 + 30 * 4.5) / 40, 3),
+    )
+    c.equal(
+        "carrier: the longest hold is the window's own",
+        evidence["stream_ms"]["mhd"]["max_ms"],
+        20.0,
+    )
+    # 160 s of window, 40 streams: the rate is the measurement (see `carrier_events`).
+    c.equal(
+        "carrier: the completion rate is per second of the window",
+        evidence["stream_ms"]["mhd"]["rate_s"],
+        round(40 / 160.0, 1),
+    )
+    c.equal(
+        "carrier: the pool's size is replayed to both window edges",
+        evidence["pools"]["session:10.10.0.254:2400"]["mhd"],
+        {"start": 4, "end": 4},
+    )
+    c.equal(
+        "carrier: a log without a decision is an empty count, not a zero carrier",
+        inst.carrier_events([log], epoch("2026-12-04T00:00:00.000000"), until)[
+            "events"
+        ],
+        {},
+    )
+
+
+def _check_bulk_gate(c: Checker) -> None:
+    """A stage that declared bulk and carried none fails the gate.
+
+    The shape is the one the v1.0.0 release record had: a subject arm's stage
+    whose `iperf3` produced nothing (a typed absence the stage keeps so its
+    arrivals survive), a peer's, and the scenario's own summary cell, which
+    carries no bulk measurement and must not be judged for one.
+    """
+
+    def results(throughput: float | None) -> dict:
+        metrics: dict = {"rtt_p99_ms": 1.0}
+        if throughput is not None:
+            metrics["throughput_gbps"] = throughput
+        return {
+            "meta": {
+                "arms": [{"id": "l3", "kind": "l3"}, {"id": "nps", "kind": "peer"}],
+                "scenarios": [{"id": "timeline", "params": {"streams": 4}}],
+            },
+            "samples": [
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "loss5@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": metrics,
+                    "evidence": {
+                        "iperf_failure": "iperf3 error: unable to receive results"
+                    },
+                },
+                {
+                    "arm": "nps",
+                    "scenario": "timeline",
+                    "cell": "rate100_shallow@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "run",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+            ],
+        }
+
+    lines: list = []
+    failures = analysis._bulk(results(None), lines)
+    c.equal(
+        "bulk gate: a subject stage without throughput is one failure", len(failures), 1
+    )
+    c.check(
+        "bulk gate: the failure names the arm, the cell and the reason",
+        "l3 / timeline[loss5@tunnel]" in failures[0] and "iperf3 error" in failures[0],
+        failures[0],
+    )
+    c.check(
+        "bulk gate: a peer's absence is a finding, not a failure",
+        any("peer finding" in line and "nps" in line for line in lines),
+        str(lines),
+    )
+    lines = []
+    c.equal(
+        "bulk gate: a stage with throughput passes",
+        analysis._bulk(results(1.0), lines),
+        [],
+    )
+
+
 def cmd_selfcheck(args) -> int:
     del args
     c = Checker()
@@ -1614,10 +2160,14 @@ def cmd_selfcheck(args) -> int:
     _check_comparability(c)
     _check_fingerprint(c)
     _check_probes(c)
+    _check_staged_series(c)
     _check_wedges(c)
     _check_provenance(c)
     _check_socket_query(c)
     _check_topology(c)
+    _check_carrier_evidence(c)
+    _check_bulk_gate(c)
+    _check_series_argv(c)
     return c.report()
 
 
@@ -1652,6 +2202,16 @@ def _add_model_parsers(sub: argparse._SubParsersAction) -> None:
         type=float,
         default=0.0,
         help="scale every staged timeline's holds (a full sweep in minutes)",
+    )
+    run.add_argument(
+        "--series",
+        default="",
+        help=(
+            "comma list of staged probe series to start "
+            "(interactive,udp,churn; default: all three). A subset is a "
+            "diagnostic: a run without `interactive` has no staged rtt_p99_ms "
+            "and the gate will refuse it"
+        ),
     )
     run.add_argument("--warmup-rounds", type=int, default=None)
     run.add_argument("--binary", default=str(paths.DEFAULT_BINARY))

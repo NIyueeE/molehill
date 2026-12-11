@@ -13,6 +13,8 @@
 //! and keeps them; the only runtime establishment is *repair* (a dead tunnel
 //! is re-dialed), so this module no longer carries growth or shrink rules.
 
+use crate::transport::carrier::Carrier;
+
 /// How often a live pool reconciles its size against its configured count.
 pub(crate) const MAINTAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -45,7 +47,7 @@ pub(crate) const GROW_WAIT_BUDGET: std::time::Duration = std::time::Duration::fr
 /// group that never completes (four channel opens, three `NoTunnel` failures).
 /// The repair's own completion signal is the normal path; this bounds the wait
 /// for a dialer that never returns, so it has to cover the slowest carrier's
-/// dial timeout (`KCP_ESTABLISH_TIMEOUT`, 10 s).
+/// dial timeout (`MHD_ESTABLISH_TIMEOUT`, 10 s).
 pub(crate) const COLD_GROW_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The in-flight open budget of one tunnel.
@@ -190,6 +192,284 @@ pub(crate) struct Placement {
     pub(crate) fallback: bool,
 }
 
+/// What a service's traffic looks like, as the pool reads it from what it carried.
+///
+/// The choice between the two carriers is a property of the *workload* as much as
+/// of the path, and the operator cannot be asked for it: one deployment carries a
+/// chat connection and a backup over one client. So the pool reads the answer from
+/// what each service actually did, and the two classes it tells apart are the two
+/// the carriers differ on.
+///
+/// The difference is measured, not assumed (§4.500; ten-second
+/// samples, the condition on the leg the carrier crosses): a conversational flow's
+/// tail is **11× tighter** on the datagram carrier at 1 % loss, because one lost
+/// segment costs the kernel carrier its 200 ms minimum retransmission timeout,
+/// while a bulk flow's rate is **2.8× better** on the kernel carrier at the same
+/// loss and 1.2× better at 5 %.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ServiceClass {
+    /// Many small exchanges: the tail is the experience. This is also the prior,
+    /// because the datagram carrier is the product's default and a service nobody
+    /// has watched yet must not be moved on no evidence.
+    #[default]
+    Conversational,
+    /// A few large transfers: the rate is the experience.
+    Bulk,
+}
+
+impl ServiceClass {
+    /// The class as the telemetry line writes it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversational => "conversational",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+/// One thing a channel proved about the service it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Observation {
+    /// The channel carried at least [`BULK_BYTES`].
+    Bulk,
+    /// The channel ended having carried less than [`SMALL_BYTES`].
+    Small,
+}
+
+/// The bytes in one channel that make it a bulk transfer rather than an exchange.
+///
+/// A megabyte is far above any request/response an interactive protocol produces
+/// (the bench's is 64 bytes; a chat message is kilobytes) and far below what a
+/// file transfer or a backup moves (the bench's bulk cell carries tens of
+/// megabytes). Nothing between the two is decided: a channel that ends between
+/// [`SMALL_BYTES`] and this leaves no observation at all, which is the
+/// conservative answer for a class that only ever moves *new* channels.
+pub(crate) const BULK_BYTES: u64 = 1024 * 1024;
+
+/// The bytes below which a channel counts as a small exchange.
+pub(crate) const SMALL_BYTES: u64 = 64 * 1024;
+
+/// How many observations one class reading is made of.
+pub(crate) const CLASS_WINDOW: usize = 8;
+
+/// How many of a window's observations must be bulk for the reading to say so.
+pub(crate) const CLASS_BULK_MARKS: usize = 4;
+
+/// How many tunnels over its configured count a pool may hold while it
+/// converges on a split.
+///
+/// Two, not one: a mix that wants three of four tunnels on the kernel carrier
+/// converts one per cycle — add a spare, wait for a tunnel of the other carrier
+/// to empty, remove it — and in a pool whose tunnels all hold a long-lived
+/// stream each cycle waits for a connection to end. Measured in the mixed `cost`
+/// cell, one spare per cycle cost three cycles for a three-tunnel move
+/// (§4.505). Two spares halve the rounds without ever making the
+/// pool more than two connections wide, which is the bound that keeps the
+/// operator's `tunnels` a statement about the deployment and not about a
+/// transient.
+pub(crate) const SPARE_MAX: usize = 2;
+
+/// How many consecutive windows must agree before the class changes.
+///
+/// Two, so a single burst cannot move a service: an occasional large transfer
+/// through an otherwise conversational service needs two windows of evidence, and
+/// the actuator it would drive is expensive (a tunnel handover, a fresh handshake
+/// and a drain).
+pub(crate) const CLASS_CONFIRMATIONS: u8 = 2;
+
+/// What one service has carried, and the class the pool reads from it.
+///
+/// Pure: the pool hands it observations and asks it for a class, so the rule that
+/// decides a carrier is testable without a socket, a tunnel or a clock.
+#[derive(Debug)]
+pub(crate) struct TrafficProfile {
+    class: ServiceClass,
+    /// Bulk observations in the window being filled.
+    bulk: usize,
+    /// Observations in the window being filled.
+    seen: usize,
+    /// Consecutive completed windows whose reading disagreed with `class`.
+    disagree: u8,
+    /// How much traffic of each kind this service has ever shown, in observation
+    /// units: a bulk observation is one megabyte ([`BULK_BYTES`]), a small one is
+    /// the top of its range ([`SMALL_BYTES`]).
+    ///
+    /// This is what the *split* between the carriers is made of, and it is why a
+    /// session whose bulk service dominates gets most of the tunnels while a chat
+    /// that happens to sit beside it still keeps the one it needs.
+    bulk_units: u64,
+    small_units: u64,
+    /// Observations this service has ever produced, so a caller can tell "no
+    /// evidence" from "evidence that says conversational".
+    total: u64,
+}
+
+impl Default for TrafficProfile {
+    fn default() -> Self {
+        Self {
+            class: ServiceClass::Conversational,
+            bulk: 0,
+            seen: 0,
+            disagree: 0,
+            bulk_units: 0,
+            small_units: 0,
+            total: 0,
+        }
+    }
+}
+
+impl TrafficProfile {
+    /// The class this service's traffic has earned.
+    pub(crate) const fn class(&self) -> ServiceClass {
+        self.class
+    }
+
+    /// Record `units` megabytes of bulk traffic as **proof**, and change the
+    /// class at once.
+    ///
+    /// The window rule below exists so that one large transfer through an
+    /// otherwise conversational service cannot move it: a window in disagreement
+    /// is not a class change, and the actuator it drives is a tunnel handover.
+    /// This is the caller saying the evidence is not ambiguous — a *single*
+    /// connection carried megabytes, which no request/response protocol does —
+    /// so the class changes now rather than after two windows of the same fact.
+    ///
+    /// The weights stay the honest byte counts: `units` is what the connection
+    /// carried, not what the window would have been made of. They are what the
+    /// pool's carrier split is computed from, so inflating them would move half
+    /// the pool for one visitor.
+    pub(crate) fn record_proof(&mut self, units: u64) {
+        self.total = self.total.saturating_add(units);
+        self.bulk_units = self.bulk_units.saturating_add(units);
+        self.class = ServiceClass::Bulk;
+        self.seen = 0;
+        self.bulk = 0;
+        self.disagree = 0;
+    }
+
+    /// How much traffic of each kind this service has shown, in observation
+    /// units: `(bulk, small)`.
+    pub(crate) const fn weights(&self) -> (u64, u64) {
+        (self.bulk_units, self.small_units)
+    }
+
+    /// Add one observation, and re-read the class when a window completes.
+    pub(crate) fn observe(&mut self, observation: Observation) {
+        self.total = self.total.saturating_add(1);
+        self.seen += 1;
+        match observation {
+            Observation::Bulk => {
+                self.bulk += 1;
+                self.bulk_units = self.bulk_units.saturating_add(1);
+            }
+            Observation::Small => {
+                self.small_units = self.small_units.saturating_add(1);
+            }
+        }
+        if self.seen < CLASS_WINDOW {
+            return;
+        }
+        let reading = if self.bulk >= CLASS_BULK_MARKS {
+            ServiceClass::Bulk
+        } else {
+            ServiceClass::Conversational
+        };
+        self.seen = 0;
+        self.bulk = 0;
+        if reading == self.class {
+            self.disagree = 0;
+            return;
+        }
+        self.disagree += 1;
+        if self.disagree >= CLASS_CONFIRMATIONS {
+            self.class = reading;
+            self.disagree = 0;
+        }
+    }
+}
+
+/// The carrier a class asks for.
+///
+/// Both classes ask: a bulk flow for the kernel carrier, which carries more bytes,
+/// and a conversational one for the datagram carrier, which carries the tail. The
+/// second half is not cosmetic — it is what *isolates* the two kinds when a pool
+/// holds both. Without it a conversational open takes the least-loaded tunnel,
+/// which after the mix is a kernel one full of bulk, and the tail pays for it:
+/// measured on the capacity ramp, the forwarding arm's interactive p99 went from
+/// 1.4 ms to **69 ms** at the fourth level while the same product's L3 arm — which
+/// never multiplexes a claim's flows together — held 1.4 ms to the eighth
+/// (§4.507).
+///
+/// Asking is still only asking: [`order_placement`]'s four tiers fall through to
+/// every other tunnel when the pool holds none of the wanted carrier, so a pool
+/// riding one carrier behaves exactly as it did before this returned `Some`.
+pub(crate) fn carrier_for(class: ServiceClass) -> Option<Carrier> {
+    match class {
+        // Nothing: isolation is by *tunnel occupancy*, not by carrier (see
+        // [`ServiceClass`] and the pool's `prefer_quiet`).
+        ServiceClass::Conversational => None,
+        ServiceClass::Bulk => Some(Carrier::Tcp),
+    }
+}
+
+/// The candidate order for one placement, given the carrier its service's traffic
+/// asked for and the two things it must skip.
+///
+/// Four tiers, in this order, and each one is a *floor* under the one before it —
+/// the open only ever falls through to the next when the previous is empty, so a
+/// placement is never refused for its class:
+///
+/// 1. the wanted carrier, not already tried, not already in the group;
+/// 2. the wanted carrier, not already tried — a bulk group **shares** a tunnel of
+///    its carrier instead of spilling onto the other one;
+/// 3. any carrier, not tried, not in the group (the rule as it was before the
+///    class existed);
+/// 4. any carrier, not tried.
+///
+/// Tier 2 is why this replaced a plain reorder: with one tunnel on the wanted
+/// carrier and eight stripes to place, a reorder put the first stripe there and
+/// every later one back on the other carrier, because the group's spread
+/// preference outranked the class — measured as a policy that moved no bulk
+/// traffic at all (§4.505).
+pub(crate) fn order_placement(
+    order: &[usize],
+    carriers: &[Carrier],
+    tried: &[usize],
+    avoid: &[usize],
+    wanted: Option<Carrier>,
+) -> Vec<usize> {
+    let free = |index: &usize| !tried.contains(index);
+    let unshared = |index: &usize| free(index) && !avoid.contains(index);
+    if let Some(wanted) = wanted {
+        let on_carrier = |index: &usize| carriers.get(*index) == Some(&wanted);
+        let best: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|index| on_carrier(index) && unshared(index))
+            .collect();
+        if !best.is_empty() {
+            return best;
+        }
+        let shared: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|index| on_carrier(index) && free(index))
+            .collect();
+        if !shared.is_empty() {
+            return shared;
+        }
+    }
+    let candidates: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|index| unshared(index))
+        .collect();
+    if candidates.is_empty() && !avoid.is_empty() {
+        return order.iter().copied().filter(|index| free(index)).collect();
+    }
+    candidates
+}
+
 /// Order the candidate indices for one open: least-loaded first (by
 /// `streams + pending`), the round-robin cursor (`start`) only breaking ties.
 ///
@@ -205,40 +485,6 @@ pub(crate) fn order_candidates(loads: &[TunnelLoad], start: usize) -> Vec<usize>
         (loads[*i].total(), offset)
     });
     order
-}
-
-/// The candidate order for one placement, given what it must skip.
-///
-/// Two kinds of skip, deliberately different:
-///
-/// - `tried` — tunnels this open already tried and that refused the stream.
-///   They are never revisited, or the fall-through loop would retry a tunnel it
-///   knows is dead or full;
-/// - `avoid` — the tunnels a stripe group already occupies. That one is a
-///   *preference*, not a constraint: when every candidate is in it (a pool
-///   smaller than the group's stripe count — a pinned pool cannot dial more for
-///   it), the unfiltered order answers instead. A group that cannot spread must
-///   still forward — correctness first, exactly as before the group had a name
-///   (D24).
-///
-/// Pure on purpose: the exclusion rule is the part of stripe placement that can
-/// be checked without a socket, and the pool's own state lock is the only other
-/// input the caller has to supply.
-pub(crate) fn order_candidates_for(
-    order: &[usize],
-    tried: &[usize],
-    avoid: &[usize],
-) -> Vec<usize> {
-    let eligible = |i: &usize| !tried.contains(i) && !avoid.contains(i);
-    let candidates: Vec<usize> = order.iter().copied().filter(eligible).collect();
-    if candidates.is_empty() && !avoid.is_empty() {
-        return order
-            .iter()
-            .copied()
-            .filter(|i| !tried.contains(i))
-            .collect();
-    }
-    candidates
 }
 
 #[cfg(test)]
@@ -301,28 +547,184 @@ mod tests {
     #[test]
     fn stripe_candidates_avoid_the_groups_tunnels_until_none_are_left() {
         let order = vec![2, 0, 1];
+        let mhd = [Carrier::Mhd; 3];
+        let pick =
+            |tried: &[usize], avoid: &[usize]| order_placement(&order, &mhd, tried, avoid, None);
 
         // Nothing excluded: the ordinary order, unchanged.
-        assert_eq!(order_candidates_for(&order, &[], &[]), order);
+        assert_eq!(pick(&[], &[]), order);
         // The group's own tunnels are skipped, in the best-first order.
-        assert_eq!(order_candidates_for(&order, &[], &[2]), vec![0, 1]);
-        assert_eq!(order_candidates_for(&order, &[], &[2, 0]), vec![1]);
+        assert_eq!(pick(&[], &[2]), vec![0, 1]);
+        assert_eq!(pick(&[], &[2, 0]), vec![1]);
         // Every tunnel is the group's: the exclusion gives way, so the group
         // still forwards (the fallback the brief calls correctness first).
-        assert_eq!(order_candidates_for(&order, &[], &[0, 1, 2]), order);
+        assert_eq!(pick(&[], &[0, 1, 2]), order);
         // A tried tunnel stays excluded even when the exclusion is dropped:
         // that one is a refusal, not a preference.
-        assert_eq!(order_candidates_for(&order, &[1], &[0, 1, 2]), vec![2, 0]);
+        assert_eq!(pick(&[1], &[0, 1, 2]), vec![2, 0]);
         // Tried and avoided together leave the third candidate.
-        assert_eq!(order_candidates_for(&order, &[2], &[0]), vec![1]);
+        assert_eq!(pick(&[2], &[0]), vec![1]);
         // Nothing eligible at all (everything tried): empty, so the caller
         // reports the refusal it has rather than reserving a dead tunnel.
+        assert_eq!(pick(&[0, 1, 2], &[]), Vec::<usize>::new());
+        assert_eq!(pick(&[0, 1, 2], &[0]), Vec::<usize>::new());
+    }
+
+    /// A proven bulk connection changes the class now, and its weights stay the
+    /// bytes it actually carried.
+    ///
+    /// The proof exists because a carrier move is offered within one connection's
+    /// first megabytes, and the window rule needs two windows of the same fact:
+    /// without this the pool has not grown the carrier the move would use, and
+    /// every offer in that window is declined. The weights are the other half of
+    /// it — they are what the pool's carrier *split* is computed from, so a proof
+    /// that inflated them would move half the pool for one visitor.
+    #[test]
+    fn a_proven_bulk_connection_reads_bulk_and_counts_only_its_own_bytes() {
+        use crate::transport::pool::{Observation, TrafficProfile};
+        let mut profile = TrafficProfile::default();
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Small);
+        }
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        assert_eq!(profile.weights(), (0, CLASS_WINDOW as u64));
+
+        profile.record_proof(4);
+        assert_eq!(profile.class(), ServiceClass::Bulk);
         assert_eq!(
-            order_candidates_for(&order, &[0, 1, 2], &[]),
-            Vec::<usize>::new()
+            profile.weights(),
+            (4, CLASS_WINDOW as u64),
+            "the proof was counted as four megabytes, which is what it was"
+        );
+        // The class is already bulk: nothing about the weights moves again.
+        profile.record_proof(4);
+        assert_eq!(profile.weights(), (8, CLASS_WINDOW as u64));
+        assert_eq!(profile.class(), ServiceClass::Bulk);
+    }
+
+    /// A service nobody has watched is conversational, and stays that way on a
+    /// window of small exchanges. The prior is the product's default carrier, so a
+    /// wrong guess here costs nothing an unmodified tree does not already pay.
+    #[test]
+    fn a_conversational_service_stays_conversational() {
+        let mut profile = TrafficProfile::default();
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        for _ in 0..(CLASS_WINDOW * 4) {
+            profile.observe(Observation::Small);
+        }
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+    }
+
+    /// Bulk evidence has to clear a whole window *and* be confirmed by a second
+    /// one, so one large transfer through a chat service cannot move it.
+    #[test]
+    fn a_service_moves_to_bulk_only_after_two_agreeing_windows() {
+        let mut profile = TrafficProfile::default();
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Bulk);
+        }
+        // One window is a reading, not a decision.
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Bulk);
+        }
+        assert_eq!(profile.class(), ServiceClass::Bulk);
+    }
+
+    /// A window that does not read the same way cancels the pending change: the
+    /// confirmations are consecutive, not cumulative.
+    #[test]
+    fn a_disagreeing_window_cancels_a_pending_change() {
+        let mut profile = TrafficProfile::default();
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Bulk);
+        }
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Small);
+        }
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Bulk);
+        }
+        // The earlier bulk window was cancelled, so this is the first of two again.
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+    }
+
+    /// A mixed window is decided by the marks, and four of eight is the line.
+    #[test]
+    fn four_bulk_marks_in_a_window_are_enough() {
+        let mut profile = TrafficProfile::default();
+        for i in 0..(CLASS_WINDOW * 2) {
+            profile.observe(if i % 2 == 0 {
+                Observation::Bulk
+            } else {
+                Observation::Small
+            });
+        }
+        assert_eq!(profile.class(), ServiceClass::Bulk);
+    }
+
+    /// The class names the carrier, and a conversational service asks for nothing —
+    /// which is what makes the rule inert on a pool riding one carrier.
+    #[test]
+    fn the_class_names_a_carrier() {
+        assert_eq!(carrier_for(ServiceClass::Conversational), None);
+        assert_eq!(carrier_for(ServiceClass::Bulk), Some(Carrier::Tcp));
+    }
+
+    /// The class outranks the group's spread, and every tier is a floor: an open
+    /// is never refused for its class, and a pool with no tunnel of the wanted
+    /// carrier places exactly as it did before the rule existed.
+    #[test]
+    fn a_carrier_preference_is_a_filter_with_floors() {
+        // Tunnels 0 and 2 ride the datagram carrier, tunnel 1 the kernel one.
+        let order = vec![2, 0, 1];
+        let carriers = [Carrier::Mhd, Carrier::Tcp, Carrier::Mhd];
+        // No preference: the rule as it was.
+        assert_eq!(
+            order_placement(&order, &carriers, &[], &[], None),
+            vec![2, 0, 1]
+        );
+        // A wanted carrier takes its own tunnels, in the order they had.
+        assert_eq!(
+            order_placement(&order, &carriers, &[], &[], Some(Carrier::Tcp)),
+            vec![1]
         );
         assert_eq!(
-            order_candidates_for(&order, &[0, 1, 2], &[0]),
+            order_placement(&order, &carriers, &[], &[], Some(Carrier::Mhd)),
+            vec![2, 0]
+        );
+        // **Tier 2**: the group already holds the only tunnel of the wanted
+        // carrier, so the next stripe *shares* it rather than spilling onto the
+        // other carrier — the defect that made the policy move no bulk traffic.
+        assert_eq!(
+            order_placement(&order, &carriers, &[], &[1], Some(Carrier::Tcp)),
+            vec![1]
+        );
+        // A tried tunnel is never revisited, even to satisfy the class: that one
+        // refused the stream, and the fall-through asks again with it added.
+        assert_eq!(
+            order_placement(&order, &carriers, &[1], &[], Some(Carrier::Tcp)),
+            vec![2, 0]
+        );
+        assert_eq!(
+            order_placement(&order, &carriers, &[1, 2], &[], Some(Carrier::Tcp)),
+            vec![0]
+        );
+        // **Tier 3**: a pool with no tunnel of the wanted carrier is unchanged.
+        let uniform = [Carrier::Mhd, Carrier::Mhd, Carrier::Mhd];
+        assert_eq!(
+            order_placement(&order, &uniform, &[], &[], Some(Carrier::Tcp)),
+            order
+        );
+        assert_eq!(
+            order_placement(&order, &uniform, &[], &[2], Some(Carrier::Tcp)),
+            vec![0, 1]
+        );
+        // Everything tried: empty, so the caller reports the refusal it has.
+        assert_eq!(
+            order_placement(&order, &carriers, &[0, 1, 2], &[], None),
             Vec::<usize>::new()
         );
     }

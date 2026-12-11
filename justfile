@@ -42,7 +42,13 @@ fmt:
 test:
     cargo test -- --test-threads=1
 
-# Run the full check chain (identical to hooks + CI: fmt/secrets/machete/docs/ruff/clippy + audit/deny/outdated/test).
+# Price the primitives the data path is built from (copy, allocation, the
+# record layer's AEAD): a table, not an assertion. Release, because an
+# unoptimised copy says nothing about the one the product runs.
+primitives:
+    cargo test --release --test primitives_test -- --ignored --nocapture
+
+# Run the full check chain (pre-commit + pre-push — the chain CI's `full check chain` job runs).
 check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -66,9 +72,13 @@ tag:
     git tag -a "v${version}" -m "molehill v${version}"
     echo "tagged v${version} — push it deliberately: git push origin v${version}"
 
-# Check all feature combinations (CI: features job; requires cargo-hack).
+# Check all feature combinations — the CI `features` job, both steps (requires
+# cargo-hack). `--keep-going` so one broken combination does not hide the rest.
 powerset:
-    cargo hack check --feature-powerset --no-dev-deps
+    cargo hack check --feature-powerset --no-dev-deps --keep-going
+    # The powerset checks the library, not test targets: this is the step that
+    # keeps a transparent-without-multiplex *test* build from rotting.
+    cargo check --tests --no-default-features --features server,client,transparent
 
 # Install benchmark system prerequisites (iperf3, tc/netem; the python
 # environment comes from `bench/uv.lock` through uv — install uv itself with:
@@ -119,7 +129,8 @@ l3-accept-ipv6 *ARGS:
 #   sudo -n just bench --ab-arm l3 --binary-b /path/to/other/build
 #   just bench list | report FILE | gate FILE | compare A B | doctor
 #   just bench peers fetch                  # the reference-tool binaries
-#   just bench interop | udp-stress | l3 | l3-census | mux
+#   just bench interop | udp-stress | l3 | l3-census | mux | phases | observe
+#   just bench plot ~/tmp/bench-*.json   # PNGs land in ./bench-charts/<run>/
 #   just bench plot ~/tmp/bench-*.json --out-dir ~/tmp/charts
 bench *ARGS:
     #!/usr/bin/env bash
@@ -168,7 +179,7 @@ container:
     #!/usr/bin/env bash
     set -euo pipefail
     cd "$(git rev-parse --show-toplevel)"
-    cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features server,client,noise,hot-reload,multiplex,kcp,transparent
+    cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features server,client,noise,hot-reload,multiplex,mhd,transparent
     mkdir -p img/bin/amd64
     cp target/x86_64-unknown-linux-musl/release/molehill img/bin/amd64/
     docker build -f Containerfile -t molehill img/

@@ -30,7 +30,7 @@
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -61,7 +61,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 ### Noise(加密传输)
 
 用 `molehill --genkey` 生成密钥对,把服务端公钥放到客户端、服务端私钥
-放到服务端(见[传输层文档](./transport.md)):
+放到服务端(见[传输层文档](./transport.zh.md)):
 
 ```toml
 # client.toml
@@ -69,7 +69,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -104,7 +104,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -144,7 +144,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -177,7 +177,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "123"
 
 [client.control]
-default_remote_addr = "127.0.0.1:2333"
+default_addr = "127.0.0.1:2333"
 
 
 [client.noise]
@@ -199,7 +199,7 @@ remote_bind_addr = "0.0.0.0:5202"
 default_token = "123"
 
 [client.control]
-default_remote_addr = "localhost:2333"
+default_addr = "localhost:2333"
 
 
 [client.noise]
@@ -243,10 +243,10 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 协议栈没有源地址策略路由)。守护进程自己不安装路由;哪一半属于运维方由平台决定,
 见下表。
 
-在进入配方之前先给一条容量建议:认领的内部流会摊在它的车道上,而同一客户端各认领的车道会
-随流量起落互相出借——但前提是预算给某条认领留下了余量(`[transparent.data].tunnels`,
-每条认领至少两条)。实测:当**载体连接**本身是瓶颈时(长途或丢包路径)收益很大,而在快速短
-路径上什么也买不到,代价是更多连接与更多 CPU;数字与 `lend = false` 开关见
+认领的内部流会摊在它的车道上，而同一客户端各认领的车道会随流量起落互相出借——
+但前提是预算给某条认领留下了余量（`[transparent.data].tunnels`，
+每条认领至少两条）。实测表明：当**载体连接**本身是瓶颈时（长途或丢包路径）有收益，
+而在快速短路径上没有收益。代价是更多连接与更多 CPU；数字与 `lend = false` 开关见
 [配置文档](./configuration.zh.md)与[基准页](./benchmarks.zh.md)。
 
 服务端只有在**它自己的**配置要求时才提供 L3:下面 `server.toml` 里的
@@ -266,20 +266,19 @@ unit 下(见 [systemd](#systemd))。
 
 下面 Linux 的两套配方是基准形态;macOS 与 Windows 服务端的配方紧随其后。
 
-两套配方都基于同样两个事实:
+两套配方都基于同样三个事实:
 
 - **所声明的地址不是监听器。** 服务端上没有任何东西可以绑定它;服务端需要一条
   把它交给 TUN 设备的路由。
 - **地址归客户端所有。** 客户端的 TUN 设备承载所声明的地址,一条源地址规则把
   本地应用发出的回包送回隧道。
-- **TUN 的 MTU 是包大小的杠杆——自 v0.11.0 起,它降为其中较小的一半。** 用户态数据面按
-  包付费,所以 MTU 决定同样的字节速率要花多少个包。同一台主机上实测:同一条穿过 L3 认领
-  的 bulk 流,用 8000 字节的 TUN MTU(链路 MTU 相应匹配)吞吐是 1400 字节时的 **1.84 倍**,
-  每字节 CPU 只有原来的**三分之一**——而且在这个包大小下,单条 L3 流与同一主机上的转发路径
-  打平(见[基准测试](benchmarks.zh.md#l3-数据面瓶颈在哪2026-10-10本模型))。v0.11.0 把
-  1400 字节下的差距也收窄了:守护进程现在以 `IFF_VNET_HDR` 附加设备并声明其分段 offload,
-  内核随之把 GSO 超级帧(最大 64 KiB 的单元)整块交给读端,而不是每次读一个 1400 字节的包
-  ——这个杠杆曾经买到的打包效果,现在由二进制自带。MTU 在两端之间路径确实允许时仍值得
+- **TUN 的 MTU 是包大小的杠杆——也是其中较小的一半。** 用户态数据面按包付费,
+  所以 MTU 决定同样的字节速率要花多少个包。1400 与 8000 字节下注明日期的实测,
+  以及其后附的 offload 注记,见
+  [基准测试](benchmarks.zh.md#l3-数据面瓶颈在哪2026-10-10本模型)。
+  在 1400 字节下，守护进程也降低了这项成本：它以 `IFF_VNET_HDR` 附加设备并声明其分段 offload，
+  内核随之把 GSO 超级帧（最大 64 KiB 的单元）整块交给读端，而不是每次读一个 1400 字节的包。
+  二进制因此获得打包收益。MTU 在两端之间路径确实允许时仍值得
   调大(更少的每系统调用包头、更少的 ACK 流量),但 1400 字节的 TUN 不再把 bulk 流锁死在
   逐包系统调用上。L3 路径不随连接数扩展,所以包大小——无论来自哪个来源——依然是关键的
   那个杠杆。下面的配方用 1400,它能塞进任何承载隧道的路径;请把它提到路径实际允许的值。
@@ -312,7 +311,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 # 必需:控制通道始终使用 Noise
 [transparent.noise]
@@ -341,9 +340,9 @@ sudo ./molehill --transparent client.toml
 
 ### 配方 A:地址被路由到服务端
 
-最干净、无 NAT 的情形:上游网络把所声明的地址(一条被路由的 /32,或交付给本
-主机的一个地址块中的地址)路由到服务端,而且该地址**没有**配在服务端任何接口
-上——于是发往它的包会被转发,这正是 TUN 设备需要的。服务端一侧只需要一条路由。
+无 NAT 时，上游网络把所声明的地址（一条被路由的 /32，或交付给本主机的一个地址块中的地址）
+路由到服务端，而且该地址**没有**配在服务端任何接口上。于是发往它的包会被转发。
+服务端一侧只需要一条路由。
 
 ```bash
 # ---------- 服务端 ----------
@@ -465,7 +464,7 @@ Enabled`。
 缺失时创建 TUN(持久设备,与 `ip tuntap add` 留下的状态一致)、用 MTU 1400 拉起,
 并在客户端把尚未配置的认领地址配上去。已存在的设备原样使用,所以想指定别的 MTU
 就先自己创建。这正是 macOS 守护进程无条件执行的那两步(`utunN` 与其认领地址),
-也是 Windows 守护进程为 Wintun 适配器执行的那一步,三个平台因此对称。
+也是 Windows 守护进程为 Wintun 适配器执行的那一步。
 
 其余一切在任何平台都仍是上面的配方:服务端的转发开关、`rp_filter` 与每条认领的
 路由(或配方 B 的 mark 与策略路由),以及客户端的 `from <claim>` 规则与表路由。
@@ -510,7 +509,7 @@ default_token = "change-me"
 tun = "utun7"
 
 [transparent.control]
-default_remote_addr = "<server-address>:2333"
+default_addr = "<server-address>:2333"
 
 [transparent.noise]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
@@ -589,7 +588,7 @@ WSL2 实例需要与上面 Linux 配方相同的前置条件。
 
 ### 每种运行模式需要什么
 
-三种模式向主机索取的东西不同,只有一种需要额外的东西:
+各模式对主机的要求不同：
 
 | 需要什么 | `molehill --server`(转发) | `molehill --client`(转发) | L3 两端(`--server` + `--transparent`) |
 |---|---|---|---|
@@ -600,15 +599,15 @@ WSL2 实例需要与上面 Linux 配方相同的前置条件。
 | 源地址策略路由 | 否 | 否 | Linux `ip rule`;macOS pf `route-to`;**Windows 不支持**(用 WSL2) |
 | 1024 以下的端口 | 只有服务要求时才需要 | 否 | 只有认领要求时才需要 |
 
-其中两条值得说清楚,因为它们是部署真正会栽在上面的地方:
+其中两项需要特别注意：
 
 - **在 Linux 上,只有提供 L3 的服务端才需要 `CAP_NET_ADMIN`。** macOS 用 root,Windows 用管理员 + `wintun.dll`;这项 Linux 能力是由
   `[server.transparent]` 表索取的,所以配置里没有它的 `molehill --server`
   就没有这项能力,并按策略拒绝 L3 注册。只做转发的服务端什么都不需要,这正是
   能力应该跟着需要它的那个单元走的原因(见 [systemd](#systemd))。
-- **在 Linux 上,`ip_forward` 是被检查的,不是被假设的。** 它关着的时候,内核会在守护进程
+- **在 Linux 上，守护进程会检查 `ip_forward`。** 它关着的时候，内核会在守护进程
   读到一个字节之前就丢弃所有发往认领地址的包:进程看到的是一个健康的 TUN 和
-  一个沉默的设备——这是唯一一个看起来什么都不像的失败形态。守护进程会在第一次
+  一个沉默的设备——因此故障可能看起来毫无异常。守护进程会在第一次
   透明注册时拒绝,并给出要执行的 `sysctl` 命令行。
 
 ### 运维注意事项
@@ -731,9 +730,9 @@ docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
 ```
 
 镜像自带完整的默认特性集(`server`、`client`、`noise`、`hot-reload`、
-`multiplex`、`kcp`、`transparent`),所以数据面的 KCP 会话和透明(L3)服务
+`multiplex`、`mhd`、`transparent`),所以数据面的 mhd 会话和透明(L3)服务
 都不需要换镜像。想要可复现的升级就固定 release tag
-(`ghcr.io/niyueee/molehill:v0.11.0`),而不是用 `:latest`。
+(`ghcr.io/niyueee/molehill:v1.0.0`),而不是用 `:latest`。
 
 以 UID 1000 运行带来两个后果:
 
@@ -746,8 +745,7 @@ docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
   映射上去(`-p 80:8080`,配置里写
   `remote_bind_addr = "0.0.0.0:8080"`)。
 
-Docker / Podman Compose(host 网络——Linux 下最简单;服务端需要暴露任意
-服务端口):
+Docker / Podman Compose 使用 host 网络（服务端需要暴露任意服务端口）：
 
 ```yaml
 # compose.yaml - usage: docker compose up -d  (or: podman compose up -d)
@@ -777,10 +775,10 @@ services:
 
 桥接网络变体(Docker Desktop,macOS/Windows):文件不变,两个服务都去掉
 `network_mode: host`,并给服务端加上 `ports:`——`"2333:2333"` 用于控制通道与
-TCP 数据面,`"2333:2333/udp"` 用于 KCP 数据面(数据面会优先尝试的 carrier),
+TCP 数据面,`"2333:2333/udp"` 用于 mhd 数据面(数据面会优先尝试的 carrier),
 再加每个对外暴露的服务端口(如 `"5202:5202"`);
 客户端则通过 compose 的 DNS 名访问服务端,即
-`default_remote_addr = "molehill-server:2333"`。
+`default_addr = "molehill-server:2333"`。
 
 Podman Quadlet——`.container` 文件把镜像变成 systemd 服务(root:复制到
 `/etc/containers/systemd/`,`daemon-reload`,`systemctl enable --now
@@ -812,18 +810,34 @@ WantedBy=multi-user.target
 `Volume=/etc/molehill/client.toml:/app/client.toml:ro` 与
 `Exec=client.toml` 换掉。
 
+## 运行时线程
+
+molehill 进程的 I/O 跑在 Tokio 运行时上,工作线程数为 `min(8, 可用核数)`;
+环境变量 `TOKIO_WORKER_THREADS` 可以覆盖它。
+
+这是延迟与 CPU 之间的取舍,默认取延迟。线程越少,CPU 用量可能越低:空闲的
+工作线程仍会去找活干,于是多出来的线程可能把时间花在别的线程已经在搬运的字节上。
+但线程越少也意味着**新连接的握手要排在已经在跑的东西后面**。在基准主机上,
+首阶段握手读数在不同运行之间的摆动比不同线程设置之间的差别更大,因此应把线程数
+当作需要在你自己部署上测量的设置,而不是一个可引用的速度数字。如果抵达延迟
+对你的部署重要,就设置 `TOKIO_WORKER_THREADS`,并在自己的路径上测量。
+
+当 CPU 才是稀缺资源时把它调低:`TOKIO_WORKER_THREADS=4` 是要在小机器、多长连接
+的场景上测量的设置;而当单个进程承载足够多的并发服务、瓶颈是工作线程而不是
+CPU 时,可以再往上调。
+
 ## 网络要求
 
 - **服务端**必须能从互联网访问:`server.control.bind_addr`、
   `server.data.bind_addr`(设置时)和每个注册的 `remote_bind_addr` 都需要
   入站访问(在防火墙中开放端口,或在公网服务器上做端口转发)。服务使用
-  数据面会尝试 KCP,因此还要额外开放对应的 **UDP** 端口——KCP 监听器绑定
+  数据面会尝试 mhd,因此还要额外开放对应的 **UDP** 端口——mhd 监听器绑定
   `server.data.bind_addr`,默认就是控制端口,同一端口号上 TCP 与 UDP 并存。
 - **客户端**只需要到 `server.control.bind_addr` 的出站访问(数据端点不同时
-  也包括它;TCP,数据面的 KCP 还包括 UDP);NAT 后不需要任何入站端口。
+  也包括它;TCP,数据面的 mhd 还包括 UDP);NAT 后不需要任何入站端口。
 - 容器部署:镜像以 UID 1000 运行,无法绑定 1024 以下的端口——端口与配置
   文件权限的后果见[容器](#容器)。
-- `client.control.default_remote_addr` 必须与 `server.control.bind_addr` 使用相同的
+- `client.control.default_addr` 必须与 `server.control.bind_addr` 使用相同的
   端口,除非服务端改动了控制监听地址。
 
 ## 安全
@@ -833,6 +847,6 @@ WantedBy=multi-user.target
   客户端请求什么,服务端都不会暴露任何东西。
 - 配置文件以明文包含 token,请限制其权限(如 `chmod 600 config.toml`)。
   token 在日志中被掩码显示(`MASKED`)。
-- 流量穿越不受信任的网络时使用 `noise` 传输;明文 `plain` 是不加密转发的。
+- 流量穿越不受信任的网络时使用 `data_enable = true`;`false` 会让数据通道走明文。控制通道永远是 Noise。
 - Noise 私钥同样是机密。
 

@@ -39,6 +39,9 @@ jobs:
       # actions pinned to commit SHAs (supply-chain hardening); Dependabot
       # tracks the "# vX" comments. See AGENTS.md.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The secret scan below diffs against the base of the push.
+          fetch-depth: 0
 
       # rust-toolchain.toml (channel = stable + clippy/rustfmt) resolves
       # automatically; the pin freezes the action code, not the toolchain.
@@ -56,6 +59,22 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      # `githooks/check-secrets` scans *staged* changes, and nothing is staged
+      # in CI — so inside `just check` it scans nothing. This is the step that
+      # actually scans what the push adds.
+      - name: Secret scan on the pushed range
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            echo "::warning::first push to this branch — scanning the whole tree"
+            githooks/check-secrets --range "$(git hash-object -t tree /dev/null) HEAD"
+            exit 0
+          else
+            base="${{ github.event.before }}"
+          fi
+          githooks/check-secrets --range "${base}...HEAD"
 
       - name: Full check chain (fmt/secrets/machete/docs/ruff/pyright/clippy + audit/deny/outdated/test)
         run: just check
@@ -77,9 +96,11 @@ jobs:
         with:
           tool: cargo-hack
 
+      # `--keep-going`: one broken combination must not hide the others, or a
+      # single failure leaves most of the powerset unchecked.
       - name: Check all feature combinations
         run: >
-          cargo hack check --feature-powerset --no-dev-deps
+          cargo hack check --feature-powerset --no-dev-deps --keep-going
 
       # The powerset checks the library, not test targets. This was the gap
       # that let a transparent-without-multiplex test build rot: the feature
@@ -133,7 +154,7 @@ jobs:
         run: >
           cargo check --all-targets --target ${{ matrix.target }}
           --no-default-features
-          --features server,client,noise,hot-reload,multiplex,kcp,transparent
+          --features server,client,noise,hot-reload,multiplex,mhd,transparent
 
   musl-embedded:
     name: musl check ${{ matrix.target }} (embedded)
@@ -191,7 +212,14 @@ jobs:
       - name: Add the musl target
         run: rustup target add aarch64-unknown-linux-musl
 
+      # **The carrier move is off for the cross-platform test jobs.** Those jobs answer
+      # "does this build work on that platform", and their runners are emulated or
+      # loaded enough that a drain-point move inside an eight-megabyte transfer turns a
+      # timing difference into a red job. The move's own coverage is the native
+      # `full check chain` job, which runs with it on, and the bench model.
       - name: Run tests (serial — the integration suite binds fixed ports)
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --release --target aarch64-unknown-linux-musl -- --test-threads=1
 
   test-x86_64-musl:
@@ -218,6 +246,8 @@ jobs:
         run: rustup target add x86_64-unknown-linux-musl
 
       - name: Run tests (serial — the integration suite binds fixed ports)
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --release --target x86_64-unknown-linux-musl -- --test-threads=1
 
   test:
@@ -314,10 +344,6 @@ jobs:
             test: true
           # One native runner per architecture: `cargo test --target` here
           # runs the binary it just built, not the host's.
-          - os: macos-26
-            exe: molehill
-            target: aarch64-apple-darwin
-            test: true
           - os: macos-26-intel
             exe: molehill
             target: x86_64-apple-darwin
@@ -336,6 +362,8 @@ jobs:
 
       - name: Run tests
         if: matrix.test
+        env:
+          MOLEHILL_STREAM_MIGRATION: "0"
         run: cargo test --verbose --target ${{ matrix.target }} -- --test-threads=1
 
       - name: Build
@@ -348,3 +376,54 @@ jobs:
         with:
           name: molehill-${{ matrix.target }}
           path: target/${{ matrix.target }}/debug/${{ matrix.exe }}
+
+  # **The arm64 macOS leg is its own job so that it can have a second attempt.**
+  # GitHub does not guarantee capacity on that pool: a queued job whose runner
+  # never arrives is *cancelled before it starts* — not a verdict about the
+  # code, and nothing a step inside the job can retry, because the job never
+  # ran. It stays a hard gate (nothing about the leg is weakened) and the
+  # attempt that produced no result is repeated: `macos-arm64-retry` runs only
+  # when the first attempt came back `cancelled`, so a leg that ran and failed
+  # still fails the run, once, with its own log. Both attempts call the same
+  # `.github/actions/macos-arm64`, so the repeat cannot drift from what it
+  # repeats. Measured on 2026-12-04: the arm64 pool cancelled every attempt
+  # through US business hours while the Intel pool ran each time (HANDOFF.md,
+  # "a stranded leg").
+  macos-arm64:
+    name: build aarch64-apple-darwin
+    runs-on: macos-26
+    timeout-minutes: 45
+    if: ${{ !github.event.deleted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/macos-arm64
+        with:
+          cache-key: aarch64-apple-darwin-build
+          test: "true"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: molehill-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/debug/molehill
+
+  macos-arm64-retry:
+    name: build aarch64-apple-darwin (second attempt)
+    needs: [macos-arm64]
+    # `cancelled` is the stranded job — no runner, no step, no verdict. A real
+    # failure is not retried: it is the answer.
+    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/macos-arm64
+        with:
+          cache-key: aarch64-apple-darwin-build
+          test: "true"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: molehill-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/debug/molehill

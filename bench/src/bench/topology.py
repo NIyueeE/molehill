@@ -90,13 +90,39 @@ public_key = "{NOISE_CLIENT_PUBLIC}"
 """
 
 #: The client half: its own private key and the server's public key. The
-#: control channel is always KK; the data planes follow data_enable.
-NOISE_CLIENT_BLOCK = f"""
+#: control channel is always KK; the data planes follow `data_enable`.
+#:
+#: **`data_enable` is an arm parameter, not a constant** (`HANDOFF.md` §4.105).
+#: The product's default is `false` — a plain data plane, one Noise handshake per
+#: *control* session and none per data stream — and every arm here used to write
+#: `true`, so the published numbers described a data plane a default deployment
+#: does not run. It stays `true` for the arms that always said so, because their
+#: numbers are already published against it; `l4-plain` is the arm that runs what
+#: a default deployment runs.
+NOISE_CLIENT_TEMPLATE = """
 [client.noise]
-public_key = "{NOISE_SERVER_PUBLIC}"
-private_key = "{NOISE_CLIENT_PRIVATE}"
-data_enable = true
+public_key = "{server_public}"
+private_key = "{client_private}"
+data_enable = {data_enable}
 """
+
+#: The arm set this file has always written, kept as a name so the many call
+#: sites below read as they did.
+NOISE_CLIENT_BLOCK = NOISE_CLIENT_TEMPLATE.format(
+    server_public=NOISE_SERVER_PUBLIC,
+    client_private=NOISE_CLIENT_PRIVATE,
+    data_enable="true",
+)
+
+
+def noise_client_block(arm) -> str:
+    """The client's Noise table for this arm's data plane."""
+    return NOISE_CLIENT_TEMPLATE.format(
+        server_public=NOISE_SERVER_PUBLIC,
+        client_private=NOISE_CLIENT_PRIVATE,
+        data_enable="true" if arm.noise_data else "false",
+    )
+
 
 #: The `/proc/net/dev` fields per interface: name, then 16 counters.
 DEV_COLUMNS = 16
@@ -251,6 +277,29 @@ class Topology:
             self._ip("link", "set", dev, "up", "mtu", str(self.link_mtu), ns=ns)
         self._ip("route", "add", "default", "via", model.TOPO_SRV_IP, ns=VIS_NS)
 
+        # The visitor is a **load generator**: the churn cells open a fresh
+        # connection per request, ~2 900 of them a second, so the namespace
+        # accumulates ~174 000 sockets in TIME_WAIT against a 28 231-port default
+        # range and runs dry. That surfaced as `connect_errors=3773` of 6 400
+        # attempts, the probe's 50 ms backoff for each, and a `rate_per_s` of 183
+        # against the 2 900 the same code posts on a round that does not starve —
+        # a 16x understatement read as a slow tool, on the A/A twin as readily as
+        # on the arm under test.
+        #
+        # Both switches are the load generator's own hygiene and change nothing
+        # about what is measured: `tcp_tw_reuse` only reuses a TIME_WAIT 4-tuple
+        # for a *new outbound* connection whose timestamp is strictly newer (the
+        # default 2 is loopback-only, and the visitor dials over the veth), and
+        # the range is widened to the largest the kernel accepts.
+        for key, value in (
+            ("net.ipv4.tcp_tw_reuse", "1"),
+            ("net.ipv4.ip_local_port_range", "1024 65535"),
+        ):
+            run(
+                ["ip", "netns", "exec", VIS_NS, "sysctl", "-wq", f"{key}={value}"],
+                check=False,
+            )
+
         # The bench configs leave the device to the operator: the TUN devices
         # exist before the daemons start, so the daemons attach to them.
         self._ip("tuntap", "add", "dev", TUN_SRV, "mode", "tun", ns=SRV_NS)
@@ -367,7 +416,7 @@ class Topology:
     def set_udp_block(self, ns: str, dev: str, blocked: bool) -> None:
         """Drop UDP leaving one device, or stop dropping it.
 
-        The data plane tries KCP first, so a path that refuses UDP is what makes
+        The data plane tries mhd first, so a path that refuses UDP is what makes
         the product fall back to TCP — there is no key to write for that, which
         is exactly the point: the fallback is a path property. The rule is
         `OUTPUT -o <dev> -p udp -j DROP` and it is checked before it is changed,
@@ -584,11 +633,21 @@ class Topology:
         )
         end = time.time() + timeout
         while time.time() < end:
-            r = run(
-                self.ns_argv(VIS_NS, [sys.executable, "-c", code, host, str(port)]),
-                timeout=5,
-                check=False,
-            )
+            # **A probe that times out is "not ready yet", not a failed run.** The
+            # probe starts an interpreter inside the namespace, so a cold page
+            # cache makes the *first* attempt slower than the five-second bound —
+            # measured 2026-12-11: the sweep died on the first arm with
+            # `TimeoutExpired` from this very call, because the recipe had just
+            # dropped the cache (`HANDOFF.md` §4.551). The retry re-pages it.
+            try:
+                r = run(
+                    self.ns_argv(VIS_NS, [sys.executable, "-c", code, host, str(port)]),
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                time.sleep(0.2)
+                continue
             if r.returncode == 0:
                 return True
             time.sleep(0.2)
@@ -750,7 +809,7 @@ default_token = "bench"
 tun = "{TUN_CLI}"
 
 [transparent.control]
-default_remote_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
+default_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 
 [transparent.noise]
 public_key = "{NOISE_SERVER_PUBLIC}"
@@ -798,9 +857,9 @@ bind_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 default_token = "bench"
 
 [client.control]
-default_remote_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
+default_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
 
-{NOISE_CLIENT_BLOCK}
+{noise_client_block(arm)}
 [client.data]{cap}
 
 {"".join(services)}"""

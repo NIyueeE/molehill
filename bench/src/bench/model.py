@@ -48,6 +48,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "the workload's measured window",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "staged",
         ),
@@ -63,6 +64,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "the workload's measured window",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -85,6 +87,20 @@ METRIC_SPECS: tuple[dict, ...] = (
         "needs": ("staged",),
         "materiality": ("rel", 30.0),
         "precision": 3,
+    },
+    {
+        "id": "step_recovery_ms",
+        "unit": "ms",
+        "direction": "lower",
+        "definition": (
+            "how long after the path stepped back to its baseline condition the "
+            "interactive stream's round trip returned to within twice that "
+            "baseline's median and stayed there for a second"
+        ),
+        "denominator": "the step back to the baseline condition",
+        "needs": ("staged",),
+        "materiality": ("rel", 30.0),
+        "precision": 0,
     },
     {
         "id": "rtt_error_rate_pct",
@@ -149,6 +165,19 @@ METRIC_SPECS: tuple[dict, ...] = (
             "which an average cannot show"
         ),
         "denominator": "one silent stretch",
+        "needs": ("staged",),
+        "materiality": ("abs", 1.0),
+        "precision": 0,
+    },
+    {
+        "id": "rtt_timeout_count",
+        "unit": "count",
+        "direction": "lower",
+        "definition": (
+            "interactive requests the probe gave up on: each one spans its own "
+            "timeout, so it is reported here rather than as a silence"
+        ),
+        "denominator": "one interactive request",
         "needs": ("staged",),
         "materiality": ("abs", 1.0),
         "precision": 0,
@@ -294,6 +323,21 @@ METRIC_SPECS: tuple[dict, ...] = (
         "precision": 0,
     },
     {
+        "id": "half_close_bytes",
+        "unit": "byte",
+        "direction": "higher",
+        "definition": (
+            "bytes a visitor still receives after it shut its own send "
+            "direction: a tool that forwards the half-close as a close returns "
+            "zero, and the response is truncated with no error anywhere"
+        ),
+        "denominator": "one half-closed connection",
+        "needs": ("half-close",),
+        "materiality": ("rel", 5.0),
+        "precision": 0,
+        "headline": True,
+    },
+    {
         "id": "udp_recv_mbit",
         "unit": "Mbit/s",
         "direction": "higher",
@@ -375,6 +419,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "Gbit on the visitor's link egress",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -394,6 +439,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "the workload's measured window",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -416,6 +462,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one read/write-family syscall",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -438,6 +485,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "the workload's measured window",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -456,6 +504,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "bytes the visitor offered",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -475,6 +524,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one packet on the tunnel link",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -495,6 +545,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one process set",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -513,6 +564,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one process set",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -531,6 +583,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one process set",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -552,6 +605,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one visitor",
         "needs": (
             "bulk",
+            "two-wave",
             "rr",
             "staged",
         ),
@@ -566,6 +620,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one TCP segment",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -588,6 +643,7 @@ METRIC_SPECS: tuple[dict, ...] = (
         "denominator": "one packet",
         "needs": (
             "bulk",
+            "two-wave",
             "bulk-pair",
             "rr",
             "udp",
@@ -597,6 +653,90 @@ METRIC_SPECS: tuple[dict, ...] = (
         ),
         "materiality": ("abs", 1000.0),
         "precision": 0,
+    },
+    {
+        "id": "transport_open_p99_us",
+        "unit": "us",
+        "direction": "lower",
+        "definition": (
+            "nearest-rank 99th percentile of a fresh stream's open: an mhd stream on "
+            "a tool arm, a TCP connect on the control arm. A reuse cell reuses one "
+            "stream, so it reports this as absent rather than as zero"
+        ),
+        "denominator": "one stream open",
+        "needs": ("transport",),
+        "materiality": ("rel", 15.0),
+        "precision": 1,
+    },
+    {
+        "id": "transport_first_byte_p99_us",
+        "unit": "us",
+        "direction": "lower",
+        "definition": (
+            "99th percentile of the wait from the request being written to the first "
+            "response byte: the carrier's own round trip, with no proxy above it"
+        ),
+        "denominator": "one request",
+        "needs": ("transport",),
+        "materiality": ("rel", 15.0),
+        "precision": 1,
+    },
+    {
+        "id": "transport_recovery_p99_us",
+        "unit": "us",
+        "direction": "lower",
+        "definition": (
+            "99th percentile of max(0, complete_us - first_us): the wait **after** the "
+            "first response byte, which is where a repaired or stalled stream shows. "
+            "Not the whole round trip — first-byte owns that"
+        ),
+        "denominator": "one request",
+        "needs": ("transport",),
+        "materiality": ("rel", 15.0),
+        "precision": 1,
+    },
+    {
+        "id": "transport_stream_error_rate_pct",
+        "unit": "%",
+        "direction": "lower",
+        "definition": (
+            "failed attempts / (successful + failed), as the harness counts them"
+        ),
+        "denominator": "one request",
+        "needs": ("transport",),
+        "materiality": ("abs", 0.5),
+        "precision": 4,
+    },
+    {
+        "id": "transport_loss_detect_us",
+        "unit": "us",
+        "direction": "lower",
+        "definition": (
+            "the wait from the moment a later packet proves a range missing to the "
+            "moment that range is re-sent, in a stream whose flight is three packets. "
+            "Read by the harness's own drop box between two lanes, with no product "
+            "setting involved: the number a delivery-time loss detector would shrink"
+        ),
+        "denominator": "one dropped range",
+        "needs": ("transport_loss",),
+        "materiality": ("rel", 15.0),
+        "precision": 0,
+    },
+    {
+        "id": "mhd_lane_dup_pct",
+        "unit": "%",
+        "direction": "lower",
+        "definition": (
+            "the busiest lane's share of the stream bytes it posted that were a range "
+            "already sent once, over the stage window: the number a recovery defect "
+            "moves, and the one a window or scheduler defect shows up in. The worst "
+            "lane, not the mean, because the carrier does it to one or two lanes while "
+            "the rest look healthy"
+        ),
+        "denominator": "one lane's posted stream bytes",
+        "needs": ("staged",),
+        "materiality": ("abs", 5.0),
+        "precision": 2,
     },
 )
 
@@ -723,6 +863,20 @@ CONDITIONS: dict[str, Condition] = {
         "a 20 Mbit uplink",
         ("rate", "20mbit", "delay", "40ms", "limit", "2000"),
     ),
+    "rate1000": Condition(
+        "rate1000",
+        "a gigabit metro link: fast enough that the path should not be the "
+        "carrier's limit, short enough that a window ceiling cannot hide behind "
+        "a long round trip",
+        ("rate", "1000mbit", "delay", "2ms", "limit", "4000"),
+    ),
+    "rate100_shallow": Condition(
+        "rate100_shallow",
+        "a 100 Mbit uplink whose queue is ~11 ms deep: shallow enough that a "
+        "sender without a loss response overruns it, so the drops are the "
+        "sender's own rate rather than the shaper's",
+        ("rate", "100mbit", "delay", "20ms", "limit", "100"),
+    ),
     "loss1_rate100": Condition(
         "loss1_rate100",
         "a 100 Mbit uplink that also loses packets (the lossy-WAN case)",
@@ -757,6 +911,30 @@ CONDITIONS: dict[str, Condition] = {
         # that does not is untouched.
         udp_limit=10_000,
     ),
+    "udp_starved": Condition(
+        "udp_starved",
+        "a path that polices UDP to 1 250 packets a second: under what the "
+        "`chatty` profile's load offers (measured at about 1 600 per direction "
+        "on the tunnel leg), so the datagram carrier loses a fifth of what it "
+        "sends and pays its ARQ for it while the kernel carrier is untouched. "
+        "The `udp_throttled` ceiling (10 000/s) is above what a conversational "
+        "load emits, which is why that condition never arms the pool's carrier "
+        "rule; 1 000/s kills the lanes within seconds (the fallback's subject) "
+        "and 1 500/s and 2 000/s do not bite at all. The rate is one the "
+        "`limit` match can express exactly: it counts in 100 Hz ticks, so a "
+        "written 1 500/s is 1 666/s on the wire and a written 1 400/s is 1 428/s",
+        udp_limit=1_250,
+    ),
+    "udp_shaped": Condition(
+        "udp_shaped",
+        "a path that polices UDP to 1 400 packets a second (1 428 on the wire): "
+        "between the rate that kills the datagram carrier's sessions (`udp_starved`, "
+        "1 250) and the one that does not bite (`udp_starved`'s own note, 1 500 = "
+        "1 666). The question it asks is the one the death rule cannot answer: a "
+        "carrier that keeps its tunnels *and* keeps delivering, but carries "
+        "materially less than the one the policer does not touch",
+        udp_limit=1_400,
+    ),
     "udp_blocked": Condition(
         "udp_blocked",
         "a path that drops UDP: the data plane's first carrier cannot be "
@@ -773,21 +951,205 @@ CONDITIONS: dict[str, Condition] = {
 }
 
 
+#: The probe series a staged run starts, in the order it starts them.
+#:
+#: A method parameter rather than a detail. The three are **three separate
+#: measurements of one network at one time**, and each feeds a different metric:
+#: the interactive series is the only source of a staged cell's `rtt_p99_ms`
+#: (`workloads._stage_metrics`), the churn series contributes `churn_per_s`, and
+#: the datagram series contributes `udp_rtt_p99_ms` / `udp_loss_pct`. Pooling
+#: them produces a number no metric declares — the mistake HANDOFF §4.39 records.
+#:
+#: Naming a subset is how a *diagnostic* answers a question the full set cannot:
+#: with `--series interactive` only, one probe runs and the answer says whether a
+#: second probe on the same host moves the first one's tail. That is not a gate
+#: configuration (a run without the interactive series has no `rtt_p99_ms`, and
+#: the gate refuses a clean stage it cannot judge), and the results file records
+#: what ran.
+STAGED_SERIES: tuple = ("interactive", "udp", "churn")
+
 #: The stage schedules. A timeline is a *list* rather than a dict because the
 #: recovery axis is a repeat: the clean stage at both ends is the run's own
 #: replicate, and its position is part of what it means.
+#: The leg a stage imposes its condition on unless the stage says otherwise: the
+#: visitor's own connection, which is what the user's client experiences. A stage
+#: that names `tunnel` shapes the hop the **tool** owns instead, and that is a
+#: different experiment — it is the only way to measure a carrier's own transport,
+#: and several conditions do nothing at all on the visitor leg while being the
+#: whole question on the tunnel one (a 1 280-byte MTU left every arm's visitor-leg
+#: reading unchanged, because what it constrains is the size of the packets the
+#: *tool* re-sends, not the visitor's TCP; measured 2026-11-22: control 41.39,
+#: rathole 8.96, molehill 3.82 Gbit/s against the clean cell's 40.45 / 9.83 / 4.00).
+DEFAULT_LEG = "visitor"
+
 TIMELINES: dict[str, tuple] = {
-    # The sweep: how a tool behaves as the path degrades, and whether it is
-    # still the tool it was when the path recovers.
+    # **The release schedule.** Every deployment class the product is expected to
+    # survive, on the leg where that class actually happens, bracketed by the same
+    # condition at both ends — the run's own control for "did the tool come back
+    # after all of it", which is the only repeated measure a one-pass release run
+    # has. `docs/benchmarks.md`, "The release schedule", is the table a reader
+    # holds this against; changing either is one change.
+    #
+    # Visitor leg — the path the visitor's own connection crosses:
+    #   clean          the healthy path, and the control for every other row
+    #   rtt100         distance: a long-haul round trip
+    #   loss1          light loss
+    #   loss1_deep     the *same* loss with a queue deep enough not to tail-drop:
+    #                  a controlled pair whose one varying parameter is the queue,
+    #                  so "the tail is repair" and "the tail is the shaper" can be
+    #                  told apart
+    #   loss5          heavy loss
+    #   rate20         a slow uplink (20 Mbit/s)
+    #   rate100        a 100 Mbit/s uplink
+    #   rate100_shallow the same rate with an ~11 ms queue: the second controlled
+    #                  pair, same rate and one varying parameter — bufferbloat
+    #   loss1_rate100  a mobile/hotspot path: loss and a rate cap together
+    #   jitter         delay that moves under the flow
+    # Tunnel leg — the hop the tool owns, where its own carrier lives:
+    #   rtt100         the bandwidth-delay product its windows must open across
+    #   loss1/loss5    loss *under the carrier*: repair inside an RTT, or a timer
+    #   rate100_shallow bufferbloat inside the carrier's own queue
+    #   mtu1280        a tunnel or IPv6-minimum path: do its own packets fit?
+    #   udp_throttled  a network that polices UDP to a few thousand packets a second
+    #   udp_blocked    a network that refuses UDP: the product must fall back, and
+    #                  a datagram-only design must fail
+    # **The recovery cell, on its own.** A UDP-refusing network on the leg the
+    # carrier lives on, bracketed by clean stages: the one question `sweep`'s own
+    # schedule asks and cannot isolate — *does a claim keep or regain its data
+    # plane after the block lifts?* It is a diagnostic, not part of the release
+    # record: the three stages cost six minutes instead of a five-hour sweep, which
+    # is what a defect on this path needs (`HANDOFF.md` §4 I).
+    "recover": (
+        ("clean", 150.0),
+        ("udp_blocked", 150.0, "tunnel"),
+        ("clean", 150.0),
+    ),
+    # Two halves of the release schedule, for bisecting what a *preceding* scenario
+    # leaves behind: the tunnel-leg stages only, then the visitor-leg ones. A diagnosis
+    # of `l3`'s capacity ramp, which passes alone and fails after the whole timeline
+    # (`HANDOFF.md` §4 I).
+    "tunlegs": (
+        ("clean", 20.0),
+        ("rate100_shallow", 20.0, "tunnel"),
+        ("mtu1280", 20.0, "tunnel"),
+        ("udp_throttled", 20.0, "tunnel"),
+        ("udp_blocked", 20.0, "tunnel"),
+        ("clean", 20.0),
+    ),
+    # Clean, then a minute of a policed carrier, then clean again — the shape that
+    # leaves a claim's lanes delivering a fraction of their peak, for the diagnostic
+    # profile of the same name (`HANDOFF.md` §4 I).
+    "police": (
+        ("clean", 60.0),
+        ("udp_throttled", 60.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # A conversational load with volume, under a policer that bites at that
+    # volume: the one shape the pool's carrier rule can act on. Its suspicion
+    # floor is bytes handed per tunnel and its probe needs new streams to carry,
+    # so the `chatty` profile pairs this timeline with a churn series that has
+    # both. Bracketed by clean stages, so the state a move leaves is visible.
+    "chatty": (
+        ("clean", 60.0),
+        ("udp_starved", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load on a merely lossy path: the suspicion the pool's carrier
+    # rule acts on fires here too (5 % loss is a 5 % re-sent share), so this is
+    # where a rule that moved on the policed path would be caught moving when it
+    # should not — if the kernel carrier is the wrong one for short connections
+    # at this loss, the move is a regression the probe's own comparison must
+    # refuse.
+    "chatty-lossy": (
+        ("clean", 60.0),
+        ("loss5", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load under a policer light enough that it may not kill a tunnel:
+    # the regime where the carrier that matters is decided by *carried bytes*
+    # rather than by whether the carrier survives, which is what the quality
+    # rule's probe compares and what no other profile produces.
+    "chatty-shaped": (
+        ("clean", 60.0),
+        ("udp_shaped", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    "vislegs": (
+        ("clean", 20.0),
+        ("loss5", 20.0),
+        ("rate100_shallow", 20.0),
+        ("loss1_rate100", 20.0),
+        ("jitter", 20.0),
+        ("clean", 20.0),
+    ),
     "sweep": (
         ("clean", 150.0),
         ("rtt100", 120.0),
         ("loss1", 120.0),
+        ("loss1_deep", 120.0),
         ("loss5", 120.0),
-        ("rate100", 120.0),
         ("rate20", 120.0),
+        ("rate100", 120.0),
+        ("rate100_shallow", 120.0),
+        ("loss1_rate100", 120.0),
         ("jitter", 120.0),
+        ("rtt100", 120.0, "tunnel"),
+        ("loss1", 120.0, "tunnel"),
+        ("loss5", 120.0, "tunnel"),
+        ("rate100_shallow", 120.0, "tunnel"),
+        ("mtu1280", 120.0, "tunnel"),
+        ("udp_throttled", 120.0, "tunnel"),
+        ("udp_blocked", 120.0, "tunnel"),
         ("clean", 150.0),
+    ),
+    # **A diagnosis of the l3 arm under a policed tunnel leg.** The release
+    # sweep's `udp_throttled@tunnel` cell ended with the subject's claim channel
+    # dead mid-frame at +20 s and no line for the remaining four and a half
+    # minutes, and its bulk probe produced no throughput at all (HANDOFF.md,
+    # "the l3 stall"). Bracketed and short, so the stall can be reproduced in
+    # minutes instead of a four-hour sweep.
+    "l3-stall": (
+        ("clean", 30.0),
+        ("loss5", 120.0, "tunnel"),
+        ("udp_throttled", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
+    # **The two cells that produced no bulk on the 2026-12-10 sweep.** The first
+    # run's holes were on the policed and 5 %-loss tunnel stages (`l3-stall`
+    # covers those); the second run's were on a jittered visitor leg and a
+    # 100 ms tunnel leg, so this is the diagnostic for that half. Same bracket as
+    # its sibling: two 120 s stages and two 30 s clean brackets, minutes not
+    # hours.
+    "l3-jitter": (
+        ("clean", 30.0),
+        ("jitter", 120.0),
+        ("rtt100", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
+    # **The two cells the 2026-12-11 sweep lost to the L3 arm refusing new
+    # connections.** `jitter` and `loss1_rate100` are visitor-leg shapes, and the
+    # failure was `unable to connect to server` for 135 s while the same stage's
+    # interactive and datagram series were healthy — so this diagnostic holds
+    # exactly those two conditions with the bulk spine on. **It did not reproduce
+    # them** (two runs, every cell green): the surface is not the condition but
+    # what a fifty-minute schedule accumulates, so this profile's job is to prove
+    # a fix still carries those shapes, not to be the reproducer
+    # (`HANDOFF.md` §4.552; the cause turned out to be a carrier lane whose queue
+    # filled and never drained, which any stage can hide).
+    "l3-shaped": (
+        ("clean", 30.0),
+        ("jitter", 120.0),
+        ("loss1_rate100", 120.0),
+        ("clean", 30.0),
+    ),
+    # **The L3-versus-L4 pair, in one run.** The release record has L3 at 0.44 of
+    # L4 at `loss1@tunnel`, but that ratio is across two arms of one run; a
+    # diagnostic that puts both arms in one short run is what makes it
+    # reproducible without the four-hour schedule.
+    "l3-pair": (
+        ("clean", 30.0),
+        ("loss1", 120.0, "tunnel"),
+        ("clean", 30.0),
     ),
     # The drift axis: fewer conditions, longer holds.
     "soak": (
@@ -797,14 +1159,27 @@ TIMELINES: dict[str, tuple] = {
         ("loss5", 180.0),
         ("clean", 180.0),
     ),
-    # One stage: the fixed operating point a cost or screen run measures.
-    "single": (("clean", 60.0),),
+    # One stage at the campaign's own condition: the fixed operating point a
+    # cost or screen run measures. `campaign` is a sentinel resolved by
+    # `staged_condition` — a single-point run has to be able to choose the path
+    # it prices, or `--condition loss5` silently measures a clean one (§12 P1).
+    "single": (("campaign", 60.0),),
     # The L3 wedge's own timeline: the one condition that produces it, held
     # long enough to catch it, bracketed by the clean stages that show it is
     # not permanent. A diagnostic, not the sweep: the wedge appears in the
     # *tail* of an `rtt100` hold (measured 2026-10-15: nothing in the first
     # 60 s of a stage, a collapse from t≈110 s of a 100 s hold), so a stage
     # short enough to be convenient is a stage that mostly misses it.
+    # The robustness axis: the path changes *inside* one transfer. The sweep
+    # changes condition between stages, and its stages re-dial the bulk spine,
+    # so it can only see a tool that is already settled. This one steps the rate
+    # down fivefold and back, and the recovery is read off the interactive
+    # stream that ran across both boundaries.
+    "step": (
+        ("clean", 30.0),
+        ("rate20", 30.0),
+        ("clean", 30.0),
+    ),
     "wedge": (
         ("clean", 30.0),
         ("rtt100", 180.0),
@@ -821,11 +1196,74 @@ SLO_RTT_P99_MS = 50.0
 SLO_ERROR_RATE_PCT = 0.5
 
 
+def staged_condition(name: str, params: dict) -> str:
+    """The path a stage runs on, resolving the `campaign` sentinel.
+
+    A timeline that names a condition outright (the sweep, the soak) keeps it:
+    its shape *is* the schedule. A timeline whose stage means "the point this run
+    is about" names `campaign`, and the run's own `--condition` decides — so
+    `expected_cells` and the workload agree on the cell's name from the same
+    params, and a single-point run can price a lossy path instead of always
+    measuring a clean one.
+    """
+    if name != "campaign":
+        return name
+    return str(params.get("condition") or "clean")
+
+
 def timeline_for(name: str, scale: float = 1.0) -> tuple:
-    """A timeline with every stage's hold scaled, never the order or the set."""
+    """A timeline with every stage's hold scaled, never the order or the set.
+
+    A stage is `(condition, seconds)` or `(condition, seconds, leg)`, and this is
+    the one place the shape is normalised: `stages_of` builds the run's cells and
+    `expected_cells` builds the list the gate checks from the same triples, so a
+    stage cannot be measured on one leg and claimed on another.
+    """
     if name not in TIMELINES:
         raise SystemExit(f"unknown timeline {name!r}; known: {', '.join(TIMELINES)}")
-    return tuple((cond, round(secs * scale, 2)) for cond, secs in TIMELINES[name])
+    out = []
+    for stage in TIMELINES[name]:
+        condition, secs, *rest = stage
+        leg = rest[0] if rest else DEFAULT_LEG
+        if leg not in LEG_NAMES:
+            raise SystemExit(
+                f"timeline {name!r} puts {condition!r} on an unknown leg {leg!r}; "
+                f"known: {', '.join(LEG_NAMES)}"
+            )
+        if condition != "campaign" and condition not in CONDITIONS:
+            raise SystemExit(
+                f"timeline {name!r} names an unknown condition {condition!r}"
+            )
+        out.append((condition, round(secs * scale, 2), leg))
+    return tuple(out)
+
+
+#: The legs a stage may name. Kept here rather than imported from `topology` so
+#: the *model* refuses a schedule it cannot measure, before a run starts.
+LEG_NAMES: tuple = ("visitor", "tunnel")
+
+
+def stages_of(params: dict) -> tuple:
+    """The staged run's stages: `(label, condition, hold seconds, leg)`.
+
+    One home for the label rule. A condition appears once per leg, so the same
+    condition on the two legs is two cells — `loss1` and `loss1@tunnel` — and a
+    repeat of one of them is numbered (`clean`, `clean#2`) exactly as before.
+    The workload builds its cell names from this and `expected_cells` builds the
+    list the gate checks, so the two cannot disagree.
+    """
+    holds = timeline_for(params["timeline"], params.get("scale", 1.0))
+    floor = params.get("min_hold_s", 0.0)
+    seen: dict = {}
+    stages = []
+    for condition, secs, leg in holds:
+        resolved = staged_condition(condition, params)
+        key = resolved if leg == DEFAULT_LEG else f"{resolved}@{leg}"
+        seen[key] = seen.get(key, 0) + 1
+        occurrence = seen[key]
+        label = key if occurrence == 1 else f"{key}#{occurrence}"
+        stages.append((label, resolved, max(secs, floor), leg))
+    return tuple(stages)
 
 
 # --------------------------------------------------------------------------
@@ -870,9 +1308,9 @@ class Arm:
     an L3 arm may say so (a forwarding service has no lanes to move).
 
     The data plane's *carrier* is not an arm parameter: the product chooses it
-    at runtime (KCP, falling back to TCP, re-probing), so a run that needs the
+    at runtime (mhd, falling back to TCP, re-probing), so a run that needs the
     paths apart says so with a **condition** — `udp_blocked` is the fallback, a
-    clean path carries KCP — or, to isolate one carrier, with the inherited
+    clean path carries mhd — or, to isolate one carrier, with the inherited
     `MOLEHILL_DATA_CARRIER` switch, which the results record as instrumentation.
     The data plane's *shape* is not an arm parameter either: a forwarding
     service always multiplexes and a claim never does, which is what the product
@@ -889,6 +1327,21 @@ class Arm:
     #: decision under test.
     lend: bool = True
     txqueuelen: int = 1000
+    #: Whether an L4 arm's **data channels** are Noise-encrypted
+    #: (`[client.noise].data_enable`).
+    #:
+    #: `True` is what every arm in this catalog has always written, so it stays
+    #: the default and no published number changes meaning. It is *not* what a
+    #: default deployment runs: `data_enable` defaults to `false` in the product,
+    #: which is a plain data plane — one Noise handshake per control session and
+    #: none per data stream. `l4-plain` is the arm that measures that one
+    #: (`HANDOFF.md` §4.105), and until it existed the bench had never measured the
+    #: data plane a user gets without asking.
+    #:
+    #: It matters because a stream's opening shape differs: on a Noise lane the
+    #: tunnel hello rides the handshake's opening message and its acknowledgement
+    #: rides the reply, so the two shapes pay for an open in different places.
+    noise_data: bool = True
     binary: str = ""
     #: Free-form label recorded in the results (e.g. "A"/"B" for a build pair).
     side: str = ""
@@ -920,7 +1373,7 @@ class Arm:
     def data_carrier(self) -> str:
         """The carrier an arm can claim, which is none: the product chooses.
 
-        `auto` for a tool arm — the data plane tries KCP and falls back to TCP on
+        `auto` for a tool arm — the data plane tries mhd and falls back to TCP on
         its own, so an arm cannot name a carrier without describing a setting the
         product no longer has. A run that needs the paths apart uses the
         `udp_blocked` condition (the fallback) or the inherited
@@ -931,8 +1384,8 @@ class Arm:
         return "" if self.kind in ("peer", "control") else "auto"
 
     @property
-    def states_kcp(self) -> bool:
-        return self.data_carrier == "kcp"
+    def states_mhd(self) -> bool:
+        return self.data_carrier == "mhd"
 
     @property
     def uses_device_io(self) -> bool:
@@ -1002,12 +1455,29 @@ ARM_CATALOG: dict = {
     "l4": Arm("l4", "l4"),
     "l4-mux2": Arm("l4-mux2", "l4", pool_cap=2),
     "l4-mux8": Arm("l4-mux8", "l4", pool_cap=8),
+    # **The plain data plane.** Every other L4 arm writes `data_enable = true`,
+    # which is the *client default* for a forwarding service (unset resolves to
+    # `true` in `src/core/client.rs`); the plane that is plain by default is a
+    # transparent claim's (`[transparent.noise].data_enable` defaults to `false`).
+    # One knob apart from `l4`, which makes the pair a measurement of the
+    # encryption's cost and of the opening shape that goes with it — see
+    # `Arm.noise_data` and `HANDOFF.md` §4.157.
+    "l4-plain": Arm("l4-plain", "l4", noise_data=False),
     # `pool_cap` writes `[client.data].tunnels`, so these arms are the pool
     # *pinned* at 2 / 8 connections — the arm's width, not a cap it may grow to.
     # There is no `l4-mux1` arm: one stream on a multiplexed session is
     # measured with `l4-mux2` in a single-flow scenario — the same shape, one
     # stream on one session, over a two-tunnel pool.
     "l3": Arm("l3", "l3"),
+    # **The lane budget, as a priced setting.** `l3` leaves `tunnels` out, so the
+    # budget is the claim count (five) and every claim holds one lane; a claim
+    # carrying more flows than it has lanes can then neither grow (the budget is
+    # spent) nor lend (a donor needs more than one lane to give one up). This arm
+    # writes a budget with room, so the pair is a measurement of that number and
+    # not of the architecture. Ten, not eight: the allocator divides the budget
+    # across the topology's five claims and `bench-selfcheck` refuses a budget
+    # that does not divide evenly (a remainder leaves a lane unallocated).
+    "l3-lanes10": Arm("l3-lanes10", "l3", pool_cap=10),
     # The lane axis: the carrier's budget, so a claim's inner flows can be spread
     # over several connections instead of one. A claim never multiplexes, so the
     # budget *is* the number of connections the claims hold — and it is the
@@ -1030,8 +1500,8 @@ ARM_CATALOG: dict = {
     ),
     "l3-deep": Arm("l3-deep", "l3", txqueuelen=DEEP_TXQUEUELEN),
     # There is no carrier axis: the product chooses its carrier at runtime
-    # (KCP, falling back to TCP), so the contrast lives in the *path* — a run
-    # against `--condition udp_blocked` is the fallback, a clean run is KCP —
+    # (mhd, falling back to TCP), so the contrast lives in the *path* — a run
+    # against `--condition udp_blocked` is the fallback, a clean run is mhd —
     # while forcing one carrier for isolation is an experiment-wide environment
     # switch rather than an arm.
     # The reference tools. Their adapters live in `targets/peers/`; the arm is the
@@ -1039,7 +1509,10 @@ ARM_CATALOG: dict = {
     "frp": Arm("frp", "peer", tool="frp", label="frp"),
     "rathole": Arm("rathole", "peer", tool="rathole", label="rathole"),
     "nps": Arm("nps", "peer", tool="nps", label="nps"),
-    # The sweep's own row name: the product in its default configuration.
+    # The sweep's own row name. **Not** the product's default data plane: it inherits
+    # `noise_data = True`, so every data stream pays a Noise handshake — which is
+    # what every published sweep measured before `l4-plain` existed, and why the
+    # label is the row name and not "default" (`HANDOFF.md` §4.128).
     "molehill": Arm("molehill", "l4", label="molehill"),
 }
 
@@ -1171,7 +1644,7 @@ def refuse_misplaced_condition(condition: Condition, leg: str) -> None:
     `udp_blocked` is how a run asks for the data plane's *fallback*: it drops
     UDP on the leg the carrier crosses. Imposed on the visitor's leg it would
     block the payload instead and the carrier would come up as usual — a run
-    whose method says "the fallback" while every packet rode KCP. The refusal
+    whose method says "the fallback" while every packet rode mhd. The refusal
     names the leg to use rather than letting the number lie.
     """
     if (condition.block_udp or condition.udp_limit is not None) and leg != "tunnel":
@@ -1185,10 +1658,10 @@ def refuse_misplaced_condition(condition: Condition, leg: str) -> None:
 def refuse_carrier_arm(arm: Arm) -> None:
     """Refuse an arm that names a carrier.
 
-    The data plane's carrier is chosen at runtime (KCP, falling back to TCP), so
+    The data plane's carrier is chosen at runtime (mhd, falling back to TCP), so
     there is no key to write and no arm field to set: a run that means "the
-    fallback" asks for the `udp_blocked` condition, and one that means "KCP
-    alone" sets `MOLEHILL_DATA_CARRIER=kcp` in the environment it launches the
+    fallback" asks for the `udp_blocked` condition, and one that means "mhd
+    alone" sets `MOLEHILL_DATA_CARRIER=mhd` in the environment it launches the
     bench from (the results record it as instrumentation). An arm that named a
     carrier anyway would measure the product's own choice while its name said
     otherwise — the failure the arm parser exists to prevent.
@@ -1265,17 +1738,11 @@ def expected_cells(scenario_id: str, params: dict) -> list:
     """
     scenario = SCENARIOS[scenario_id]
     if scenario.kind == Kind.STAGED:
-        holds = timeline_for(params["timeline"], params.get("scale", 1.0))
-        seen: dict = {}
-        cells = []
-        for condition, _ in holds:
-            seen[condition] = seen.get(condition, 0) + 1
-            cells.append(
-                condition if seen[condition] == 1 else f"{condition}#{seen[condition]}"
-            )
-        return [*cells, "run"]
+        return [stage[0] for stage in stages_of(params)] + ["run"]
     if scenario.kind == Kind.CAPACITY:
         return [f"L{n}" for n in range(1, params["streams_max"] + 1)] + ["ramp"]
+    if scenario.kind == Kind.TRANSPORT:
+        return ["reuse", "fresh"]
     if scenario.id == "udp-ladder":
         return [f"{rate:g}M" for rate in params["rates_mbit"]]
     if named := CELL_NAMING.get(scenario.kind):
@@ -1299,6 +1766,34 @@ def scenario_catalog() -> list:
             claim="whether N streams aggregate, or share one ceiling",
             params={"streams": 8, "secs": 6, "omit": 2},
             headline="throughput_gbps",
+        ),
+        Scenario(
+            id="two-wave",
+            kind="two-wave",
+            claim=(
+                "whether a carrier decision the pool learned during a warm stream "
+                "reaches the streams that open after it"
+            ),
+            params={
+                "warm_streams": 1,
+                "warm_secs": 4,
+                "settle_secs": 2,
+                "streams": 8,
+                "secs": 6,
+                "omit": 2,
+            },
+            headline="throughput_gbps",
+        ),
+        Scenario(
+            id="half-close",
+            kind="half-close",
+            claim=(
+                "whether a tool keeps the server-to-visitor direction alive after "
+                "the visitor has shut its own: a truncated response no latency or "
+                "throughput cell can show"
+            ),
+            params={"reps": 3, "send_bytes": 4096, "tail_bytes": 65536},
+            headline="half_close_bytes",
         ),
         Scenario(
             id="bulk-pair",
@@ -1340,8 +1835,10 @@ def scenario_catalog() -> list:
             id="churn-16",
             kind="rr",
             claim=(
-                "a fresh connection per request: the setup cost a visitor pays, "
-                "and the per-visitor state the architecture keeps"
+                "a fresh connection per request: what a visitor pays to arrive, "
+                "measured as the round trip of the first request on each new "
+                "connection (the connect itself is `setup_p50_ms`, and it cannot "
+                "see the tunnel: the server accepts before it pairs)"
             ),
             # Enough fresh connections to price them: measured at 0.1 s for a
             # single round of setups, the CPU counters (100 Hz) resolve nothing,
@@ -1353,7 +1850,7 @@ def scenario_catalog() -> list:
                 "fresh": True,
                 "max_s": 120,
             },
-            headline="rate_per_s",
+            headline="rtt_p99_ms",
         ),
         Scenario(
             id="udp-pace",
@@ -1388,13 +1885,44 @@ def scenario_catalog() -> list:
             params={
                 "timeline": "sweep",
                 "scale": 1.0,
+                # The path a `campaign` stage runs on; a timeline that names
+                # its own conditions (sweep, soak) ignores it (§12 P1).
+                "condition": "clean",
                 "streams": 4,
                 "ping_interval_ms": 50,
                 "udp_interval_ms": 20,
                 "churn_per_s": 16,
+                # Bytes one churn connection carries. 64 B is the ping's own
+                # size, and every profile that predates this key measures it. A
+                # profile that needs conversational *volume* raises it: the pool's
+                # carrier rule judges a tunnel on the bytes handed to it, and a
+                # 64-byte stream is three orders of magnitude under that floor.
+                "churn_size": 64,
                 "min_hold_s": 20.0,
+                "series": STAGED_SERIES,
             },
             headline="rtt_p99_ms",
+        ),
+        Scenario(
+            id="step",
+            kind="staged",
+            claim=(
+                "how the tool behaves when the path changes inside one transfer: "
+                "a fivefold rate step down and back, and how long the interactive "
+                "stream takes to return to its baseline"
+            ),
+            params={
+                "timeline": "step",
+                "scale": 1.0,
+                "condition": "clean",
+                "streams": 4,
+                "ping_interval_ms": 50,
+                "udp_interval_ms": 20,
+                "churn_per_s": 16,
+                "min_hold_s": 30.0,
+                "series": STAGED_SERIES,
+            },
+            headline="step_recovery_ms",
         ),
         Scenario(
             id="soak",
@@ -1406,11 +1934,15 @@ def scenario_catalog() -> list:
             params={
                 "timeline": "soak",
                 "scale": 1.0,
+                # The path a `campaign` stage runs on; a timeline that names
+                # its own conditions (sweep, soak) ignores it (§12 P1).
+                "condition": "clean",
                 "streams": 4,
                 "ping_interval_ms": 50,
                 "udp_interval_ms": 20,
                 "churn_per_s": 16,
                 "min_hold_s": 20.0,
+                "series": STAGED_SERIES,
             },
             headline="rtt_p99_ms",
         ),
@@ -1424,11 +1956,15 @@ def scenario_catalog() -> list:
             params={
                 "timeline": "single",
                 "scale": 1.0,
+                # The path a `campaign` stage runs on; a timeline that names
+                # its own conditions (sweep, soak) ignores it (§12 P1).
+                "condition": "clean",
                 "streams": 6,
                 "ping_interval_ms": 50,
                 "udp_interval_ms": 20,
                 "churn_per_s": 16,
                 "min_hold_s": 20.0,
+                "series": STAGED_SERIES,
             },
             headline="cpu_s_per_gbit",
         ),
@@ -1469,6 +2005,36 @@ def scenario_catalog() -> list:
             },
             headline="udp_recv_mbit",
         ),
+        Scenario(
+            id="transport",
+            kind="transport",
+            claim=(
+                "what the carrier itself costs with nothing above it: one "
+                "request/response over a raw TCP socket (the control arm) against one "
+                "over an mhd stream, on the same shaped path"
+            ),
+            params={"requests": 4000, "size": 64, "max_s": 120},
+            headline="transport_first_byte_p99_us",
+        ),
+        Scenario(
+            id="transport-loss",
+            kind="transport_loss",
+            claim=(
+                "how late the carrier re-sends a range that a later packet already "
+                "proved missing, in a stream whose flight is three packets: the cell a "
+                "delivery-time loss detector would be judged in"
+            ),
+            # A diagnostic, and for a reason that will not go away: there is no
+            # control arm to compare against, because a path with no carrier in it has
+            # no loss detector. The number is quoted, and a *change* is judged by
+            # comparing two runs of this cell (`just bench compare`), never by an in-run
+            # control that cannot exist.
+            control=False,
+            # Two packets of payload plus the carrier's own opening packet: the flight
+            # the drop box needs, and nothing more.
+            params={"size": 2 * 1349, "max_s": 30},
+            headline="transport_loss_detect_us",
+        ),
     ]
 
 
@@ -1507,6 +2073,7 @@ PROFILES: dict[str, dict] = {
             "bulk-1",
             "bulk-n",
             "bulk-pair",
+            "half-close",
             "rr-1",
             "rr-16",
             "churn-16",
@@ -1526,7 +2093,10 @@ PROFILES: dict[str, dict] = {
         },
     },
     "full": {
-        "what": "the release-grade sweep: everything, for as long as it takes",
+        "what": (
+            "every scenario the model has, for as long as it takes: "
+            "a diagnostic, not the release artifact"
+        ),
         "rounds": 6,
         "warmup_rounds": 1,
         "scenarios": tuple(s.id for s in SCENARIOS.values()),
@@ -1570,6 +2140,43 @@ PROFILES |= {
         "arms": ("molehill",),
         "params": {"soak": {"scale": 1.0, "streams": 4}},
     },
+    # The soak's wedge, on the one shape that provokes it. The same scenario
+    # reads **0 / 0** with a control arm beside the product and **3 to 9** when
+    # two product arms share the host, so a soak without a twin can report
+    # "no wedge" and mean "the host was quiet". This profile is the provoking
+    # load and nothing else: the product twice (`aa`), the same rotating path,
+    # the same probes — so a silence here is a silence the harness can see, and
+    # the two arms can be compared for symmetry. **Diagnostic, never a gate**:
+    # it produces `wedge_count` and cannot support a verdict on its own
+    # (HANDOFF.md §4.517).
+    "wedge": {
+        "what": (
+            "the interactive silence the soak reports, provoked: the product "
+            "twice on one host, which is the load at which it appears"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("soak",),
+        "budget_s": 2400.0,
+        "aa": True,
+        "arms": ("molehill",),
+        "params": {"soak": {"scale": 1.0, "streams": 4}},
+    },
+    # A comparison, not a release artifact: the single cells a reader wants side
+    # by side across arms, priced with enough rounds and a twin to be judged.
+    # The release `sweep` cannot do this — one round and no A/A is what a
+    # twenty-minute timeline per arm affords — and a rate difference inside a
+    # twin's own spread is not a comparison, it is a coin toss.
+    "compare": {
+        "what": "arms side by side on the single cells, with rounds and an A/A twin",
+        "rounds": 3,
+        "warmup_rounds": 1,
+        "scenarios": ("bulk-1", "rr-16", "half-close"),
+        "budget_s": 400.0,
+        "aa": True,
+        "arms": (),
+        "params": {"bulk-1": {"secs": 6, "omit": 2}},
+    },
     "screen": {
         "what": "a development A/B: one condition, the two builds interleaved",
         "rounds": 3,
@@ -1602,7 +2209,7 @@ PROFILES |= {
     # off. It exists to answer one question — whether the L3 wedge is the
     # carrier's own behaviour at that condition or contention with a bulk claim
     # sharing it — and the answer is read from the interactive series beside the
-    # product's own KCP and L3 stats lines. `streams: 0` removes the contention;
+    # product's own mhd and L3 stats lines. `streams: 0` removes the contention;
     # the `wedge` timeline keeps the delay and gives it time.
     "carrier": {
         "what": (
@@ -1617,6 +2224,163 @@ PROFILES |= {
         "budget_s": 240.0,
         "params": {"timeline": {"scale": 1.0, "streams": 0, "timeline": "wedge"}},
     },
+    "recover": {
+        # A diagnostic profile, not a release artifact: it exists so the claim's
+        # recovery question can be asked in six minutes instead of a five-hour
+        # sweep (see the `recover` timeline).
+        "what": "one question, isolated: does a claim return after a UDP block lifts",
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {"timeline": {"timeline": "recover"}},
+    },
+    "tunlegs": {
+        "what": "diagnostic: the tunnel-leg half of the schedule, then the ramp",
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline", "capacity"),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {"timeline": {"timeline": "tunlegs"}},
+    },
+    "police": {
+        "what": "diagnostic: a policed carrier between clean stages, then the ramp",
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline", "capacity"),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {"timeline": {"timeline": "police"}},
+    },
+    "chatty": {
+        "what": (
+            "a conversational load with volume under a policed carrier: does the "
+            "pool's carrier rule act, and what does it do?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty",
+                # No bulk spine: the churn series *is* the load, and a stage
+                # that also ran iperf3 would put a bulk service on the pool
+                # beside it (the class policy sends that to TCP, which is the
+                # subject of another profile).
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-shaped": {
+        "what": (
+            "the chatty load under a policer light enough to leave the datagram "
+            "carrier's tunnels alive: does a carrier that keeps delivering but "
+            "carries less lose the endpoint on measured evidence?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-shaped",
+                "streams": 0,
+                # Slightly hotter than `chatty` so the 1 428/s policer takes
+                # about a fifth of the datagrams instead of an eighth: the
+                # region between "mhd does not notice" and "mhd loses its
+                # tunnels", if that region is reachable at all.
+                "churn_per_s": 215,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-lossy": {
+        "what": (
+            "the chatty load on a lossy tunnel leg: does the pool's carrier rule "
+            "move when it should not?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-lossy",
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "vislegs": {
+        "what": "diagnostic: the visitor-leg half of the schedule, then the ramp",
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline", "capacity"),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {"timeline": {"timeline": "vislegs"}},
+    },
+    "l3-pair": {
+        "what": (
+            "the transparent client beside the forwarding one on the same lossy "
+            "tunnel leg: where the L3/L4 ratio comes from, in one short run"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "arms": ("molehill", "l3"),
+        "params": {"timeline": {"timeline": "l3-pair"}},
+    },
+    "l3-shaped": {
+        "what": (
+            "the transparent client on the two visitor-leg shapes that lost their "
+            "bulk spine: jitter, and 1 % loss with a 100 Mbit/s policer"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-shaped"}},
+    },
+    "l3-jitter": {
+        "what": (
+            "the transparent client on a jittered visitor leg and a 100 ms tunnel "
+            "leg: does its bulk spine survive the two cells that lost theirs?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-jitter"}},
+    },
+    "l3-stall": {
+        "what": (
+            "the transparent client under a policed tunnel leg, alone: does its "
+            "claim keep a data channel, or stall until the stage ends?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-stall"}},
+    },
     "sweep": {
         # The product's own two architectures first, then the reference tools.
         # `l3` has no peer: frp, rathole and nps are forwarding proxies with no
@@ -1624,18 +2388,67 @@ PROFILES |= {
         # control — the same workload, the same topology, one architecture apart.
         # It earns its place because L3 is what this release is *for*, and a
         # release artifact that omits it cannot support the release's own claim.
-        "what": "the release sweep: the staged schedule and the load ramp",
+        "what": "the release sweep: the schedule, the ramp, and the half-close cell",
         "rounds": 1,
         "warmup_rounds": 0,
-        "scenarios": ("timeline", "capacity"),
-        "budget_s": 3000.0,
+        # The schedule and the ramp answer "how does it behave as the path
+        # changes"; `half-close` is a **categorical** cell (a tool delivers the
+        # answer a half-closed visitor is owed, or it does not), so it needs no
+        # statistics and belongs in a one-round release run. The *rate*
+        # comparisons do not: one round cannot order arms a twin arm differs
+        # from by 1.5 %, so they live in the `compare` profile with rounds and
+        # an A/A pair, and no published table quotes them.
+        "scenarios": ("timeline", "capacity", "half-close"),
+        # The real cost of the schedule, not the holds alone: every stage pays a
+        # drain before the next one is imposed (25 to 35 s on this host), so
+        # 2 220 s of holds is 40 to 45 minutes per arm and about four hours for
+        # five arms.
+        # The budget is what a run is *planned* against and what its record
+        # prints; a run that overruns it says so rather than being cut.
+        "budget_s": 18500.0,
         "aa": False,
-        "arms": ("molehill", "l3", "frp", "rathole", "nps"),
+        # The tool-free **control** arm is the floor every other arm's reading is
+        # read against, and the release artifact is the only published one — so
+        # it carries the control rather than borrowing a floor from another
+        # artifact. Without it "the product answers a half-closed visitor in
+        # 51 ms on the carrier's own leg" has no scale; with it, the same cell
+        # reads 1 054 ms on the path alone.
+        "arms": ("control", "molehill", "l3", "frp", "rathole", "nps"),
         "params": {},
     },
 }
 
 DEFAULT_PROFILE = "smoke"
+
+
+def staged_overrides(args) -> dict:
+    """The staged scenarios' command-line overrides, as params by name.
+
+    Three of them, and each is a *method parameter* rather than a convenience:
+
+    * `scale` — a timeline's holds are its budget, and scaling them turns a full
+      sweep into a five-minute look without changing the schedule's shape;
+    * `series` — three probes running at once and one running alone are two
+      different measurements of the same tool, so a run must say which it was in
+      its fingerprint, not in a footnote (see `STAGED_SERIES`);
+    * `condition` — the path a `campaign` stage runs on (`single`'s sentinel),
+      injected for every staged scenario alike so `expected_cells` and the
+      workload resolve it from the same params. An unset `--condition` is
+      `clean`, which is what these profiles measured before the key existed.
+    """
+    overrides: dict = {}
+    scale = getattr(args, "scale", None)
+    if scale:
+        overrides["scale"] = scale
+    series = getattr(args, "series", "")
+    if series:
+        overrides["series"] = tuple(
+            name.strip() for name in str(series).split(",") if name.strip()
+        )
+    condition = getattr(args, "condition", "")
+    if condition:
+        overrides["condition"] = condition
+    return overrides
 
 
 def profile_of(name: str, args) -> dict:
@@ -1651,16 +2464,11 @@ def profile_of(name: str, args) -> dict:
         profile["rounds"] = args.rounds
     if getattr(args, "warmup_rounds", None) is not None:
         profile["warmup_rounds"] = args.warmup_rounds
-    scale = getattr(args, "scale", None)
-    if scale:
-        # A staged scenario's budget is its timeline's holds: scaling them is
-        # how a full sweep becomes a five-minute look without changing the
-        # *shape* of the schedule, and it is recorded in the fingerprint like
-        # every other method parameter.
+    overrides = staged_overrides(args)
+    if overrides:
         for scenario in SCENARIOS.values():
             if scenario.kind == Kind.STAGED:
-                profile["params"].setdefault(scenario.id, {})
-                profile["params"][scenario.id]["scale"] = scale
+                profile["params"].setdefault(scenario.id, {}).update(overrides)
     budget = getattr(args, "budget_s", None)
     del budget  # consumed by the caller, kept out of the fingerprint
     return profile
@@ -1671,24 +2479,52 @@ class Kind:
 
     BULK: ClassVar[str] = "bulk"
     BULK_PAIR: ClassVar[str] = "bulk-pair"
+    # Two bulk waves in one session: a warm stream that teaches the pool a
+    # service's class, a settle, then the measured wave. It exists because the
+    # carrier policy only acts on streams opened *after* it learns the class,
+    # and every other bulk scenario opens its streams in the first second
+    # (`HANDOFF.md` §4 E).
+    TWO_WAVE: ClassVar[str] = "two-wave"
+    #: A visitor that shuts its own send direction and still expects the rest of
+    #: the answer: the classic half-close a proxy can turn into a truncated
+    #: response without an error anywhere.
+    HALF_CLOSE: ClassVar[str] = "half-close"
     RR: ClassVar[str] = "rr"
     UDP: ClassVar[str] = "udp"
     UDP_LADDER: ClassVar[str] = "udp-ladder"
     STAGED: ClassVar[str] = "staged"
     CAPACITY: ClassVar[str] = "capacity"
     RECONNECT: ClassVar[str] = "reconnect"
+    TRANSPORT: ClassVar[str] = "transport"
+    TRANSPORT_LOSS: ClassVar[str] = "transport_loss"
 
     ALL: ClassVar[tuple] = (
         BULK,
         BULK_PAIR,
+        TWO_WAVE,
+        HALF_CLOSE,
         RR,
         UDP,
         UDP_LADDER,
         STAGED,
         CAPACITY,
         RECONNECT,
+        TRANSPORT,
+        TRANSPORT_LOSS,
     )
 
+
+#: The smallest carried rate at which the "per gigabit" ratios mean anything.
+#:
+#: A ratio needs a denominator, and a stalled cell's denominator is not a cost —
+#: it is the stall. Two samples in one D4 run reported `cpu_s_per_gbit` 3 762 and
+#: `wire_per_visitor_byte` 436.8 from cells that had carried under half a
+#: megabit, i.e. numbers about a queue that never moved rather than about the
+#: tool (`HANDOFF.md` §4.200). Below this rate those two metrics are absent, and
+#: `offered_gbps` — which is a measurement, not a ratio — is still reported, so
+#: the stall is visible rather than hidden. It lives here because it decides
+#: whether a metric exists, and the method fingerprint has to move with it.
+MIN_RATIO_GBPS: float = 0.001
 
 #: How the parameterized *kinds* name the cells they produce — by kind, not
 #: by scenario id, because several scenarios share a runner (bulk-1 and
@@ -1699,6 +2535,7 @@ class Kind:
 #: the coverage check exists to catch.
 CELL_NAMING: dict = {
     Kind.BULK: lambda p: f"P{p['streams']}",
+    Kind.TRANSPORT_LOSS: lambda _p: "loss",
     Kind.BULK_PAIR: lambda _p: "pair",
     Kind.RR: lambda p: f"c{p['connections']}",
     Kind.UDP: lambda p: (

@@ -48,15 +48,15 @@ file says.
 A typical setup:
 
 1. Generate one X25519 keypair per host with `molehill --genkey` (see [Transport](./transport.md)).
-2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`. That's all.
-3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_remote_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
+2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`.
+3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
 4. Start the server first, then the client. Both run indefinitely; the client retries automatically while the server is unreachable.
 
 > **Migrating from ≤0.6**: delete the whole `[server.services.*]` section; move each service's `bind_addr` into the client's `remote_bind_addr`; replace per-service tokens with `default_token`; add `allow_ports` on the server. Both ends must be upgraded together (the protocol version changed).
 
 > **Migrating from 0.7.x**: the client keys moved into dedicated blocks and
 > the data plane gained an explicit endpoint. Old → new:
-> `[client].remote_addr` → `[client.control].default_remote_addr`;
+> `[client].remote_addr` → `[client.control].default_addr`;
 > `[client].heartbeat_timeout` / `retry_interval` →
 > `[client.control].default_*`;
 > `[client].mux = false` → `[client.data].default_mode = "direct"`;
@@ -79,9 +79,9 @@ A typical setup:
 > to the control listener);
 > `[server].heartbeat_interval` → `[server.control].heartbeat_interval`.
 > The 0.8 client-side blocks use `default_`-prefixed names for the
-> client-wide defaults — `[client.control]` (`default_remote_addr`,
+> client-wide defaults — `[client.control]` (`default_addr`,
 > `default_heartbeat_timeout`, `default_retry_interval`) and `[client.data]`
-> (`default_data_addr`, `tunnels`) — so they read
+> (`default_addr`, `tunnels`) — so they read
 > distinctly from the per-service overlay keys on
 > `[client.services.<name>]` (`protocol`, `remote_addr`, `token`,
 > `retry_interval`, `transport` (both removed in 0.11.2), `max_udp_workers`,
@@ -118,7 +118,7 @@ A typical setup:
 > connection it happens on, in both directions. Upgrade both ends together;
 > there is no mixed-version deployment.
 >
-> **Upgrading to 0.11.2 (protocol v5.2)**: the wire is v5.2. `StartForwardTcp` is gone — every TCP data channel is a stripe group, starting at one data channel and growing under backpressure — and the registration carries `max_udp_workers`. A 0.11.1 (v5.1) peer is refused on the connection it happens on; upgrade both ends together.
+> **Upgrading to 0.11.2 (protocol v5.2)**: the wire is v5.2. `StartForwardTcp` is gone — every TCP data channel is a stripe group — and the registration carries `max_udp_workers`. A 0.11.1 (v5.1) peer is refused on the connection it happens on; upgrade both ends together.
 > **Upgrading to 0.11.2 (flat Noise tables)**: the handshake is fixed KK and
 > the wire tables are flat. Replace `[client.transport]` / `[client.transport.noise]`
 > with `[client.noise]`, `[server.transport.noise]` with `[server.noise]`, and
@@ -126,19 +126,19 @@ A typical setup:
 > `local_private_key` to `private_key` and `remote_public_key` to
 > `public_key`. KK needs both sides' keys, so the server adds the client's
 > public key and the client adds its own private key (one `molehill --genkey`
-> per host). `type = "noise"` becomes the absent `data_enable` (default true),
-> and `type = "plain"` becomes `data_enable = false`. `pattern`, `psk`,
+> per host). `type = "noise"` becomes `data_enable = true` (or an absent key on a
+> forwarding client, where the default is true), and `type = "plain"` becomes
+> `data_enable = false`. `pattern`, `psk`,
 > `psk_location`, `resume` and `proxy` have no replacement. See
 > [Transport](./transport.md#migrating).
 
 ### Migrating to 0.10: removed keys
 
-The tunnel pool is one per-carrier pool per session, pinned at the count its
-configuration names — so the keys that described a pool's *initial* size, a
+The tunnel pool is one per session, pinned at the count its configuration
+names — so the keys that described a pool's *initial* size, a
 per-service pool, or a late-0.8 health check are gone. A config that still carries one does not
-start: the refusal names every key it found and what to write instead (a bare
-"unknown field" tells you *that* something is wrong without telling you what to
-write). Write this instead:
+start: the refusal names every key it found and what to write instead. Use
+these replacements:
 
 | Removed key | Write instead |
 |---|---|
@@ -165,23 +165,21 @@ service type now:
 | `[client.services.<name>].mode` | Nothing: the shape follows the protocol — a forwarding service multiplexes, a transparent claim never does |
 
 A claim's channels *are* its carrier connections — a claim's throughput is the
-sum of connections rather than of streams — so multiplexing one is framing for
-nothing: on the same host and workload the same claim on its own connection
-moved 6 % fewer wire bytes, took 33 % less CPU per packet and carried 65 % more
-round trips per second
-([Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness)).
+sum of connections rather than of streams — so multiplexing one adds framing
+without adding aggregation. The measured trade is in
+[Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
 ### Migrating to 0.11: the carrier and the pool's clock
 
 Which carrier works is a property of the network, not of the deployment, so the
-data plane chooses it at runtime (KCP first, falling back to TCP) and the keys
+data plane chooses it at runtime (mhd first, falling back to TCP) and the keys
 that used to state it are gone. The pool is **pinned** too — it is established
 at service start and repaired, never grown on load or reaped for idleness — so
 there is no shrink clock to configure:
 
 | Removed key | Write instead |
 |---|---|
-| `[client.data].default_carrier` | Nothing: the data plane dials KCP and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|kcp` forces one apart, for a measurement or a test that needs the two paths separated |
+| `[client.data].default_carrier` | Nothing: the data plane dials mhd and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
 | `[client.services.<name>].carrier` | Nothing — the same reason. A service's own `tunnels` is the data-plane key it may still write |
 | `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width, whichever carrier it rides |
 | `[client.data.kcp]` | `[client.data].tunnels` — the same |
@@ -208,7 +206,37 @@ gone:
 | `[transparent.claims.<name>].retry_interval` | `[transparent.claims.<name>].retry_backoff_max`: unset inherits `[transparent.control].retry_backoff_max` |
 | `[transparent.claims.<name>].tunnels` | `[transparent.data].tunnels`: a claim's lane count is its share of the client's budget |
 | `[server.data].max_tunnels_per_client` | `[server.data].max_tunnels`: the valve is global now; unset derives it from the open-file limit and 0 is unlimited |
-| `[server.data].stripe_count` | Nothing: striping starts at one channel per visitor and grows under backpressure |
+| `[server.data].stripe_count` | Nothing: a visitor's group starts on one channel, and no configuration key sets how wide it becomes |
+
+### Migrating to 1.0.0: the wire, the carrier's name, and two address keys
+
+**Two client-wide address keys lost the word that repeated their table.**
+`[client.control].default_remote_addr` is `[client.control].default_addr` and
+`[client.data].default_data_addr` is `[client.data].default_addr`; the old
+names are refused with the replacement named. Nothing else about them moved,
+and a per-service `remote_addr` or `remote_bind_addr` is unchanged.
+
+| What you have | What to write |
+|---|---|
+| `[client.control].default_remote_addr` | `[client.control].default_addr` |
+| `[client.data].default_data_addr` | `[client.data].default_addr` |
+
+The data plane's other keys were already carrier-neutral, so apart from those
+two a 0.11.2 `server.toml` / `client.toml` is a 1.0.0 configuration as it
+stands. What else changed is the wire and the names around the carrier:
+
+| What you have | What to do |
+|---|---|
+| a 0.11.2 peer | Upgrade both ends: 1.0.0 speaks wire dialect **6.0**, and a 5.x peer is refused on the connection it happens on, with the version it sent |
+| a build with `--features kcp` | `--features mhd` — the carrier under its own name. Both are in the default set, so a default build needs neither |
+| `MOLEHILL_DATA_CARRIER=kcp` | `MOLEHILL_DATA_CARRIER=mhd` (`tcp` is unchanged) |
+| `MOLEHILL_KCP_STATS=1` | `MOLEHILL_MHD_STATS=1`: the carrier's own phase timings |
+| a status reader watching `kcp_datagrams_out` / `kcp_retransmits` | `mhd_datagrams_out` / `mhd_retransmits`: the same counters for the same tunnels |
+
+The carrier behind those names is a different engine as well as a different
+name: one UDP pool whose lanes carry their own streams, with no yamux above a
+lane and no KCP segment queue below it. What it costs, and how it compares with
+the kernel carrier on the same workload, is on [Benchmarks](benchmarks.md).
 
 ## Choosing your configuration (decision tree)
 
@@ -218,7 +246,7 @@ The first choice is the mode: `[client]` forwards to a local application,
 about the process, not about a service, so it comes before anything below.
 
 The defaults — a pinned pool of `tunnels = 4` multiplexed connections, a Noise
-control channel (required), and a data plane that tries KCP before falling back
+control channel (required), and a data plane that tries mhd before falling back
 to TCP — are the right starting point for almost everyone. Deviate only when the tree says so, change one thing at a time, and
 measure the result on your own path: the published runs, their numbers and how
 to reproduce them are
@@ -234,7 +262,7 @@ flowchart TD
     D -- Typical --> H["keep tunnels = 4"]
     G --> I{"Path quality?"}
     H --> I
-    I -- "High pure latency +<br/>UDP game (100ms+ RTT)" --> J["measure KCP vs TCP<br/>with MOLEHILL_DATA_CARRIER"]
+    I -- "High pure latency +<br/>UDP game (100ms+ RTT)" --> J["measure mhd vs TCP<br/>with MOLEHILL_DATA_CARRIER"]
     I -- Otherwise --> Z["Done - tune per service<br/>via [client.services.*] overrides"]
     J --> Z
 ```
@@ -243,39 +271,41 @@ flowchart TD
 
 | Decision | Option | What you give up / gain |
 |---|---|---|
-| `tunnels` | `1` | one tunnel for everything: no aggregation across flows, and one loss event stalls every stream sharing the retransmit domain. Measured as the worst configuration on every path |
-| `tunnels` | `4` (default) | aggregates beyond a single flow and isolates head-of-line blocking between tunnels; `4 × 64` concurrent connections |
-| `tunnels` | `8+` | more parallel tunnels (more NAT mappings) and a proportionally higher connection ceiling; measured worth +77 % throughput from one tunnel to eight on a clean fast path |
-| carrier | (no key) | the data plane dials KCP and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement. Measured, TCP is ahead in every unflagged cell and KCP's one win is UDP session quality at 100 ms RTT ([Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements)) |
+| `tunnels` | `1` | one tunnel for everything: no aggregation across flows, and every stream shares the tunnel's loss and backpressure |
+| `tunnels` | `4` (default) | aggregates beyond a single flow and isolates head-of-line blocking between tunnels |
+| `tunnels` | `8+` | more parallel tunnels (more NAT mappings) and a proportionally higher connection ceiling |
+| carrier | (no key) | the data plane dials mhd and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement. The fallback is a statement about *establishment*, not about *which is faster*: on the carrier's own leg, mhd lowers the interactive tail under loss, while TCP wins the clean-path and bulk comparisons. A session whose services are all bulk ends up on TCP entirely, with one datagram tunnel kept warm for whatever appears later ([Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19), which states each row's leg). **The choice is made per session, and a connection can leave it later**: a stream keeps the tunnel it opened on, but a visitor connection that has proved itself bulk is **moved at a frame boundary** to the other carrier once it has carried four megabytes for a second — both ends stop, the group drains exactly, and the same visitor connection is paired again, with the backend connection kept. That is on by default and is worth 44 % throughput and 29 % CPU per carried bit on a clean path ([Benchmarks](benchmarks.md#moving-a-live-stream-to-the-other-carrier-2026-12-08-this-model)); `MOLEHILL_STREAM_MIGRATION=0` on both ends turns it off, which is the answer for a path whose loss is on the **visitor** side rather than the carrier's, the one condition it does not win. So on a path that eats most of the datagrams — 5 % loss on the carrier's own leg carries 0.0002 Gbit/s and breaks the SLO, against 0.401 for the kernel carrier — a session that established on mhd stays there, and the fix is to pin `MOLEHILL_DATA_CARRIER=tcp` for that deployment rather than to wait for an automatic move |
 | `data_enable` | `false` | data channels are plain; lowest per-byte cost. The control channel stays KK |
-| `data_enable` | `true` (default) | every data and lane channel is wrapped in KK, at a small CPU cost and no extra round trip |
-| pool establishment | (no key) | the pool's `tunnels` connections are dialed at service start, not on the first visitor: nothing is paid at request time, and the cost is `tunnels` idle connections (measured at 0.5–0.8 MiB RSS and 2.6 FDs each, no threads) |
+| `data_enable` | `true` (forwarding default) | every data and lane channel is protected: a TCP tunnel by a KK handshake of its own, an `mhd` stream by a key derived from its lane's handshake, so only a lane's first stream pays that handshake. The CPU cost is the AEAD per byte; after the lane's first stream, a new stream adds no extra round trip |
+| pool establishment | (no key) | the pool's `tunnels` connections are dialed at service start, not on the first visitor: pool establishment is not paid at request time, and the cost is `tunnels` idle connections |
 | `max_udp_workers` | 2 (default) | UDP only: the ceiling on the service's worker set. It starts one data channel and grows only when the server asks (queue pressure), then retires an idle worker; distinct visitors shard across the live workers and one visitor is never split across channels. It does not raise the datagram ceiling, whose measurement is in [Benchmarks](benchmarks.md#the-udp-queue-question-a-molehill-only-diagnostic) |
 
 The measured cost of each option — including the figures these trade-offs come
 from, and their provenance — is in [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
+The v1.0.0 release sweep and its per-leg tables are in
+[Benchmarks](benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
 
-**Validate the choice** with the exposure you care about: `ping` / in-game
+Validate the choice with the exposure you care about: `ping` / in-game
 feel for latency, `iperf3` on the exposed port for raw throughput, and the
 real traffic of your service. To compare two configurations or two builds on
 your own hardware, [Benchmarks](benchmarks.md#reproduce-it-yourself) has the
 commands.
 
-Here is the full configuration specification:
+Full configuration specification:
 
 ```toml
 [client]
 default_token = "change-me" # Necessary. Must match `[server].default_token`
 
 [client.control]
-default_remote_addr = "example.com:2333" # Necessary. The address of the server
-# default_heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused at startup (it would time out a healthy server); 0 disables the check
+default_addr = "example.com:2333" # Necessary. The address of the server
+# default_heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session — the floor follows the cadence the server declares at that moment (it would time out a healthy server); 0 disables the check
 retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow. Set a value to pin the cap for every outage
 
 [client.data]
-# default_data_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_remote_addr`). The KCP sessions dial that address over UDP, so a TCP control channel and the KCP data plane can share one port (distinct protocols)
-# tunnels = 4 # Optional. The session's single pool width: how many carrier connections the client holds for every service it carries. Default: 4. Must be `>= 1`; values above 64 are clamped
-# The carrier is deliberately **not** a key here: the data plane tries KCP (feature `kcp`) and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|kcp` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
+# default_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_addr`). The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
+# tunnels = 4 # Optional. The session's single pool width: how many carrier connections the client holds for every service it carries. Default: 4. Must be `>= 1`; values above 64 are clamped. A pool of two or more also dials **one warm tunnel on the other carrier** as it comes up, so it may hold one connection more than this number
+# The carrier is deliberately **not** a key here: the data plane tries mhd (feature `mhd`) and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
 
 
 [client.noise]
@@ -288,9 +318,9 @@ data_enable = true # Optional. Encrypt this client data channels (tunnels and la
 protocol = "tcp" # Optional. The protocol that needs forwarding. Possible values: ["tcp", "udp"]. Default: "tcp". A service that must own its public ip:port instead is not a forwarding service at all: it belongs to a `[transparent]` block, which is its own run mode — see "Transparent (L3) services" below
 local_addr = "127.0.0.1:1081" # Necessary. The address of the local service that needs to be forwarded; it is dialed, so it must be host:port, and a value without a usable port is refused when the config loads
 remote_bind_addr = "0.0.0.0:8081" # Necessary. The public address this service is exposed at on the server. Must be covered by the server's `allow_ports`
-retry_backoff_max = 30 # Optional. This service's cap of the reconnect backoff, with the same semantics as `client.control.retry_backoff_max`. Default: inherits `client.control.retry_backoff_max`, then the adaptive default
-token = "service-specific-token" # Optional. Override `client.default_token` for this service only — e.g. to authenticate against a server that has its own token # security-scan:allow documentation placeholder
-remote_addr = "server2.example.com:2333" # Optional. Override `client.control.default_remote_addr` for this service only — its control channel (and, by default, its data plane) dials this server. Lets one client spread services across several molehill servers
+retry_backoff_max = 30 # Optional. This service's cap of the reconnect backoff, with the same semantics as `client.control.retry_backoff_max`. Default: inherits `client.control.retry_backoff_max`, then the adaptive default. The cap belongs to the session's single reconnect loop, so the service that starts the session decides it (at startup, the first by name that dials the endpoint; on hot reload, the service that creates a new session); a later service's own value does not change a running session's cap
+token = "service-specific-token" # Optional. Override `client.default_token` for this service only — e.g. to authenticate against a server that has its own token: the control session this service starts authenticates with it, so a service that names another token gets a session of its own # security-scan:allow documentation placeholder
+remote_addr = "server2.example.com:2333" # Optional. Override `client.control.default_addr` for this service only — its control channel (and, by default, its data plane) dials this server. Lets one client spread services across several molehill servers
 # [client.services.service1.noise] # Optional. Per-service KK overrides: public_key and private_key (to dial another server with its own pair) and data_enable (to make this service data channels plain). Unset fields inherit [client.noise]
 
 [client.services.service2]
@@ -309,7 +339,7 @@ bind_addr = "0.0.0.0:2333" # Necessary. The address that the server listens for 
 heartbeat_interval = 30 # Optional. The interval between two application-layer heartbeats. Unset = adaptive: 30 s up to 8 sessions, 60 s up to 32, 120 s above. Set to 0 to disable heartbeats
 
 [server.data]
-# bind_addr = "0.0.0.0:2343" # Optional. Data-plane listener; defaults to `server.control.bind_addr`. The KCP UDP listener binds here too on the first `kcp` registration — with the default address, TCP control and UDP KCP coexist on one port (distinct protocols)
+# bind_addr = "0.0.0.0:2343" # Optional. Data-plane listener; defaults to `server.control.bind_addr`. The mhd UDP listener binds here too on the first `mhd` registration — with the default address, TCP control and UDP mhd coexist on one port (distinct protocols)
 # max_tunnels = 0 # Optional. The server-wide valve on live carrier connections: every multiplexed tunnel and every transparent lane of every client counts against it. Unset derives the cap from the process's open-file limit; 0 is unlimited. A connection over the cap is refused with a typed answer naming it, and the session keeps running
 
 [server.noise]
@@ -327,7 +357,7 @@ There are no `[server.services.*]` blocks anymore. The lifecycle is:
 1. The client authenticates with `default_token`.
 2. For each configured service the client sends a `RegisterService` message:
    name, `protocol` (tcp/udp/transparent), `remote_bind_addr`, the data-plane
-   `carrier` it will use (tcp/kcp — a `kcp` carrier triggers the server's lazy
+   `carrier` it will use (tcp/mhd — a `mhd` carrier triggers the server's lazy
    UDP listener) and the UDP buffer size. The channel count is not part of the
    message: the client opens the channels it configured (one per visitor for
    TCP, `max_udp_workers` for UDP, the carrier's lane share — long-lived connections
@@ -349,8 +379,9 @@ There are no `[server.services.*]` blocks anymore. The lifecycle is:
 
 Rejections are permanent for that service run: the client logs the exact
 reason from the server and gives up until you fix the configuration or
-restart it. Service names must be unique per server; re-registration from a
-restarting client takes over cleanly.
+restart it. A name only labels the server's log lines — the server identifies
+a service by its session and id, so two clients may register the same name;
+re-registration from a restarting client takes over cleanly.
 
 ## Multiplexing (`multiplex` feature)
 
@@ -366,77 +397,59 @@ service always multiplexes (there is no `mode` to write), and a
 - The decision belongs to the client alone; the server adapts per connection
   automatically.
 - Per-tunnel buffering is bounded by internal defaults (32 MiB yamux receive
-  window, 64 streams) — bounded loss backlog without throughput loss; the
-  values are fixed because yamux couples them (see internals.md).
+  window, 64 streams) — bounded loss backlog; the values are fixed because
+  yamux couples them (see internals.md).
 - **The pool is established at service start and pinned.** All `tunnels`
-  connections are dialed when the service activates, so the first visitor pays
-  nothing (the setup cost is paid before it arrives) and the capacity a
-  deployment offers does not depend on what it happened to be doing a minute
-  ago. The pool is never resized for load, and idle tunnels are never reaped.
+  connections are dialed when the service activates, so the first visitor does
+  not pay the pool-establishment cost (it is paid before the visitor arrives),
+  and the capacity a deployment offers does not depend on what it happened to be
+  doing a minute ago. The pool is never resized for load, and idle tunnels are never reaped.
 - **Repair is the one exception**, and it is not growth: a tunnel that dies is
   replaced until the count is met again, so a single failure cannot shrink a
   deployment permanently. What is *not* repaired is the count itself — a pool
   that needs to be wider needs `tunnels` raised and the client restarted, which
   is the point: capacity is a configuration decision, not a runtime one.
-- `tunnels = N` is how many carrier connections that carrier's pool holds.
+- `tunnels = N` is how many carrier connections the session's pool holds.
   Independent TCP flows isolate head-of-line blocking (a lost segment stalls
   only its own tunnel) and aggregate beyond a single flow's congestion window.
   If a tunnel dies, opens transparently fall through to the survivors and the
-  repair tick dials a replacement. Default: 4. `1` reproduces single-tunnel
-  behavior at a
-  measured cost — one tunnel was the worst configuration on every path in the
-  model's cells, because every stream then shares one congestion window.
+  repair tick dials a replacement. Default: 4. `1` removes cross-tunnel
+  aggregation, so every stream shares one tunnel's loss and backpressure. The
+  measurements behind the sizing are in
+  [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 - **What happens when the load exceeds the pool** is sharing, not growth: the
   streams spread over the tunnels that exist, up to 56 per tunnel, and a
   visitor that arrives when every tunnel is at that ceiling waits briefly for a
   stream to retire and is refused if none does. Size `tunnels` for the
   concurrency you expect; the measurements behind the sizing are in
   [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
-- **The carrier is not a choice you write.** The data plane dials KCP
-  (feature `kcp`, in the default set) and falls back to TCP when a session
+- **The data plane chooses the carrier.** It dials mhd
+  (feature `mhd`, in the default set) and falls back to TCP when a session
   cannot be established, because which of the two works is a property of the
   network between the two ends: UDP may be blocked, shaped, or fine today and
   blocked tomorrow. A fallback is announced once at `INFO`, is re-probed every
   60 s, and never changes how packets are carried once a pool or a lane is up.
   To *measure* the two paths apart — or to reproduce a test that needs TCP —
-  `MOLEHILL_DATA_CARRIER=tcp|kcp` forces one and disables the fallback; the
+  `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one and disables the fallback; the
   comparison itself is in
   [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
-  The crypto stack is unchanged — with
-  data encryption on, the same Noise handshake wraps each KCP session — and
-  yamux still carries the data channels, so `tunnels` applies as usual. The
+  With data encryption on, an mhd lane's first stream runs the Noise KK
+  handshake and later streams derive their keys from the lane root. A TCP lane
+  still carries its data channels as yamux streams; an mhd lane carries its own
+  native streams, so `tunnels` applies to both as the pool width. The
   server opens its UDP listener lazily — the first registration that
-  declares the `kcp` carrier triggers the bind, and a bind failure is a
-  precise registration rejection; servers whose clients never use KCP never
+  declares the `mhd` carrier triggers the bind, and a bind failure is a
+  precise registration rejection; servers whose clients never use mhd never
   open the UDP socket. The listener binds on the data address
   (`[server.data].bind_addr`, default = the control address) and each
   session authenticates with the control session's nonce exactly like a TCP
   tunnel. If neither side sets a data
-  address, **TCP control and UDP KCP share one port number**: TCP and UDP
+  address, **TCP control and UDP mhd share one port number**: TCP and UDP
   are distinct protocols, so both sockets bind the same port without
-  conflict (remember to open both protocols in the firewall/NAT). Fixed KCP
-  parameters (recorded
-  for comparability): stream mode, nodelay 10 ms interval, fast-resend 2,
-  congestion control off, snd window 8192 / rcv window 4096 segments
-  (the send window is the throughput ceiling on a lossy path: 2048 carried
-  533 Mbit/s at the ~44 ms round trip such a path settles at, and 8192 with
-  the peer's 4096-segment window as the cap both removes that ceiling and
-  leaves a clean path's numbers where they were),
-  **datagram size follows the path** (1400 bytes — what any path carries —
-  up to 8 KiB where the path's own MTU allows it; the kernel's path-MTU
-  answer is re-read once a second, so a session on a 1500-byte path never
-  sends a datagram that would have to be fragmented), 32 MiB socket
-  buffers. Keepalive: a 2 s adapter-level PING/PONG
-  keeps idle tunnels warm (NAT mappings) and probes the path RTT; a
-  vanished peer is only confirmed on the next write: a session ends when a
-  segment has been retransmitted ~20 times **and** the send window has stood
-  still for five seconds, so a peer that is merely slow — acknowledgements
-  queued behind a shaper, say — is not mistaken for one that is gone.
-- Building without the feature removes the option entirely, and such a
-  build must not see the corresponding tables at all: a config that
-  contains `[client.data]` or `[server.data]` is rejected there (unknown
-  keys — `deny_unknown_fields`). Delete those tables and every data channel is
-  a connection of its own.
+  conflict (remember to open both protocols in the firewall/NAT).
+- A build without the feature rejects `[client.data]` and `[server.data]` as
+  unknown keys (`deny_unknown_fields`). Delete those tables and every data
+  channel is a connection of its own.
 
 **Binding the data plane separately.** By default both planes share the
 control address. To put the data plane on its own port, set both sides:
@@ -464,7 +477,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # Necessary. This s
 default_token = "change-me"
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -474,7 +487,7 @@ public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The ser
 data_enable = true # Optional. Encrypt this client data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.data]
-default_data_addr = "server.example.com:2343"
+default_addr = "server.example.com:2343"
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
@@ -482,29 +495,22 @@ remote_bind_addr = "0.0.0.0:5202"
 ```
 
 The server binds a second TCP listener on `[server.data].bind_addr` and opens
-the KCP UDP socket there on the first KCP registration; open **both** TCP and
+the mhd UDP socket there on the first mhd registration; open **both** TCP and
 UDP on that port. A service with its own `remote_addr` follows that server for
-both planes, so the client-wide `default_data_addr` does not apply to it.
+both planes, so the client-wide `[client.data].default_addr` does not apply to it.
 
-**Per-service overrides.** `[client.data]` holds the defaults; each service can
-override `tunnels` individually on its own `[client.services.<name>]` block, and
-nothing else about the data plane: the carrier follows the path and the shape
-follows the protocol. So one client can give a busy service a wider pool than the
-rest, or share one pool between two services, without any server configuration
-change: the server adapts per connection and opens its KCP listener on the first
-registration that declares it (there
-is no per-carrier server configuration). The same overlay pattern covers the
-control defaults: `token` and `remote_addr` override `[client].default_token` and
-`[client.control].default_remote_addr`, and `retry_backoff_max` overrides
-`the control-wide cap`. A service's heartbeat is not a per-service knob: one
-session carries one timer, derived from the cadence the server declares (see
-`[client.control].default_heartbeat_timeout`). `default_data_addr` itself
-cannot be overridden per service — the data-plane endpoint follows the
-service's own server when it has one (see below).
+**Per-service overrides.** `[client.data]` holds the session-wide defaults.
+A service may override `token`, `remote_addr`, `retry_backoff_max` and its
+`noise` block; it cannot override `tunnels`, because every service of the
+session draws on the same pool. `[client.data].default_addr` cannot be overridden per
+service either — the data-plane endpoint follows the service's own server
+when it has one (see below). A service's heartbeat is not a per-service knob:
+one session carries one timer, derived from the cadence the server declares
+(see `[client.control].default_heartbeat_timeout`).
 
 **Multiple servers.** A service can also override the server itself:
 `[client.services.<name>].remote_addr` replaces
-`[client.control].default_remote_addr` for that service's control channel,
+`[client.control].default_addr` for that service's control channel,
 and its data plane follows by default (tunnels dial the same endpoint,
 since the server's data listener defaults to its control address). One
 client can therefore spread its services across several molehill servers —
@@ -516,8 +522,8 @@ must cover the services registered on it, and the client derives each
 session's heartbeat timeout from the cadence that server declares, so servers
 with different cadences coexist. The
 data-plane endpoint chain is: the service's own `remote_addr`, else
-`[client.data].default_data_addr`, else `[client.control].default_remote_addr`
-— so a global `default_data_addr` applies only to services without their own
+`[client.data].default_addr`, else `[client.control].default_addr`
+— so a global `[client.data].default_addr` applies only to services without their own
 `remote_addr`, and a server that runs its data listener on a separate port
 (a distinct `[server.data].bind_addr`) needs that address set globally,
 which then applies to every service that follows the client-wide endpoint.
@@ -576,11 +582,12 @@ address-only. A packet whose version is neither 4 nor 6 is dropped and counted.
 registration is refused by policy, before any device is looked at, so a client
 can never be what makes the server open a device or ask the kernel for the
 capability. A server that only forwards `tcp`/`udp` services therefore
-needs no capability for this feature at all. Enabling L3 does have a
-consequence worth stating plainly: such a client is never encrypted, so a
-server that serves one accepts plaintext connections from it, whatever
-`[server.noise]` says — the Noise keys keep applying to the clients
-that do negotiate them.
+needs no capability for this feature at all. Enabling L3 does not change the
+control channel: it remains KK. L3 lanes follow
+`[transparent.noise].data_enable`, which defaults to `false`, and a claim may
+override it under `[transparent.claims.<name>.noise]`. The server accepts the
+mode each client declares; `[server.noise]` does not force a claim's lanes to
+plaintext.
 
 **The daemon creates only the device and, on the client, the claimed
 addresses.** It installs no route, no policy rule and no firewall rule on any
@@ -601,7 +608,7 @@ recipes are in [Deployment](./deployment.md#transparent-services).
 | `[transparent.claims.<name>]` | one claimed public address. The name identifies the claim (shown in logs) |
 | `[transparent.claims.<name>].remote_bind_addr` | the public `ip:port` the client **claims**. Its port must be covered by the server's `allow_ports` — a claim is a registration like any other; the address has to be local on the client (the recipes assign it to the TUN device). IPv4 is written as `10.99.0.1:8443`, IPv6 as `[2001:db8::1]:8443` |
 | `[transparent].tun` | the TUN device the client attaches to. Default: `molehill0` on Linux and Windows, `auto` (a free `utunN`) on macOS |
-| `[transparent.data].tunnels` | the **lane budget**: how many carrier connections this client holds for all of its claims together, divided equally among the claims. One lane **is** one connection (a claim never multiplexes), and every claim keeps at least one. Default: **two lanes per claim** — a measured knee, and the trade it makes is priced in the note below this table. The division is where the lanes *start*: a claim carrying more flows than it has lanes takes an idle lane from a claim that can spare one (never its last), so the budget decides how many connections exist and the traffic decides who holds them. A budget below the claim count is refused with the number to write; the ceiling is 1024 lanes per client; a budget that is not a multiple of the claim count leaves the remainder unallocated — the allocator redistributes the shares, it does not spend what the division left over, so write a multiple when you want every lane used |
+| `[transparent.data].tunnels` | the **lane budget**: how many carrier connections this client holds for all of its claims together, divided equally among the claims. One lane **is** one connection (a claim never multiplexes), and every claim keeps at least one. Default: **two lanes per claim** — a measured knee, and the trade it makes is priced in the note below this table. The division is where the lanes *start*: a claim carrying more flows than it has lanes takes an idle lane from a claim that can spare one (never its last), so the budget decides how many connections exist and the traffic decides who holds them. A budget below the claim count is refused with the number to write; the ceiling is 1024 lanes per client, and the default is subject to it as well — more than 512 claims are refused unless you write a budget; a budget that is not a multiple of the claim count leaves the remainder unallocated — the allocator redistributes the shares, it does not spend what the division left over, so write a multiple when you want every lane used |
 | `[server.transparent]` | **the switch**: the presence of this table is what lets the server serve L3 at all. Absent, every transparent registration is refused by policy before any device is looked at |
 | `[server.transparent].tun` | the TUN device the server attaches to. Default: `molehill0` on Linux and Windows, `auto` (a free `utunN`) on macOS |
 
@@ -611,34 +618,19 @@ on macOS `auto` resolves to a free `utunN` (logged, so a static pf rule needs
 an explicit `utunN`); on Windows it names the Wintun adapter. The server and
 client each have their own value, and they need not match.
 
-**The lane budget's default is two lanes per claim, and that is a trade, not
-a preference.** A claim's data path is serialized per lane — one device reader
-and one injector — so a busy claim's throughput follows its lanes, and so does
-the pressure it puts on the reader every claim shares. Both axes are measured
-(one host, one binary, five claims, eight inner flows):
-
-| lanes per claim | bulk alone | with an interactive stream beside it |
-|---|---|---|
-| 1 | 2.351 Gbit/s | 8 streams sustained, 2.35 Gbit/s plateau |
-| **2** | **3.283 (+40 %)** | **8 streams — the ramp's ceiling — 3.32 Gbit/s, p99 2 ms** |
-| 4 | 5.191 (+121 %) | **3 streams**, p99 271 ms from four, 560 ms at five |
-| 8 | 5.255 | — |
-
-Four lanes buys another 58 % of *bulk* throughput and spends the interactive
-stream's headroom doing it, which is why the default is two: the bulk ceiling is
-reachable by writing `tunnels`, and the SLO is not something a default may
-quietly break. (Measured on the pre-v0.11.0 binary; the segmentation offload
-that release takes raises the bulk column's absolute values, but the *shape* —
-the knee at two, the SLO cost past it — is the trade this table prices, and the
-SLO column is probe-bound rather than throughput-bound, so it does not move.) It is paid for in connections — `lanes x claims` of them, each a
-socket, **≈2.6 file descriptors and 0.5–0.8 MiB RSS on both ends**, plus a slot
-in the server's `[server.data].max_tunnels` global valve (unset =
-default). A claim carrying a *single* flow gains nothing from any of them
-(1.966 / 1.962 / 2.050 / 2.087 Gbit/s from one lane to eight), so a client that
-serves many claims — or whose claims each carry one connection — should write
-`tunnels` and pay for fewer. **Upgrading:** this default was one lane per claim;
-writing `tunnels` equal to the claim count is how a deployment that wants that
-behaviour back keeps it.
+**The lane budget defaults to two lanes per claim.** A claim's data path is
+serialized per lane — one device reader and one injector — so a busy claim's
+throughput follows its lanes, and so does the pressure it puts on the reader
+every claim shares. More lanes raise the
+bulk ceiling but can consume the interactive stream's SLO headroom; the dated
+measurements and their pre-v0.11.0 caveat are in
+[Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
+The cost is paid in connections: `lanes × claims` sockets, plus a slot per lane
+in the server's `[server.data].max_tunnels` global valve (unset = unlimited).
+A claim carrying a *single* flow gains nothing from additional lanes, so a
+client that serves many claims — or whose claims each carry one connection —
+should write `tunnels` and pay for fewer. **Upgrading:** this default was one
+lane per claim; writing `tunnels` equal to the claim count keeps that behaviour.
 
 Per-claim keys mirror a forwarding service's: `token`, `remote_addr`,
 `retry_backoff_max`, and `noise`. `[transparent.noise]` carries the KK key
@@ -659,18 +651,16 @@ pair and the lanes' switch:
 
 and `[transparent].tun` is where a device is named.
 
-A claim has no carrier key, and one fewer thing to get wrong: each lane rides
-whatever the data plane dials (KCP, falling back to TCP), and the carrier's
-session *is* the data channel, with no multiplexer above it. What a claim does
+A claim has no carrier key. Each lane rides whatever the data plane dials (mhd,
+falling back to TCP), and the carrier's session *is* the data channel, with no
+multiplexer above it. What a claim does
 choose is how many lanes it gets (`[transparent.data].tunnels`). A claim never
 multiplexes: its lanes are its carrier connections, and its throughput is the
-sum of them. On one host and workload the same claim on its own connection
-moved 6 % fewer wire bytes, took 33 % less CPU per packet and carried 65 % more
-round trips per second than the same claim as one stream of a pool
-([Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness)).
+sum of them. The measured comparison with a pooled stream is in
+[Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
 `[transparent.data]` takes the same keys as `[client.data]` —
-`default_data_addr` and `tunnels` — plus `lend`
+`default_addr` and `tunnels` — plus `lend`
 (default `true`), which is whether an idle lane of one claim may be lent to a
 sibling carrying more flows than lanes. `lend = false` holds the equal split
 static; the mechanism's worth depends on what limits the path
@@ -742,7 +732,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "203.0.113.5:2333"
+default_addr = "203.0.113.5:2333"
 
 # The control channel's key pair — required
 [transparent.noise]
@@ -791,39 +781,42 @@ The level says who has to act, not how alarming the event sounds:
 
 | Level | Means | Examples |
 |-------|-------|----------|
-| `ERROR` | a human has to do something; the tool cannot fix it | a registration the server rejected, a listener that cannot accept, the backoff giving up |
-| `WARN` | the software handled it, and it is worth one line | a config key that was removed and is ignored, a token the server rejected |
+| `ERROR` | a human has to do something; the tool cannot fix it | a registration the server rejected, as the client logs it (the server's own line for the same event is `WARN`), a listener that cannot accept, the backoff giving up |
+| `WARN` | the software handled it, and it is worth one line | a service a hot reload could not start, a token the server rejected |
 | `INFO` | lifecycle: something started, stopped or changed state | a service registered, a control channel established, a shutdown |
-| `DEBUG` | one connection's or one session's business | a visitor whose local service refused the connection, a data channel that ended, a retry after the first |
+| `DEBUG` | one connection's or one session's business | a visitor whose local service refused the connection, a data channel that ended, a retry after the first, the lane a new flow was placed on |
 
-Consequences worth stating, because they are what keeps a busy log readable:
+These rules keep a busy log readable:
 
-- **A failed request is not a WARN.** A visitor whose `local_addr` refuses the connection is one closed connection; that line is `DEBUG`, and `docs/configuration.md#a-local-service-that-is-down` describes what the visitor sees.
+- **A failed request is one closed connection.** If `local_addr` refuses the connection, the line is `DEBUG`; `docs/configuration.md#a-local-service-that-is-down` describes what the visitor sees.
 - **A repeating condition is reported once.** A client that starts before its server, or retries with the wrong token, produces one `INFO`/`WARN` and then `DEBUG` until it recovers; a healthy run emits no `WARN` or `ERROR` at all. `tests/log_budget_test.rs` measures exactly that against the real binary, so the guarantee is enforced rather than intended.
 - **`RUST_LOG=debug` is the troubleshooting level** and is expected to be voluminous: it is where per-connection detail lives.
 
 ### Diagnostics switches (opt-in)
 
 Six environment variables turn on aggregated diagnostics, one `INFO` line per
-second per subject, one more forces the data plane's carrier, and two schedule
-diagnostic carrier switches (one per claim, one per tunnel). The six are off by
-default, they never change the forwarding path, and turning one on is the
-consent — a line an operator would have to raise `RUST_LOG` to see never reaches
-anything:
+second per subject; two change behaviour instead (which carrier the data plane
+dials, and whether an `mhd` lane seals); and two schedule diagnostic carrier
+switches (one per claim, one per tunnel). The six are off by default and do not
+change the forwarding path. Enabling one opts into lines that would otherwise
+require raising `RUST_LOG`:
 
 | Switch | Emitted | Carries |
 |---|---|---|
 | `MOLEHILL_MUX_STATS=1` | one line per second per tunnel | cumulative yamux framing counters (`written`, `read`, `bytes`) — frames per second, and with a CPU sample, CPU per frame |
-| `MOLEHILL_KCP_STATS=1` | one line per second per process |
+| `MOLEHILL_MHD_STATS=1` | one line per second per process; the arrival and channel windows are one line per second per forwarding service while it carries traffic | the carrier's cumulative counters and phase timings: runs, datagrams and payload bytes in each direction (`rx_runs`/`rx_datagrams`/`rx_bytes` and `tx_*`), and the microseconds spent in `tx_build` (the state machine filling a run), `tx_send` (the syscall that posts it), `rx_total` (one received datagram, entry to return) and its three parts — `decode`, `ack`, and `append`, the payload copy into the stream's buffer. `tx_build` and `tx_send` are timed on every pass; the receive phases are sampled one datagram in sixteen, so a reader divides by their `_n`. **`lane_seal` is the lane cipher's own seal** — once per datagram — and it is printed beside the record layer's `seal` and `open`, so the lane cipher's per-datagram cost can be read separately from the record layer's per-record cost. [Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19) owns the measured carrier comparison. The per-second **visitor arrival** line is the split — one line a second, because a five-second cell printed nothing against a ten-second window. `paired_*` is accept to channel pairing and `first_*` is pairing to the visitor's first byte, each as p50, p99 and max over the window — the numbers that say whether a slow arrival is a pool with no channel or a forwarding loop that did not answer. Its client-side counterpart, **`client data channel, open to prologue`**, reports the same window from the other end — `open_*` for the pool's placement plus the lane's open, `ready_*` through the tunnel prologue — because a pairing wait read on one end alone cannot say which end spent it. Six slow-wait lines are printed beside it, at `info` while this switch is on: four at the same **five-millisecond** scale, so that one wait can be read as a whole and split between the two ends: a slow mhd stream **opening** with its own split (`sel_us` selector, `hs_us` handshake, `hello_us` hello and acknowledgement), a slow **pairing** (`wait_us` until a channel exists, `write_us` for the command written on it, `paired_us` for the two), a slow **client-side open** (`us` with `hs_us` and `ack_us`), and a slow **client-side data channel** (`started_us` from spawn to first poll, `open_us` for the pool's placement plus that open, `ready_us` through the prologue) — and two at **one millisecond** on the sealed opening's own path, `mhd opening write waited for room` (`wait_us`: the selector byte waiting for the connection's admission) and `mhd tunnel open_stream took a millisecond or more` (`open_us`: the lane open that contains it, which carried a whole round trip until `DERIVED_REGISTERED_SELECTOR`). Both lines name the group the request asked for, but that is a label of intent and not an identity: a channel is handed to the pairing that takes it from a queue, so the two ends' windows are compared as distributions rather than matched event for event. One scale is the point — an instrument set four times coarser than the wait it is looking for reports a healthy system. **Collected only while this switch is set**, so a default run does not read the clock for them |
 | `MOLEHILL_TUNNEL_STATS=1` | one line per second per process | the bytes each multiplexed tunnel has carried, as `index:delivered/written` in the pool's tunnel order (the pool-stats line beside it names the tunnels) — the L4 analogue of the lane counters, and the reading that says whether tunnels on different carriers carry materially different rates. The counters themselves are two relaxed per-poll adds on each tunnel; this switch only starts the reporter |
- the KCP adapter's cumulative counters (`datagrams_in`/`out`, `retransmits`, `acks_out`, `sacks_sent`, `blobs_out`, pump rounds, `datagram_b` — the datagram size the last session adapted to, which is the one reading a size question needs) and the coarse per-phase timings that split a segment's userspace cost into intake, delivery, writer drain, wire drain (`ms_out_send`, the batched send) and ARQ update, with the pacer's own share of the wire drain beside it (`ms_out_pace`) — these are collected **only while this switch is set**, so a default run does not read the clock for them |
-| `MOLEHILL_POOL_STATS=1` | one line per second per live pool | the pool's key, carrier, size, configured count, live streams, pinned peers, the per-tunnel `streams/pending/pinned/carrier/phase` entry, any handover in flight (`id/target:phase`), the per-tunnel cumulative KCP `datagrams_out/retransmits` pair the carrier rule judges (`-` where the tunnel does not ride KCP), and the timeline of size changes with the reason for each (`+repair:1->2`, `-dead:2->1`, `-handover:2->1`) — in a healthy run there are none, and a pool whose `size` sits below its `count` is a pool whose repair is being refused |
+| `MOLEHILL_MHD_SEAL=0` | nothing (it changes behaviour) | turns **lane-root sealing off** for one process. Sealing is on by default and is where an `mhd` lane's confidentiality comes from: a stream's key is derived from its lane's handshake, so a later stream starts without a handshake of its own. The hatch exists so the sealing cost can be A/B'd in one variable, and it is **not a deployment knob**: with it set, every `mhd` lane payload crosses the network readable, and only the control channel and any TCP tunnel stay sealed. `MOLEHILL_MHD_SEAL=1` (or unset) is the shipping behaviour |
+| `MOLEHILL_STREAM_MIGRATION=0` | nothing (it changes behaviour) | turns the drain-point carrier move **off** for both processes. A bulk visitor connection is stopped at a frame boundary, drained exactly, and paired again on the other carrier, so the class policy can place a connection that opened before any evidence existed. It wins on a clean path and on both lossy **carrier** cells; it does not win when the loss is on the **visitor** side, which is what this switch is for. Set it on the server **and** the client: both ends have to agree. It wins on a clean path and on both lossy **carrier** cells; it does not win when the loss is on the **visitor** side, where the moved connection sat on the kernel carrier's ceiling in two runs, and that is what this switch is for. Set it on the server **and** the client: both ends have to agree, and one variable is what makes the answer true of both |
+| `MOLEHILL_POOL_STATS=1` | one line per second per live pool | the pool's key, carrier, size, configured count, UDP floor, live streams, pinned peers, the per-tunnel `streams/pending/pinned/carrier/phase` entry, any handover in flight (`id/target:phase`), the per-tunnel cumulative mhd `datagrams_out/retransmits` pair the carrier rule judges (`-` where the tunnel does not ride mhd), and the timeline of size changes with the reason for each (`+repair:1->2`, `-dead:2->1`, `-handover:2->1`) — in a healthy run there are none, and a pool whose `size` sits below its `count` is a pool whose repair is being refused |
 | `MOLEHILL_PLACEMENT_STATS=1` | one line per second per process | that interval's placements: how many, how many fell back to another tunnel, the candidate and chosen load sums, `mean_spread` — the average gap in stream slots between the best and the worst candidate at the instant of a placement, i.e. what a smarter rule could have won — and the open latency's mean and maximum |
 | `MOLEHILL_UDP_STATS=1` | one line per second per process | the UDP affinity table's size, its evictions, and each worker's pinned peers |
-| `MOLEHILL_DATA_CARRIER=tcp\|kcp` | nothing (it changes behaviour) | forces the carrier the data plane dials, for a test or a measurement that needs the two paths apart: `kcp` makes a KCP failure final instead of falling back, `tcp` skips the attempt entirely. Not a deployment knob — the carrier is chosen at runtime because which one works is a property of the network — and a value that is neither is reported and ignored. To measure the *fallback* rather than force it, block UDP on the path instead: that is what the bench model's `udp_blocked` condition does, and it measures the product's own decision |
+| `MOLEHILL_DATA_CARRIER=tcp\|mhd` | nothing (it changes behaviour) | forces the carrier the data plane dials, for a test or a measurement that needs the two paths apart: `mhd` makes an mhd failure final instead of falling back, `tcp` skips the attempt entirely. Not a deployment knob — the carrier is chosen at runtime because which one works is a property of the network — and a value that is neither is reported and ignored. To measure the *fallback* rather than force it, block UDP on the path instead: that is what the bench model's `udp_blocked` condition does, and it measures the product's own decision |
 | `MOLEHILL_CARRIER_SWITCH_AT=<seconds>` | one line when it fires, per claim | at that many seconds after the pool starts, moves every transparent claim of the client to the other carrier and asks the peer to drain its busiest lane, so the replacement is dialed on the new carrier. The drain is the same two-sided one the automatic policy uses: the lane stops taking new flows on **both** ends, keeps the flows already on it (so nothing is reordered), and is retired only once both agree it holds none — which means a lane still carrying a long-lived flow is not taken, and the switch's effect is the new flows that follow. It exists to **measure** what a carrier switch buys and what it costs — the production behaviour is a measured decision inside the client, not a knob — and a value that is not a whole number of seconds is reported and ignored |
 | `MOLEHILL_TUNNEL_SWITCH_AT=<seconds>` | one line when it fires, per pool | at that many seconds after a multiplexed pool starts, the L4 analogue of the switch above: the pool excludes one tunnel of the carrier its tunnels currently ride from new placements, keeps the flows already on it (so nothing is reordered), and retires it only once it holds no stream and no pinned UDP peer — the repair then dials the replacement on the other carrier. A tunnel that never quiets (a long-lived flow) returns to service after the drain budget, and a replacement that cannot be established releases the handover so ordinary repair takes over — a pool is never left one tunnel short for ever. It exists to **measure** what a per-tunnel handover costs and what its replacement captures, the same way the L3 hatch does for claims; it is not a deployment knob, and a value that is not a whole number of seconds is reported and ignored |
-| `MOLEHILL_TUNNEL_CARRIER_RULE=1` | one line per probe event or move, per pool | turns the multiplexed pool's carrier rule **on** for this process (off by default — see why below). The rule reads each KCP tunnel's retransmit share over a one-second window, and a tunnel carrying real traffic whose share clears 4 % **suspects** the carrier: it hands one tunnel to the other carrier through the same no-disruption handover the hatch drives, routes new streams to the probe while it runs, and compares the two carriers on carried bytes — materially more moves the endpoint's carrier decision (under the same switch cooldown), materially less gives the tunnel back and backs off ten minutes, and a probe that carried nothing in its window is held rather than judged. A tunnel that actually *stops* delivering (< 60 % of what the peer handed it) moves immediately, without a probe. The floors and the one-sided shape (KCP → TCP only; a TCP tunnel's retransmit state stays in the kernel) are in [internals.md](internals.md#the-tunnel-pool). **Why it is off by default**: the rule fires and compares honestly on the paths it was built for, but its Move path has not yet been demonstrated end to end on a bench workload — a UDP workload's channels open once at service activation, so a probe that starts mid-run cannot receive routed traffic, and no scenario both arms the suspicion and re-dials after it does (HANDOFF.md, "the sighting protocol"). Until a workload exists that closes that gap, arming the rule is an operator's decision, made knowing what the probe can and cannot see.
+| `MOLEHILL_TUNNEL_DEATH_RULE=0` | one line per carrier change | turns **off** the pool's death rule, which is **on** by default: tunnels that die while carrying traffic are counted, and two inside 30 s — or three inside two minutes, for a path that degrades gently instead of collapsing — move the endpoint's carrier decision to TCP — no probe, no handover, because the tunnels it convicts are already gone. A path that kills mhd tunnels is a path mhd cannot work on, and a lossy path (where mhd is the carrier to keep) never kills one: measured over the `chatty` timelines, 0 deaths on the 5 %-loss stage and on the clean stages, 2-13 on the policed one. The switch exists for a measurement arm and for a path whose cause the rule cannot know |
+| `MOLEHILL_TUNNEL_RATE_RULE=1` | one line per carrier change | turns on the pool's **rate rule**, **off by default**: it judges the carrier on how many streams it finished in a window against this pool's own recent best — a fifth below, three windows running, moves the endpoint's decision to TCP. Measured on `chatty-shaped` it detects the policer and still switches too late (170.2 and 188.1 connections/s in the policed stage against 215.0 for the death rule), because a rate needs a window while a death is immediate evidence. A measurement arm, not a policy |
+| `MOLEHILL_TUNNEL_CARRIER_RULE=1` | one line per probe event or move, per pool | turns the multiplexed pool's carrier rule **on** for this process (off by default — see why below). Once a second the rule reads what the peer handed each mhd tunnel, and what this end received and re-sent. A tunnel that **stops delivering** (< 60 % of what the peer handed it), or that is **fighting and losing** (≥ 4 % re-sent *and* < 90 % delivered), for three consecutive windows moves the endpoint's carrier decision to TCP and hands that tunnel over: every later repair then dials TCP, which is the fallback's own mechanism on measured evidence instead of on a dial that happened to fail. A tunnel that is only re-sending (≥ 4 %) while still delivering is a path to *measure*: the rule hands one tunnel to the other carrier through the same no-disruption handover the hatch drives, places new streams over the pool's tunnels as it always does, and compares the two carriers on carried bytes — materially more moves the endpoint's decision (under the same switch cooldown), materially less gives the tunnel back and backs off ten minutes, and a probe that carried nothing in its window is held rather than judged. The floors and the one-sided shape (mhd → TCP only; a TCP tunnel's retransmit state stays in the kernel) are in [internals.md](internals.md#the-tunnel-pool). **Why it is off by default**: it has never been measured to improve a cell. On the `chatty` workload under a 1 250 packets/s policer the fallback already moves the pool to TCP within seconds, before a verdict confirms; on a 5 %-loss leg a short-connection load collapses on mhd before the rule has the volume it requires (HANDOFF.md, "the carrier-policy validation"). Arming it is an operator's decision, made knowing that.
 | `MOLEHILL_L3_WIRE=ip` | selects the plain-IP wire on that end, if the negotiated format has not already chosen it | a diagnostic override for the mixed-format path: it forces `StartForwardTransparent` to `Ip`, so a Linux↔Linux pair exercises the same conversion a macOS/Windows peer uses. Values `ip`/`vnet`/`auto`; anything else is reported at debug and ignored. Do not deploy it as a tuning knob — the server negotiates the format from both devices |
 | `MOLEHILL_L3_STATS=1` | one line per second per transparent data path, plus one line per lane slot of every claim on its device | the transparent data path's cumulative counters: `forwarded`, `dropped(not_ip, malformed, unclaimed, no_channel)` and `channel_errors`; then, per claim, each slot's `live`, `flows`, `forwarded` and `no_channel` — which lane carried how much, how many flows are placed in it, and which one a replacement window cost. This is how a lane set is told from a stack (all the traffic on `member=0` is a claim that is not spreading), and `no_channel` on a slot is the traffic a dead lane dropped |
 
@@ -832,8 +825,8 @@ first and the last line of a run — gets per-second rates and cost per unit. Th
 pool and placement lines are the S1 observation of the shared pool (what it
 does, and why the numbers are aggregated rather than per event:
 [internals.md](internals.md#the-tunnel-pool)). `MOLEHILL_STRIPE_COUNT` is an
-internal measurement override for the *initial* stripe target; the production
-default starts at one and grows under backpressure, without a configuration key.
+internal measurement override for the width a visitor's group *starts* at; the
+production default starts at one, without a configuration key.
 
 ## Tuning
 
@@ -842,7 +835,7 @@ your workload is the [decision tree](#choosing-your-configuration-decision-tree)
 above (with the trade-offs and how to validate them). This section covers
 the per-connection knobs.
 
-From v0.4.7, molehill enables TCP_NODELAY by default on every TCP connection: the control channel, the data-plane tunnels, both ends of each data channel, the visitor-facing sockets, and the client's connection towards the local service. This benefits latency and interactive applications like SSH, rdp, Minecraft servers. However, it slightly decreases the bandwidth.
+From v0.4.7, molehill enables TCP_NODELAY by default on every TCP connection: the control channel, the data-plane tunnels, both ends of each data channel, the visitor-facing sockets, and the client's connection towards the local service. This benefits latency and interactive applications like SSH, RDP and Minecraft servers.
 
 
 TCP keepalive is also enabled by default on these sockets (20s idle time, 8s probe interval), so pooled data channels that were silently dropped by NATs or middleboxes are detected instead of being handed out to visitors.
@@ -851,18 +844,18 @@ TCP keepalive is also enabled by default on these sockets (20s idle time, 8s pro
 ## Status API
 
 An optional, read-only view of what a running **client** is carrying: its
-services, their tunnel pools with per-tunnel bytes and KCP ARQ health, and a
-transparent client's claims and lanes. JSON over one HTTP endpoint — the
-frontend is deliberately someone else's program (the split mihomo's
-external-controller made standard): point a panel or a script at the answer,
-this daemon ships no UI.
+services, their tunnel pools with per-tunnel bytes and mhd ARQ health, and a
+transparent client's claims and lanes. JSON over one HTTP endpoint. The
+frontend is a separate program, following the split used by mihomo's
+external-controller: point a panel or a script at the endpoint. This daemon
+ships no UI.
 
 ```toml
 [client]
 default_token = "the-servers-token" # security-scan:allow documentation placeholder
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -934,7 +927,7 @@ empty; `configured.size` remains.
         "shrinks": 0,
         "handover": null,
         "tunnels": [
-          { "index": 0, "streams": 2, "pending": 0, "accepting": true, "carrier": "kcp", "delivered_bytes": 0, "written_bytes": 0, "kcp_datagrams_out": 9, "kcp_retransmits": 0 }
+          { "index": 0, "streams": 2, "pending": 0, "accepting": true, "carrier": "mhd", "delivered_bytes": 0, "written_bytes": 0, "mhd_datagrams_out": 9, "mhd_retransmits": 0 }
         ]
       }
     }
@@ -962,7 +955,7 @@ truncated; the counts cover the whole pool.
 A transparent (L3) client writes the same block as `[transparent.status]`; the
 answer carries its claims and their lanes beside its pools.
 
-Absent, the block is off: no listener, no port, nothing to probe. Present:
+Without the block, the feature is off: no listener or endpoint. With the block:
 
 - `GET /status` (the only path, the only method) answers
   `application/json` when the request carries
@@ -999,17 +992,17 @@ Binding it beyond the loopback publishes the machine's own topology —
 make that decision deliberately, with the token, and behind whatever the
 host already has.
 
-Plain `curl` is the whole client: one header, one path, JSON out.
+Use `curl` with one header and one path to read the JSON.
 
 ```sh
 # Per-tunnel health: what each tunnel carried, and what its carrier made it re-send
 curl -sS -H 'Authorization: Bearer <token>' http://127.0.0.1:9090/status \
-  | jq '.pools[].actual.tunnels[] | {index, carrier, delivered_bytes, kcp_retransmits}'
+  | jq '.pools[].actual.tunnels[] | {index, carrier, delivered_bytes, mhd_retransmits}'
 
 # Watch the re-send counter: a carrier losing traffic re-sends by the thousands,
 # a healthy one sits at ~nothing (this is the signal the carrier rule acts on)
 watch -n 1 "curl -sS -H 'Authorization: Bearer <token>' http://127.0.0.1:9090/status \
-  | jq '.pools[].actual.tunnels[].kcp_retransmits'"
+  | jq '.pools[].actual.tunnels[].mhd_retransmits'"
 ```
 
 ## Examples & deployment
@@ -1022,7 +1015,7 @@ deployments are in [Deployment & examples](./deployment.md).
 
 ### Heartbeat
 
-- The client derives its timeout from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. Leave `client.control.default_heartbeat_timeout` unset unless you want a different one; a value below the derived floor is refused at startup, naming the server's interval and the floor it needs — and `0` disables the check.
+- The client derives its timeout from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. Leave `client.control.default_heartbeat_timeout` unset unless you want a different one; a value below the derived floor is refused when the session connects, naming the server's interval and the floor it needs — that session stops with an `ERROR` and is not retried, while the process and its other sessions keep running — and `0` disables the check. The floor follows the cadence the server declares at that moment, so a value that fits a quiet server (30 s cadence, floor 65 s) is refused by a busy one (60 s cadence, floor 125 s).
 - One session carries one timer, so the timeout is a session-level fact: a service cannot override it (that key is gone — see the migration table above), because a service that wanted faster detection would still share the timer with its siblings.
 - Set `server.control.heartbeat_interval = 0` to disable heartbeats; the client then has no cadence to derive a timeout from.
 
@@ -1030,7 +1023,7 @@ deployments are in [Deployment & examples](./deployment.md).
 
 - **A service is registered for as long as its client runs.** There is no health check and no health-driven deregistration: `local_addr` does not have to be up when the client starts, and nothing is withdrawn from the server when it goes down.
 - A visitor whose request cannot be forwarded to `local_addr` (connection refused, timeout, ...) gets a **failed request for that connection only** — the same thing any reverse proxy in front of a dead backend does. The visitor's client sees the connection close or reset; the reason is logged on the client (`service=<name>`). Other visitors and every other service of that client are unaffected.
-- The consequence for operations: recovering a backend needs no action from molehill. Start it whenever you like, and the already-registered service forwards again — and a backend that flaps does not cost the client a re-registration cycle.
+- Recovering a backend needs no action from molehill. Start it whenever you like, and the already-registered service forwards again — and a backend that flaps does not cost the client a re-registration cycle.
 - **Upgrading from 0.9.0 or earlier:** the `health_check` key was removed. Delete it from `[client.services.<name>]` — a config that still carries it does not start, and the refusal names the key and what to write instead (see the migration table above).
 
 ### UDP services
@@ -1054,11 +1047,12 @@ the peer's public key beside your private key.
 ### Hot reload
 
 - Editing the client config while running: general changes (Noise keys, addresses, tokens, data-plane settings) restart the instance; adding, removing, or modifying a service applies without a restart (services are unregistered/re-registered over the existing control channels).
+- Editing the server config while running: any change to `[server]` restarts the instance. The server owns no per-service configuration, so there is nothing to apply incrementally; its clients reconnect and re-register on their own.
 - Keep the file valid while editing — an invalid config is rejected at startup or reload, and the previous state keeps running.
 
 ### Multiple services and instances
 
-- One client config can forward many services (multiple `[client.services.<name>]` blocks), and several clients can connect to the same server. Each registered service name must be unique across all clients of a server.
+- One client config can forward many services (multiple `[client.services.<name>]` blocks), and several clients can connect to the same server. Service names are the table keys of one client config, so they are unique within that client; the server identifies a service by its session and id rather than by its name, so two different clients may register the same name — it only labels the server's log lines.
 - To run several independent molehill pairs on one host, use different ports for the control and data listeners and separate config files (the [systemd units](./deployment.md#systemd) show templated instances).
 
 ## Troubleshooting
@@ -1067,12 +1061,12 @@ the peer's public key beside your private key.
 |---|---|
 | `Server rejected service <name>: Port N rejected ... allow_ports` | The requested `remote_bind_addr` port is not whitelisted on the server, or the server has dynamic registration disabled. Fix `allow_ports`. |
 | `Port N is already in use` | Another service (or another program) holds that port on the server. Pick a different `remote_bind_addr` port. |
-| `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak protocol v5.2 (0.10 serves v4, 0.11.0 serves v5.0, 0.11.1 serves v5.1, 0.11.2 serves v5.2), so an older client *or* an older server gets this; upgrade both ends together. |
-| The client stops with `protocol v5.2` after a server's hello never arrives | The server is older than this build: it reads the version, fails its own check and closes that connection. Upgrade the server. |
+| `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak protocol v6.0 (0.10 serves v4, 0.11.0 serves v5.0, 0.11.1 serves v5.1, 0.11.2 serves v5.2), so an older client *or* an older server gets this; upgrade both ends together. |
+| The client stops with `protocol v6.0` after a server's hello never arrives | The server is older than this build: it reads the version, fails its own check and closes that connection. Upgrade the server. |
 | `Authentication failed` on the client | `default_token` differs between client and server. |
-| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `client.control.default_remote_addr` port, or `server.control.bind_addr` not reachable. |
-| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `client.control.default_remote_addr`, `client.services.<name>.remote_addr`, `client.data.default_data_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
-| Repeated `Heartbeat timed out` | The network path drops the connection, or the server stalls. A configured timeout *below* the derived floor does not appear here — it is refused at startup. |
+| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `client.control.default_addr` port, or `server.control.bind_addr` not reachable. |
+| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `client.control.default_addr`, `client.services.<name>.remote_addr`, `client.data.default_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
+| Repeated `Heartbeat timed out` | The network path drops the connection, or the server stalls. A configured timeout *below* the derived floor does not appear here — it is refused when the session connects. |
 | Noise handshake fails | Keypairs do not match: each side needs its own private key and the other side's public key. |
 | `[client.transport]` / `[server.transport]` rejected at startup | The wire tables moved; write `[client.noise]` / `[server.noise]` (see the migration above). |
 | UDP traffic not flowing | Check `protocol = "udp"`; datagrams larger than `udp_buffer_size` are truncated to it; a mapping is re-bound after its adaptive idle lifetime. |

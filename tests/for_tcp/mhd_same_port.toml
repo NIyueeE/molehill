@@ -1,17 +1,15 @@
-# Arm 2 fixture: the data tunnels are KCP-over-UDP sessions wrapped in Noise
-# (same keys as the TCP+Noise control channel); the control channel itself
-# stays TCP+Noise. The count is not written here, so the pool establishes the
-# default (`DEFAULT_MUX_TUNNELS`, 4) at service start and keeps it. Requires a
-# binary built with the `kcp` feature.
+# Same-port fixture: neither side sets a data-plane address, so the mhd
+# tunnel endpoint defaults to the control endpoint — TCP control and UDP mhd
+# data share port 2341 (different protocols, no conflict). Two mhd sessions
+# also share the one UDP listener (demuxed by peer address + conv id).
 
 [client]
 default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 
 [client.control]
-default_remote_addr = "127.0.0.1:2333"
+default_addr = "127.0.0.1:2341"
 
 [client.data]
-default_data_addr = "127.0.0.1:2343"
 
 [client.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -31,11 +29,11 @@ default_token = "default_token_if_not_specify" # security-scan:allow dummy fixtu
 allow_ports = ["2334-2337"]
 
 [server.control]
-bind_addr = "0.0.0.0:2333"
-
-[server.data]
-bind_addr = "127.0.0.1:2343"
+bind_addr = "0.0.0.0:2341"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
+
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+
+[server.data]

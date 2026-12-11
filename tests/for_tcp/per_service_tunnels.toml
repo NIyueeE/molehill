@@ -2,18 +2,18 @@
 # width and `[client.services.*].tunnels` overrides it per service. Here echo
 # rides the default (four tunnels) and pingpong keeps two of its own — one
 # client, two pool widths, no server-side configuration beyond the usual
-# policy. The carrier is not part of it: every service tries KCP first and
-# falls back to TCP on its own, so the server opens its KCP listener on the
+# policy. The carrier is not part of it: every service tries mhd first and
+# falls back to TCP on its own, so the server opens its mhd listener on the
 # first registration that declares it.
 
 [client]
 default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 
 [client.control]
-default_remote_addr = "127.0.0.1:2345"
+default_addr = "127.0.0.1:2345"
 
 [client.data]
-default_data_addr = "127.0.0.1:2346"
+default_addr = "127.0.0.1:2346"
 
 [client.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

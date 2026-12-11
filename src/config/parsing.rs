@@ -8,7 +8,7 @@ use std::path::Path;
 use tokio::fs;
 
 #[cfg(feature = "carrier")]
-use crate::common::constants::MAX_TRANSPARENT_LANES;
+use crate::common::constants::{DEFAULT_CLAIM_LANES, MAX_TRANSPARENT_LANES};
 use crate::common::constants::{
     DEFAULT_MAX_UDP_WORKERS, DEFAULT_UDP_BUFFER_SIZE, MAX_UDP_WORKERS_CAP,
 };
@@ -43,7 +43,7 @@ impl From<&str> for MaskedString {
 /// Wire stack of the control channel: plain bytes or Noise.
 ///
 /// Only the control channel, which is always TCP. The data plane's own carrier
-/// is chosen at runtime (KCP, falling back to TCP) and is not a key.
+/// is chosen at runtime (mhd, falling back to TCP) and is not a key.
 #[derive(Debug, Serialize, Deserialize, Copy, Clone, PartialEq, Eq, Default)]
 #[doc(hidden)]
 pub enum TransportType {
@@ -100,9 +100,12 @@ pub struct ClientServiceConfig {
     /// is the adaptive default of [`crate::common::constants::backoff_cap`].
     pub retry_backoff_max: Option<u64>,
     /// Override `[client].default_token` for this service only — e.g. to
-    /// authenticate against a server that has its own token.
+    /// authenticate against a server that has its own token. The control
+    /// session this service starts authenticates with it (a service that names
+    /// another token therefore gets a session of its own), and the service's
+    /// registration proves it again.
     pub token: Option<MaskedString>,
-    /// Override `[client.control].default_remote_addr` for this service
+    /// Override `[client.control].default_addr` for this service
     /// only: the service's control channel (and, by default, its data
     /// plane) dials this server instead of the client-wide one.
     pub remote_addr: Option<String>,
@@ -378,7 +381,7 @@ pub struct StatusConfig {
 pub struct ClientControlConfig {
     /// Server address of the control channel, e.g. `"example.com:2333"`.
     /// Required.
-    pub default_remote_addr: String,
+    pub default_addr: String,
     /// Application-layer heartbeat timeout in seconds. Unset means *derive*
     /// it from the cadence the server declares in the session ack
     /// (`max(10 s, 2 × interval + 5 s)`); `0` disables the check. A value
@@ -401,7 +404,7 @@ pub struct ClientControlConfig {
 ///
 /// Neither the *shape* of the data plane nor its *carrier* is a key: a
 /// forwarding service always multiplexes ([`ClientServiceConfig::uses_pool`]), a
-/// transparent claim never does, and the carrier is chosen at runtime (KCP,
+/// transparent claim never does, and the carrier is chosen at runtime (mhd,
 /// falling back to TCP).
 #[cfg(feature = "multiplex")]
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
@@ -409,9 +412,9 @@ pub struct ClientControlConfig {
 pub struct ClientDataConfig {
     /// Data-plane endpoint; defaults to the service's control endpoint
     /// (`[client.services.<name>].remote_addr` when set, else
-    /// `[client.control].default_remote_addr`). Applies to every service
+    /// `[client.control].default_addr`). Applies to every service
     /// that does not override `remote_addr` itself.
-    pub default_data_addr: Option<String>,
+    pub default_addr: Option<String>,
     /// The pool's width: how many carrier connections this session holds for
     /// every service it carries. Unset means the default
     /// ([`DEFAULT_MUX_TUNNELS`]). Must be `>= 1`; values above
@@ -525,22 +528,22 @@ impl ClientConfig {
             .clamp(1, usize::from(MAX_MUX_TUNNELS_CAP))
     }
 
-    /// Endpoint the data plane dials: `[client.data].default_data_addr`,
-    /// or the control channel's `default_remote_addr` when unset (a service
+    /// Endpoint the data plane dials: `[client.data].default_addr`,
+    /// or the control channel's `default_addr` when unset (a service
     /// with its own `remote_addr` uses that instead).
     #[cfg(feature = "multiplex")]
     pub fn data_addr(&self) -> &str {
         self.data
-            .default_data_addr
+            .default_addr
             .as_deref()
-            .unwrap_or(self.control.default_remote_addr.as_str())
+            .unwrap_or(self.control.default_addr.as_str())
     }
 
     /// Without the multiplex feature the data plane follows the control
     /// channel.
     #[cfg(not(feature = "multiplex"))]
     pub fn data_addr(&self) -> &str {
-        &self.control.default_remote_addr
+        &self.control.default_addr
     }
 }
 
@@ -735,11 +738,11 @@ impl ClientModel {
 /// A removed key is not left to `deny_unknown_fields`: that says *what* is
 /// wrong but not what to do about it, and a config whose owner believes a
 /// behaviour is still configured is worse off than one that fails to start.
-/// For one release the key is therefore accepted and warned about; the entry is
-/// then deleted, and `deny_unknown_fields` rejects it from that release on.
-/// Paths are `client.services.*.health_check`-shaped, `*` matching any table
-/// key. The advice names the replacement the reader has to write, so the
-/// warning is an upgrade instruction rather than a complaint.
+/// The key is therefore refused by name, with the replacement the reader has
+/// to write, before the strict parse runs — one start, one message, every
+/// offending key listed. Paths are `client.services.*.health_check`-shaped,
+/// `*` matching any table key. The advice names the replacement, so the
+/// refusal is an upgrade instruction rather than a complaint.
 const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.data.default_count",
@@ -756,24 +759,24 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.data.tcp",
         "the next release",
-        "the data plane's carrier is chosen at runtime now (KCP, falling back to TCP), so it is not \
+        "the data plane's carrier is chosen at runtime now (mhd, falling back to TCP), so it is not \
          a row to write: move its `tunnels` up into `[client.data].tunnels`",
     ),
     (
         "client.data.kcp",
         "the next release",
-        "the data plane's carrier is chosen at runtime now (KCP, falling back to TCP), so it is not \
+        "the data plane's carrier is chosen at runtime now (mhd, falling back to TCP), so it is not \
          a row to write: move its `tunnels` up into `[client.data].tunnels`",
     ),
     (
         "client.data.default_carrier",
         "the next release",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); remove the key",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); remove the key",
     ),
     (
         "client.services.*.carrier",
         "the next release",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); a service's own \
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a service's own \
          `tunnels` is the data-plane key it may still write",
     ),
     (
@@ -809,7 +812,7 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "server.data.stripe_count",
         "v0.11.2",
-        "striping is dynamic now: it starts at one data channel per visitor and grows under backpressure; remove the key",
+        "a visitor's group starts on one data channel and its width never adapts; remove the key",
     ),
     (
         "client.services.*.udp_workers",
@@ -897,6 +900,18 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
         "the key names a cap, not an interval: write this claim's `retry_backoff_max` \
          (unset = inherit `[transparent.control].retry_backoff_max`)",
     ),
+    (
+        "client.control.default_remote_addr",
+        "the next release",
+        "the table already says `control`: write `[client.control].default_addr`, the server \
+         address of the control channel",
+    ),
+    (
+        "client.data.default_data_addr",
+        "the next release",
+        "the table already says `data`: write `[client.data].default_addr`, the data-plane \
+         endpoint",
+    ),
 ];
 
 /// Refuse a config that still carries a key from [`REMOVED_KEYS`], naming
@@ -907,7 +922,7 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
 /// with a bare "unknown field", which tells an operator *that* something is
 /// wrong without telling them what to write. One start, one message: an
 /// operator fixing the file has to run the binary once, not once per key.
-fn reject_removed_keys(doc: &mut toml::Value) -> Result<()> {
+fn reject_removed_keys(doc: &toml::Value) -> Result<()> {
     let mut found: Vec<String> = Vec::new();
     for (pattern, version, advice) in REMOVED_KEYS {
         let segments: Vec<&str> = pattern.split('.').collect();
@@ -1023,21 +1038,21 @@ const UNRELEASED_KEYS: &[(&str, &str)] = &[
     ),
     (
         "transparent.data.tcp",
-        "a transparent client's carrier is chosen at runtime (KCP, falling back to TCP), so the \
+        "a transparent client's carrier is chosen at runtime (mhd, falling back to TCP), so the \
          lane budget is not a row per carrier: move its `tunnels` up into `[transparent.data]`",
     ),
     (
         "transparent.data.kcp",
-        "a transparent client's carrier is chosen at runtime (KCP, falling back to TCP), so the \
+        "a transparent client's carrier is chosen at runtime (mhd, falling back to TCP), so the \
          lane budget is not a row per carrier: move its `tunnels` up into `[transparent.data]`",
     ),
     (
         "transparent.data.default_carrier",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); remove the key",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); remove the key",
     ),
     (
         "transparent.claims.*.carrier",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); a claim's own `tunnels` is \
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a claim's own `tunnels` is \
          the key it may still write",
     ),
     (
@@ -1049,6 +1064,16 @@ const UNRELEASED_KEYS: &[(&str, &str)] = &[
         "transparent.data.idle_timeout",
         "a claim's lanes are pinned: they are established when the claim starts and kept, so there \
          is no shrink clock to write; remove the key",
+    ),
+    (
+        "transparent.control.default_remote_addr",
+        "the table already says `control`: write `[transparent.control].default_addr`, the server \
+         address of the control channel",
+    ),
+    (
+        "transparent.data.default_data_addr",
+        "the table already says `data`: write `[transparent.data].default_addr`, the data-plane \
+         endpoint",
     ),
 ];
 
@@ -1104,11 +1129,11 @@ impl Config {
     /// Parse and validate a config document. Crate-visible because the model
     /// modules' own tests go through it: it is the only thing that validates.
     pub(crate) fn from_str(s: &str) -> Result<Config> {
-        // Parse to a document first: a removed key has to be seen (and taken
-        // out) before the strict struct parse, which rejects unknown fields.
-        let mut doc: toml::Value =
-            toml::from_str(s).with_context(|| "Failed to parse the config")?;
-        reject_removed_keys(&mut doc)?;
+        // Parse to a document first: a removed key has to be seen before the
+        // strict struct parse, which rejects unknown fields with a bare
+        // message that names neither the replacement nor every offender.
+        let doc: toml::Value = toml::from_str(s).with_context(|| "Failed to parse the config")?;
+        reject_removed_keys(&doc)?;
         reject_moved_tables(&doc)?;
         reject_unreleased_keys(&doc)?;
         let mut config: Config =
@@ -1311,18 +1336,15 @@ impl Config {
     }
 
     fn validate_client_config(client: &mut ClientConfig, model: ClientModel) -> Result<()> {
-        if client.control.default_remote_addr.is_empty() {
-            bail!(
-                "`{}.default_remote_addr` is required",
-                model.control_block()
-            );
+        if client.control.default_addr.is_empty() {
+            bail!("`{}.default_addr` is required", model.control_block());
         }
         // The port is required, e.g. "example.com:2333"
-        if client.control.default_remote_addr.rfind(':').is_none() {
+        if client.control.default_addr.rfind(':').is_none() {
             bail!(
-                "{}.default_remote_addr is missing the port: {}",
+                "{}.default_addr is missing the port: {}",
                 model.control_block(),
-                client.control.default_remote_addr
+                client.control.default_addr
             );
         }
 
@@ -1514,25 +1536,28 @@ impl Config {
         if data.tunnels == Some(0) {
             bail!("`{block}.tunnels` must be at least 1");
         }
-        if let Some(addr) = data.default_data_addr.as_deref()
+        if let Some(addr) = data.default_addr.as_deref()
             && addr.rfind(':').is_none()
         {
-            bail!("{block}.default_data_addr is missing the port: {addr}");
+            bail!("{block}.default_addr is missing the port: {addr}");
         }
         let _ = client;
         Ok(())
     }
 
-    /// Refuse a lane budget that cannot give every claim a connection of its
-    /// own.
+    /// Refuse a lane budget a transparent client cannot hold: one that cannot
+    /// give every claim a connection of its own, or one above the cap.
     ///
     /// A claim's lane **is** a carrier connection — a transparent client never
     /// multiplexes — so a budget below the number of claims drawing on that
     /// carrier cannot be honoured: some claim would have no carrier at all. One
-    /// lane per claim is therefore both the default (when the key is unwritten)
-    /// and the floor, and the message names the count to write instead. The
-    /// upper bound is a resource guard, not a pool ceiling: `tunnels` here is
-    /// [`MAX_TRANSPARENT_LANES`], not [`MAX_MUX_TUNNELS_CAP`].
+    /// lane per claim is therefore the floor, and the message names the count
+    /// to write instead. The upper bound is a resource guard, not a pool
+    /// ceiling: `tunnels` here is [`MAX_TRANSPARENT_LANES`], not
+    /// [`MAX_MUX_TUNNELS_CAP`], and it applies to the budget the client
+    /// resolves — the written one, or the default of [`DEFAULT_CLAIM_LANES`]
+    /// per claim — so a claim count whose default exceeds it is refused with
+    /// the same advice rather than silently dialled.
     ///
     /// Run on the L3 model's own block, before it is lowered: the key the
     /// message names is the one the reader wrote.
@@ -1544,10 +1569,29 @@ impl Config {
                 return Ok(());
             }
             let block = "[transparent.data]";
+            let cap = usize::from(MAX_TRANSPARENT_LANES);
             let Some(written) = transparent.written_budget() else {
+                let default = transparent.lane_budget();
+                if default > cap {
+                    let advice = if claims > cap {
+                        format!(
+                            "split the claims across clients: {claims} claims need one lane \
+                             each, which is already above {cap}"
+                        )
+                    } else {
+                        format!(
+                            "write `{block}.tunnels = {cap}`, or split the claims across clients"
+                        )
+                    };
+                    bail!(
+                        "`{block}.tunnels` is not configured, and this client's {claims} claims \
+                         default to {default} carrier connections ({claims} × \
+                         {DEFAULT_CLAIM_LANES}), above the {cap} a transparent client may hold \
+                         on one carrier; {advice}"
+                    );
+                }
                 return Ok(());
             };
-            let cap = usize::from(MAX_TRANSPARENT_LANES);
             if written > cap {
                 bail!(
                     "`{block}.tunnels = {written}` is above the {cap} carrier connections a \
@@ -2009,7 +2053,7 @@ default_token = "t"
 tun = "utun0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.claims.web]
 remote_bind_addr = "10.99.0.1:8443"
@@ -2113,7 +2157,7 @@ tun = "molehill0"
     fn test_validate_client_config() -> Result<()> {
         let mut cfg = ClientConfig {
             control: ClientControlConfig {
-                default_remote_addr: "example.com:2333".into(),
+                default_addr: "example.com:2333".into(),
                 ..Default::default()
             },
             default_token: "123".into(),
@@ -2160,7 +2204,7 @@ tun = "molehill0"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 protocol = "udp"
@@ -2201,7 +2245,7 @@ udp_buffer_size = 65535
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.web]
 protocol = "tcp"
@@ -2244,7 +2288,7 @@ default_token = "t"
 tun = "{tun}"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.claims.web]
 remote_bind_addr = "10.0.0.1:8443"
@@ -2288,7 +2332,7 @@ tun = ""
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2393,7 +2437,7 @@ bind_addr = "0.0.0.0:2333"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.noise]
 pattern = "Noise_KKpsk0_25519_ChaChaPoly_BLAKE2s"
@@ -2419,7 +2463,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.noise]
 public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -2445,7 +2489,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2470,7 +2514,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
@@ -2484,6 +2528,57 @@ health_check = { type = "http", interval = 5, timeout = 2, max_failed = 3 }
             err.contains("`client.services.*.health_check`") && err.contains("registered"),
             "the refusal must name the key and its replacement: {err}"
         );
+    }
+
+    /// The client-wide address keys lost the word that repeated their table.
+    /// The old names are refused with the new one, in both tables that had
+    /// them: a bare "unknown field" would leave a reader holding a file that
+    /// used to work and no idea what to write.
+    #[test]
+    fn a_renamed_client_wide_address_key_is_refused() {
+        let control = r#"
+[client]
+default_token = "t"
+
+[client.control]
+default_remote_addr = "example.com:2333"
+
+[client.services.test]
+local_addr = "127.0.0.1:80"
+remote_bind_addr = "0.0.0.0:6080"
+"#;
+        let err = format!("{:#}", Config::from_str(&with_noise(control)).unwrap_err());
+        assert!(
+            err.contains("`client.control.default_remote_addr`")
+                && err.contains("[client.control].default_addr"),
+            "the refusal must name the old key and the new one: {err}"
+        );
+
+        // The data table exists only with `multiplex`; without it the key is
+        // not even an unknown field.
+        #[cfg(feature = "multiplex")]
+        {
+            let data = r#"
+[client]
+default_token = "t"
+
+[client.control]
+default_addr = "example.com:2333"
+
+[client.data]
+default_data_addr = "example.com:2343"
+
+[client.services.test]
+local_addr = "127.0.0.1:80"
+remote_bind_addr = "0.0.0.0:6080"
+"#;
+            let err = format!("{:#}", Config::from_str(&with_noise(data)).unwrap_err());
+            assert!(
+                err.contains("`client.data.default_data_addr`")
+                    && err.contains("[client.data].default_addr"),
+                "the refusal must name the old key and the new one: {err}"
+            );
+        }
     }
 
     /// Every key the v0.10.0 surface removed is refused, wherever it lived, and
@@ -2501,7 +2596,7 @@ health_check = { type = "http", interval = 5, timeout = 2, max_failed = 3 }
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 default_retry_interval = 1
 
 "#,
@@ -2563,21 +2658,21 @@ bind_addr = "0.0.0.0:2333"
 
     #[test]
     fn test_a_config_without_removed_keys_is_untouched() {
-        // The strip must not report (or remove) anything from a current config
-        // — otherwise every reload would log a warning that is not true.
+        // The refusal must not fire on a current config — otherwise a file that
+        // carries nothing removed would not start.
         let config = r#"
 [client]
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:6080"
 "#;
-        let mut doc: toml::Value = toml::from_str(config).unwrap();
-        reject_removed_keys(&mut doc).expect("a current config must pass untouched");
+        let doc: toml::Value = toml::from_str(config).unwrap();
+        reject_removed_keys(&doc).expect("a current config must pass untouched");
         assert!(Config::from_str(&with_noise(config)).is_ok());
     }
 
@@ -2592,7 +2687,7 @@ remote_bind_addr = "0.0.0.0:6080"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.data]
 tunnels = 6
@@ -2661,7 +2756,7 @@ remote_bind_addr = "0.0.0.0:6081"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.ssh]
 local_addr = "127.0.0.1:80"
@@ -2697,7 +2792,7 @@ data_enable = false
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.enc]
 local_addr = "127.0.0.1:80"
@@ -2727,7 +2822,7 @@ private_key = "SJEjSnPAXtkDx8oP0M5ksDypP8hc92/n1bvh+Wqpi3E="
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.enc]
 local_addr = "127.0.0.1:80"
@@ -2745,13 +2840,13 @@ public_key = "not-base64"
     #[test]
     fn test_per_service_remote_addr() {
         // A service can dial a different server than the client-wide
-        // `[client.control].default_remote_addr`.
+        // `[client.control].default_addr`.
         let config = r#"
 [client]
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.local]
 local_addr = "127.0.0.1:80"
@@ -2790,7 +2885,7 @@ remote_addr = "other.example.com:2444"
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.data]
 tunnels = {tunnels}
@@ -2835,7 +2930,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.data]
 tunnels = {tunnels}

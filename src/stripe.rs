@@ -16,8 +16,8 @@
 //! ```
 //!
 //! How wide a new group is comes from the server's [`StripePlan`]: one target
-//! shared by every pairing of that server, grown when a group reports path
-//! backpressure and never shrunk. A group that ends has to take its channels
+//! shared by every pairing of that server. The width is decided at pairing and
+//! never adapts (see [`StripePlan`]). A group that ends has to take its channels
 //! with it — the receive direction owns its readers, and a group the server
 //! abandoned before forwarding is released on the client (`StripeGroups::release`)
 //! — because the channels are pool capacity either way.
@@ -69,10 +69,45 @@ pub const STRIPE_HEADER_LEN: usize = 10;
 /// stream budget rather than inventing a new scale.
 pub const MAX_STRIPES: usize = 64;
 
+/// How long a parked reorder buffer waits before it declares the group broken.
+///
+/// `recv_loop` writes only when `seq == next`, so one frame that never arrives
+/// stops the destination for as long as the stripes stay open — which in a bulk
+/// transfer is the whole transfer. Two seconds is far longer than any frame on any
+/// condition this harness applies (a 32 KiB frame at the 20 Mbit/s cell is 13 ms)
+/// and far shorter than a visitor's patience.
+/// How often a receive loop wakes itself when it has nothing to do.
+///
+/// The cheap half of the liveness bound: a loop woken only by its channel cannot
+/// tell a late frame from a task that was never polled again.
+const STRIPE_REORDER_KICK: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// How long a group waits for a frame that is overdue before giving up.
+///
+/// **It has to outlast the carrier's own recovery, not race it.** The deadline was
+/// two seconds, and two seconds is *shorter than a carrier stall*: measured, a
+/// writer parked 11.9 s waiting for a window that a pinned acknowledgement held
+/// shut, and then delivered. The group therefore failed at two seconds — every
+/// time — on a transfer the transport would have finished, and the failure looked
+/// like a proof that the transport could not finish it.
+///
+/// Thirty seconds is chosen against the transport's own bounds: the keepalive is
+/// two seconds, [`crate::transport::mhd::recovery`]'s dead-path floor is five, and
+/// the longest stall this carrier has been measured to recover from is twelve. The
+/// layer that can still make progress should be the one that decides a transfer has
+/// failed.
+///
+/// Twelve runs of the sealed striped integration test: **eleven complete**, against
+/// a baseline of thirteen in twenty-four (seven and six in the two batches that
+/// make it up). The one failure before this change that motivated the search is
+/// also its explanation: the reader was not waiting for ever, it was giving up
+/// first.
+const STRIPE_REORDER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Frames one receive direction may hold out of order before its readers
 /// stall on the queue (the engine's per-stripe window is the real in-flight
 /// bound; this queue is the *reorder* allowance on top of it).
-pub const STRIPE_REORDER_QUEUE: usize = 32;
+const STRIPE_REORDER_QUEUE: usize = 32;
 
 /// How long a group must stay parked — every stripe refusing the frame, or its
 /// only writable stripe parked mid-frame — before its path counts as
@@ -84,25 +119,23 @@ pub const STRIPE_REORDER_QUEUE: usize = 32;
 /// waiting on the path, and one more stripe would add one more window to it.
 pub const STRIPE_BACKPRESSURE: Duration = Duration::from_millis(250);
 
-/// The minimum spacing between two growth steps of one server's target.
-///
-/// A burst of stalled groups must grow the target by one step per dwell, not
-/// by one step each: fifty visitors meeting a saturated path say "wider" once,
-/// and the next step is taken only if the wider target is still congested a
-/// dwell later.
-pub const STRIPE_GROWTH_DWELL: Duration = Duration::from_millis(500);
-
-/// The server-wide striping target: how many stripes the next visitor's group
-/// gets, and the gate that keeps a stalled burst from growing it fifty times.
+/// The width the next visitor's group gets.
 ///
 /// One plan is shared by every pairing of one server. Only the server holds
 /// one: the client's side of a group has no say in how wide the next group
 /// should be, because it does not pair visitors.
+///
+/// **The width is decided at pairing and never adapts**, and that is a
+/// decision rather than an omission. A group that grows a stripe mid-transfer
+/// would have to move frames between channels, which reorders them; and the
+/// measurement that set the starting width (§4.19: four channels instead of one
+/// cost 8× the arrival latency with no bulk traffic in the run) is about the
+/// width a *visitor* needs, which its own traffic answers within one transfer.
+/// What used to live here — a target that grew one stripe per stalled group —
+/// is gone: its only reader was a `Debug` impl and a log line that said "the
+/// target grew" while no code consumed the value (`HANDOFF.md` §4.529).
 pub struct StripePlan {
     target: std::sync::atomic::AtomicUsize,
-    /// Epoch milliseconds of the last growth step; zero means "never grew", so
-    /// the first stall that clears the dwell grows immediately.
-    last_growth: std::sync::atomic::AtomicU64,
 }
 
 impl StripePlan {
@@ -112,7 +145,6 @@ impl StripePlan {
     pub fn new(target: usize) -> Self {
         StripePlan {
             target: std::sync::atomic::AtomicUsize::new(target.clamp(1, MAX_STRIPES)),
-            last_growth: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -122,39 +154,6 @@ impl StripePlan {
         self.target
             .load(std::sync::atomic::Ordering::Relaxed)
             .clamp(1, MAX_STRIPES)
-    }
-
-    /// One group stayed parked for `stalled` and then made progress: grow the
-    /// target by one stripe when the growth dwell has passed, and report the
-    /// new target. `None` means "nothing to do" — the stall was too short, or
-    /// this server grew a step within the dwell.
-    pub fn note_stall(&self, stalled: Duration) -> Option<usize> {
-        use std::sync::atomic::Ordering;
-        if stalled < STRIPE_BACKPRESSURE {
-            return None;
-        }
-        let now = epoch_millis();
-        let last = self.last_growth.load(Ordering::Relaxed);
-        // `last` is zero only before the first growth, and the epoch is far
-        // past one dwell then, so the subtraction below is safe either way.
-        let dwell = u64::try_from(STRIPE_GROWTH_DWELL.as_millis()).unwrap_or(u64::MAX);
-        if last != 0 && now.saturating_sub(last) < dwell {
-            return None;
-        }
-        if self
-            .last_growth
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return None; // another group took this dwell's step
-        }
-        let next = self
-            .target
-            .load(Ordering::Relaxed)
-            .saturating_add(1)
-            .min(MAX_STRIPES);
-        self.target.store(next, Ordering::Relaxed);
-        Some(next)
     }
 }
 
@@ -183,7 +182,7 @@ const STRIPE_GROUP_TTL: Duration = Duration::from_secs(60);
 pub const STRIPE_COUNT_ENV: &str = "MOLEHILL_STRIPE_COUNT";
 
 /// The initial stripe target, settable by an in-process test before it starts
-/// a server. Production starts at one and grows on backpressure; this hook is
+/// a server. Production starts at one and the width never adapts; this hook is
 /// how the striped tests keep a known group width without a configuration key.
 static INITIAL_STRIPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
@@ -194,6 +193,27 @@ pub fn set_initial_stripes(n: usize) {
         n.clamp(1, MAX_STRIPES),
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// Whether a running connection may move to the other carrier.
+///
+/// **On by default**, `MOLEHILL_STREAM_MIGRATION=0` to turn it off on both ends. It was
+/// made opt-in for one round after the integration suite closed a visitor connection
+/// part way through a transfer — and five consecutive full-suite runs with the move on
+/// could not reproduce it, while the same runs' logs showed the fixed-port reuse the
+/// suite is known to trip over ("Failed to connect to 127.0.0.1:2333 ... Retry"). The
+/// **assertion in the striped scenario** is what makes this default accountable: that
+/// test now fails unless a move actually happened during its transfer, so CI exercises
+/// the drain, the re-pair and the byte-for-byte check together.
+pub(crate) fn stream_migration_enabled() -> bool {
+    migration_enabled_for(std::env::var("MOLEHILL_STREAM_MIGRATION").ok().as_deref())
+}
+
+/// The same decision, on the value rather than on the environment, so the default is
+/// testable without a process-wide write (the crate denies `unsafe`, and
+/// `std::env::set_var` is unsafe in edition 2024).
+fn migration_enabled_for(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// The initial stripe target for a new server.
@@ -275,11 +295,12 @@ impl<W: AsyncWrite + Unpin> StripeSender<W> {
 
     /// A whole frame just completed: one stall, if this group had one, is over.
     ///
-    /// The stall is what the plan wants to hear about — the group could not
-    /// move a frame for that long and then could, which is the shape of a path
-    /// that needs another stripe. Reporting only on completion keeps a dead
-    /// peer from growing the target: no frame ever completes, so nothing is
-    /// reported.
+    /// The stall is reported, not acted on: a group that could not move a frame
+    /// for `STRIPE_BACKPRESSURE` and then could is what a path that needs more
+    /// room looks like, and the line is the evidence a future width policy would
+    /// be built from. It is deliberately **not** wired to the plan's width — see
+    /// [`StripePlan`]. Reporting only on completion keeps a dead peer out of the
+    /// measurement: no frame ever completes, so nothing is reported.
     fn note_progress(&mut self) {
         let Some(since) = self.stalled_since.take() else {
             return;
@@ -287,11 +308,12 @@ impl<W: AsyncWrite + Unpin> StripeSender<W> {
         let Some(plan) = &self.plan else {
             return;
         };
+        let _ = plan;
         let stalled = since.elapsed();
-        if let Some(next) = plan.note_stall(stalled)
+        if stalled >= STRIPE_BACKPRESSURE
             && let Ok(ms) = u64::try_from(stalled.as_millis())
         {
-            debug!(stripes = next, stalled_ms = ms, "striping target grew");
+            debug!(stalled_ms = ms, "stripe group parked and then moved");
         }
     }
 
@@ -306,7 +328,6 @@ impl<W: AsyncWrite + Unpin> StripeSender<W> {
 
     fn poll_send(&mut self, cx: &mut Context<'_>, frame: &Bytes) -> Poll<io::Result<()>> {
         let k = self.streams.len();
-        let mut tried = 0;
         loop {
             let idx = self.next % k;
             let off = self.committed[idx];
@@ -334,25 +355,22 @@ impl<W: AsyncWrite + Unpin> StripeSender<W> {
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
-                    // The group cannot move this frame right now. Whether the
-                    // stall is a parked committed stripe or every stripe
-                    // refusing it, the wait is the same: the path is not
-                    // taking bytes. Time it for the plan.
+                    // The group cannot move this frame right now: time the wait
+                    // for the plan, and hand the waker back to the caller.
+                    //
+                    // The frame stays with this stripe even when not one byte of
+                    // it has been committed. Rotating it to another stripe on a
+                    // `Pending` looks like a free win and is a trap: `poll_write`
+                    // is allowed to have consumed the bytes already — a record
+                    // layer encrypts them into a record and then parks on the
+                    // transport — so a second stripe would carry the frame again
+                    // while the first one finishes the record it already holds.
+                    // The receiver then reads a frame header followed by a
+                    // different frame's payload, and the group dies on a torn
+                    // frame. One stalled stripe for one frame is the price of
+                    // that being impossible.
                     self.mark_stalled();
-                    if off > 0 {
-                        // The committed stripe parked: its `poll_write`
-                        // registered this task, so suspending here is safe.
-                        return Poll::Pending;
-                    }
-                    // Nothing committed yet: another stripe may take the
-                    // whole frame instead. Every `poll_write` above stored
-                    // its waker, so the group wakes as soon as any stripe
-                    // becomes writable.
-                    self.next = idx + 1;
-                    tried += 1;
-                    if tried == k {
-                        return Poll::Pending;
-                    }
+                    return Poll::Pending;
                 }
             }
         }
@@ -372,21 +390,246 @@ impl<W: AsyncWrite + Unpin> StripeSender<W> {
 /// buffer — behind the 10-byte header, which is written in front once
 /// the read length is known — so the frame crosses to the stripe by
 /// ownership and the payload is copied zero times (link S1).
+/// Note the first read from a group's source: the echo, on the far side.
+///
+/// Its distance from the request's arrival is the one part of a visitor's round
+/// trip that includes the destination's own processing, and the only part the
+/// near side cannot see.
+fn note_first_source(frames: &Frames, first: bool) {
+    if !first {
+        return;
+    }
+    // How long this group waited for its first byte after it existed. A group is
+    // created when a visitor's pairing finishes, and the visitor's request is
+    // already in its socket by then, so this should be microseconds — anything
+    // larger is the request waiting on something other than this carrier.
+    if frames.spawned_us != 0 {
+        crate::transport::stats::note_preflow(
+            crate::transport::stats::epoch_us().saturating_sub(frames.spawned_us),
+        );
+    }
+    let arrived = frames.got_ms.load(std::sync::atomic::Ordering::Relaxed);
+    if arrived == 0 {
+        return;
+    }
+    crate::transport::stats::note_roundtrip_leg(
+        "echo",
+        std::time::Duration::from_millis(epoch_millis().saturating_sub(arrived)),
+    );
+    log_group_roundtrip(frames, frames.group, "echo");
+}
+
+/// One line per group with **every** stamp this end holds, as absolute times.
+///
+/// Durations from two processes cannot be cross-checked; timestamps can. The four
+/// events of one round trip are: the request handed to the carrier (near side), the
+/// request arriving from it (far side), the echo handed back (far side), the reply
+/// arriving from it (near side). Two ends that log the same events in absolute
+/// epoch milliseconds can be joined on the group id and the arithmetic checked —
+/// which is what the previous round's five-times disagreement needed.
+fn log_group_roundtrip(frames: &Frames, group: u64, end: &'static str) {
+    if !crate::transport::stats::enabled() {
+        return;
+    }
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        group,
+        end,
+        first_in_ms = load(&frames.first_in_ms),
+        sent_ms = load(&frames.sent_ms),
+        got_ms = load(&frames.got_ms),
+        now_ms = epoch_millis(),
+        "mhd group roundtrip stamps"
+    );
+}
+
+/// Anchor a per-request turnaround: this group now has bytes to carry.
+///
+/// Only the first read of an outstanding request is kept, so a burst of reads does
+/// not keep pushing the start forward. Its own function because `send_loop` is at
+/// its line budget.
+fn anchor_turnaround(frames: &Frames, n: usize) {
+    if n == 0 || !crate::transport::stats::enabled() {
+        return;
+    }
+    let _ = frames.pending_us.compare_exchange(
+        0,
+        crate::transport::stats::epoch_us(),
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The controls a **managed** group hands back to whoever started it.
+///
+/// A group is otherwise fire-and-forget: it ends when its visitor does. A
+/// managed group can be told to stop, and hands its socket back when it has —
+/// which is what makes a carrier move possible without moving a byte between
+/// channels: the caller stops the group, gets the same visitor connection back,
+/// and pairs it again over the other carrier.
+impl Frames {
+    /// Bytes this group has carried, both directions:
+    /// what its source gave it plus what it wrote to its destination.
+    ///
+    /// This is the number a caller reads to decide whether a connection is
+    /// bulk — the one property of a visitor that is visible on the server's side
+    /// of the carrier, where the service class is not.
+    pub(crate) fn moved(&self) -> u64 {
+        self.carried.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+pub struct GroupControl<R, D> {
+    /// Set to stop the group. It takes effect at a frame boundary; the send
+    /// direction then records the last sequence number it produced, and the
+    /// receive direction ends only after delivering every frame up to it.
+    pub stop: tokio::sync::watch::Sender<bool>,
+    /// The group's two ends, once it has stopped **and** drained.
+    pub halves: tokio::sync::oneshot::Receiver<(R, D)>,
+    /// The group's own counters, for a caller watching how much the connection
+    /// has carried (see [`Frames::moved`]).
+    pub frames: std::sync::Arc<Frames>,
+    /// Resolves when the group's **receive** direction ended cleanly.
+    ///
+    /// This is the only thing that tells a caller its *peer* has stopped: the
+    /// receive direction ends when the peer's channels close, so a carrier move
+    /// asks the peer first and waits here for the answer. A peer that declines
+    /// leaves this pending, which is what makes a declined move leave the
+    /// visitor running instead of stopping it half way.
+    pub peer_done: tokio::sync::oneshot::Receiver<()>,
+    /// Whether this group's destination is to be **handed back open** when the
+    /// receive direction ends, instead of half-closed with a FIN.
+    ///
+    /// A group that ends normally has finished its visitor's connection, and the
+    /// FIN is how it says so. A group being moved has not: the same visitor
+    /// continues on another channel, so the FIN would end it at the drain point
+    /// (measured: the transfer stopped at the last byte the group wrote, and the
+    /// client lost the backend connection the move exists to keep).
+    ///
+    /// It is a flag of its own, rather than a read of `stop`, because the *peer*
+    /// closes first in a consented move: this end's receive direction ends before
+    /// this end has been told to stop, so a decision taken at that moment has to
+    /// have been taken earlier — before the move was offered.
+    pub hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the send direction's whole state: source, group, stop signal, \n              final sequence, activity and source counters, frames, group id"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one direction's whole loop: read, frame, send, and the stop check that \n              makes a carrier move truncate nothing; the diagnostics are half of it"
+)]
 async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut src: R,
     mut sender: StripeSender<W>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> anyhow::Result<()> {
+    sourced: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    frames: std::sync::Arc<Frames>,
+    group: u64,
+) -> anyhow::Result<R> {
+    let started = std::time::Instant::now();
+    let mut sent = 0u64;
     let mut seq = 0u64;
+    // The two halves of a forwarded chunk, timed only while the switch is on.
+    // They answer a question no carrier counter can: a stalled tunnel stream may
+    // be waiting for its visitor (this end's read) or for the tunnel to take what
+    // was read (the write) — and the carrier's own instruments say the stream
+    // received nothing, so the difference is upstream of it.
+    let sampled = crate::transport::stats::enabled();
     loop {
+        // **A stop takes effect at a frame boundary and nowhere else.** A frame
+        // that has begun on a channel finishes on it, so `final_seq` always counts
+        // whole frames — which is what lets the caller move the visitor to another
+        // group without a byte of it being truncated or repeated.
+        if *stop.borrow_and_update() {
+            break;
+        }
         let mut frame = BytesMut::with_capacity(STRIPE_HEADER_LEN + STRIPE_CHUNK_SIZE);
         // Reserve the header room; the read appends behind it.
         frame.resize(STRIPE_HEADER_LEN, 0);
-        let n = match src.read_buf(&mut frame).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => anyhow::bail!("stripe source read failed: {e}"),
+        let reading = std::time::Instant::now();
+        // A read that never returns is the one failure that logs nothing: every
+        // "read waited" line is written *after* the call comes back. A deadline turns
+        // silence into a sentence — which flow, how long, how far it had got.
+        // **The stop races the read**, or a group whose source is quiet would take
+        // up to the read's own deadline to notice — and a carrier move that waits
+        // two seconds to begin is not a move, it is an outage. `biased` checks the
+        // stop first so a stop that arrives with a byte is honoured.
+        let reading_fut =
+            tokio::time::timeout(std::time::Duration::from_secs(2), src.read_buf(&mut frame));
+        tokio::pin!(reading_fut);
+        let n = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            outcome = &mut reading_fut => match outcome {
+                Err(_) => {
+                    crate::transport::stats::note_group_park(reading.elapsed());
+                    debug!(
+                        group,
+                        frames = seq,
+                        bytes = sent,
+                        "stripe source read has not returned for two seconds"
+                    );
+                    continue;
+                }
+                Ok(got) => match got {
+                    // **Why** the source ended is the whole question when a transfer
+                    // truncates: an EOF from the visitor or the backend is the peer
+                    // closing, an error is a broken socket, and the visitor's byte count
+                    // cannot tell them apart. One line, on the group it belongs to.
+                    Ok(0) => {
+                        debug!(group, frames = seq, "stripe source ended: eof");
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(e) => {
+                        debug!(group, frames = seq, "stripe source ended: {e}");
+                        anyhow::bail!("stripe source read failed: {e}");
+                    }
+                },
+            },
         };
+        // What the source has given this group, which is the number that says
+        // whether a stalled group stopped because its source stopped producing.
+        sourced.fetch_add(
+            u64::try_from(n).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // The other half of what this connection carried: a trigger that read only
+        // the receive direction was blind to every workload whose bytes arrive on
+        // this one (see [`Frames::carried`]).
+        frames.carried.fetch_add(
+            u64::try_from(n).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        anchor_turnaround(&frames, n);
+        note_first_source(
+            &frames,
+            frames
+                .first_in_ms
+                .compare_exchange(
+                    0,
+                    epoch_millis(),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok(),
+        );
+        if sampled {
+            let waited = reading.elapsed();
+            if waited >= std::time::Duration::from_millis(20) {
+                debug!(
+                    seq,
+                    read_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                    bytes = n,
+                    "stripe source read waited"
+                );
+            }
+        }
         encode_header(
             (&mut frame[..STRIPE_HEADER_LEN])
                 .try_into()
@@ -395,16 +638,39 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             n,
         )
         .map_err(|e| anyhow::anyhow!("stripe frame header: {e}"))?;
-        sender
-            .send_owned(frame.freeze())
-            .await
-            .map_err(|e| anyhow::anyhow!("stripe write failed: {e}"))?;
+        let writing = std::time::Instant::now();
+        note_handoff(&frames, &mut sender, frame.freeze()).await?;
+        if sampled {
+            let waited = writing.elapsed();
+            if waited >= std::time::Duration::from_millis(20) {
+                debug!(
+                    seq,
+                    write_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                    "stripe write waited"
+                );
+            }
+        }
         activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
         seq += 1;
+        sent += n as u64;
     }
+    // What the receive direction must deliver before the group may end: every
+    // frame this direction produced, and not one more.
+    final_seq.store(seq, std::sync::atomic::Ordering::Release);
     sender.finish().await;
-    debug!("stripe send direction finished after {seq} frames");
-    Ok(())
+    // The group's own tally, then one line that says which direction ended and
+    // how much it carried. Both survive the merge of the parked sealing patch:
+    // that patch's version of this line predates `note_group` and the group id,
+    // and dropping them to take its text would have cost the sealed path the
+    // one instrument that names a direction at all.
+    crate::transport::stats::note_group(sent, started.elapsed());
+    debug!(
+        group,
+        frames = seq,
+        bytes = sent,
+        "stripe send direction finished"
+    );
+    Ok(src)
 }
 
 /// One frame from one stripe, or the news that the stripe broke.
@@ -421,12 +687,16 @@ enum StripeEvent {
 /// sequence number that will never arrive.
 async fn stripe_reader<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<StripeEvent>) {
     let mut header = [0u8; STRIPE_HEADER_LEN];
+    let mut last: Option<u64> = None;
     loop {
         // The first byte alone: a clean end between frames is a normal
         // half-close, a partial header is a broken frame.
         match r.read_u8().await {
             Ok(b) => header[0] = b,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                debug!(last_seq = ?last, "stripe reader ended at a frame boundary");
+                return;
+            }
             Err(e) => {
                 let _ = tx
                     .send(StripeEvent::Broken(format!("stripe read failed: {e}")))
@@ -443,6 +713,7 @@ async fn stripe_reader<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<StripeEv
             return;
         }
         let (seq, len) = decode_header(&header);
+        last = Some(seq);
         let mut payload = BytesMut::zeroed(len);
         if let Err(e) = r.read_exact(&mut payload).await {
             let _ = tx
@@ -497,16 +768,211 @@ impl Drop for ReaderTasks {
 /// Receive direction: reassemble every stripe's frames in sequence order
 /// and write them to `dest`.
 ///
+/// The id printed on a group's lifecycle lines.
+///
+/// The send and receive directions log separately and neither knew which group it was
+/// in, so a run that lost a transfer could not say *which* direction was short on
+/// *which* group: the visitor's byte count cannot be tied to a line. This is a
+/// per-process counter, enough to pair the two lines of one group.
+static GROUP_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Frames seen, and frames delivered in order, for one group's receive direction.
+#[derive(Default)]
+pub(crate) struct Frames {
+    highest: std::sync::atomic::AtomicU64,
+    delivered: std::sync::atomic::AtomicU64,
+    /// Bytes handed to the destination, which is the number the peer can check.
+    written: std::sync::atomic::AtomicU64,
+    /// Bytes this connection carried **in both directions**: what its source
+    /// gave the group plus what the group delivered to its destination.
+    ///
+    /// The move's trigger reads this, not `written`: "how much has this
+    /// connection carried" is a property of both directions, and a trigger that
+    /// reads one of them is blind to half the workloads — measured on the bench's
+    /// `cost` stage, where the bulk spine ran in the direction the receiving end
+    /// does not count, 2 569 managed groups crossed a megabyte and the trigger
+    /// never saw it (0 `proved this service bulk`, 0 offers, 0 moves).
+    carried: std::sync::atomic::AtomicU64,
+    /// Epoch milliseconds when this group first read a byte from its source, and
+    /// whether the first byte has been written back since — together they are the
+    /// visitor's first round trip, which is what the churn cell prices.
+    /// This group's layer id, so both ends' stamp lines can be joined on it.
+    group: u64,
+    /// When this group was created, in epoch microseconds: the anchor for the
+    /// pre-flow interval — how long after a group exists its first byte arrives.
+    spawned_us: u64,
+    /// When this group read the bytes a reply will answer, in epoch microseconds.
+    ///
+    /// Zero when nothing is outstanding. See `note_turnaround_release`: the read
+    /// that carries a request sets it, the write of the answer clears it, and the
+    /// difference is a **per-request** interval rather than the per-group ones
+    /// above — which, under a long-lived stage, span the whole connection.
+    pending_us: std::sync::atomic::AtomicU64,
+    first_in_ms: std::sync::atomic::AtomicU64,
+    /// Epoch milliseconds when the first frame was handed to the carrier and when
+    /// the first reply frame came back. With `first_in_ms` and the reply's own
+    /// write they split the visitor's first round trip into its three legs.
+    sent_ms: std::sync::atomic::AtomicU64,
+    got_ms: std::sync::atomic::AtomicU64,
+    replied: std::sync::atomic::AtomicBool,
+}
+
+/// Hand one frame to the carrier, stamping the first handoff.
+///
+/// A separate function because `send_loop` is at its line budget and because the
+/// stamp belongs beside the call it measures: from the moment this returns, any
+/// delay in the round trip is the far side's.
+async fn note_handoff<W: AsyncWrite + Unpin>(
+    frames: &Frames,
+    sender: &mut StripeSender<W>,
+    frame: Bytes,
+) -> anyhow::Result<()> {
+    sender
+        .send_owned(frame)
+        .await
+        .map_err(|e| anyhow::anyhow!("stripe write failed: {e}"))?;
+    let _ = frames.sent_ms.compare_exchange(
+        0,
+        epoch_millis(),
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // The other far-side leg: the source's bytes reached the carrier. Noted here
+    // because on that side of a group it also happens before any reply arrives.
+    let first_in = frames
+        .first_in_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if first_in != 0 {
+        crate::transport::stats::note_roundtrip_leg(
+            "from_src",
+            std::time::Duration::from_millis(epoch_millis().saturating_sub(first_in)),
+        );
+    }
+    Ok(())
+}
+
+/// Note the visitor's first round trip, once, when the first reply is written.
+///
+/// `first_in_ms` is stamped by the send loop when it first reads the visitor;
+/// this fires on the first write back. Both are epoch milliseconds, so the delta
+/// is comparable across the two tasks without a shared clock read.
+fn note_first_reply(frames: &Frames) {
+    let started = frames
+        .first_in_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if started == 0
+        || frames
+            .replied
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    // The leg this write ends: a frame that arrived from the carrier and is now
+    // in the destination. On the far side of a group this fires *before* any read
+    // from the source, which is why it is noted here and not in the pairing below.
+    let got_at = frames.got_ms.load(std::sync::atomic::Ordering::Relaxed);
+    if got_at != 0 {
+        crate::transport::stats::note_roundtrip_leg(
+            "to_dest",
+            std::time::Duration::from_millis(epoch_millis().saturating_sub(got_at)),
+        );
+    }
+    let sent = frames.sent_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let got = frames.got_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let now = epoch_millis();
+    let millis = |from: u64, to: u64| std::time::Duration::from_millis(to.saturating_sub(from));
+    crate::transport::stats::note_first_roundtrip(millis(started, now));
+    log_group_roundtrip(frames, frames.group, "reply");
+    // The three legs, each only when both of its ends exist: a missing stamp is a
+    // frame that never crossed that boundary, and reporting it as zero would be a
+    // fabricated measurement.
+    if sent >= started {
+        crate::transport::stats::note_roundtrip_leg("up", millis(started, sent));
+        if got >= sent {
+            crate::transport::stats::note_roundtrip_leg("wire", millis(sent, got));
+            crate::transport::stats::note_roundtrip_leg("down", millis(got, now));
+        }
+    }
+}
+
 /// Frames are held in a `BTreeMap` keyed by sequence number while an earlier
 /// one is missing, and released as soon as the gap fills. Out-of-order
 /// buffering is bounded by [`STRIPE_REORDER_QUEUE`]: when the queue is full
 /// the readers stall, which propagates through the stripes' windows as
 /// backpressure to the peer's sender.
+/// Watch one group: report its state once a second with the stats switch on, and
+/// close both directions when nothing has moved for the idle timeout.
+///
+/// Its own function because `spawn_inner` is at the line budget and because this is
+/// the only place that knows a group's *live* reorder state. The line at the end of
+/// a group cannot describe a stall: a stalled group never reaches its end, which is
+/// why the sealed striped failure went several rounds without one.
+fn spawn_group_monitor(
+    group_id: u64,
+    frames: std::sync::Arc<Frames>,
+    activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sourced: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    send: tokio::task::AbortHandle,
+    recv: tokio::task::AbortHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            // A second at a time while the stats switch is on, so a group that stops
+            // moving reports where it stopped: `highest` is the frame the readers
+            // have seen, `delivered` the one the reorder loop released, and
+            // `written` the bytes handed to the destination.
+            let stats = crate::transport::stats::enabled();
+            let nap = if stats { 1 } else { 30 };
+            tokio::time::sleep(std::time::Duration::from_secs(nap)).await;
+            let last = activity.load(std::sync::atomic::Ordering::Relaxed);
+            if stats {
+                let load = |counter: &std::sync::atomic::AtomicU64| {
+                    counter.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                tracing::debug!(
+                    target: "molehill::stripe",
+                    group = group_id,
+                    highest = load(&frames.highest),
+                    delivered = load(&frames.delivered),
+                    written = load(&frames.written),
+                    sourced = sourced.load(std::sync::atomic::Ordering::Relaxed),
+                    idle_ms = epoch_millis().saturating_sub(last),
+                    "stripe group state"
+                );
+            }
+            if epoch_millis().saturating_sub(last)
+                >= u64::try_from(crate::common::constants::FORWARD_IDLE_TIMEOUT.as_millis())
+                    .unwrap_or(u64::MAX)
+            {
+                send.abort();
+                recv.abort();
+                return;
+            }
+        }
+    })
+}
+
+/// The two signals a receive direction needs in order to know how to end.
+///
+/// Bundled rather than passed apart because they are one decision: `stop` is this
+/// end's own frame boundary, `hand_back` is whether the socket continues on
+/// another channel — and only the second may keep the destination from being
+/// half-closed (see [`GroupControl::hand_back`]).
+struct DrainSignals {
+    stop: tokio::sync::watch::Receiver<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
     reads: Vec<R>,
     mut dest: W,
+    drain: DrainSignals,
+    final_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> anyhow::Result<()> {
+    frames: std::sync::Arc<Frames>,
+    group: u64,
+) -> anyhow::Result<W> {
+    let DrainSignals { stop, hand_back } = drain;
     let (tx, mut rx) = mpsc::channel::<StripeEvent>(STRIPE_REORDER_QUEUE);
     // The readers are owned by a guard for this direction's whole life. An
     // abort (the send direction failed, or the half-close grace expired) drops
@@ -518,24 +984,95 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
     let mut readers = ReaderTasks::with_capacity(reads.len());
     for r in reads {
         let tx = tx.clone();
+        crate::transport::stats::note_task_spawned();
         readers.push(tokio::spawn(stripe_reader(r, tx)));
     }
     drop(tx); // only the readers hold senders now: their exit closes the channel
 
     let mut next = 0u64;
     let mut pending: BTreeMap<u64, Bytes> = BTreeMap::new();
-    while let Some(event) = rx.recv().await {
+    loop {
+        // **The group may end only when everything the send direction produced has
+        // been delivered.** `final_seq` is written once, at the sender's last frame
+        // boundary, so this is an exact drain: no timeout, no guess, and nothing
+        // left in the reorder buffer when the caller takes the socket back.
+        // **The receive direction ends when its peer closes the channels.** The two
+        // directions have independent sequence spaces, so `final_seq` — this end's
+        // own last frame — says nothing about the peer's in-flight frames; gating on
+        // it ended this direction mid-transfer and lost those bytes (measured: an
+        // 11 264-byte shortfall in a 16 MB move).
+        if *stop.borrow() && pending.is_empty() && rx.is_closed() {
+            break;
+        }
+        // While frames are parked, the wait gets a deadline. A sequence number
+        // that has not arrived cannot arrive later if the stripe that owed it is
+        // gone, and without this the loop waits for ever: everything behind the
+        // missing number piles into `pending`, the bounded channel to the readers
+        // fills, the readers stop draining their carrier streams, and the carrier
+        // reports — correctly — that it has nothing to do. Measured as an arrival
+        // stalled 0.85-4.1 s with `unsent_ms=0` and a megabyte of `recv.held()` on
+        // a stream nobody was reading.
+        let event = if pending.is_empty() {
+            // A **periodic wake** even when nothing is parked. Twenty-five times a
+            // second is nothing next to a copy loop, and it is the difference
+            // between "the frame is late" and "this task was never polled again": a
+            // loop woken only by its channel cannot distinguish those, and neither
+            // could the earlier measurement — the carrier kept reporting it had
+            // nothing to do while a reader sat parked. Measured on the capacity
+            // cell: three runs in six now read p99 7.7, 9.5 and 49.2 ms where none
+            // did before, and one climbs the ramp to level five. It does not remove
+            // the stalls (four runs in six still show one), so it is a liveness
+            // bound and not the fix.
+            if let Ok(event) = tokio::time::timeout(STRIPE_REORDER_KICK, rx.recv()).await {
+                event
+            } else {
+                continue;
+            }
+        } else {
+            let waited = tokio::time::timeout(STRIPE_REORDER_DEADLINE, rx.recv()).await;
+            if let Ok(event) = waited {
+                event
+            } else {
+                debug!(
+                    next,
+                    parked = pending.len(),
+                    "stripe receive stalled behind a missing sequence"
+                );
+                anyhow::bail!(
+                    "stripe group stalled behind sequence {next} with {} frame(s) parked",
+                    pending.len()
+                );
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             StripeEvent::Frame { seq, bytes } => {
+                let _ = frames.got_ms.compare_exchange(
+                    0,
+                    epoch_millis(),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                frames
+                    .highest
+                    .fetch_max(seq + 1, std::sync::atomic::Ordering::Relaxed);
                 if seq == next {
                     write_dest(&mut dest, &bytes).await?;
+                    note_turnaround_release(&frames);
+                    note_first_reply(&frames);
+                    note_delivered(&frames, bytes.len());
                     activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                     next += 1;
                     while let Some(bytes) = pending.remove(&next) {
                         write_dest(&mut dest, &bytes).await?;
+                        note_first_reply(&frames);
+                        note_delivered(&frames, bytes.len());
                         activity.store(epoch_millis(), std::sync::atomic::Ordering::Relaxed);
                         next += 1;
                     }
+                    frames
+                        .delivered
+                        .store(next, std::sync::atomic::Ordering::Relaxed);
                 } else if seq > next {
                     pending.insert(seq, bytes);
                 }
@@ -548,15 +1085,81 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
             }
         }
     }
-    dest.shutdown().await?;
-    debug!("stripe receive direction finished after {next} frames");
-    Ok(())
+    if !pending.is_empty() {
+        // Every stripe ended while frames were still parked behind a missing
+        // sequence number: the destination is about to be truncated at `next`,
+        // and the count says how much the group lost.
+        debug!(
+            "stripe receive ended with {} frames parked behind sequence {next}",
+            pending.len()
+        );
+    }
+    // **A moved group hands its destination back open.** This shutdown is the FIN
+    // that tells a visitor its reply is complete — right for a group whose peer
+    // finished, wrong for one being moved: half-closing it here ends the connection
+    // the move exists to keep. Measured, the drain point itself truncated the
+    // transfer, and the visitor read EOF at the last frame the group wrote.
+    if hand_back.load(std::sync::atomic::Ordering::Acquire) {
+        debug!(
+            group,
+            "stripe receive ended on a move: the destination stays open"
+        );
+    } else {
+        dest.shutdown().await?;
+    }
+    note_recv_finished(group, next, &frames, &final_seq);
+    Ok(dest)
+}
+
+/// Count one delivered chunk into the group's own tallies.
+fn note_delivered(frames: &Frames, bytes: usize) {
+    let bytes = bytes as u64;
+    frames
+        .written
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    frames
+        .carried
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One line per receive direction that ended, with what it delivered.
+fn note_recv_finished(
+    group: u64,
+    next: u64,
+    frames: &Frames,
+    final_seq: &std::sync::atomic::AtomicU64,
+) {
+    debug!(
+        group,
+        frames = next,
+        seen = frames.highest.load(std::sync::atomic::Ordering::Relaxed),
+        written = frames.written.load(std::sync::atomic::Ordering::Relaxed),
+        final_seq = final_seq.load(std::sync::atomic::Ordering::Acquire),
+        "stripe receive direction finished"
+    );
 }
 
 async fn write_dest<W: AsyncWrite + Unpin>(dest: &mut W, bytes: &[u8]) -> anyhow::Result<()> {
     dest.write_all(bytes)
         .await
         .map_err(|e| anyhow::anyhow!("stripe destination write failed: {e}"))
+}
+
+/// Close one per-request turnaround: the reply has reached the visitor.
+///
+/// The anchor is the read that carried the request (`pending_us`), so this is the
+/// interval a `timeline` visitor's latency is actually made of inside the carrier
+/// — every other leg in this file starts at the group's first frame and therefore
+/// spans the whole connection under a long-lived stage.
+fn note_turnaround_release(frames: &Frames) {
+    let started = frames
+        .pending_us
+        .swap(0, std::sync::atomic::Ordering::Relaxed);
+    if started != 0 {
+        crate::transport::stats::note_turnaround(
+            crate::transport::stats::epoch_us().saturating_sub(started),
+        );
+    }
 }
 
 /// Forward one stripe group: the send direction copies `src` into the
@@ -569,6 +1172,33 @@ async fn write_dest<W: AsyncWrite + Unpin>(dest: &mut W, bytes: &[u8]) -> anyhow
 /// server's striping plan when this is the server's side of a group (the
 /// client passes `None`): the sender reports a parked group's contiguous
 /// stall there.
+/// Spawn a group whose lines carry `tag` instead of a fresh id.
+///
+/// The server's pairing knows the group it asked the client for, and the layer's own
+/// counter knows nothing about it: without this the log of a lost transfer says which
+/// *layer* group carried what, and the pairing's log says which *visitor* group was
+/// built, and nothing ties the two together.
+pub fn spawn_group_tagged<R, D, S>(
+    src: R,
+    dest: D,
+    streams: Vec<S>,
+    plan: Option<std::sync::Arc<StripePlan>>,
+    tag: u64,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    D: AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_inner(src, dest, streams, plan, Some(tag))
+}
+
+/// A group with no tag, which numbers itself.
+///
+/// Test-only since the client started tagging its groups with the protocol's id:
+/// production always knows which group it is building, and the tag is what lets
+/// the two ends' stamp lines be joined (see `log_group_roundtrip`).
+#[cfg(test)]
 pub fn spawn_group<R, D, S>(
     src: R,
     dest: D,
@@ -580,7 +1210,112 @@ where
     D: AsyncWrite + Unpin + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    spawn_inner(src, dest, streams, plan, None)
+}
+
+/// The half-close grace: cut the surviving direction once the group has stopped.
+fn spawn_grace(
+    other: tokio::task::AbortHandle,
+    frames: std::sync::Arc<Frames>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let last = alive.load(std::sync::atomic::Ordering::Relaxed);
+        wait_until_idle(alive, last).await;
+        let highest = frames.highest.load(std::sync::atomic::Ordering::Relaxed);
+        let delivered = frames.delivered.load(std::sync::atomic::Ordering::Relaxed);
+        debug!(
+            highest,
+            delivered,
+            missing = highest.saturating_sub(delivered),
+            "stripe half-close grace: what the receive direction had left"
+        );
+        debug!("stripe half-close grace expired; cutting the other direction");
+        other.abort();
+    })
+}
+
+/// Wait until a group has made **no progress** for ten seconds.
+///
+/// The grace is for a direction that has stopped, not for one that is working: a fixed
+/// wait after the other direction ended cut a receive direction that was still
+/// delivering frames, and the visitors' bytes were then dropped at close with nothing
+/// counted as lost. `activity` is where progress is already recorded.
+async fn wait_until_idle(alive: std::sync::Arc<std::sync::atomic::AtomicU64>, mut last: u64) {
+    let mut idle = 0u8;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = alive.load(std::sync::atomic::Ordering::Relaxed);
+        if now != last {
+            last = now;
+            idle = 0;
+            continue;
+        }
+        idle += 1;
+        if idle >= 10 {
+            return;
+        }
+    }
+}
+
+fn spawn_inner<R, D, S>(
+    src: R,
+    dest: D,
+    streams: Vec<S>,
+    plan: Option<std::sync::Arc<StripePlan>>,
+    tag: Option<u64>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    D: AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_managed(src, dest, streams, plan, tag).0
+}
+
+/// The same, handing back the controls that let the caller **stop the group and
+/// take its socket back** (see [`GroupControl`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one group's whole life: spawn, join both directions, grace, telemetry, \n              and the drain that hands its socket back. Splitting it is a refactor for \n              its own commit."
+)]
+pub(crate) fn spawn_managed<R, D, S>(
+    src: R,
+    dest: D,
+    streams: Vec<S>,
+    plan: Option<std::sync::Arc<StripePlan>>,
+    tag: Option<u64>,
+) -> (tokio::task::JoinHandle<()>, GroupControl<R, D>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    D: AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (halves_tx, halves_rx) = tokio::sync::oneshot::channel();
+    // Held in an `Option` inside the task: `oneshot::Sender::send` consumes the
+    // sender, and the receive direction's end is reached from inside a loop.
+    let (peer_done_tx, peer_done_rx) = tokio::sync::oneshot::channel();
+    let mut peer_done_tx = Some(peer_done_tx);
+    let hand_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hand_back_for_recv = std::sync::Arc::clone(&hand_back);
+    let hand_back_for_task = std::sync::Arc::clone(&hand_back);
+    let final_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop_seen = stop_tx.clone();
+    // The group's counters are created here, not inside the task, so the caller's
+    // control can read them: how much a connection has carried is the one property
+    // of a visitor the server can see, and it is what decides whether moving it is
+    // worth anything.
+    let group_id =
+        tag.unwrap_or_else(|| GROUP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let frames = std::sync::Arc::new(Frames {
+        group: group_id,
+        spawned_us: crate::transport::stats::epoch_us(),
+        ..Frames::default()
+    });
+    let frames_for_control = std::sync::Arc::clone(&frames);
+    let task = tokio::spawn(async move {
+        let started = std::time::Instant::now();
         let mut reads = Vec::with_capacity(streams.len());
         let mut writes = Vec::with_capacity(streams.len());
         for s in streams {
@@ -589,34 +1324,68 @@ where
             writes.push(w);
         }
         let stripes = writes.len();
-        debug!("stripe group started with {stripes} stripes");
+        debug!(
+            group = group_id,
+            "stripe group started with {stripes} stripes"
+        );
 
         // One clock for both directions: a connection that moves nothing in
         // EITHER direction for FORWARD_IDLE_TIMEOUT is closed, exactly like
         // the unstriped copy's watchdog. A slow trickle keeps it alive.
         let activity = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(epoch_millis()));
+        let sourced = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sourced_for_monitor = std::sync::Arc::clone(&sourced);
+        // Created before either loop: the send loop stamps the visitor's first
+        // byte and the receive loop notes the first reply, so the two share one
+        // set of counters (see `note_first_reply`).
+
+        crate::transport::stats::note_task_spawned();
         let mut send = tokio::spawn(send_loop(
             src,
             StripeSender::new(writes, plan),
+            stop_rx.clone(),
+            std::sync::Arc::clone(&final_seq),
             activity.clone(),
+            sourced,
+            std::sync::Arc::clone(&frames),
+            group_id,
         ));
-        let mut recv = tokio::spawn(recv_loop(reads, dest, activity.clone()));
-        let send_abort = send.abort_handle();
-        let recv_abort = recv.abort_handle();
-        let monitor = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let last = activity.load(std::sync::atomic::Ordering::Relaxed);
-                if epoch_millis().saturating_sub(last)
-                    >= u64::try_from(crate::common::constants::FORWARD_IDLE_TIMEOUT.as_millis())
-                        .unwrap_or(u64::MAX)
-                {
-                    send_abort.abort();
-                    recv_abort.abort();
-                    return;
-                }
-            }
-        });
+        // What the receive direction has seen and what it has delivered, shared
+        // with the half-close grace below. A grace that fires while `delivered`
+        // trails `highest` is cutting a direction that still had frames to write;
+        // a grace that fires with a *gap* (`highest + 1 > delivered` and no reader
+        // left to fill it) is a frame that never arrived. The visitor's byte count
+        // cannot tell those apart.
+        crate::transport::stats::note_task_spawned();
+        let mut recv = tokio::spawn(recv_loop(
+            reads,
+            dest,
+            DrainSignals {
+                stop: stop_rx,
+                hand_back: hand_back_for_recv,
+            },
+            std::sync::Arc::clone(&final_seq),
+            activity.clone(),
+            std::sync::Arc::clone(&frames),
+            group_id,
+        ));
+        let activity_for_grace = std::sync::Arc::clone(&activity);
+        // Diagnostics only: with the switch off a group spawns three tasks, not
+        // four, and four thousand visitors is four thousand fewer idle timers on
+        // a runtime that is already the bottleneck (§4.34).
+        let monitor = if crate::transport::stats::enabled() {
+            crate::transport::stats::note_task_spawned();
+            Some(spawn_group_monitor(
+                group_id,
+                std::sync::Arc::clone(&frames),
+                std::sync::Arc::clone(&activity),
+                sourced_for_monitor,
+                send.abort_handle(),
+                recv.abort_handle(),
+            ))
+        } else {
+            None
+        };
         // Wait for both directions. A failure in either aborts the other
         // (the group is broken and its missing sequence numbers will never
         // arrive); a direction that ended cleanly lets the other run to its
@@ -630,18 +1399,32 @@ where
         // the bound a peer that never closes its read side holds every stream
         // of the group — and the tunnel's capacity — indefinitely.
         let mut grace: Option<tokio::task::JoinHandle<()>> = None;
+        let (mut send_ms, mut recv_ms): (Option<u64>, Option<u64>) = (None, None);
         while send_res.is_none() || recv_res.is_none() {
             tokio::select! {
                 res = &mut send, if send_res.is_none() => {
-                    if matches!(res, Ok(Err(_))) {
+                    if let Ok(Err(e)) = &res {
+                        debug!("stripe send direction failed: {e:#}");
                         recv.abort();
                     }
+                    send_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     send_res = Some(res);
                 }
                 res = &mut recv, if recv_res.is_none() => {
-                    if matches!(res, Ok(Err(_))) {
+                    if let Ok(Err(e)) = &res {
+                        debug!("stripe receive direction failed: {e:#}");
                         send.abort();
                     }
+                    // The peer's side of this group is finished: every channel it
+                    // held has closed and every frame it sent has been delivered.
+                    // A caller waiting to start a carrier move takes this as the
+                    // peer's consent; a caller whose peer never closes sees nothing.
+                    if matches!(&res, Ok(Ok(_)))
+                        && let Some(tx) = peer_done_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    recv_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     recv_res = Some(res);
                 }
             }
@@ -651,18 +1434,77 @@ where
                 } else {
                     send.abort_handle()
                 };
-                grace = Some(tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                    other.abort();
-                }));
+                grace = Some(spawn_grace(
+                    other,
+                    std::sync::Arc::clone(&frames),
+                    std::sync::Arc::clone(&activity_for_grace),
+                ));
             }
         }
         if let Some(grace) = grace {
             grace.abort();
         }
-        monitor.abort();
-        debug!("stripe group finished");
-    })
+        if let Some(monitor) = monitor {
+            monitor.abort();
+        }
+        // A group that lived a long time and then ended is a *visitor's connection*
+        // ending, and which side ended it is otherwise invisible: the release run's
+        // records show `control socket has closed` from the probe's side with nothing
+        // on the tool's. `INFO` only for a long-lived group, so a healthy run's
+        // thousands of short visitors stay silent.
+        let lived = started.elapsed();
+        if lived >= std::time::Duration::from_secs(60) {
+            tracing::info!(lived_s = lived.as_secs(), "a long-lived stripe group ended");
+        }
+        debug!(
+            group = group_id,
+            send_ms = send_ms.unwrap_or(0),
+            recv_ms = recv_ms.unwrap_or(0),
+            "stripe group directions ended"
+        );
+        debug!(
+            group = group_id,
+            lived_ms = u64::try_from(lived.as_millis()).unwrap_or(u64::MAX),
+            "stripe group finished"
+        );
+        // **The halves go back only when they are wanted and both directions
+        // ended cleanly.** A group that ended because a channel broke has no
+        // socket worth re-pairing: its last frames may be missing, and handing it
+        // back would move a truncated visitor to a new carrier rather than
+        // leaving it where it was.
+        //
+        // `hand_back` rather than `stopped` is the condition, because in a
+        // consented move the *peer* stops first: this end's group can end, both
+        // directions clean, before the caller has been told to stop — and with
+        // the stop as the gate that socket was dropped here, which is a move that
+        // neither completed nor left the visitor running.
+        let stopped = *stop_seen.borrow();
+        let send_clean = matches!(&send_res, Some(Ok(Ok(_))));
+        let recv_clean = matches!(&recv_res, Some(Ok(Ok(_))));
+        // **Why a move did or did not hand its socket back.** A direction that ended
+        // in an error, or that the half-close grace aborted, cannot return its half;
+        // the caller then has nothing to continue on. Without this line the failure is
+        // invisible on the end that never received the halves.
+        debug!(
+            group = group_id,
+            stopped, send_clean, recv_clean, "stripe group ended"
+        );
+        if hand_back_for_task.load(std::sync::atomic::Ordering::Acquire)
+            && send_clean
+            && recv_clean
+            && let (Some(Ok(Ok(src))), Some(Ok(Ok(dest)))) = (send_res, recv_res)
+        {
+            let _ = halves_tx.send((src, dest));
+        }
+    });
+    let control = GroupControl {
+        stop: stop_tx,
+        halves: halves_rx,
+        frames: std::sync::Arc::clone(&frames_for_control),
+        peer_done: peer_done_rx,
+        hand_back,
+    };
+    (task, control)
 }
 
 /// Wall-clock milliseconds, the stripe group's activity clock.
@@ -771,9 +1613,13 @@ impl<S> StripeGroups<S> {
         // Reap groups the server abandoned: their parked channels are
         // closed here, which ends any wait the server still holds on them.
         let now = Instant::now();
+        let before = state.groups.len();
         state
             .groups
             .retain(|_, g| now.duration_since(g.started) < STRIPE_GROUP_TTL);
+        for _ in state.groups.len()..before {
+            crate::transport::stats::note_stripe_reaped();
+        }
         while let Some((_, released_at)) = state.released.front() {
             if now.duration_since(*released_at) < STRIPE_GROUP_TTL {
                 break;
@@ -784,6 +1630,13 @@ impl<S> StripeGroups<S> {
         // dropped here: parking it would hold its channel until the TTL, and
         // nobody is going to complete the group.
         if state.released.iter().any(|(id, _)| *id == group) {
+            // **A stripe for a group the server released is dropped**, and it never
+            // completes: nobody is going to fill the rest. Logged because a re-pair
+            // that reuses an id the server once released dies exactly here, silently.
+            debug!(
+                group,
+                index, count, "stripe dropped: the group is tombstoned"
+            );
             return Ok(None);
         }
         let entry = state.groups.entry(group).or_insert_with(|| PartialGroup {
@@ -984,27 +1837,42 @@ mod tests {
     }
 
     #[test]
-    fn an_uncommitted_frame_rotates_to_a_writable_stripe() {
+    fn a_refused_frame_waits_for_its_own_stripe() {
+        // A stripe that answers `Pending` may nevertheless have consumed the
+        // bytes: a record layer encrypts them into a record and parks on the
+        // transport. Handing the same frame to another stripe would put its bytes
+        // on two streams at once, and the receiver would read the first stream's
+        // frame header followed by the second stream's payload. So the frame stays
+        // where it was first offered, even though the second stripe is idle and
+        // writable.
         let mut sender = StripeSender::new(
             vec![MockWriter::refusing(), MockWriter::accepting(4096)],
             None,
         );
         let payload = [0xAB; 100];
+        let frame = frame_bytes(7, &payload);
         let waker = noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut fut = Box::pin(sender.send_owned(frame_bytes(7, &payload)));
         assert!(
-            fut.as_mut().poll(&mut cx).is_ready(),
-            "the frame should complete on the writable stripe"
+            sender.poll_send(&mut cx, &frame).is_pending(),
+            "a refused frame parks rather than moving to another stripe"
         );
-        drop(fut);
-        // The refusing stripe never saw a byte; the frame is whole on the
-        // accepting one.
         assert!(
-            sender.streams[0].written.is_empty(),
-            "the refusing stripe was written to"
+            sender.streams[1].written.is_empty(),
+            "the idle stripe must not be handed a frame another stripe may hold"
         );
-        assert_eq!(sender.streams[1].written, frame_bytes(7, &payload).to_vec());
+        // The stripe that holds the frame becomes writable: the frame completes on
+        // it, and the other stripe still never saw it.
+        sender.streams[0].accept = Some(4096);
+        assert!(
+            sender.poll_send(&mut cx, &frame).is_ready(),
+            "the frame completes on the stripe it was offered to"
+        );
+        assert_eq!(sender.streams[0].written, frame.to_vec());
+        assert!(
+            sender.streams[1].written.is_empty(),
+            "the idle stripe was written to"
+        );
     }
 
     #[test]
@@ -1235,11 +2103,219 @@ mod tests {
         }
     }
 
+    /// The width a visitor gets is decided at pairing and never adapts, however
+    /// long its group stalls.
+    ///
+    /// This is a guard on a *removal*: the plan used to grow one stripe per
+    /// stalled group, and nothing read the value it grew (`HANDOFF.md` §4.529).
+    /// A future adaptive width would have to move frames between channels, which
+    /// reorders them — so if someone wires growth back in, this test fails and
+    /// the reordering question has to be answered first.
+    /// **A group that is told to stop hands its socket back, and it has not lost a
+    /// byte.**
+    ///
+    /// This is the invariant a carrier move rests on: the caller stops the group,
+    /// takes the same visitor connection back, and pairs it again over the other
+    /// carrier. If the stop could truncate a frame, or the halves could come back
+    /// with frames still parked in the reorder buffer, the move would corrupt the
+    /// visitor's stream — which is why this is a test and not a comment.
+    #[tokio::test]
+    async fn a_stopped_group_hands_its_socket_back_with_nothing_in_flight() {
+        let (mut src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, mut dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(7));
+
+        // One frame in each direction: the send loop frames whatever the source
+        // gives it, and the receive loop delivers whatever the peer sends.
+        src_w.write_all(b"hello").await.expect("source write");
+        let mut header = [0u8; STRIPE_HEADER_LEN];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let seq = u64::from_be_bytes(header[..8].try_into().expect("seq"));
+        let len = usize::from(u16::from_be_bytes(header[8..10].try_into().expect("len")));
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        assert_eq!((seq, payload.as_slice()), (0, b"hello".as_slice()));
+
+        let back = frame_bytes(0, b"reply");
+        peer.write_all(&back).await.expect("reply");
+        let mut echoed = [0u8; 5];
+        dest_r
+            .read_exact(&mut echoed)
+            .await
+            .expect("reply delivered");
+        assert_eq!(&echoed, b"reply");
+
+        // **Stop, and close the peer.** The receive direction now ends when its peer
+        // closes the channels — the two directions' sequence spaces are independent,
+        // so only the peer's close says it has nothing left in flight.
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+        control.stop.send(true).expect("stop sent");
+        drop(peer);
+        let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
+            .await
+            .expect("the group stopped inside the budget")
+            .expect("the group handed its halves back");
+        drop(src);
+        drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **The peer closing first is the consent a carrier move waits for.**
+    ///
+    /// A consented move reverses the order: the peer stops its own direction
+    /// first, so this end's receive direction ends before the caller has been
+    /// told to stop. Two things have to hold for that to be a move rather than a
+    /// truncation — the caller is told (`peer_done`), and the socket comes back
+    /// (`hand_back`) even though `stop` was never sent.
+    #[tokio::test]
+    async fn a_peer_that_closes_first_reports_consent_and_keeps_the_socket() {
+        let (src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, mut dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(8));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // The peer says one thing and then closes its side.
+        peer.write_all(&frame_bytes(0, b"reply"))
+            .await
+            .expect("reply");
+        let mut echoed = [0u8; 5];
+        dest_r
+            .read_exact(&mut echoed)
+            .await
+            .expect("reply delivered");
+        assert_eq!(&echoed, b"reply");
+        drop(peer);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), control.peer_done)
+            .await
+            .expect("the peer's close was not reported")
+            .expect("the consent sender was dropped");
+
+        // The source then ends, and the group ends on its own: no stop was ever
+        // sent, and the socket still comes back.
+        drop(src_w);
+        let (src, dest) = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves)
+            .await
+            .expect("the group ended inside the budget")
+            .expect("the group handed its halves back");
+        drop(src);
+        drop(dest);
+        task.await.expect("the supervisor ended");
+    }
+
+    /// **What a connection carried is both directions, not one.**
+    ///
+    /// The move's trigger reads `Frames::moved`. Reading only the receive
+    /// direction made it blind to every workload whose bytes arrive on the send
+    /// one — measured on the bench's `cost` stage, where 2 569 managed groups
+    /// crossed a megabyte and the trigger saw none of it (0 offers, 0 moves).
+    #[tokio::test]
+    async fn the_move_trigger_counts_both_directions() {
+        let (mut src_w, src_r) = tokio::io::duplex(1 << 16);
+        let (dest_w, _dest_r) = tokio::io::duplex(1 << 16);
+        let (channel, mut peer) = tokio::io::duplex(1 << 16);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(11));
+
+        // Only the source produces: nothing is ever delivered to the destination.
+        src_w
+            .write_all(&vec![7u8; 65_536])
+            .await
+            .expect("source write");
+        let mut header = [0u8; STRIPE_HEADER_LEN];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let len = usize::from(u16::from_be_bytes(header[8..10].try_into().expect("len")));
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        assert!(
+            control.frames.moved() >= u64::try_from(STRIPE_CHUNK_SIZE).unwrap(),
+            "the trigger did not count the bytes the send direction carried: {}",
+            control.frames.moved()
+        );
+        let _ = &mut peer;
+        task.abort();
+    }
+
+    /// **The move ships on, and `=0` is the switch.** One round of this branch shipped
+    /// it opt-in after an unreproducible truncation in the suite; five runs with the
+    /// move on did not reproduce it and the logs pointed at the suite's fixed-port
+    /// reuse instead. This pins the contract that made it shippable: on unless the
+    /// environment says otherwise.
     #[test]
-    fn a_group_parked_past_the_threshold_grows_the_target() {
-        // One stripe, parked: exactly the shape a visitor's single channel
-        // takes on a path that is windowed. The frame completes as soon as the
-        // path moves, and that is the moment the plan hears about the stall.
+    fn the_drain_point_move_ships_on() {
+        assert!(migration_enabled_for(None), "unset must leave the move on");
+        assert!(migration_enabled_for(Some("1")));
+        assert!(migration_enabled_for(Some(" 1 ")));
+        assert!(!migration_enabled_for(Some("0")), "`=0` is the switch");
+        assert!(!migration_enabled_for(Some(" 0 ")));
+    }
+
+    /// **A drain that cannot empty is not a move.**
+    ///
+    /// The caller waits one second for the halves, and what it gets them from is a
+    /// receive direction its peer's close ends. A peer that keeps its channels open
+    /// after the stop never delivers them, so the move is abandoned and the visitor
+    /// stays where it is. This is the safe direction: a move that *reported* success
+    /// without the bytes would re-pair a truncated visitor.
+    #[tokio::test]
+    async fn a_drain_that_cannot_empty_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, _peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(10));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+        control.stop.send(true).expect("stop sent");
+
+        // The peer never closes its side, so the receive direction cannot end and
+        // the halves cannot come back.
+        let halves =
+            tokio::time::timeout(std::time::Duration::from_millis(300), control.halves).await;
+        assert!(
+            halves.is_err(),
+            "a group that could not drain handed its halves back"
+        );
+        task.abort();
+    }
+
+    /// **Losing a channel during the drain hands back nothing.**
+    ///
+    /// A truncated visitor on another carrier is worse than the carrier it was
+    /// already on, so a group whose receive direction broke must not offer its
+    /// socket for a re-pair.
+    #[tokio::test]
+    async fn a_channel_lost_mid_drain_hands_back_nothing() {
+        let (_src_w, src_r) = tokio::io::duplex(4096);
+        let (dest_w, _dest_r) = tokio::io::duplex(4096);
+        let (channel, mut peer) = tokio::io::duplex(4096);
+        let (task, control) = spawn_managed(src_r, dest_w, vec![channel], None, Some(9));
+        control
+            .hand_back
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // A frame header promising 32 bytes, three of them, and then the channel
+        // dies: the reader's early EOF is the frame the move would have lost.
+        peer.write_all(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 1, 2, 3])
+            .await
+            .expect("partial frame");
+        drop(peer);
+
+        let halves = tokio::time::timeout(std::time::Duration::from_secs(5), control.halves).await;
+        assert!(
+            matches!(halves, Ok(Err(_))),
+            "a broken drain handed its socket back"
+        );
+        task.await.expect("the supervisor ended");
+    }
+
+    #[test]
+    fn the_width_never_adapts_to_a_stalled_group() {
         let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let plan = std::sync::Arc::new(StripePlan::new(1));
         let mut sender = StripeSender::new(
@@ -1262,46 +2338,11 @@ mod tests {
             fut.as_mut().poll(&mut cx).is_ready(),
             "the frame did not finish after the path opened"
         );
-        assert_eq!(plan.target(), 2, "a parked group did not widen the target");
-    }
-
-    #[test]
-    fn a_group_that_keeps_moving_does_not_grow_the_target() {
-        let plan = std::sync::Arc::new(StripePlan::new(1));
-        let mut sender = StripeSender::new(
-            vec![MockWriter::accepting(4096)],
-            Some(std::sync::Arc::clone(&plan)),
-        );
-        let waker = noop_waker();
-        let mut cx = std::task::Context::from_waker(&waker);
-        for seq in 0..32 {
-            let mut fut = Box::pin(sender.send_owned(frame_bytes(seq, b"payload")));
-            assert!(fut.as_mut().poll(&mut cx).is_ready());
-        }
-        assert_eq!(plan.target(), 1, "a moving group widened the target");
-    }
-
-    #[test]
-    fn one_dwell_grows_the_target_by_one_step() {
-        let plan = StripePlan::new(1);
         assert_eq!(
-            plan.note_stall(Duration::from_millis(100)),
-            None,
-            "a stall shorter than the threshold grew the target"
+            plan.target(),
+            1,
+            "a parked group changed the width: growth was removed on purpose"
         );
-        assert_eq!(plan.note_stall(STRIPE_BACKPRESSURE), Some(2));
-        assert_eq!(
-            plan.note_stall(STRIPE_BACKPRESSURE),
-            None,
-            "the same dwell grew the target twice"
-        );
-        std::thread::sleep(STRIPE_GROWTH_DWELL);
-        assert_eq!(plan.note_stall(STRIPE_BACKPRESSURE), Some(3));
-        // The target never passes the maximum, however long the path stays
-        // congested.
-        let plan = StripePlan::new(MAX_STRIPES);
-        std::thread::sleep(STRIPE_GROWTH_DWELL);
-        assert_eq!(plan.note_stall(STRIPE_BACKPRESSURE), Some(MAX_STRIPES));
     }
 
     #[tokio::test]
