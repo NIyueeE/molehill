@@ -1114,6 +1114,18 @@ TIMELINES: dict[str, tuple] = {
         ("udp_throttled", 120.0, "tunnel"),
         ("clean", 30.0),
     ),
+    # **The two cells that produced no bulk on the 2026-12-10 sweep.** The first
+    # run's holes were on the policed and 5 %-loss tunnel stages (`l3-stall`
+    # covers those); the second run's were on a jittered visitor leg and a
+    # 100 ms tunnel leg, so this is the diagnostic for that half. Same bracket as
+    # its sibling: two 120 s stages and two 30 s clean brackets, minutes not
+    # hours.
+    "l3-jitter": (
+        ("clean", 30.0),
+        ("jitter", 120.0),
+        ("rtt100", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
     # **The L3-versus-L4 pair, in one run.** The release record has L3 at 0.44 of
     # L4 at `loss1@tunnel`, but that ratio is across two arms of one run; a
     # diagnostic that puts both arms in one short run is what makes it
@@ -2313,6 +2325,19 @@ PROFILES |= {
         "aa": False,
         "arms": ("molehill", "l3"),
         "params": {"timeline": {"timeline": "l3-pair"}},
+    },
+    "l3-jitter": {
+        "what": (
+            "the transparent client on a jittered visitor leg and a 100 ms tunnel "
+            "leg: does its bulk spine survive the two cells that lost theirs?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-jitter"}},
     },
     "l3-stall": {
         "what": (

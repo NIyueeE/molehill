@@ -1315,6 +1315,48 @@ green** after it; `--profile l3-pair` (clean, `loss1@tunnel`, clean, for both
 product arms) reads **6 of 6 green**, which is the `loss1@tunnel` shape the
 sweep failed on. The release sweep was then re-run on `6a74e3b`.
 
+### §4.549 The l3 arm's remaining holes: a rebuilt claim lost its lane to the allocator (2026-12-10, fixed)
+
+The sweep on `6a74e3b` (after §4.548's two fixes) still had two `l3` holes, at
+*different* cells again — `jitter` and `rtt100@tunnel` — and the client log shows
+one mechanism both times:
+
+```
+16:36:01 Claim 10.99.0.1:2402: its lanes deliver far below their own recent peak; rebuilding its data plane
+16:36:02 Lane allocator: lent lane 0 of claim 10.99.0.1:2402 to claim 10.99.0.1:2401
+16:38:10 Claim 10.99.0.1:2402: every lane is fed and silent; ... rebuilding the claim's data plane
+16:38:11 Lane allocator: lent lane 0 of claim 10.99.0.1:2402 to claim 10.99.0.1:2401
+```
+
+**A rebuilt claim is empty by construction** — the rebuild throws its flow table
+away — so the allocator reads "no flows, therefore a spare lane" and hands the
+claim's only lane to the busier one *within a second*. The `iperf3` that started
+in that window then had nowhere to place a connection: `"unable to connect
+stream: Connection timed out"` for the rest of the stage.
+
+Two changes, both in the policy rather than in the carrier:
+
+- **A claim that was rebuilt inside the last 30 s is not a donor** (`lanes::plan`
+  skips it, `ClaimLoad::fresh`). Its emptiness is an artefact of the rebuild, not
+  evidence about its traffic. Tested by `a_claim_that_was_just_rebuilt_is_not_a_donor`.
+- **The recovery triggers are unchanged.** The first attempt at this half raised
+  the rate rule's window (20 % for 3 s -> 10 % for 10 s) to stop the rebuilds on
+  `jitter`; it was reverted the same hour, because `l3-stall`'s `loss5@tunnel`
+  then hung for longer than the profile's budget and the harness killed it
+  (`exit -9`, wall 38.55 s against 128.27 s passing with the original rule). A
+  rebuild is what brings a wedged claim back; protecting its lane made the
+  rebuild cheap, so the trigger does not need to be made rare.
+
+`--profile l3-jitter` is the new diagnostic for that half of the schedule (clean
+30 s, `jitter` 120 s, `rtt100@tunnel` 120 s, clean 30 s). With the fix in place
+`rtt100@tunnel` reads **exit 0 in 124.07 s** and the brackets stay green; the one
+cell that still fails there is `jitter`, and it fails in **0.06 s** with
+`unable to receive control message - port may not be available` — a sink that was
+still being replaced from the previous sample, not a statement about the arm. The
+harness now retries a **setup** failure once (under two seconds, with that
+reason), which is the remedy `AGENTS.md` §10 already prescribes for a failed
+sample; the retry is recorded in the sample's evidence. `l3-stall` stays 4 of 4.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift

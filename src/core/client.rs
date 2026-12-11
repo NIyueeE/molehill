@@ -3868,6 +3868,18 @@ fn claim_silent(
     all
 }
 
+/// How long a claim that was just rebuilt is kept out of the lending pool.
+///
+/// Its emptiness is an artefact: the rebuild threw the flow table away, so the
+/// allocator's "no flows, therefore spare" reading is about the rebuild and not
+/// about the traffic. Measured 2026-12-10 on the release sweep: within a second
+/// of each rebuild the claim's lane was lent to the busiest claim, and the
+/// `iperf3` that started in that window could not open a data stream for the
+/// rest of the stage (`HANDOFF.md` §4.549). Thirty seconds is twice the lane
+/// join grace, which is how long a rebuilt plane needs to be serving again.
+#[cfg(mh_l3_client)]
+const REBUILD_LEND_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long a freshly registered claim may have no lane before the allocator
 /// stops treating that as "still joining".
 ///
@@ -4069,9 +4081,28 @@ impl LanePool {
                 })
                 .collect();
             used += lanes.len();
+            // Fresh for lending purposes when either recovery path rebuilt it
+            // inside the grace: the flow table it was judged on is gone.
+            let fresh = {
+                let plain = self
+                    .restarted
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(endpoint).map(|(at, _)| *at));
+                let stalled = self
+                    .restarted_stalled
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(endpoint).copied());
+                plain
+                    .into_iter()
+                    .chain(stalled)
+                    .any(|at| at.elapsed() < REBUILD_LEND_GRACE)
+            };
             loads.push(ClaimLoad {
                 endpoint: *endpoint,
                 lanes,
+                fresh,
             });
         }
         (loads, used)

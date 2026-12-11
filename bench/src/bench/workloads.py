@@ -1836,6 +1836,42 @@ def _instrument_failure(reason: str | None) -> bool:
     return bool(reason) and any(marker in reason for marker in INSTRUMENT_FAILURES)
 
 
+#: How fast a failed sample has to have died to be a setup failure rather than a
+#: measurement: twenty milliseconds is the shape that was measured, and two
+#: seconds is generous enough to cover a slow namespace exec on a loaded host
+#: while still excluding anything that carried bytes.
+SETUP_FAILURE_WALL_S = 2.0
+
+
+def _is_setup_failure(result: dict) -> bool:
+    """Whether an iperf3 run failed *before* it could carry anything.
+
+    A sample that dies inside twenty milliseconds with "unable to receive control
+    message" did not measure the path under test: it met a sink that was still
+    being replaced from the previous sample (the previous server's socket accepts
+    the connection and then never answers), which is the instrument's business and
+    not the arm's. The rules permit exactly one remedy — restart and retry the
+    external tool after a failed sample (`AGENTS.md` §10, "One failure must not
+    poison the next sample") — and a setup failure is the case where that remedy
+    costs nothing: no bytes moved, so nothing is re-measured.
+    """
+    if result.get("ok") is not False:
+        return False
+    if float(result.get("wall_s") or 0.0) > SETUP_FAILURE_WALL_S:
+        return False
+    reason = str(result.get("reason") or "")
+    return any(
+        marker in reason
+        for marker in (
+            "control message",
+            "control socket",
+            "Connection refused",
+            "connection refused",
+            "port may not be available",
+        )
+    )
+
+
 def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
     """One stage: impose the condition, let the leg go quiet, then measure.
 
@@ -1952,6 +1988,44 @@ def _record_boundary(ctx: Ctx, cell: Cell, boundary: dict) -> None:
     cell.evidence["client_tun"] = _tun_state(ctx)
 
 
+def _stage_bulk_sample(
+    ctx: Ctx, port: int, streams: int, secs: float, label: str
+) -> dict:
+    """One stage's bulk spine, with the instrument's one remedy for a setup race.
+
+    A sample that dies inside [`SETUP_FAILURE_WALL_S`] with a control-message or
+    refused-port reason never carried anything: it met the previous sample's sink
+    on its way out, which is the instrument's business rather than the arm's. It
+    is retried once — `AGENTS.md` §10's "restart the external tool after a failed
+    sample" is exactly this case — and the retry records what it followed.
+    """
+    dial = iperf.IperfDial(
+        port,
+        host=ctx.arm.dial_host,
+        argv_prefix=("ip", "netns", "exec", topology.VIS_NS),
+        omit=min(2, max(0, int(secs) // 4)),
+    )
+    artifact = ctx.work / "iperf-raw" / f"{ctx.arm.id}-stage-{label}"
+    result = iperf.iperf_result(
+        dial,
+        streams,
+        secs,
+        iperf_timeout(secs + 20),
+        artifact,
+    )
+    if not _is_setup_failure(result):
+        return result
+    retry = iperf.iperf_result(
+        dial,
+        streams,
+        secs,
+        iperf_timeout(secs + 20),
+        artifact / "retry",
+    )
+    retry["retried_after"] = result.get("reason")
+    return retry
+
+
 def _measure_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
     """The body of one stage, with its condition already imposed."""
     label, condition, secs, leg = stage
@@ -1995,18 +2069,7 @@ def _measure_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
                 bulk_failure = "the tool never listened on the iperf port"
             else:
                 t0 = time.time()
-                result = iperf.iperf_result(
-                    iperf.IperfDial(
-                        port,
-                        host=ctx.arm.dial_host,
-                        argv_prefix=("ip", "netns", "exec", topology.VIS_NS),
-                        omit=min(2, max(0, int(secs) // 4)),
-                    ),
-                    streams,
-                    secs,
-                    iperf_timeout(secs + 20),
-                    ctx.work / "iperf-raw" / f"{ctx.arm.id}-stage-{label}",
-                )
+                result = _stage_bulk_sample(ctx, port, streams, secs, label)
                 t1 = time.time()
     else:
         with measured(ctx, topology.ECHO_PORT) as window:

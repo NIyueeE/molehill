@@ -275,6 +275,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bench retries an `iperf3` sample that failed in **setup** — under two
+  seconds, with "unable to receive control message", "control socket" or
+  "connection refused" in its reason — once, and records that it did. A sample
+  that dies that early measured nothing: it met the previous sample's sink on its
+  way out, which is the instrument's race rather than the arm's behaviour, and
+  `AGENTS.md` §10's rule ("restart the external tool after a failed sample") is
+  exactly this case.
+
 - The bench records which carrier carried each cell. A staged or capacity
   cell's evidence now carries `carrier`: the endpoint's carrier at both edges
   of its window, the L4 pool's size per carrier, and the fallback, switch,
@@ -333,6 +341,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binaries are built from.
 
 ### Fixed
+
+- A claim that has just been rebuilt no longer loses its only lane to the
+  allocator. A rebuild throws the claim's flow table away, so "no flows,
+  therefore a spare lane" describes the rebuild and not the traffic: the pool
+  lent that lane to the busiest claim within a second, and the connections that
+  arrived in the window had nowhere to be placed — measured as two release-sweep
+  stages on the `l3` arm whose `iperf3` could not open a data stream at all
+  (`HANDOFF.md` §4.549). The rule is now that a claim rebuilt inside thirty
+  seconds is not a donor. The recovery triggers themselves are unchanged: a
+  rebuild is what brings a wedged claim back, and with the lane protected it
+  costs the claim nothing — measured, a longer trigger only made a 5 %-loss stage
+  hang long enough for the harness to kill it.
 
 - A lane whose peer is still acknowledging keeps repairing its lost range. A
   stream's repair was refused after sixty-four of them without the acknowledged
