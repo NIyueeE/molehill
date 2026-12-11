@@ -1836,40 +1836,43 @@ def _instrument_failure(reason: str | None) -> bool:
     return bool(reason) and any(marker in reason for marker in INSTRUMENT_FAILURES)
 
 
-#: How fast a failed sample has to have died to be a setup failure rather than a
-#: measurement: twenty milliseconds is the shape that was measured, and two
-#: seconds is generous enough to cover a slow namespace exec on a loaded host
-#: while still excluding anything that carried bytes.
-SETUP_FAILURE_WALL_S = 2.0
+#: How long a failed sample may have run and still be retried as an *instrument*
+#: failure. A sample that carried nothing for a minute and then died is a
+#: statement about the path; one that dies fast with a control-channel reason
+#: never got as far as measuring anything.
+INSTRUMENT_FAILURE_WALL_S = 60.0
+
+#: The reasons that name the instrument rather than the arm: iperf3's control
+#: channel could not be established or was closed under it, or the sink answered
+#: nothing. A sample with one of these measured no bytes.
+INSTRUMENT_FAILURE_REASONS = (
+    "control message",
+    "control socket",
+    "unable to connect to server",
+    "Connection refused",
+    "connection refused",
+    "port may not be available",
+    "unable to receive cookie",
+)
 
 
-def _is_setup_failure(result: dict) -> bool:
-    """Whether an iperf3 run failed *before* it could carry anything.
+def _is_instrument_failure(result: dict) -> bool:
+    """Whether a failed sample failed in the instrument rather than on the path.
 
-    A sample that dies inside twenty milliseconds with "unable to receive control
-    message" did not measure the path under test: it met a sink that was still
-    being replaced from the previous sample (the previous server's socket accepts
-    the connection and then never answers), which is the instrument's business and
-    not the arm's. The rules permit exactly one remedy — restart and retry the
-    external tool after a failed sample (`AGENTS.md` §10, "One failure must not
-    poison the next sample") — and a setup failure is the case where that remedy
-    costs nothing: no bytes moved, so nothing is re-measured.
+    Measured 2026-12-11 on the release sweep: five of a hundred and eight staged
+    cells died this way — `control socket has closed unexpectedly`, `unable to
+    receive control message`, `unable to connect to server` after 135 s — and the
+    per-stage sink's own log names the cause: a server that had just been replaced
+    still held the port (`unable to receive cookie at server: Bad file
+    descriptor`). The remedy is the one the rules already prescribe for a failed
+    sample (`AGENTS.md` §10): a fresh tool, and one retry.
     """
     if result.get("ok") is not False:
         return False
-    if float(result.get("wall_s") or 0.0) > SETUP_FAILURE_WALL_S:
+    if float(result.get("wall_s") or 0.0) > INSTRUMENT_FAILURE_WALL_S:
         return False
     reason = str(result.get("reason") or "")
-    return any(
-        marker in reason
-        for marker in (
-            "control message",
-            "control socket",
-            "Connection refused",
-            "connection refused",
-            "port may not be available",
-        )
-    )
+    return any(marker in reason for marker in INSTRUMENT_FAILURE_REASONS)
 
 
 def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
@@ -1988,16 +1991,15 @@ def _record_boundary(ctx: Ctx, cell: Cell, boundary: dict) -> None:
     cell.evidence["client_tun"] = _tun_state(ctx)
 
 
-def _stage_bulk_sample(
+def _stage_bulk_with_sink(
     ctx: Ctx, port: int, streams: int, secs: float, label: str
-) -> dict:
-    """One stage's bulk spine, with the instrument's one remedy for a setup race.
+) -> tuple:
+    """One stage's bulk spine, through a sink of its own, retried once.
 
-    A sample that dies inside [`SETUP_FAILURE_WALL_S`] with a control-message or
-    refused-port reason never carried anything: it met the previous sample's sink
-    on its way out, which is the instrument's business rather than the arm's. It
-    is retried once — `AGENTS.md` §10's "restart the external tool after a failed
-    sample" is exactly this case — and the retry records what it followed.
+    The sink is created **per attempt**: a retry that reused the previous
+    sample's server would retry into the very socket that failed. Returns
+    `(result, failure, t0, t1)`; `result` is `{}` when the spine never started and
+    `failure` then says why.
     """
     dial = iperf.IperfDial(
         port,
@@ -2006,24 +2008,31 @@ def _stage_bulk_sample(
         omit=min(2, max(0, int(secs) // 4)),
     )
     artifact = ctx.work / "iperf-raw" / f"{ctx.arm.id}-stage-{label}"
-    result = iperf.iperf_result(
-        dial,
-        streams,
-        secs,
-        iperf_timeout(secs + 20),
-        artifact,
-    )
-    if not _is_setup_failure(result):
-        return result
-    retry = iperf.iperf_result(
-        dial,
-        streams,
-        secs,
-        iperf_timeout(secs + 20),
-        artifact / "retry",
-    )
-    retry["retried_after"] = result.get("reason")
-    return retry
+    result: dict = {}
+    failure = ""
+    t0 = t1 = 0.0
+    for attempt in range(2):
+        with iperf_sink(ctx, f"stage-{label}", port) as sink:
+            if not sink.ready():
+                failure = "the iperf3 sink never started"
+                break
+            if not wait_dial_port(ctx, port):
+                failure = "the tool never listened on the iperf port"
+                break
+            t0 = time.time()
+            result = iperf.iperf_result(
+                dial,
+                streams,
+                secs,
+                iperf_timeout(secs + 20),
+                artifact if attempt == 0 else artifact / "retry",
+            )
+            t1 = time.time()
+        if attempt == 0 and _is_instrument_failure(result):
+            result["retried_after"] = result.get("reason")
+            continue
+        break
+    return result, failure, t0, t1
 
 
 def _measure_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
@@ -2059,18 +2068,10 @@ def _measure_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
     # and a reader can see that the window is one value rather than four.
     t0 = t1 = 0.0
     if streams > 0:
-        with (
-            measured(ctx, topology.ECHO_PORT) as window,
-            iperf_sink(ctx, f"stage-{label}", port) as sink,
-        ):
-            if not sink.ready():
-                bulk_failure = "the iperf3 sink never started"
-            elif not wait_dial_port(ctx, port):
-                bulk_failure = "the tool never listened on the iperf port"
-            else:
-                t0 = time.time()
-                result = _stage_bulk_sample(ctx, port, streams, secs, label)
-                t1 = time.time()
+        with measured(ctx, topology.ECHO_PORT) as window:
+            result, bulk_failure, t0, t1 = _stage_bulk_with_sink(
+                ctx, port, streams, secs, label
+            )
     else:
         with measured(ctx, topology.ECHO_PORT) as window:
             t0 = time.time()
