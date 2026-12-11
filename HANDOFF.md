@@ -1357,6 +1357,37 @@ harness now retries a **setup** failure once (under two seconds, with that
 reason), which is the remedy `AGENTS.md` §10 already prescribes for a failed
 sample; the retry is recorded in the sample's evidence. `l3-stall` stays 4 of 4.
 
+### §4.550 The 2026-12-11 sweep died in the instrument, not on the path (2026-12-11, fixed)
+
+The first sweep on the fully fixed tree (`01edbaa91743b3fb`, started 00:20Z) was
+abandoned with five of its hundred and eight staged cells carrying no throughput:
+four on `l3` (`loss1_rate100`, `loss5`, `rate100`, `rate100_shallow`) and — for
+the first time — one on `molehill` (`loss5@tunnel`). The artifacts named the
+instrument rather than the arm:
+
+```
+molehill/loss5@tunnel  exit 1  wall 0.64 s  "control socket has closed unexpectedly"
+l3/loss5               exit 1  wall 0.84 s  "unable to receive control message ..."
+l3/rate100             exit 1  wall 135 s   "unable to connect to server ..."
+```
+
+and the per-stage sink's own log says why: `iperf3: error - unable to receive
+cookie at server: Bad file descriptor` followed by a second `Server listening on
+2402 (test #2)` — a replacement server that still held the port. The retry added
+with §4.549 reused the *previous* sink, so it retried into the socket that had
+just failed.
+
+`c82b6d9` creates a sink **per attempt** and widens the predicate to every
+control-channel and sink reason (`control message`, `control socket`, `unable to
+connect to server`, `refused`, `port may not be available`, `unable to receive
+cookie`), capped at a minute: past that a failure is a statement about the path
+and is recorded as one. The retry is visible in the sample's evidence
+(`retried_after`), so a record that needed one says so.
+
+That is `AGENTS.md` §10's own remedy for a failed sample, and it changes no
+verdict: a sample that fails this way carried no bytes, so the retry re-measures
+nothing.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
