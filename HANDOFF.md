@@ -1667,6 +1667,41 @@ the same diagnostic with `MOLEHILL_DATA_CARRIER=tcp` pinned: if it is green, the
 defect is in the datagram carrier and the 1.0.0 decision is a carrier question
 rather than a blocking engine bug.
 
+### §4.554 The release sweep's l3 arm is clean, and the holes the old record had are gone (2026-12-11)
+
+The sweep of the ritual (`--profile sweep`, INFO, six arms, measured at
+`v0.11.2-244-g5e0f3d8`) ran its `l3` arm to **29 of 29 cells green**: the
+eighteen stages, the drift cell, the nine capacity cells and half-close. The
+number that matters is not "green" — it is that **every stage carried a
+throughput sample**, which is exactly what the previous record's l3 arm could not
+say:
+
+| cell | old record (`b7a8f59`) | this run (`5e0f3d8`) |
+|---|---|---|
+| `loss5@tunnel` | **no sample** | 0.01 Gbit/s |
+| `udp_throttled@tunnel` | **no sample** | 22.45 Gbit/s |
+| `udp_rtt_p99_ms` available | 2 of 18 stages | 16 of 18 stages |
+| stages with a bulk sample | 16 of 18 | **18 of 18** |
+
+Two things follow, and they are deliberately kept apart:
+
+1. **On this tree, at the cadence the release depends on, the l3 arm does not lose
+   a cell.** The gate's own coverage and bulk-spine checks are the release
+   criterion, and this run satisfies them where the last record did not.
+2. **That is not the same as explaining §4.552/§4.553.** Three candidate readings
+   survive and this run cannot separate them: today's two repairs (the
+   acknowledged-prefix lane death and the refused-frames verdict) may have cured
+   it; the earlier ones (`379141d`, `6a74e3b`) may have; or sweep7's alignment may
+   simply be rarer than one sweep. What *is* settled is that the debug-level
+   diagnostics overstate it: they write ~500 MB a stage, hit the container's
+   cgroup limit, and lose cells that this INFO run carries — so no future entry
+   may quote their rate (that is why §4.553 keeps its numbers labelled).
+
+The two tunnel cells that used to vanish are now the two that look worst in
+absolute terms (`loss5@tunnel` at 0.01 Gbit/s against the L4 arm's 0.38), which
+is a *throughput* statement about a 5 %-loss tunnel rather than a hole, and it is
+the benchmark page's to report, not this file's.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
