@@ -1729,6 +1729,38 @@ documented remedy (`AGENTS.md` §10) rather than a hole — and it is the honest
 count: a run that needs a retry on one stage in eighteen is not the same claim as
 one that never does.
 
+### §4.555 The release failed twice on a SIGPIPE race in our own extractor (2026-12-11, fixed)
+
+Pushing `v1.0.0` ran `.github/workflows/release.yml`, and its first job failed in
+13–44 s both times, before anything was built:
+
+```
+##[error]githooks/changelog-notes: line 42: printf: Broken pipe
+##[error]Process completed with exit code 1
+```
+
+`githooks/changelog-notes` piped `printf '%s\n' "$content"` into an `awk` that
+stops at the end of the section (`insec && /^## / { exit }`). An EPIPE on the
+writer is a failed pipeline under `pipefail`, and whether it happens depends
+**only on how much the pipe buffer absorbed** — which is why the same script
+passed locally (the pipe swallowed the 1 203-line CHANGELOG) and failed on the
+runner. Nothing about the changelog was wrong.
+
+The first fix replaced the two *presence* tests with `awk`, and the release failed
+again on the same line — the short reader was the extractor all along. The fix
+that holds: **no `awk` in the file is fed through a pipe any more**; every one
+reads a here-string, so `exit` mid-stream just truncates a string the shell handed
+over and there is no second process to race. Checked against the real CHANGELOG
+(1 203 lines, exit 0) and all four rules the file enforces (no such version,
+headings-only section, non-empty `[Unreleased]`, duplicated dated section), each
+still exiting 1 with its own message.
+
+Two things this cost, worth remembering: a re-tag is the sanctioned repair for a
+failed release (`AGENTS.md` §5), so the tag was deleted and re-created on the
+fixed commit twice; and a *local* pass of a hook proves nothing about the runner
+when the hook contains a pipeline whose reader can exit early — the failure mode
+is a race over buffer space, not a logic error.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
