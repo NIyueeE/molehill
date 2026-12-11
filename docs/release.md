@@ -148,7 +148,11 @@ only third-party runtime dependency is the optional `plot` extra.
    p50/p99 and the bulk throughput, wedges marked), the small multiples, the
    capacity curve, the UDP ladder, the drift panels and the cost bars; the
    figures are written per results file, so the release renames/moves the ones
-   the README embeds and deletes the previous tag's. Update the README
+   the README embeds and deletes the previous tag's. Two naming rules make the
+   set addressable: each figure is renamed to `bench-vX.Y.Z-<figure>.png` (the
+   README embeds those names), and **`bench-vX.Y.Z.png` is a copy of the timeline
+   figure** — it is the master a reader links without picking a panel, and
+   `githooks/pre-tag` fails a tag without it. Update the README
    Benchmarks section with them and their numbers.
    The release review enforces the provenance half of this step: the results
    file records the revision it was measured at, and `githooks/pre-tag` fails
