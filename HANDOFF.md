@@ -1535,6 +1535,76 @@ borrows a lane from a neighbour once per `LEND_COOLDOWN` for the length of the
 stage; and a legitimate mhd stall under 1 % loss reaches `unsent_ms ≈ 7 s`, which
 is why the new bound is fifteen and not five.
 
+### §4.553 The claim that refuses new connections reproduces on the eighteen-stage schedule (2026-12-11, open — blocks the 1.0.0 tag)
+
+The second and third diagnostic runs of the release timeline (`--profile full
+--scenarios timeline --arms l3`, both daemons at `RUST_LOG=molehill=debug`, one
+round) show the failure is **not rare and not stage-specific**: the second run
+lost nothing in seven stages before it was stopped, and the third lost
+`loss5` and `rate20` — two different cells from the 2026-12-11 sweep's `jitter`
+and `loss1_rate100`, which is what a *state* looks like rather than a bad cell.
+
+What the record says, stage by stage (third run, `iperf-raw/*/stdout.json` and
+the per-stage sink logs):
+
+```
+stage         sample            iperf3 error                          sink accepted
+failure
+loss5         10:59:39 -> 11:02:52  unable to connect to server: timeout   0
+rate20        11:04:04 -> 11:06:17  unable to connect stream: timeout      1
+```
+
+The two errors name the two halves of one mechanism: `unable to connect to
+server` is the **control connection** timing out, and `unable to connect stream`
+is the control connection *established* while a **new data stream** times out.
+Either way the claim (10.99.0.1:2402) stops accepting connections for minutes
+while the flows it already carries keep working — the cross-check is the staged
+series: `interactive` and `churn` (claims 2401, 2403, 2405) are healthy through
+both stages, and so is the visitor's kernel path.
+
+The tool's own repairs fire and do not help. In that window the client rebuilt
+the claim three times (`10:58:31` every lane fed and silent, carrier to **Tcp**;
+`11:01:25` the same verdict, carrier back to **Mhd**; `11:06:17` "lanes deliver
+far below their own recent peak"), lent one of its lanes away (`10:59:02`), and
+the new `STALL_DEAD_AFTER` repair ended two carrier lanes (`11:06:37`, ids 15 and
+16). None of it restores service: the next stage's sample fails too. Both ends
+also see `l3 flow placed` for only **three** of the five connections an
+`iperf3 -P 4` run opens, on both sides in equal number — so the missing
+connections' SYNs never reached the server's placement table at all, and the ones
+that did were placed and answered.
+
+So the failure is upstream of flow placement and survives a rebuild: a claim that
+is registered, whose control channel is alive, whose lanes exist and pass
+keepalives, and which nonetheless drops every new connection's packets. The
+prime suspects, none of them yet excluded:
+
+* the server's hub dropping frames for a claim the table no longer routes — the
+  `l3 device frame unclaimed` branch is a `DEBUG` line and a counter, and the
+  window where a claim is removed and re-registered is the only place a claim can
+  be "registered" and unroutable at once;
+* `wire_format` returning `None` on the re-joined claim: that branch counts
+  `no_channel` and returns **without a log line at all**, which is the one drop
+  path in the hub that is invisible even at `DEBUG`;
+* and the mhd lane state of §4.552, which the new repair now bounds but does not
+  cure — a replacement lane wedges the same way under the same conditions.
+
+**Where the next attempt starts (do not re-derive this).** The reproduction is
+one command and one hour:
+
+```sh
+sudo -n env UV_PROJECT_ENVIRONMENT=/home/dsh/.cache/molehill-bench/venv HOME=/home/dsh SUDO_USER=dsh \
+  just bench run --profile full --scenarios timeline --arms l3 --rounds 1 \
+  --warmup-rounds 0 --no-aa --binary ~/tmp/arm-l3dbg --out ~/tmp/l3.json --force
+```
+
+(`~/tmp/arm-l3dbg` is `exec env RUST_LOG=molehill=debug target/release/molehill "$@"`.)
+The first thing to add is a **counter and a line for the `wire_format == None`
+drop**, and a per-claim count of `unclaimed` frames, because those two are the
+only silent drop paths left that can produce this symptom. The second is to run
+the same diagnostic with `MOLEHILL_DATA_CARRIER=tcp` pinned: if it is green, the
+defect is in the datagram carrier and the 1.0.0 decision is a carrier question
+rather than a blocking engine bug.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
