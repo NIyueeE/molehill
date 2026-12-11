@@ -13,9 +13,11 @@ Read `AGENTS.md` first for the rules; read this for the state.
 
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-11).** `feat/v1.0.0` is the release branch: version `1.0.0`,
-> wire dialect **6.0** (unreleased), carrier `mhd` by default. **No `v1.0.0` tag
-> exists.** The release sweep was re-measured on the release tree: revision
+> **State (2026-12-11).** **`v1.0.0` is tagged** (annotated tag on `beca7ff`,
+> pushed; `.github/workflows/release.yml` builds and publishes from it) and
+> `main` carries it. Version `1.0.0`, wire dialect **6.0**, carrier `mhd` by
+> default. `feat/v1.0.0` is level with `main`; work after the tag happens on a
+> new branch. The release sweep was re-measured on the release tree: revision
 > `v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, 170
 > measured triples, 4.8 h for six arms — and `just bench gate` reports **PASS**
 > without a baseline (coverage 170 triples, **108 staged cells with no cell
@@ -40,13 +42,13 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > the measured rounds, the warm-up excluded: `just bench report` prints these. CI is green on `17118c4` (23/23); `4cb9929` is one
 > interop fix after it.
 >
-> **The tag is next, and deliberate** — `AGENTS.md` §5 wants an explicit human
-> request, which this release has. Its preconditions are the ones
-> `docs/release.md` lists: the sweep and `just bench gate` on the release commit
-> (**done, PASS**), the charts and the README numbers refreshed from the record
-> (**done in the same commit**), a green CI run for that commit, and the
-> changelog's single dated `## [1.0.0]` section with an empty `[Unreleased]`
-> (done: `2026-12-10`).
+> **The release is out, and deliberate** — `AGENTS.md` §5's preconditions were all
+> met at `beca7ff`: the sweep and `just bench gate` on the release tree (**PASS**),
+> the charts and the README numbers refreshed from the record (**same commit**),
+> the chain green locally (`just check`) and on CI, and the changelog's single
+> dated `## [1.0.0]` section with an empty `[Unreleased]` (dated `2026-12-10`, when
+> the content was frozen — the tag went out on `2026-12-11`). Re-tagging is only
+> for a failed release (§5), so the section date stays.
 >
 > **Against a pinned carrier, in the same rotation** (§4.546): the kernel carrier
 > is 14 % faster (14.167 against 12.197 Gbit/s) and pays for it on the tail (p99
