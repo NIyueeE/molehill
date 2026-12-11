@@ -1588,6 +1588,20 @@ prime suspects, none of them yet excluded:
 * and the mhd lane state of §4.552, which the new repair now bounds but does not
   cure — a replacement lane wedges the same way under the same conditions.
 
+**And the diagnostic's own rate is not trustworthy (measured the same day).**
+The third run took **1 h 47 min** against the ~55 min the schedule needs, and the
+runner's stage-level cache release fired with the group at **13 311 MiB of
+13 312** by the last stage: `RUST_LOG=molehill=debug` writes ~500 MB per stage,
+and that is more than the container's page cache absorbs between stages. A
+starved daemon on the same box as the TUN reader is a different experiment from
+the one the sweep runs, so the diagnostic's **5 of 18** lost cells (against the
+INFO-level sweep's 2 of 18) overstate the rate and cannot be quoted as one. What
+survives from it is the *shape*: `loss5`, `rate20`, `mtu1280@tunnel` and
+`rate100_shallow@tunnel` all failed with ~133 s of connect timeouts, and the
+`rate20` sink accepted exactly one connection — so a claim that carries an
+existing flow while refusing new ones is the thing to explain, at INFO, with the
+release sweep itself as the measurement.
+
 **Where the next attempt starts (do not re-derive this).** The reproduction is
 one command and one hour:
 
