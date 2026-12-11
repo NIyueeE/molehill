@@ -1772,14 +1772,25 @@ longer queue times.
 ```
 
 so no artifact was uploaded for it, and `every artifact built` failed the run with
-`the build matrix finished cancelled`. Two operational facts from it: the
-`macos-arm64-retry` leg (`if: always() && needs.macos-arm64.result == 'cancelled'`)
-**did not fire** on either cancelled attempt — it was skipped in 0 s — so the
-remedy that works is a **full** re-run of the workflow (`gh run rerun <id>`), since
-`--failed` does not revisit a job the first attempt skipped; and the fix for the
-missing artifact is capacity on GitHub's arm64 macOS pool, which no change here
-can supply. Everything on this side is done: tag `v1.0.0` pushed on `3f3886d`,
-`main` level with the branch, the record and charts committed, the chain green.
+`the build matrix finished cancelled`. Four runs, every leg green but that one:
+the tag is pushed, nine of the ten artifacts exist, and the GitHub Release does
+not. Three operational facts from it:
+
+* the `macos-arm64-retry` leg (`if: always() && needs.macos-arm64.result ==
+  'cancelled'`) **did not fire** on any stranded attempt — skipped in 0 s, three
+  runs in a row;
+* **accepting `skipped` as well did not make it fire either** (`ed0ad64`, the next
+  run: still skipped in 0 s), so what a dependant sees for a stranded attempt is
+  neither of the two spellings tried, and that is **not explained**. The next
+  attempt must print it instead of guessing: a step in `every artifact built` that
+  echoes `toJSON(needs)` names every leg's `result` in one line;
+* the missing artifact itself needs capacity on GitHub's arm64 macOS pool, which
+  no change in this repository can supply. A full re-run (`gh run rerun <id>`) is
+  the remedy once capacity exists; `--failed` does not revisit a job the first
+  attempt skipped.
+
+Everything on this side is done: tag `v1.0.0` pushed on `ed0ad64`, `main` level
+with `feat/v1.0.0`, the record and charts committed, the chain green.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
