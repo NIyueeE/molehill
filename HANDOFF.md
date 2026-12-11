@@ -1710,6 +1710,13 @@ absolute terms (`loss5@tunnel` at 0.01 Gbit/s against the L4 arm's 0.38), which
 is a *throughput* statement about a 5 %-loss tunnel rather than a hole, and it is
 the benchmark page's to report, not this file's.
 
+**The four l3 diagnostics are green on the release binary** (INFO, one round each,
+`~/tmp/diag-l3-*.json`): `l3-stall` 5 of 5 cells, `l3-pair` 8 of 8, `l3-jitter`
+5 of 5, `l3-shaped` 5 of 5, no cell missing. They are the short profiles the
+defect's history was built on (§4.548-§4.552), so this is the regression check
+that the release tree still carries the shapes those entries were about — not a
+second measurement of the release.
+
 **One cell needed the retry the method allows, and the record says so.** The
 `udp_throttled@tunnel` stage's first attempt hit the harness bound (286 s, the
 client still transferring) and its post-failure dial probe answered nothing; the
