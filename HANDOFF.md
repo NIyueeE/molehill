@@ -1388,6 +1388,34 @@ That is `AGENTS.md` §10's own remedy for a failed sample, and it changes no
 verdict: a sample that fails this way carried no bytes, so the retry re-measures
 nothing.
 
+### §4.551 SIGKILLed samples were the container's page cache, not the path (2026-12-11, fixed by environment hygiene)
+
+Two runs in a row lost cells to `exit -9` — the *control* arm included, which no
+product code touches, so the kill was never the wire:
+
+```
+control/clean    exit -9  wall 126.28 s  (a 150 s test)
+control/rtt100   exit -9  wall   2.22 s
+l3/clean         exit -9  wall  60.63 s  (a 150 s test)
+```
+
+The container's cgroup told the story: `memory.current` **13.18 GB** against
+`memory.max` **13.96 GB**, of which **12.0 GB was `file`** — page cache from the
+29 GB of artifacts and debug logs this session wrote under `/home/dsh/tmp`. The
+kernel reclaims cache first, but under an anonymous-memory spike (iperf3's
+buffers at four streams) the biggest process in the group is the one that dies,
+and that is the sample's `iperf3`. `memory.events` read `oom_kill 0`, which is
+why this cost an hour: the counter does not name the victim.
+
+`sync; echo 3 > /proc/sys/vm/drop_caches` took `memory.current` to **0.98 GB**,
+and the same cell that had been dying at 126 s read **exit 0 in 152.07 s** on the
+next attempt. The watcher that runs beside a sweep now drops caches every two
+minutes and records `memory.current` and a running count of `exit -9` cells in
+its log, so the next occurrence is a reading rather than a mystery.
+
+Nothing about the measurements changes: the topology, the tool and the schedule
+are identical, and the cache is reclaimed in the same way for every arm.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
