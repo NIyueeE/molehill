@@ -1126,6 +1126,21 @@ TIMELINES: dict[str, tuple] = {
         ("rtt100", 120.0, "tunnel"),
         ("clean", 30.0),
     ),
+    # **The two cells the 2026-12-11 sweep lost to the L3 arm refusing new
+    # connections.** `jitter` and `loss1_rate100` are visitor-leg shapes, and the
+    # failure was `unable to connect to server` for 135 s while the same stage's
+    # interactive and datagram series were healthy — so this diagnostic holds
+    # exactly those two conditions with the bulk spine on. **It did not reproduce
+    # them** (two runs, every cell green): the surface is not the condition but
+    # what a fifty-minute schedule accumulates, so this profile's job is to prove
+    # a fix still carries those shapes, not to be the reproducer
+    # (`HANDOFF.md` §4.552).
+    "l3-shaped": (
+        ("clean", 30.0),
+        ("jitter", 120.0),
+        ("loss1_rate100", 120.0),
+        ("clean", 30.0),
+    ),
     # **The L3-versus-L4 pair, in one run.** The release record has L3 at 0.44 of
     # L4 at `loss1@tunnel`, but that ratio is across two arms of one run; a
     # diagnostic that puts both arms in one short run is what makes it
@@ -2325,6 +2340,19 @@ PROFILES |= {
         "aa": False,
         "arms": ("molehill", "l3"),
         "params": {"timeline": {"timeline": "l3-pair"}},
+    },
+    "l3-shaped": {
+        "what": (
+            "the transparent client on the two visitor-leg shapes that lost their "
+            "bulk spine: jitter, and 1 % loss with a 100 Mbit/s policer"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-shaped"}},
     },
     "l3-jitter": {
         "what": (

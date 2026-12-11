@@ -1416,6 +1416,72 @@ its log, so the next occurrence is a reading rather than a mystery.
 Nothing about the measurements changes: the topology, the tool and the schedule
 are identical, and the cache is reclaimed in the same way for every arm.
 
+### §4.552 The l3 refusal is a late-run state, and its surface is two visitor shapes (2026-12-11, open)
+
+The 2026-12-11 release sweep lost two of the l3 arm's eighteen stages to
+`unable to connect to server` — `jitter` and `loss1_rate100`, 135 s of connect
+timeouts each, while the same stages' interactive, datagram and churn series ran
+normally. Read from the artifacts rather than from the summary
+(`round0/arm-l3/iperf-raw/*/meta.json` for the sample windows, `client.log` and
+`server.log` for the tool's own view), the failure is one contiguous outage:
+
+```
+stage           sample window        bulk sample
+clean           06:44:51 → 06:47:23  exit 0
+rtt100          06:47:24 → 06:49:28  exit 0
+loss1           06:50:29 → 06:52:31  exit 0
+loss1_deep      06:53:32 → 06:55:35  exit 0
+loss5           06:55:39 → 06:57:43  exit 0
+rate20          06:57:49 → 06:59:52  exit 0
+rate100         07:00:53 → 07:02:56  exit 0
+rate100_shallow 07:03:57 → 07:06:00  exit 0
+loss1_rate100   07:07:01 → 07:09:17  exit 1   <- first connect timeout
+jitter          07:10:19 → 07:12:34  exit 1   <- still failing
+rtt100@tunnel   07:12:45 → 07:14:52  exit 0   <- recovered
+```
+
+So one claim (`10.99.0.1:2402`) stopped accepting new connections for **5 min
+45 s** and recovered by itself partway into the next stage — the two "failing"
+cells are the two stages that happened to fall inside one outage, not two
+faults. Three readings narrow it:
+
+1. **The visitor's SYN is blackholed, not refused.** iperf3 reports
+   `Connection timed out`; `Connection refused` would mean the claim's address
+   still had a listener. The packets were dropped on the way to the client's
+   kernel, or by it.
+2. **The tool knew and did nothing for five minutes.** The client's log has one
+   line in the whole window — `07:07:01 lent lane 1 of claim 10.99.0.1:2402 to
+   claim 10.99.0.1:2401`, a lane handed from the bulk claim to the interactive
+   one at exactly the stage boundary — then silence until `07:12:46 every lane
+   is fed and silent; moving the endpoint to Tcp and rebuilding the claim's data
+   plane`, which is also the moment the path came back. The server logged
+   nothing between `07:00:54` and `07:12:46`, and no drain acknowledgement for
+   the lend at `07:07:01` (it acknowledged the two drains at `06:47:42` and
+   `06:52:30`).
+3. **The recovery was a rebuild, and the repair paths did not fire.** `no lane
+   after several attempts; rebuilding` and `its lanes have refused the device's
+   frames` — the two repairs added for the earlier l3 stalls (§4 I) — stayed
+   silent for the whole window, so the allocator's own snapshot read the claim
+   as *healthy*: it still held at least one lane (a donor keeps one,
+   `lanes::plan` refuses to strip the last) and carried no flows (so its
+   `shortfall` was 0 and it never grew).
+
+The diagnostic that holds those two conditions (`--profile l3-shaped`: 30 s
+clean, 120 s jitter, 120 s loss1_rate100, 30 s clean) ran **twice, green every
+cell**. That is the finding worth keeping: the shapes are the surface, not the
+cause, and what the release schedule has that a four-stage diagnostic does not
+is **fifty minutes of accumulation on one arm** — eight stages and their
+rebuilds, carrier switches, lends and drains, in one process pair.
+
+**The instrument that has to carry that run** is the other half of this entry.
+A fifty-minute single-arm run writes its artifacts for fifty minutes on that one
+arm, so the page-cache hygiene of §4.551 now runs at **stage** boundaries as
+well as arm boundaries (`bench/src/bench/utils/pressure.py`: 0.5 of `memory.max`
+before a stage, 0.7 before an arm), and a sample that dies leaves the
+container's own reading of the kill (`kill.txt`: the signal's name, the cgroup's
+`memory.events`, and the parent's pid — `exit -9` alone named no killer, which
+is what cost the hour in §4.551).
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
