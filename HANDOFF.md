@@ -13,10 +13,17 @@ Read `AGENTS.md` first for the rules; read this for the state.
 
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-10).** `feat/v1.0.0` is the release branch: version `1.0.0`,
+> **State (2026-12-11).** `feat/v1.0.0` is the release branch: version `1.0.0`,
 > wire dialect **6.0** (unreleased), carrier `mhd` by default. **No `v1.0.0` tag
-> exists**; the release sweep was re-measured on the release commit and §1 names
-> the record it produced. The carrier scheduler ships **on by default**: a
+> exists.** The release sweep was re-measured on the release tree: revision
+> `v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, 170
+> measured triples, 4.8 h for six arms — and `just bench gate` reports **PASS**
+> without a baseline (coverage 170 triples, **108 staged cells with no cell
+> missing a throughput sample**, the endpoint invariant on 104 samples, the SLO on
+> the four clean cells, capacity and drift; one `nps` peer finding and `frp`'s
+> 3-of-8 ramp are reported, and neither blocks the tag). §4.554 has the l3 arm's
+> numbers: **29 of 29 cells green, every one of the eighteen stages carrying a
+> throughput sample**, where the previous record had two stages with none. The carrier scheduler ships **on by default**: a
 > connection that has proved itself bulk is stopped at a frame boundary, drained
 > exactly, and paired again on the kernel carrier's channels, keeping the visitor
 > socket and the backend connection (`src/stripe.rs`, `src/core/client.rs`).
@@ -35,10 +42,11 @@ Read `AGENTS.md` first for the rules; read this for the state.
 >
 > **The tag is next, and deliberate** — `AGENTS.md` §5 wants an explicit human
 > request, which this release has. Its preconditions are the ones
-> `docs/release.md` lists: the sweep and `just bench gate` on the release commit,
-> the charts and the README numbers refreshed from the record, a green CI run for
-> that commit, and the changelog's single dated `## [1.0.0]` section with an empty
-> `[Unreleased]` (done: `2026-12-10`).
+> `docs/release.md` lists: the sweep and `just bench gate` on the release commit
+> (**done, PASS**), the charts and the README numbers refreshed from the record
+> (**done in the same commit**), a green CI run for that commit, and the
+> changelog's single dated `## [1.0.0]` section with an empty `[Unreleased]`
+> (done: `2026-12-10`).
 >
 > **Against a pinned carrier, in the same rotation** (§4.546): the kernel carrier
 > is 14 % faster (14.167 against 12.197 Gbit/s) and pays for it on the tail (p99

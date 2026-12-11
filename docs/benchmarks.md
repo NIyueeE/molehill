@@ -4,7 +4,7 @@ One model produces every performance number in this repository, and this page
 owns its method: what is measured, how a metric is defined, how to read a
 chart, what the numbers may be compared with, and how to reproduce a run. The
 published release tables are in the [README](../README.md#benchmarks) and the
-[peer comparison](#where-the-product-stands-against-the-peers-2026-12-03-this-model).
+[peer comparison](#where-the-product-stands-against-the-peers-2026-12-11-this-model).
 
 Chinese mirror: [benchmarks.zh.md](benchmarks.zh.md).
 
@@ -1214,7 +1214,7 @@ TUN boundary; the shipped one declares its segmentation offloads and receives
 GSO super-frames — see the retraction-turned-correction below. The paired
 evidence for the fix is a single-flow smoke A/B: 2.0 → 3.4 Gbit/s. The staged
 L3 clean cell cannot carry an absolute comparison against this section's 4.335:
-the published 2026-12-03 sweep reads 5.220 Gbit/s at `clean` and 14.735 at
+the published 2026-12-11 sweep reads 5.031 Gbit/s at `clean` and 23.098 at
 `clean#2`, so the staged cell's absolute throughput is not stable enough to price
 the old packet-size result. "Does not scale with flows" and "packet size is the
 lever" remain the conclusions of the paired measurement above, but the packet
@@ -1612,16 +1612,16 @@ excludes zero (2.3-1.86 Gbit/s), and four rounds cannot reach the significance
 the run's own scatter needs (p 0.125 against alpha_eff 0.125). The numbers and
 their intervals are the evidence; the label is not.
 
-### Where the product stands against the peers (2026-12-03, this model)
+### Where the product stands against the peers (2026-12-11, this model)
 
-One `sweep` run of this model on **2026-12-03** — the staged timeline, the
+One `sweep` run of this model on **2026-12-11** — the staged timeline, the
 capacity ramp and the half-close cell, the product's two architectures beside
 frp 0.72.0, rathole 0.5.0 and nps 0.26.10 — **one round, no A/A twin**, so every
 row is a per-cell reading, not a speed difference. `molehill` is the product as
 it ships (`l4`, auto carrier); `l3` is its transparent arm, which has no
 like-for-like peer among the reference tools. The file it comes from is
 `benches/records/results-bench-v1.0.0.json`: revision
-`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+`v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, and 170
 measured triples. `just bench gate` reports **PASS** without a baseline; this
 record is the next baseline. `just bench plot <record> --markdown` prints these
 tables in full, per leg.
@@ -1632,36 +1632,36 @@ crosses. Every degraded stage is shaped, so no winner is marked in those columns
 
 | arm | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean#2 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| control | 3.032 | 401.508 | 1064.385 | 1055.627 | 1649.576 | 431.506 | 196.947 | 3396.235 | 1210.053 | 108.429 | 3.339 |
-| molehill | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
-| l3 | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
-| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
-| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
-| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
+| control | 2.661 | 401.199 | 1060.325 | 1067.836 | 1463.176 | 430.349 | 199.608 | 3931.618 | 1209.932 | 106.001 | 2.683 |
+| molehill | 1.883 | 401.716 | 1074.336 | 1062.959 | 2431.983 | 427.817 | 197.101 | 2929.365 | 1212.338 | 106.398 | 1.941 |
+| l3 | 1.818 | 401.632 | 1069.053 | 1062.216 | 2457.919 | 428.957 | 200.187 | 3118.864 | 1199.821 | 107.109 | 3.380 |
+| frp | 1.912 | 401.637 | 1065.857 | 1063.259 | 2059.066 | 426.701 | 199.735 | 4407.141 | 1219.393 | 104.806 | 27.227 |
+| rathole | 2.300 | 401.445 | 1061.913 | 1058.809 | 1456.948 | 429.522 | 195.474 | 3428.531 | 1218.099 | 107.078 | 1.949 |
+| nps | 49.028 | 483.529 | 1066.968 | 1064.176 | 1643.114 | 432.181 | 198.494 | 3911.494 | 1198.910 | 161.510 | 201.208 |
 
 **Interactive p99 (ms), tunnel leg** — the hop the tool owns, where its own carrier
 lives. The stage names' `@tunnel` suffix is omitted from the column labels:
 
 | arm | rtt100 | loss1 | loss5 | rate100_shallow | mtu1280 | udp_throttled | udp_blocked |
 |---|---|---|---|---|---|---|---|
-| control | 401.218 | 1071.813 | 1457.189 | 3452.179 | 3.178 | 3.201 | 3.338 |
-| molehill | 410.638 | 66.480 | 1047.973 | 1405.807 | 2.858 | 1.677 | 65.760 |
-| l3 | 626.788 | 61.597 | 1024.810 | 340.541 | 3.723 | 1.598 | 3.516 |
-| frp | 806.045 | 85.455 | 3469.997 | 2262.429 | 7.773 | 31.373 | 18.022 |
-| rathole | 201.455 | 262.769 | 1215.710 | 2324.807 | 2.195 | 1.997 | 2.095 |
-| nps | 2996.047 | 315.335 | 3777.324 | 2867.904 | 17.503 | 201.079 | 16.379 |
+| control | 401.480 | 1060.129 | 1445.977 | 3137.963 | 2.434 | 2.526 | 2.385 |
+| molehill | 427.983 | 69.865 | 959.764 | 349.118 | 2.469 | 2.389 | 1.657 |
+| l3 | 423.426 | 61.704 | 1153.556 | 352.248 | 3.682 | 4.010 | 3.447 |
+| frp | 805.415 | 95.781 | 1989.692 | 2286.735 | 3.751 | 18.917 | 22.458 |
+| rathole | 201.639 | 263.156 | 1114.668 | 2321.086 | 2.328 | 1.776 | 1.734 |
+| nps | 2108.599 | 205.514 | 1590.255 | 1446.240 | 23.101 | 33.610 | 30.073 |
 
 Capacity ramp: control, molehill, `l3`, rathole and nps sustain **8 of 8** streams;
-frp sustains **6 of 8**. Half-close: control, molehill, `l3` and rathole deliver
+frp sustains **3 of 8**. Half-close: control, molehill, `l3` and rathole deliver
 **65 536 bytes**; frp and nps deliver **0 bytes**.
 
 **Per-cell readings.** On the visitor leg, `clean` / `clean#2` p99 reads 1.9 /
-1.7 ms for `molehill` and 1.9 / 4.2 ms for `l3`. On the tunnel leg,
-`loss1@tunnel` reads 66.5 ms for `molehill`, 61.6 ms for `l3` and 1 071.8 ms
-for the control. At `udp_blocked@tunnel`, `molehill` reads 65.8 ms and `l3`
-3.5 ms. For `frp`, `rtt100@tunnel` reads 806.0 ms and `loss5@tunnel` 3 470.0 ms.
-The lowest `nps` tunnel-leg reading is 16.4 ms (`udp_blocked@tunnel`); its
-`rtt100@tunnel` reading is 2 996.0 ms.
+1.9 ms for `molehill` and 1.8 / 3.4 ms for `l3`. On the tunnel leg,
+`loss1@tunnel` reads 69.9 ms for `molehill`, 61.7 ms for `l3` and 1 060.1 ms
+for the control. At `udp_blocked@tunnel`, `molehill` reads 1.7 ms and `l3`
+3.4 ms. For `frp`, `rtt100@tunnel` reads 805.4 ms and `loss5@tunnel` 1 989.7 ms.
+The lowest `nps` tunnel-leg reading is 23.1 ms (`mtu1280@tunnel`); its
+`rtt100@tunnel` reading is 2 108.6 ms.
 
 
 ### Warm and cold
@@ -1676,8 +1676,8 @@ and they answer different questions:
 | first `clean` stage, minutes after start | 12.13 ms | 51.65 ms | 103.70 ms |
 | last `clean#2` stage, the same run | **1.87** | **2.27** | **15.07** |
 
-The 2026-12-03 release sweep does not reproduce the old median gap in its p99
-readings: L4 reads 1.881 ms at `clean` and 1.703 at `clean#2`. The distributions
+The 2026-12-11 release sweep does not reproduce the old median gap in its p99
+readings: L4 reads 1.883 ms at `clean` and 1.941 at `clean#2`. The distributions
 below remain the diagnostic that named the mechanism, not the release record.
 
 Read against TCP on the same cell — p50 2.24 ms, p99 2.58 — **the warm carrier was faster
