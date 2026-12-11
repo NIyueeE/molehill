@@ -633,11 +633,21 @@ class Topology:
         )
         end = time.time() + timeout
         while time.time() < end:
-            r = run(
-                self.ns_argv(VIS_NS, [sys.executable, "-c", code, host, str(port)]),
-                timeout=5,
-                check=False,
-            )
+            # **A probe that times out is "not ready yet", not a failed run.** The
+            # probe starts an interpreter inside the namespace, so a cold page
+            # cache makes the *first* attempt slower than the five-second bound —
+            # measured 2026-12-11: the sweep died on the first arm with
+            # `TimeoutExpired` from this very call, because the recipe had just
+            # dropped the cache (`HANDOFF.md` §4.551). The retry re-pages it.
+            try:
+                r = run(
+                    self.ns_argv(VIS_NS, [sys.executable, "-c", code, host, str(port)]),
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                time.sleep(0.2)
+                continue
             if r.returncode == 0:
                 return True
             time.sleep(0.2)

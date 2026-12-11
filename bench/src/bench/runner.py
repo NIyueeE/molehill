@@ -716,8 +716,21 @@ def _release_page_cache() -> None:
     in `workloads` instead.
     """
     current = None
+    limit = None
     with contextlib.suppress(OSError, ValueError):
         current = Path("/sys/fs/cgroup/memory.current").read_text().strip()
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+    # Only when it is actually a problem: dropping a cache that is nowhere near
+    # the limit costs every later process start its cold pages, and the arms are
+    # timed.
+    near_limit = (
+        current is not None
+        and limit is not None
+        and limit.isdigit()
+        and int(current) >= int(limit) * 7 // 10
+    )
+    if not near_limit:
+        return
     sync = shutil.which("sync")
     if sync:
         with contextlib.suppress(OSError):
