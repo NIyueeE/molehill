@@ -451,9 +451,11 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
         // carrier move, and one that ended on its own. The move's count says which.
         anyhow::ensure!(
             n > 0,
-            "echo service closed after {read}/{len} bytes (carrier moves: {}, pools: {:?})",
+            "echo service closed after {read}/{len} bytes (carrier moves: {}, pools: {:?}, \
+             mhd socket buffers: {:?})",
             molehill_rathole::stream_migrations(),
             molehill_rathole::live_pools(),
+            molehill_rathole::mhd_socket_buffers(),
         );
         read += n;
     }

@@ -80,6 +80,22 @@ pub use transport::carrier::Carrier;
 pub use transport::multiplex::live_pools;
 #[doc(hidden)]
 pub use transport::stats::stream_migrations;
+
+/// What the kernel actually granted the `mhd` sockets' buffers,
+/// `(receive, send)` bytes, or `None` before the first socket is tuned.
+///
+/// A `setsockopt` that succeeds is not a buffer that was given: Linux clamps
+/// `SO_RCVBUF`/`SO_SNDBUF` to `net.core.rmem_max`/`wmem_max` and reports
+/// success, so a host on the stock 208 KiB limit runs this carrier's bursts
+/// against a buffer a hundred and fifty times smaller than the one it asked
+/// for. The integration suite prints this beside a truncated visitor, where the
+/// regime is otherwise invisible.
+#[cfg(feature = "mhd")]
+#[doc(hidden)]
+#[must_use]
+pub fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    transport::mhd::granted_buffers()
+}
 #[cfg(feature = "noise")]
 #[doc(hidden)]
 pub use transport::{AddrMaybeCached, NoiseStream, NoiseTransport, Transport};
