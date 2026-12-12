@@ -13,11 +13,13 @@ Read `AGENTS.md` first for the rules; read this for the state.
 
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-11).** **`v1.0.0` is tagged** (annotated tag on `beca7ff`,
-> pushed; `.github/workflows/release.yml` builds and publishes from it) and
-> `main` carries it. Version `1.0.0`, wire dialect **6.0**, carrier `mhd` by
-> default. `feat/v1.0.0` is level with `main`; work after the tag happens on a
-> new branch. The release sweep was re-measured on the release tree: revision
+> **State (2026-12-12).** **1.0.0 is not released.** It was tagged and published
+> at 05:47 UTC and **withdrawn the same day at the human's request**; the tag and
+> the GitHub Release are gone again (crates.io never received it). `main` still
+> carries the merged work — rewinding it to the pre-merge commit is blocked by our
+> own gate, §4.556 — and `feat/v1.0.0` is level with it. Version `1.0.0`, wire
+> dialect **6.0**, carrier `mhd` by default; `CURRENT_PROTO_VERSION` stays
+> extendable in place while no `v1.0.0` tag exists. The release sweep was re-measured on the release tree: revision
 > `v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, 170
 > measured triples, 4.8 h for six arms — and `just bench gate` reports **PASS**
 > without a baseline (coverage 170 triples, **108 staged cells with no cell
@@ -1801,7 +1803,8 @@ and `every artifact built` echoes `toJSON(needs)` so the next such question is o
 line rather than four runs.
 
 With that fixed, `v1.0.0` **published**: the GitHub Release with all ten
-artifacts, and the GHCR image. One leg still failed, and it is the fourth and last
+artifacts, and the GHCR image — both of which were withdrawn hours later (§4.556);
+what survives from that run is the workflows, not the release. One leg still failed, and it is the fourth and last
 of this class: `Publish to crates.io` died in 8 s with `crates.io answered HTTP
 403 for 1.0.0`. crates.io answers 403 to an API request that sends no
 `User-Agent` — verified from this host: the same URL gives **403** bare and
@@ -1823,14 +1826,49 @@ The remedy is the owner's: renew the repository secret, then re-run only that jo
 `User-Agent` fix, and the 200/404 logic means a re-run publishes once and skips
 afterwards.
 
-**Where the release stands.** `v1.0.0` is tagged on `6034bbe` and **published**:
-the GitHub Release carries all ten platform artifacts plus `SHA256SUMS`, and the
-GHCR image build ran. Everything else on this side is done: `main` level with
-`feat/v1.0.0`, the record and charts committed, the chain green. The four
-release-tooling defects this cost are all fixed and recorded above (§4.555): the
-changelog extractor's SIGPIPE race, the arm64 second attempt that never fired, the
-publish jobs that were skipped by an implicit `success()`, and the crates.io
+**Where the release stood, and where it stands now.** `v1.0.0` was tagged on
+`6034bbe` and published at 05:47 UTC — eleven assets on the GitHub Release and the
+GHCR image — and it was **withdrawn the same day at the human's request**: see
+§4.556 for what the rollback removed, what it could not, and why. The four
+release-tooling defects this cost are all still fixed and worth keeping (§4.555):
+the changelog extractor's SIGPIPE race, the arm64 second attempt that never fired,
+the publish jobs that were skipped by an implicit `success()`, and the crates.io
 lookup's missing `User-Agent`.
+
+### §4.556 The 1.0.0 release was withdrawn the same day, and half the rollback is blocked (2026-12-12, open)
+
+`v1.0.0` was tagged on `6034bbe` and published at **05:47 UTC**: the GitHub
+Release with eleven assets (ten platform archives plus `SHA256SUMS`) and the GHCR
+image. Within hours the human asked for a **full rollback** — main rewind, tag,
+GitHub Release, GHCR package. What that came to:
+
+| step | state |
+|---|---|
+| GitHub Release | **deleted** (`gh release delete v1.0.0`; the release list shows v0.11.2 as latest again) |
+| tag `v1.0.0` | **deleted** locally and on the remote (the deletion push ran the full chain) |
+| local backup | branch `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs snapshot under `~/tmp/`, taken **before** anything was removed |
+| crates.io | never published (`cargo publish` was refused with `403 Forbidden: authentication failed`; `CRATES_IO_API_TOKEN` is stale) |
+| **`main` rewind** | **blocked** — see below |
+| **GHCR package version** | **blocked** — see below |
+
+**Why the rewind is blocked, and why it should not be forced.** The pre-merge main
+was `663c972`, and `cargo audit` on *that* tree reports **5 vulnerabilities**:
+RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3), RUSTSEC-2026-0626 (`snow` 0.10.0)
+and RUSTSEC-2026-0649/0650/0659 (`serde_json` 1.0.154) — every one of them fixed
+by this release's dependency work, which is why the *current* tree audits clean.
+`git push --force-with-lease origin main 663c972` was refused by
+`githooks/pre-push` for exactly that reason: it would put five known advisories
+back on main. Bypassing takes `--no-verify`, which `AGENTS.md` §4 forbids, so the
+choice is the human's and it has three shapes: keep main merged (the branch tip,
+no tag, no release), rewind **and** backport the dependency bumps so main is not
+vulnerable, or rewind with an explicit waiver. Nothing else about the tree differs
+between them.
+
+**Why the GHCR version is blocked.** The `gh` token in this session carries
+`gist, read:org, repo, workflow` — no `read:packages`/`delete:packages` — so
+`gh api /user/packages/container/molehill/versions` answers `403 Need at least
+read:packages scope`. A token with those scopes deletes it: list the versions, find
+the one carrying tag `1.0.0`, `DELETE /user/packages/container/molehill/versions/<id>`.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
