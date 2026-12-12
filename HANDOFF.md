@@ -368,74 +368,24 @@ that stops names the owner: `malformed` climbing is a frame that never parsed;
 device no longer handing frames over, and the owner is the kernel or the routing
 rather than this tool. The command is §7's, with `--binary ~/tmp/arm-l3-stats`.
 
-### §4.556 The 1.0.0 release was withdrawn the same day, and half the rollback is blocked (2026-12-12, open)
+### §4.556 The 1.0.0 release was withdrawn the same day, and two pieces of the rollback are still open (2026-12-12)
 
-`v1.0.0` was tagged on `6034bbe` and published at **05:47 UTC**: the GitHub
-Release with eleven assets (ten platform archives plus `SHA256SUMS`) and the GHCR
-image. Within hours the human asked for a **full rollback** — main rewind, tag,
-GitHub Release, GHCR package. What that came to:
+`v1.0.0` was tagged and published at 05:47 UTC on 2026-12-12 and withdrawn within
+hours at the human's request. What is **done**: the GitHub Release, the tag (locally
+and on the remote) and all ten GHCR versions are deleted, and the pre-delete backup
+exists as `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs
+snapshot under `~/tmp/`. The full account, including why `main`'s rewind is a
+human's choice rather than a hook to bypass, is in `HANDOFF-archive.md` §4.556, and
+the procedure it produced is now the "Withdrawing a published release" section of
+[`docs/release.md`](docs/release.md).
 
-| step | state |
+What is still open, both operational and both the human's:
+
+| item | state |
 |---|---|
-| GitHub Release | **deleted** (`gh release delete v1.0.0`; the release list shows v0.11.2 as latest again) |
-| tag `v1.0.0` | **deleted** locally and on the remote (the deletion push ran the full chain) |
-| local backup | branch `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs snapshot under `~/tmp/`, taken **before** anything was removed |
-| crates.io | never published (`cargo publish` was refused with `403 Forbidden: authentication failed`; `CRATES_IO_API_TOKEN` is stale) |
-| **`main` rewind** | **blocked** — see below |
-| **GHCR package versions** | **deleted** (ten versions from the two attempts; see below) |
+| `CRATES_IO_API_TOKEN` | **stale** — `cargo publish` is refused with `403 authentication failed`, so crates.io never received 1.0.0 and the release workflow's crates job cannot succeed until the secret is renewed and the job re-run |
+| GHCR `:latest` | **unset** — it rode the deleted 1.0.0 version, `v0.11.2`'s version never carried it, and the packages API cannot re-point a tag; it returns with the next real release |
 
-**Why the rewind is blocked, and why it should not be forced.** The pre-merge main
-was `663c972`, and `cargo audit` on *that* tree reports **5 vulnerabilities**:
-RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3), RUSTSEC-2026-0626 (`snow` 0.10.0)
-and RUSTSEC-2026-0649/0650/0659 (`serde_json` 1.0.154) — every one of them fixed
-by this release's dependency work, which is why the *current* tree audits clean.
-`git push --force-with-lease origin main 663c972` was refused by
-`githooks/pre-push` for exactly that reason: it would put five known advisories
-back on main. Bypassing takes `--no-verify`, which `AGENTS.md` §4 forbids, so the
-choice is the human's and it has three shapes: keep main merged (the branch tip,
-no tag, no release), rewind **and** backport the dependency bumps so main is not
-vulnerable, or rewind with an explicit waiver. Nothing else about the tree differs
-between them.
-
-**How the final merge is to be done (asked 2026-12-12).** Yes — "the branch's
-content wins" needs neither a force-push nor `--no-verify`: make the merge
-commit's tree the branch's tree.
-
-```sh
-git checkout main
-git merge --no-commit --no-ff feat/v1.0.0 || true
-git checkout feat/v1.0.0 -- .        # the branch's tree, wholesale
-git commit -m "Merge branch 'feat/v1.0.0': the 1.0.0 line"
-```
-
-Three variants, and the difference is what happens to anything main picked up in
-the meantime:
-
-- **take the branch's tree** (above): main's interim commits stay in history but
-  vanish from the content. A security patch merged to main meanwhile is silently
-  dropped — that is the cost of a true overwrite.
-- **merge main into the branch first, then let main fast-forward**: every file
-  the branch touched is the branch's, and nothing on main is lost. Prefer this
-  whenever main has moved.
-- **rebase the branch onto main, then fast-forward**: same content, cleaner
-  history, but it rewrites commits that are already pushed.
-
-Today the question is moot: `main` is an **ancestor** of `feat/v1.0.0` and has no
-commit the branch lacks, so the merge is a fast-forward and there is nothing to
-overwrite. The policy only bites if main moves before the final merge.
-
-**The GHCR versions, and what deleting them cost.** The two attempts left **ten**
-versions in `ghcr.io/niyueee/molehill` (each was a multi-arch index plus its four
-platform manifests), of which only the index carried tags; all ten were created
-2026-12-12 and all ten are now deleted, with `v0.11.2` and older untouched. The
-`gh` token had no `read:packages`/`delete:packages`, so the owner ran
-`gh auth refresh -h github.com -s read:packages,delete:packages` through the device
-flow first. **One side effect: `latest` is now unset.** `release.yml` pushes
-`latest` beside the ref tag, so the 1.0.0 push had moved `latest` onto the version
-that was just removed; v0.11.2's own version only ever carried `v0.11.2`, and the
-packages API cannot re-point a tag onto an existing version. `latest` comes back
-with the next real release, or with a manifest copy pushed by a token that also
-has `write:packages` — neither is worth doing for a withdrawn release.
 
 ### §4.558 A striped visitor is truncated at a carrier move, and the client's consent is a coin flip (2026-12-12, one race fixed; the fault that breaks a stripe is open)
 
@@ -524,65 +474,15 @@ still isolates the move from everything else if a bisect is wanted. CI on `bf27a
 green ([48969707857](https://github.com/NIYueeE/molehill/actions/runs/48969707857)),
 which is luck of the draw and not a pass.
 
-### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
+### Archive pointers
 
-- **The 1.0.0 line's closed exploration (moved 2026-12-12).** Everything §3 and
-  §4 no longer carry: the superseded `c8b8e6f` baseline, **§4 C** in full, the
-  whole of **§4.546**, **§4.547-§4.551** and §5's plan history. Read it there
-  before re-deriving anything.
-- **The dependency pass and the closed release-tooling entries (moved
-  2026-12-12).** **§4.557** (every root dependency to its newest release, three
-  majors included, and what re-verified it), **§4.554** (the release sweep's l3
-  arm clean, 29 of 29 cells) and **§4.555** (four release-tooling defects, all
-  fixed). The live page keeps one line each: the tree is on the newest release of
-  everything, the l3 arm of the record is green, and the tooling defects are
-  closed with their commits.
-- **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
-  of the pre-move policy; the bounded wedge and the picker defect it exposed; the
-  bulk-free tunnel a conversational open now prefers; the scheduler line closed
-  out by four measurements, none of which beat the default; the 2026-12-07
-  acceptance record; the peer-driven drain, reverted; the instrument work that
-  followed. Verdict: no change to the *choice* could be proved to pay.
-- **§4.536 — former §4 A, the seal floor (historical).** The lane cipher costs
-  **0.78 s** of CPU per carried Gbit where the record layer's 32 KiB records cost
-  **0.51**, and on a clean path that is the whole of mhd's **79 %** of the kernel
-  carrier's bulk; every namable cause was measured and dismissed, leaving context
-  (an opening: a seal on its own task, pass under 0.6 s/Gbit). Not worth a round
-  on this tree — `mhd` carries the tail, not the bytes.
-- **§4.537 — former §4 D, the first bulk cell (62 %).** On the plan's two-cell
-  criterion the automatic session read **62 %** of the kernel carrier in
-  `bulk-1` and **81 %** in `bulk-n`, because the class arrives after the streams
-  opened and a running stream was never moved. The decision recorded was **no
-  prior**. Superseded by the move in C's second half.
-- **§4.538 — former §4 E, the automatic policy on an already-open workload.** It
-  converged end to end (three "adding one tunnel on the short carrier", one "the
-  mix converged", 36 and 31 placements, no fallbacks) and changed nothing, for
-  D's reason. Superseded by the move.
-- **§4.539 — former §4 G, the peers' own leg.** Every staged table put the
-  impairment on the **visitor** leg, the hop no tool owns, so the shaped stages
-  tied; `--condition-leg tunnel` moved the same condition onto the hop the tool
-  does own and the ranking changed with the leg. It leaves the criterion the
-  benchmarks page now applies to such a table.
-- **§4.540 — former §4 H, the first record under the 定型 bench, and its merge
-  checklist.** Superseded by `p3330`, the installed release record; kept for the
-  method change and the publishing incident.
-- **§4.541 — former §4 I, the transparent-path recovery thread, closed by
-  `p3330`.** A six-arm release run was red on the gate with **13** failures, all
-  `l3`; the thread ends with the transparent path trusted again.
-- **§4.542 — former §4 I.1, the release run after the fix and its four
-  papercuts (2026-11-26).** All four closed and pinned by checks on the harness;
-  the release path still waited on the product fix the run exposed.
-- **§4.543 — former §4 I.2, the wandering wedge as one defect (2026-11-29).** A
-  lane's backlog outliving the path it was measured on, then two kept fixes (the
-  mix target debounced for 500 ms, a rebuilt service ignoring drop reports for
-  two seconds), then a green `p3330`.
-- **§4.544 — former §4 I.3, the advisory that blocked the release gate
-  (resolved 2026-11-30).** `RUSTSEC-2026-0620` failed `just check`, and therefore
-  the push; the entry lists the three paths a human could choose.
-- **§4.545 — former §1, the cost gate of 2026-10-27 and the release-state table
-  of 2026-12-03.** The only `cpu_s_per_gbit` measurement of the pre-swap tree
-  (§5's phase 6 is judged on that metric), plus the long form of the plan-file
-  authority rule, which §1 now states in three lines.
+The numbered records this page has moved — the closed questions A, D, E, G, H,
+I, the 1.0.0 exploration, the dependency pass and the release-tooling entries,
+each with its number unchanged — are indexed by
+[`HANDOFF-archive.md`](HANDOFF-archive.md), whose Contents list names every
+section and whose opening section is *the index of what moved*. Read it before
+re-deriving anything: a question that looks new is very likely one that closed
+with a measurement already in the archive.
 
 
 ## 5. Architecture decisions

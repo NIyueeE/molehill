@@ -22,6 +22,7 @@ Two rules apply to everything below, and they are the reason it was split out:
 
 - [The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12)](#the-100-lines-closed-exploration-as-it-closed-archived-2026-12-12)
 - [The 1.0.0 line's dependency pass and its closed release-tooling entries (archived 2026-12-12)](#the-100-lines-dependency-pass-and-its-closed-release-tooling-entries-archived-2026-12-12)
+- [§4.556 in full: the withdrawn 1.0.0 release and the shape of its rollback (moved 2026-12-12)](#4556-in-full-the-withdrawn-100-release-and-the-shape-of-its-rollback-moved-2026-12-12)
 - [The 1.0.0 cycle's working record and the numbered rounds §4.510-§4.534 (archived 2026-12-10)](#the-100-cycles-working-record-and-the-numbered-rounds-4510-4534-archived-2026-12-10)
 - [The open-problems record (archived 2026-11-21)](#the-open-problems-record-archived-2026-11-21)
 - [The account this file used to open with (archived 2026-11-21)](#the-account-this-file-used-to-open-with-archived-2026-11-21)
@@ -39347,3 +39348,79 @@ the same caveat the two doc-side commits carried. No behaviour changed: no publi
 API, no default, no wire byte. `notify` 9 changed its own internals (`xxhash-rust`)
 and `nix` 0.32 its feature names, not this crate's calls.
 
+---
+
+## §4.556 in full: the withdrawn 1.0.0 release and the shape of its rollback (moved 2026-12-12)
+
+The live page keeps the two items that are still open and the procedure they
+produced (`docs/release.md`); this is the account of what the withdrawal came to,
+including the reasoning that makes rewinding `main` the human's decision.
+
+### §4.556 The 1.0.0 release was withdrawn the same day, and half the rollback is blocked (2026-12-12, open)
+
+`v1.0.0` was tagged on `6034bbe` and published at **05:47 UTC**: the GitHub
+Release with eleven assets (ten platform archives plus `SHA256SUMS`) and the GHCR
+image. Within hours the human asked for a **full rollback** — main rewind, tag,
+GitHub Release, GHCR package. What that came to:
+
+| step | state |
+|---|---|
+| GitHub Release | **deleted** (`gh release delete v1.0.0`; the release list shows v0.11.2 as latest again) |
+| tag `v1.0.0` | **deleted** locally and on the remote (the deletion push ran the full chain) |
+| local backup | branch `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs snapshot under `~/tmp/`, taken **before** anything was removed |
+| crates.io | never published (`cargo publish` was refused with `403 Forbidden: authentication failed`; `CRATES_IO_API_TOKEN` is stale) |
+| **`main` rewind** | **blocked** — see below |
+| **GHCR package versions** | **deleted** (ten versions from the two attempts; see below) |
+
+**Why the rewind is blocked, and why it should not be forced.** The pre-merge main
+was `663c972`, and `cargo audit` on *that* tree reports **5 vulnerabilities**:
+RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3), RUSTSEC-2026-0626 (`snow` 0.10.0)
+and RUSTSEC-2026-0649/0650/0659 (`serde_json` 1.0.154) — every one of them fixed
+by this release's dependency work, which is why the *current* tree audits clean.
+`git push --force-with-lease origin main 663c972` was refused by
+`githooks/pre-push` for exactly that reason: it would put five known advisories
+back on main. Bypassing takes `--no-verify`, which `AGENTS.md` §4 forbids, so the
+choice is the human's and it has three shapes: keep main merged (the branch tip,
+no tag, no release), rewind **and** backport the dependency bumps so main is not
+vulnerable, or rewind with an explicit waiver. Nothing else about the tree differs
+between them.
+
+**How the final merge is to be done (asked 2026-12-12).** Yes — "the branch's
+content wins" needs neither a force-push nor `--no-verify`: make the merge
+commit's tree the branch's tree.
+
+```sh
+git checkout main
+git merge --no-commit --no-ff feat/v1.0.0 || true
+git checkout feat/v1.0.0 -- .        # the branch's tree, wholesale
+git commit -m "Merge branch 'feat/v1.0.0': the 1.0.0 line"
+```
+
+Three variants, and the difference is what happens to anything main picked up in
+the meantime:
+
+- **take the branch's tree** (above): main's interim commits stay in history but
+  vanish from the content. A security patch merged to main meanwhile is silently
+  dropped — that is the cost of a true overwrite.
+- **merge main into the branch first, then let main fast-forward**: every file
+  the branch touched is the branch's, and nothing on main is lost. Prefer this
+  whenever main has moved.
+- **rebase the branch onto main, then fast-forward**: same content, cleaner
+  history, but it rewrites commits that are already pushed.
+
+Today the question is moot: `main` is an **ancestor** of `feat/v1.0.0` and has no
+commit the branch lacks, so the merge is a fast-forward and there is nothing to
+overwrite. The policy only bites if main moves before the final merge.
+
+**The GHCR versions, and what deleting them cost.** The two attempts left **ten**
+versions in `ghcr.io/niyueee/molehill` (each was a multi-arch index plus its four
+platform manifests), of which only the index carried tags; all ten were created
+2026-12-12 and all ten are now deleted, with `v0.11.2` and older untouched. The
+`gh` token had no `read:packages`/`delete:packages`, so the owner ran
+`gh auth refresh -h github.com -s read:packages,delete:packages` through the device
+flow first. **One side effect: `latest` is now unset.** `release.yml` pushes
+`latest` beside the ref tag, so the 1.0.0 push had moved `latest` onto the version
+that was just removed; v0.11.2's own version only ever carried `v0.11.2`, and the
+packages API cannot re-point a tag onto an existing version. `latest` comes back
+with the next real release, or with a manifest copy pushed by a token that also
+has `write:packages` — neither is worth doing for a withdrawn release.
