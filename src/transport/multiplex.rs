@@ -5258,7 +5258,7 @@ mod tests {
     #[tokio::test]
     #[expect(
         unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
     )]
     async fn a_carrier_that_finishes_fewer_streams_loses_the_endpoint() {
         // SAFETY: single-threaded test process; read at this pool's creation
@@ -5368,7 +5368,7 @@ mod tests {
     #[tokio::test]
     #[expect(
         unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
     )]
     async fn a_confirmed_losing_verdict_moves_the_endpoints_choice() {
         // SAFETY: single-threaded test process; read at this pool's creation
@@ -5495,7 +5495,7 @@ mod tests {
     #[tokio::test]
     #[expect(
         unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
     )]
     async fn the_probe_moves_the_pool_when_the_probed_carrier_carries_more() {
         // SAFETY: single-threaded test process; read at this pool's creation
@@ -5633,7 +5633,7 @@ mod tests {
     #[tokio::test]
     #[expect(
         unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at                   creation and this suite is serial, so the value is set before the pool exists"
+        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
     )]
     async fn the_probe_gives_the_tunnel_back_when_the_probed_carrier_carries_less() {
         // SAFETY: single-threaded test process; read at this pool's creation
