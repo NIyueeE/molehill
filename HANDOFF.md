@@ -496,6 +496,39 @@ packages API cannot re-point a tag onto an existing version. `latest` comes back
 with the next real release, or with a manifest copy pushed by a token that also
 has `write:packages` — neither is worth doing for a withdrawn release.
 
+### §4.557 Every dependency moved to its newest release, majors included (2026-12-12)
+
+The tree had 17 root dependencies with a compatible update available, three of them
+behind a **major** (`notify` 8, `parking_lot` 0.12, `nix` 0.31), and the lockfile
+still pinned `ecdsa 0.17.0` — yanked upstream, and the only thing `cargo audit`
+had to say. The human's instruction was to leave no technical debt, so all of it
+moved in one pass, and the whole chain re-verified:
+
+| surface | before → after |
+|---|---|
+| Rust roots | `backon` 1.6→1.7, `pin-project` 1.1.13→1.2.0, `tun-rs` 2.8.12→2.8.21, `vergen`/`vergen-gitcl` 10.0.2→10.1.0, `libc` 0.2.189→0.2.191, `nix` 0.31.3→**0.32.0**, `notify` 8.2→**9.0**, `parking_lot` 0.12.5→**0.13.0**; the rest of the graph (`tokio` 1.54.2, `clap` 4.6.10, `anyhow` 1.0.105, `rand` 0.10.5, …) moved inside its requirements |
+| lockfile | `ecdsa` 0.17.0 → **0.17.1** (not yanked), `chacha20` 0.10.2, `wit-bindgen` and the `windows_*` 0.53 tail pruned |
+| `deny.toml` | the `chacha20@0.10.1` advisory waiver **deleted** — it had gone stale (`yanked-not-detected` on every run: the tree resolves 0.10.2, which is not yanked); `BSL-1.0` **allowed**, because `notify` 9 brings `xxhash-rust` 0.8.21 under it (permissive, OSI-approved, GPL-compatible, notice-only obligation) |
+| bench python | `uv lock --upgrade`: `numpy` 2.5.5, `matplotlib`'s `python-dateutil` 4.0.0 (+`tzdata`, −`six`), 18 packages, lock consistent |
+| GitHub Actions | 10 pins refreshed by SHA to their newest release — `upload-artifact` v7.0.2, `download-artifact` v8.0.2, `rust-cache` v2.9.3, **`setup-uv` v5 → v10.4.2**, `install-action` v2.91.0, the three `docker/*` v7.4.0/v4.8.0/v4.4.1, `ghaction-upx` v4.1.0, and `dtolnay/rust-toolchain` to the current `stable` head; `checkout` v7.0.1 and `setup-just` v4 were already newest |
+
+**Why this is safe to claim.** `just check` green end to end (three clippy passes,
+the serial suite, audit, deny, outdated, ruff, pyright, the bench selfcheck),
+`just powerset` green (**every feature combination**, which is where a major bump
+usually bites), `just interop` 3 of 3, and **`just l3-accept` 16 PASS / 0 FAIL** —
+the last one matters because `nix` and `tun-rs` are exactly the TUN and socket-option
+path it exercises. `cargo outdated --root-deps-only` now prints "All dependencies
+are up to date"; `cargo audit` has nothing to report; `cargo deny check` is
+`advisories ok, bans ok, licenses ok, sources ok` with only duplicate-version
+warnings (`multiple-versions = "warn"`, informational).
+
+**What it costs the release.** `Cargo.lock`, `Cargo.toml` and `deny.toml` are all
+inside the set `githooks/pre-tag` compares against the record's revision, so the
+sweep the human is about to re-run **must** be measured on this commit or later —
+the same caveat the two doc-side commits carried. No behaviour changed: no public
+API, no default, no wire byte. `notify` 9 changed its own internals (`xxhash-rust`)
+and `nix` 0.32 its feature names, not this crate's calls.
+
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
 - **The 1.0.0 line's closed exploration (moved 2026-12-12).** Everything §3 and
