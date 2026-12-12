@@ -21,6 +21,7 @@ Two rules apply to everything below, and they are the reason it was split out:
 ## Contents
 
 - [The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12)](#the-100-lines-closed-exploration-as-it-closed-archived-2026-12-12)
+- [The 1.0.0 line's dependency pass and its closed release-tooling entries (archived 2026-12-12)](#the-100-lines-dependency-pass-and-its-closed-release-tooling-entries-archived-2026-12-12)
 - [The 1.0.0 cycle's working record and the numbered rounds §4.510-§4.534 (archived 2026-12-10)](#the-100-cycles-working-record-and-the-numbered-rounds-4510-4534-archived-2026-12-10)
 - [The open-problems record (archived 2026-11-21)](#the-open-problems-record-archived-2026-11-21)
 - [The account this file used to open with (archived 2026-11-21)](#the-account-this-file-used-to-open-with-archived-2026-11-21)
@@ -39242,4 +39243,107 @@ sequence alone. Not only when the order changes: a round that changed nothing st
 | quiche | `quiche/src/ack.rs` | range-based acknowledgement instead of a fixed-width bitmap |
 
 ---
+
+---
+
+## The 1.0.0 line's dependency pass and its closed release-tooling entries (archived 2026-12-12)
+
+`HANDOFF.md` §4 carried these three as detail. Each is closed, so the text moved here
+with its number unchanged; the live page keeps one line each in its archive pointers.
+
+### §4.554 The release sweep's l3 arm is clean, and the old record's holes are gone (2026-12-11)
+
+The release sweep (`--profile sweep`, INFO, six arms, measured at
+`v0.11.2-244-g5e0f3d8`) ran its `l3` arm to **29 of 29 cells green**: the eighteen
+stages, the drift cell, nine capacity cells and half-close. The number that
+matters is not "green" but that **every stage carried a throughput sample**, which
+the previous record's l3 arm could not say:
+
+| cell | old record (`b7a8f59`) | this run (`5e0f3d8`) |
+|---|---|---|
+| `loss5@tunnel` | **no sample** | 0.01 Gbit/s |
+| `udp_throttled@tunnel` | **no sample** | 22.45 Gbit/s |
+| `udp_rtt_p99_ms` available | 2 of 18 stages | 16 of 18 stages |
+| stages with a bulk sample | 16 of 18 | **18 of 18** |
+
+**One cell used the one retry the method allows**: `udp_throttled@tunnel`'s first
+attempt hit the harness bound at 286 s and its post-failure dial probe answered
+nothing; the retry carried 22.45 Gbit/s at 0 % UDP loss and p99 4.0 ms, and
+`retried_after` keeps the first reason in the cell's evidence. One retried cell in
+eighteen stages is a weaker claim than none and is reported as such.
+
+**The four short l3 diagnostics are green on the release binary** (`l3-stall` 5/5,
+`l3-pair` 8/8, `l3-jitter` 5/5, `l3-shaped` 5/5, INFO, one round each). They are
+the profiles this defect's history was built on, so this is the regression check,
+not a second measurement.
+
+**What this does not settle**: §4.552's mechanism. Three readings survive — the two
+repairs above, the earlier ones (`379141d`, `6a74e3b`), or the alignment being
+rarer than one sweep — and one INFO run cannot separate them.
+
+### §4.555 Four release-tooling defects, all fixed (2026-12-11 .. 2026-12-12)
+
+Publishing 1.0.0 failed four times before it produced a release, each failure a
+defect in this repository rather than in the product. Full texts are in
+`HANDOFF-archive.md`; the fixes are in the tree and the reasons are worth carrying:
+
+1. **the changelog extractor raced its own reader.** `githooks/changelog-notes`
+   piped the CHANGELOG into an `awk` that stops at the end of the section; the
+   writer's EPIPE is a failed pipeline under `pipefail`, and whether it happens
+   depends only on how much the pipe buffer absorbed — it passed locally and
+   failed on the runner. **No `awk` in that file is fed through a pipe now**
+   (here-strings, so an early `exit` truncates a string). A local pass of a hook
+   proves nothing about a runner when the hook has a short-lived reader.
+2. **the macOS arm64 second attempt never fired.** A stranded job reports
+   `cancelled` on itself and `skipped` to its dependants; the leg accepted only
+   the first spelling. It now accepts both.
+3. **the publish jobs ran only when the arm64 retry ran.** A job with `needs` gets
+   the implicit `success()` over every **transitive** need, so a skipped retry leg
+   silently skipped `Create GitHub Release`, `Publish to GHCR` and
+   `Publish to crates.io` — a release whose arm64 build worked first time
+   published nothing. All three now say `if: always() && needs.artifacts.result ==
+   'success'`, and `every artifact built` echoes `toJSON(needs)`.
+4. **the crates.io lookup sent no `User-Agent`.** crates.io answers 403 to an API
+   request that does not identify itself (verified: 403 bare, 404 with one), so
+   the step whose job is to ask before publishing could never succeed.
+
+### §4.557 Every dependency moved to its newest release, majors included (2026-12-12)
+
+The tree had 17 root dependencies with a compatible update available, three of them
+behind a **major** (`notify` 8, `parking_lot` 0.12, `nix` 0.31), and the lockfile
+still pinned `ecdsa 0.17.0` — yanked upstream, and the only thing `cargo audit`
+had to say. The human's instruction was to leave no technical debt, so all of it
+moved in one pass, and the whole chain re-verified:
+
+| surface | before → after |
+|---|---|
+| Rust roots | `backon` 1.6→1.7, `pin-project` 1.1.13→1.2.0, `tun-rs` 2.8.12→2.8.21, `vergen`/`vergen-gitcl` 10.0.2→10.1.0, `libc` 0.2.189→0.2.191, `nix` 0.31.3→**0.32.0**, `notify` 8.2→**9.0**, `parking_lot` 0.12.5→**0.13.0**; the rest of the graph (`tokio` 1.54.2, `clap` 4.6.10, `anyhow` 1.0.105, `rand` 0.10.5, …) moved inside its requirements |
+| lockfile | `ecdsa` 0.17.0 → **0.17.1** (not yanked), `chacha20` 0.10.2, `wit-bindgen` and the `windows_*` 0.53 tail pruned |
+| `deny.toml` | the `chacha20@0.10.1` advisory waiver **deleted** — it had gone stale (`yanked-not-detected` on every run: the tree resolves 0.10.2, which is not yanked); `BSL-1.0` **allowed**, because `notify` 9 brings `xxhash-rust` 0.8.21 under it (permissive, OSI-approved, GPL-compatible, notice-only obligation) |
+| bench python | `uv lock --upgrade`: `numpy` 2.5.5, `matplotlib`'s `python-dateutil` 4.0.0 (+`tzdata`, −`six`), 18 packages, lock consistent |
+| GitHub Actions | 10 pins refreshed by SHA to their newest release — `upload-artifact` v7.0.2, `download-artifact` v8.0.2, `rust-cache` v2.9.3, **`setup-uv` v5 → v10.4.2**, `install-action` v2.91.0, the three `docker/*` v7.4.0/v4.8.0/v4.4.1, `ghaction-upx` v4.1.0, and `dtolnay/rust-toolchain` to the current `stable` head; `checkout` v7.0.1 and `setup-just` v4 were already newest |
+
+**Why this is safe to claim.** `just check` green end to end (three clippy passes,
+the serial suite, audit, deny, outdated, ruff, pyright, the bench selfcheck),
+`just powerset` green (**every feature combination**, which is where a major bump
+usually bites), `just interop` 3 of 3, and **`just l3-accept` 16 PASS / 0 FAIL** —
+the last one matters because `nix` and `tun-rs` are exactly the TUN and socket-option
+path it exercises. `cargo outdated --root-deps-only` now prints "All dependencies
+are up to date"; `cargo audit` has nothing to report; `cargo deny check` is
+`advisories ok, bans ok, licenses ok, sources ok` with only duplicate-version
+warnings (`multiple-versions = "warn"`, informational).
+
+**One flake, and it was not a flake-free suite.** The first push of this commit set
+was refused by `githooks/pre-push` with `test failed … --test integration_test`, and
+a clean re-run of the same suite on the same tree read **23 passed in 143 s** — but
+"it passed the second time" is not a diagnosis, and the CI run for the same commit
+then failed in the same test for the same reason. §4.558 has the two occurrences, the
+fix, and what is still unproven.
+
+**What it costs the release.** `Cargo.lock`, `Cargo.toml` and `deny.toml` are all
+inside the set `githooks/pre-tag` compares against the record's revision, so the
+sweep the human is about to re-run **must** be measured on this commit or later —
+the same caveat the two doc-side commits carried. No behaviour changed: no public
+API, no default, no wire byte. `notify` 9 changed its own internals (`xxhash-rust`)
+and `nix` 0.32 its feature names, not this crate's calls.
 
