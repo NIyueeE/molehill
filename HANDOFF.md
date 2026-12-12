@@ -522,6 +522,14 @@ are up to date"; `cargo audit` has nothing to report; `cargo deny check` is
 `advisories ok, bans ok, licenses ok, sources ok` with only duplicate-version
 warnings (`multiple-versions = "warn"`, informational).
 
+**One flake, recorded rather than waved.** The first push of this commit set was
+refused by `githooks/pre-push` with `test failed … --test integration_test`, and a
+clean re-run of the same suite on the same tree read **23 passed in 143 s** with no
+leftover namespace, process or bound port — so it was a flake in the serial suite,
+not the upgrade. Which test it was was not captured (the hook's output was not
+kept); the next occurrence is worth keeping, because this suite's failure modes are
+the fixed-port and timing ones §7 lists.
+
 **What it costs the release.** `Cargo.lock`, `Cargo.toml` and `deny.toml` are all
 inside the set `githooks/pre-tag` compares against the record's revision, so the
 sweep the human is about to re-run **must** be measured on this commit or later —
