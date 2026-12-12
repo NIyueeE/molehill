@@ -1280,9 +1280,24 @@ fn spawn_group_keeper(
         loop {
             tokio::select! {
                 parked = &mut halves => {
-                    if let Ok((read, write)) = parked {
-                        unregister_running_group(group);
-                        park_continuation(group, &local, (read, write));
+                    // **Whether the socket was parked is the question a truncated
+                    // visitor turns on.** A re-pair looks for the continuation under
+                    // this group's id and address; a lookup that finds nothing opens
+                    // a fresh backend connection and the bytes still queued on the
+                    // old one are lost. A group that ends without handing its halves
+                    // back looks identical from the server's end, so both outcomes
+                    // say so here rather than being inferred from the clock.
+                    match parked {
+                        Ok((read, write)) => {
+                            unregister_running_group(group);
+                            park_continuation(group, &local, (read, write));
+                            debug!(group, local = %local, "carrier move: parked a continuation");
+                        }
+                        Err(e) => debug!(
+                            group,
+                            local = %local,
+                            "carrier move: the group never handed its socket back: {e}"
+                        ),
                     }
                     return;
                 }
