@@ -90,7 +90,7 @@ pub use transport::stats::stream_migrations;
 /// against a buffer a hundred and fifty times smaller than the one it asked
 /// for. The integration suite prints this beside a truncated visitor, where the
 /// regime is otherwise invisible.
-#[cfg(feature = "mhd")]
+#[cfg(all(feature = "mhd", any(feature = "client", feature = "server")))]
 #[doc(hidden)]
 #[must_use]
 pub fn mhd_socket_buffers() -> Option<(usize, usize)> {
