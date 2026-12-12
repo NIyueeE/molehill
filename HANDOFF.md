@@ -540,18 +540,23 @@ and `nix` 0.32 its feature names, not this crate's calls.
 
 **Symptom.** `striped_data_channels` fails with `echo service closed after N/8388608
 bytes`: the visitor's own TCP connection is closed mid-transfer, and the test's reader
-sees a clean EOF. Two occurrences, both in CI, both on that one test, both on the
-current tree's move machinery:
+sees a clean EOF. Three occurrences, all in CI, all on that one test:
 
-| run | commit | bytes delivered | chain |
-|---|---|---|---|
-| [48960700137](https://github.com/NIYueeE/molehill/actions/runs/48960700137) | `5b0aae6` | 1 004 032 | red |
-| [48680381770](https://github.com/NIYueeE/molehill/actions/runs/48680381770) | `379141d0` | 6 127 616 | red |
+| run | commit | platform | bytes delivered | chain |
+|---|---|---|---|---|
+| [48680381770](https://github.com/NIYueeE/molehill/actions/runs/48680381770) | `379141d0` | macOS arm64 | 6 127 616 | red |
+| [48960700137](https://github.com/NIYueeE/molehill/actions/runs/48960700137) | `5b0aae6` | ubuntu | 1 004 032 | red |
+| [48966886827](https://github.com/NIYueeE/molehill/actions/runs/48966886827) | `7ef01d2` | macOS arm64 | 4 980 736 | red |
 
-Roughly one chain run in twenty-five. The count is wherever the receive direction had
-got to, so the cut is at the move, not at a byte threshold: the trigger fires on
-`Frames::moved` (both directions, four megabytes), which a fast sender into a lagging
-echo reaches while only ~1 MB has come back.
+Three in roughly twenty chain runs, and **never** on this project's local box (§ below).
+The count is wherever the reply had got to, not a byte threshold. The third sighting
+came *after* the consent-tie fix below, so that fix is not what these sightings are,
+and it also settled what they are not: the pool snapshot the failure line now carries
+reads `carrier moves: 1` — the move **completed** and the cut happened afterwards, on
+the **continuation** pairing, with the pool at `size 6 / count 4`, four `mhd` tunnels
+each holding one stripe, two idle `tcp` spares and `shrinks: 0`. So the visitor's
+socket was closed by the second group (whose `hand_back` is false by construction: a
+continuation is allowed one move), not by the consent step.
 
 **What is fixed.** `pair_striped_group`'s offer wait was an unbiased `tokio::select!`
 over `control.peer_done` and the group's own `task`. Those two are ready together
@@ -573,20 +578,30 @@ either way the socket is gone and returning `Ok(false)` is the honest outcome. I
 consented move, neither end cuts a frame — the client stops at a frame boundary and
 the server stops after the consent — so the break needs a fault from below: a tunnel
 removed under a carrying stripe, a carrier resize, or a lost datagram on an `mhd` lane.
-None of those was caught, because the failure did not reproduce locally:
+Note that the third sighting's pool shape puts the continuation's four stripes back on
+the **datagram** carrier while two kernel spares sat idle, which is the opposite of
+what the class proof had just grown them for; that is a fact about the cut, not yet a
+cause. None of this was caught locally, because the failure did not reproduce here:
 
-- **~70 runs of the striped scenario alone**: plain (30), 64 MiB payload (5), pinned to
-  one core with a burner (20), 1 ms of `netem` delay on `lo` (12) — all green;
-- **eight runs of the whole integration binary** (one of them the entire `cargo test`
-  suite, four with the move's own `debug!` lines on) — all green;
-- one full-suite run on 16 CPU burners and one pinned to a single core — green.
+- **~100 runs of the striped scenario alone**: plain (30), 64 MiB payload (5), pinned to
+  one core with a burner (20), 1 ms of `netem` delay on `lo` (12), frozen 120 ms out of
+  every 220 ms with `SIGSTOP`/`SIGCONT` (22) — all green;
+- **eight runs of the whole integration binary** (four with the move's own `debug!`
+  lines on) — all green;
+- full-suite runs: one on 16 CPU burners, one pinned to a single core, and the two
+  pre-push runs of `cargo test --quiet -- --test-threads=1` — green.
 
-So the ordering race is fixed and the fault is not. To make the next occurrence
-diagnosable from CI logs alone, the test's failure line now carries the carrier-move
-count and the live pool shapes (`read_bulk_echo`), and `MOLEHILL_STREAM_MIGRATION=0`
-still isolates the move from everything else if a bisect is needed. The next red run
-should be read as: pool shapes at the cut, `migrations` at the cut, and whether the
-move's own debug lines show a `Broken` (StripeEvent) or a withheld halves pair.
+So the ordering race is fixed and the fault is not. **The next occurrence is now
+diagnosable from the CI log alone**: `init()` in `tests/integration_test.rs` keeps
+`molehill_rathole::stripe`, `::core::server` and `::core::client` at `debug` (the
+striped scenario's log grows 4 KB → 59 KB, the whole binary 300 KB → 1 MB), and
+`read_bulk_echo` prints the carrier-move count and the live pool shapes. Read a red run
+as: `stripe receive ended` / `stripe group ended` (`stopped`, `send_clean`,
+`recv_clean`), `stripe send direction failed`, `stripe group broke`, and the `carrier
+move:` lines — the first of those that appears names the path. `MOLEHILL_STREAM_MIGRATION=0`
+still isolates the move from everything else if a bisect is wanted. CI on `bf27a7d` is
+green ([48969707857](https://github.com/NIYueeE/molehill/actions/runs/48969707857)),
+which is luck of the draw and not a pass.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 

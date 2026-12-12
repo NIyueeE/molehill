@@ -11,14 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A long bulk transfer no longer loses its visitor connection at a carrier
-  move. The move asks the client to stop first and then waits for that consent
-  before it stops its own direction, and the wait could take "the group ended"
-  for "the client declined" when both arrived together — dropping a connection
-  the group had already handed back, mid-transfer. The consent is now checked
-  first, so a move that was taken always continues the visitor's connection.
+- A carrier move no longer mis-reads a client's consent as a refusal. The move
+  asks the client to stop first and waits for that answer before it stops its
+  own direction; when the answer and the group's own end arrived together the
+  wait could take the second for the first and drop a connection the group had
+  already handed back.
 
 ### Known gaps
+
+- **A long bulk transfer can still be closed early, rarely.** Three sightings, all
+  in this project's CI and none on a local run of the same suite: the visitor's
+  connection ends at a clean EOF part-way through a transfer that has already
+  changed carrier once, at a byte count that is wherever the reply had got to. The
+  move has completed by then, so the move is not what closes the connection; the
+  fault that breaks a stripe underneath it is unidentified, and the code paths that
+  end a stripe group are now all logged by the integration suite so the next
+  sighting names one. A deployment that would rather keep every transfer whole than
+  recover the carrier its traffic earned can set `MOLEHILL_STREAM_MIGRATION=0` on
+  both ends, which removes the path; the throughput that switch costs is the pair of
+  pairings in the gap below.
 
 - A carrier decision is still learned after a session's first streams have
   opened, and a move is offered only to a connection that has carried four
