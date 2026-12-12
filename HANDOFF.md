@@ -1789,8 +1789,27 @@ not. Three operational facts from it:
   the remedy once capacity exists; `--failed` does not revisit a job the first
   attempt skipped.
 
-Everything on this side is done: tag `v1.0.0` pushed on `ed0ad64`, `main` level
-with `feat/v1.0.0`, the record and charts committed, the chain green.
+**The publish jobs were the third defect, and the one that mattered.**
+`artifacts` went green and `Create GitHub Release`, `Publish to GHCR` and
+`Publish to crates.io` were all **skipped** in 0 s: a job with `needs` gets the
+implicit `success()`, which reads every *transitive* need, and
+`macos-arm64-retry` is skipped whenever the first arm64 attempt succeeds. So a
+release whose arm64 build worked first time published **nothing**, and the ones
+that did publish are the ones whose arm64 attempt was stranded first. All three
+now say what they mean — `if: always() && needs.artifacts.result == 'success'` —
+and `every artifact built` echoes `toJSON(needs)` so the next such question is one
+line rather than four runs.
+
+With that fixed, `v1.0.0` **published**: the GitHub Release with all ten
+artifacts, and the GHCR image. One leg still failed, and it is the fourth and last
+of this class: `Publish to crates.io` died in 8 s with `crates.io answered HTTP
+403 for 1.0.0`. crates.io answers 403 to an API request that sends no
+`User-Agent` — verified from this host: the same URL gives **403** bare and
+**404** with one — so the version lookup, whose whole job is to ask before
+publishing, could never succeed. The request now names this repository.
+
+Everything else on this side is done: tag `v1.0.0`, `main` level with
+`feat/v1.0.0`, the record and charts committed, the chain green.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 

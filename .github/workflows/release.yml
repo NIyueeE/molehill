@@ -522,7 +522,15 @@ jobs:
           # version is published atomically, so its presence means this step
           # already succeeded. Ask first, then publish against the lock file
           # the tested commit shipped (--locked).
+          #
+          # **The `User-Agent` is required, not decoration.** crates.io answers
+          # 403 to an API request that does not identify itself, and the release
+          # that shipped v1.0.0 died here: `crates.io answered HTTP 403 for
+          # 1.0.0`, eight seconds into the job, after the GitHub Release and the
+          # GHCR image had already published. A UA naming this repository is what
+          # their crawler policy asks for.
           code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'molehill-release-workflow (https://github.com/NIyueeE/molehill)' \
             "https://crates.io/api/v1/crates/molehill-rathole/${version}")
           case "$code" in
             200) echo "molehill-rathole ${version} is already on crates.io; skipping the publish" ;;
