@@ -1849,7 +1849,7 @@ GitHub Release, GHCR package. What that came to:
 | local backup | branch `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs snapshot under `~/tmp/`, taken **before** anything was removed |
 | crates.io | never published (`cargo publish` was refused with `403 Forbidden: authentication failed`; `CRATES_IO_API_TOKEN` is stale) |
 | **`main` rewind** | **blocked** — see below |
-| **GHCR package version** | **blocked** — see below |
+| **GHCR package versions** | **deleted** (ten versions from the two attempts; see below) |
 
 **Why the rewind is blocked, and why it should not be forced.** The pre-merge main
 was `663c972`, and `cargo audit` on *that* tree reports **5 vulnerabilities**:
@@ -1891,11 +1891,18 @@ Today the question is moot: `main` is an **ancestor** of `feat/v1.0.0` and has n
 commit the branch lacks, so the merge is a fast-forward and there is nothing to
 overwrite. The policy only bites if main moves before the final merge.
 
-**Why the GHCR version is blocked.** The `gh` token in this session carries
-`gist, read:org, repo, workflow` — no `read:packages`/`delete:packages` — so
-`gh api /user/packages/container/molehill/versions` answers `403 Need at least
-read:packages scope`. A token with those scopes deletes it: list the versions, find
-the one carrying tag `1.0.0`, `DELETE /user/packages/container/molehill/versions/<id>`.
+**The GHCR versions, and what deleting them cost.** The two attempts left **ten**
+versions in `ghcr.io/niyueee/molehill` (each was a multi-arch index plus its four
+platform manifests), of which only the index carried tags; all ten were created
+2026-12-12 and all ten are now deleted, with `v0.11.2` and older untouched. The
+`gh` token had no `read:packages`/`delete:packages`, so the owner ran
+`gh auth refresh -h github.com -s read:packages,delete:packages` through the device
+flow first. **One side effect: `latest` is now unset.** `release.yml` pushes
+`latest` beside the ref tag, so the 1.0.0 push had moved `latest` onto the version
+that was just removed; v0.11.2's own version only ever carried `v0.11.2`, and the
+packages API cannot re-point a tag onto an existing version. `latest` comes back
+with the next real release, or with a manifest copy pushed by a token that also
+has `write:packages` — neither is worth doing for a withdrawn release.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
