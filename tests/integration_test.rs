@@ -438,7 +438,16 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
         let n = time::timeout(Duration::from_secs(60), rd.read(&mut got[read..]))
             .await
             .context("striped bulk echo read timed out")??;
-        anyhow::ensure!(n > 0, "echo service closed after {read}/{len} bytes");
+        // **Carry the state that tells this apart from a slow path.** A truncated
+        // reply arrives as a clean EOF, and the two ways to produce one look
+        // identical from here: a group that failed to hand its socket back at a
+        // carrier move, and one that ended on its own. The move's count says which.
+        anyhow::ensure!(
+            n > 0,
+            "echo service closed after {read}/{len} bytes (carrier moves: {}, pools: {:?})",
+            molehill_rathole::stream_migrations(),
+            molehill_rathole::live_pools(),
+        );
         read += n;
     }
     assert_eq!(got, pattern, "the striped path corrupted the byte stream");

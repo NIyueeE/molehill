@@ -522,13 +522,12 @@ are up to date"; `cargo audit` has nothing to report; `cargo deny check` is
 `advisories ok, bans ok, licenses ok, sources ok` with only duplicate-version
 warnings (`multiple-versions = "warn"`, informational).
 
-**One flake, recorded rather than waved.** The first push of this commit set was
-refused by `githooks/pre-push` with `test failed … --test integration_test`, and a
-clean re-run of the same suite on the same tree read **23 passed in 143 s** with no
-leftover namespace, process or bound port — so it was a flake in the serial suite,
-not the upgrade. Which test it was was not captured (the hook's output was not
-kept); the next occurrence is worth keeping, because this suite's failure modes are
-the fixed-port and timing ones §7 lists.
+**One flake, and it was not a flake-free suite.** The first push of this commit set
+was refused by `githooks/pre-push` with `test failed … --test integration_test`, and
+a clean re-run of the same suite on the same tree read **23 passed in 143 s** — but
+"it passed the second time" is not a diagnosis, and the CI run for the same commit
+then failed in the same test for the same reason. §4.558 has the two occurrences, the
+fix, and what is still unproven.
 
 **What it costs the release.** `Cargo.lock`, `Cargo.toml` and `deny.toml` are all
 inside the set `githooks/pre-tag` compares against the record's revision, so the
@@ -536,6 +535,58 @@ sweep the human is about to re-run **must** be measured on this commit or later 
 the same caveat the two doc-side commits carried. No behaviour changed: no public
 API, no default, no wire byte. `notify` 9 changed its own internals (`xxhash-rust`)
 and `nix` 0.32 its feature names, not this crate's calls.
+
+### §4.558 A striped visitor is truncated at a carrier move, and the client's consent is a coin flip (2026-12-12, one race fixed; the fault that breaks a stripe is open)
+
+**Symptom.** `striped_data_channels` fails with `echo service closed after N/8388608
+bytes`: the visitor's own TCP connection is closed mid-transfer, and the test's reader
+sees a clean EOF. Two occurrences, both in CI, both on that one test, both on the
+current tree's move machinery:
+
+| run | commit | bytes delivered | chain |
+|---|---|---|---|
+| [48960700137](https://github.com/NIYueeE/molehill/actions/runs/48960700137) | `5b0aae6` | 1 004 032 | red |
+| [48680381770](https://github.com/NIYueeE/molehill/actions/runs/48680381770) | `379141d0` | 6 127 616 | red |
+
+Roughly one chain run in twenty-five. The count is wherever the receive direction had
+got to, so the cut is at the move, not at a byte threshold: the trigger fires on
+`Frames::moved` (both directions, four megabytes), which a fast sender into a lagging
+echo reaches while only ~1 MB has come back.
+
+**What is fixed.** `pair_striped_group`'s offer wait was an unbiased `tokio::select!`
+over `control.peer_done` and the group's own `task`. Those two are ready together
+whenever the runtime does not poll the waiter between the client's consent and the
+group's last teardown step — the drain is milliseconds, a loaded runner adds more —
+and the pick between ready arms is random. The `task` arm answers "the offer was
+declined" and returns, dropping `control.halves`; but `hand_back` was set **before**
+the offer, so on a consented move the visitor's socket is already sitting in that
+oneshot, and dropping it closes a live connection. `biased;` puts `peer_done` first,
+so a taken move always reaches the halves; a declined offer (peer never stops) still
+ends on the `task` arm and still leaves the visitor where it was. This is a defect by
+construction, not a guess: the file's own rules say a moved socket is never dropped
+(`src/stripe.rs`) and the offer is never abandoned (`src/core/server.rs`).
+
+**What is open, stated plainly.** The pipe that *breaks* is still unidentified. A
+visitor is truncated only when a stripe dies mid-frame (`StripeEvent::Broken`), or when
+a direction errored so `send_clean && recv_clean` fails and the halves are withheld;
+either way the socket is gone and returning `Ok(false)` is the honest outcome. In a
+consented move, neither end cuts a frame — the client stops at a frame boundary and
+the server stops after the consent — so the break needs a fault from below: a tunnel
+removed under a carrying stripe, a carrier resize, or a lost datagram on an `mhd` lane.
+None of those was caught, because the failure did not reproduce locally:
+
+- **~70 runs of the striped scenario alone**: plain (30), 64 MiB payload (5), pinned to
+  one core with a burner (20), 1 ms of `netem` delay on `lo` (12) — all green;
+- **eight runs of the whole integration binary** (one of them the entire `cargo test`
+  suite, four with the move's own `debug!` lines on) — all green;
+- one full-suite run on 16 CPU burners and one pinned to a single core — green.
+
+So the ordering race is fixed and the fault is not. To make the next occurrence
+diagnosable from CI logs alone, the test's failure line now carries the carrier-move
+count and the live pool shapes (`read_bulk_echo`), and `MOLEHILL_STREAM_MIGRATION=0`
+still isolates the move from everything else if a bisect is needed. The next red run
+should be read as: pool shapes at the cut, `migrations` at the cut, and whether the
+move's own debug lines show a `Broken` (StripeEvent) or a withheld halves pair.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 

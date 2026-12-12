@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0] - 2026-12-10
 
+### Fixed
+
+- A long bulk transfer no longer loses its visitor connection at a carrier
+  move. The move asks the client to stop first and then waits for that consent
+  before it stops its own direction, and the wait could take "the group ended"
+  for "the client declined" when both arrived together — dropping a connection
+  the group had already handed back, mid-transfer. The consent is now checked
+  first, so a move that was taken always continues the visitor's connection.
+
 ### Known gaps
 
 - A carrier decision is still learned after a session's first streams have
