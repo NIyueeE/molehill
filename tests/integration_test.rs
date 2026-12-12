@@ -103,7 +103,14 @@ fn exposed_addrs(t: Type) -> (&'static str, &'static str) {
 fn init() {
     molehill_rathole::set_initial_stripes(1);
 
-    let level = "info";
+    // **The move's own lines stay on, or a truncated visitor cannot be explained
+    // from a CI log.** The one rare failure this suite has is a visitor connection
+    // closed mid-transfer, and both ends' reasons for ending a stripe group are
+    // `debug!`: which direction stopped, whether the halves were handed back, and
+    // what a carrier move decided. At `info` the CI log holds the byte count and
+    // nothing else. `RUST_LOG` still overrides this.
+    let level = "info,molehill_rathole::stripe=debug,molehill_rathole::core::server=debug,\
+                 molehill_rathole::core::client=debug";
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from(level)),
