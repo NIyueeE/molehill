@@ -68,7 +68,7 @@ pub(crate) mod wire;
 #[cfg(target_os = "linux")]
 pub(crate) const MHD_OVERHEAD: usize = wire::HEAD + wire::ACK;
 
-pub(crate) use pump::{MhdLane, MhdListener};
+pub(crate) use pump::{MhdLane, MhdListener, granted_buffers};
 
 /// Whether lane-root sealing is enabled, read once per process.
 ///

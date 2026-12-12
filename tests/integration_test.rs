@@ -103,7 +103,14 @@ fn exposed_addrs(t: Type) -> (&'static str, &'static str) {
 fn init() {
     molehill_rathole::set_initial_stripes(1);
 
-    let level = "info";
+    // **The move's own lines stay on, or a truncated visitor cannot be explained
+    // from a CI log.** The one rare failure this suite has is a visitor connection
+    // closed mid-transfer, and both ends' reasons for ending a stripe group are
+    // `debug!`: which direction stopped, whether the halves were handed back, and
+    // what a carrier move decided. At `info` the CI log holds the byte count and
+    // nothing else. `RUST_LOG` still overrides this.
+    let level = "info,molehill_rathole::stripe=debug,molehill_rathole::core::server=debug,\
+                 molehill_rathole::core::client=debug";
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from(level)),
@@ -438,11 +445,39 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
         let n = time::timeout(Duration::from_secs(60), rd.read(&mut got[read..]))
             .await
             .context("striped bulk echo read timed out")??;
-        anyhow::ensure!(n > 0, "echo service closed after {read}/{len} bytes");
+        // **Carry the state that tells this apart from a slow path.** A truncated
+        // reply arrives as a clean EOF, and the two ways to produce one look
+        // identical from here: a group that failed to hand its socket back at a
+        // carrier move, and one that ended on its own. The move's count says which.
+        anyhow::ensure!(
+            n > 0,
+            "echo service closed after {read}/{len} bytes (carrier moves: {}, pools: {:?}, \
+             mhd socket buffers: {:?})",
+            molehill_rathole::stream_migrations(),
+            molehill_rathole::live_pools(),
+            mhd_socket_buffers(),
+        );
         read += n;
     }
     assert_eq!(got, pattern, "the striped path corrupted the byte stream");
     Ok(())
+}
+
+/// What the kernel granted the `mhd` sockets' buffers, or `None` in a build
+/// without that carrier.
+///
+/// The accessor exists only when `mhd` is compiled in, and this helper is what
+/// keeps a `multiplex`-only build (`--features noise,multiplex`, one of CI's
+/// feature legs) compiling: the striping code is not the carrier's to gate on.
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    molehill_rathole::mhd_socket_buffers()
+}
+
+/// See the `mhd` variant: no datagram carrier, no buffers to report.
+#[cfg(all(feature = "multiplex", not(feature = "mhd")))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    None
 }
 
 /// Push a deterministic pattern through the echo service and verify the

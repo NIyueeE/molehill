@@ -22,6 +22,12 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
+    # Permissive, OSI-approved and GPL-compatible, so it sits with the rest of
+    # this list rather than needing a waiver: `xxhash-rust` 0.8.21 (via `notify`
+    # 9.0, the hot-reload watcher) is BSL-1.0. Its only obligation is retaining
+    # the notice, which `cargo about`-style attribution covers if this ever ships
+    # as a library.
+    "BSL-1.0",
 ]
 
 [bans]
@@ -31,10 +37,10 @@ wildcards = "deny"
 [advisories]
 version = 2
 yanked = "deny"
-# Waiver (AGENTS.md §2, upstream problem): chacha20 0.10.1 was yanked upstream
-# with no compatible replacement — it arrives transitively via rand 0.10 (the
-# ^0.10 range has no newer chacha20) and rand 0.10.2 is already the newest
-# release. Re-evaluate when rand bumps its chacha20 requirement.
-ignore = [
-  { crate = "chacha20@0.10.1", reason = "yanked upstream; no fix available through rand 0.10" },
-]
+# **No waiver, and that is the point of the field.** The one this file used to
+# carry (`chacha20@0.10.1`, yanked upstream with no compatible replacement) went
+# stale: `rand` 0.10.5 and `chacha20poly1305` 0.11 both resolve `chacha20` 0.10.2,
+# which is not yanked, and `cargo deny` reported the entry as
+# `yanked-not-detected` on every run — an allowance nothing exercises reads like
+# policy and hides what the tool would have said on its own. A waiver comes back
+# here only with the measurement that needs it (AGENTS.md §2).

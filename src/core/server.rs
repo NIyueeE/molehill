@@ -5187,6 +5187,22 @@ where
             let mut waited = std::time::Duration::ZERO;
             loop {
                 tokio::select! {
+                    // **The consent wins a tie, and that is a rule, not a habit.**
+                    //
+                    // `peer_done` and this group's own end can be ready in the same
+                    // poll: the peer stops, the group drains and finishes, and the
+                    // runtime does not get back to this loop in between. An unbiased
+                    // pick then takes the second arm for "the offer was declined" —
+                    // and that arm returns `Ok(false)`, which drops a socket the
+                    // group has already handed back (`hand_back` was set *before* the
+                    // offer, so the halves are sitting in the oneshot). `biased` makes
+                    // the order of the arms the answer to that case instead of a coin
+                    // flip, so a consented move always reaches the halves below. The
+                    // suite's CI occurrences of a visitor truncated at the drain point
+                    // — 1 004 032 and 6 127 616 bytes of 8 MiB — are consistent with
+                    // this and not proof of it; `HANDOFF.md` §4.558 keeps the
+                    // distinction.
+                    biased;
                     _ = &mut control.peer_done => break,
                     _ = &mut task => {
                         // The group ended with nothing to re-pair: the offer was

@@ -606,6 +606,16 @@ quarter seconds of a hundred-megabit one — so a stage that narrows the path un
 a bulk stream would otherwise hand the lane a backlog that takes tens of seconds
 to drain.
 
+**Socket buffers are read back, not requested.** A lane asks the kernel for
+32 MiB of send and receive buffer, and a `setsockopt` that succeeds is not a
+buffer that was given: Linux clamps both to `net.core.rmem_max` / `wmem_max`,
+which a stock host leaves at 208 KiB — a hundred and fifty times smaller than
+the ask — and reports success. The carrier therefore reads the granted pair back
+after setting it (`src/transport/mhd/pump.rs`), logs it once when it fell short,
+and exposes it to the tests as `mhd_socket_buffers()`, which the integration
+suite prints beside a truncated visitor: whether a burst had room, or was
+dropped into a quarter-megabyte queue, is otherwise invisible from a log.
+
 Two rules keep one stream from owning a lane. A stream that has posted
 `REPAIR_LIMIT` repairs with **no byte of its own frontier confirmed** stops being
 picked, because a peer that retired a stream acknowledges nothing and the repairs

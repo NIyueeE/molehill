@@ -60,13 +60,68 @@ pub(crate) async fn bind() -> std::io::Result<Arc<UdpSocket>> {
 /// `rmem_max`/`wmem_max` anyway. Failures are non-fatal and quiet: the window
 /// still bounds what can be in flight, and a debug line is enough for a host
 /// that would rather keep its default.
+const WANTED_SOCKET_BUFFER: usize = 32 * 1024 * 1024;
+
+/// What the last tuned socket was actually granted, `(receive, send)` in bytes,
+/// `0` until a socket is tuned.
+///
+/// A process-wide reading rather than a per-socket one because the question it
+/// answers is a property of the *host*: was the 32 MiB request honoured, or did
+/// `net.core.rmem_max` clamp it? The integration suite prints it beside a
+/// truncated visitor, where the buffer regime is otherwise invisible and a
+/// clamped one makes a burst overrun an order of magnitude sooner.
+static GRANTED_BUFFERS: (
+    std::sync::atomic::AtomicUsize,
+    std::sync::atomic::AtomicUsize,
+) = (
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+);
+
+/// What the kernel granted the mhd sockets: `(receive, send)` bytes, or `None`
+/// before the first socket is tuned.
+#[must_use]
+pub(crate) fn granted_buffers() -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering;
+    let rx = GRANTED_BUFFERS.0.load(Ordering::Relaxed);
+    let tx = GRANTED_BUFFERS.1.load(Ordering::Relaxed);
+    (rx != 0 && tx != 0).then_some((rx, tx))
+}
+
 fn tune_socket(socket: &UdpSocket) {
     let s = socket2::SockRef::from(socket);
-    if let Err(e) = s.set_recv_buffer_size(32 * 1024 * 1024) {
+    if let Err(e) = s.set_recv_buffer_size(WANTED_SOCKET_BUFFER) {
         tracing::debug!("mhd socket kept its default receive buffer: {e}");
     }
-    if let Err(e) = s.set_send_buffer_size(32 * 1024 * 1024) {
+    if let Err(e) = s.set_send_buffer_size(WANTED_SOCKET_BUFFER) {
         tracing::debug!("mhd socket kept its default send buffer: {e}");
+    }
+    // **A `setsockopt` that succeeds is not a buffer that was given.** Linux
+    // clamps both sizes to `net.core.rmem_max`/`wmem_max` — 208 KiB on a stock
+    // host, a hundred and fifty times the ask — and reports success, so a lane
+    // that believed its request would size a burst for a buffer it does not
+    // have. Reading it back is the only way to know, and the pair of numbers is
+    // what an operator needs to raise the limit. Read-back is doubled on Linux
+    // and exact on macOS, so the test is "at least what was asked", which is
+    // true on both when the request was honoured.
+    match (s.recv_buffer_size(), s.send_buffer_size()) {
+        (Ok(rx), Ok(tx)) => {
+            use std::sync::atomic::Ordering;
+            GRANTED_BUFFERS.0.store(rx, Ordering::Relaxed);
+            GRANTED_BUFFERS.1.store(tx, Ordering::Relaxed);
+            if rx < WANTED_SOCKET_BUFFER || tx < WANTED_SOCKET_BUFFER {
+                tracing::debug!(
+                    rx,
+                    tx,
+                    wanted = WANTED_SOCKET_BUFFER,
+                    "mhd socket buffers were clamped below the request: a burst can overrun \
+                     them, and `net.core.rmem_max` / `wmem_max` is what lifts the clamp"
+                );
+            } else {
+                tracing::trace!(rx, tx, "mhd socket buffers");
+            }
+        }
+        (rx, tx) => tracing::debug!(?rx, ?tx, "mhd socket buffer sizes could not be read back"),
     }
     #[cfg(target_os = "linux")]
     if let Err(e) =

@@ -245,11 +245,51 @@ own scatter.
    release is created, so a partial checksum list is never published.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
-   then smoke-tests it.
+   then smoke-tests it. **Both tags ride one package version**, so removing a
+   release's images removes `latest` with them, and the packages API cannot point
+   a tag at an existing version — `latest` then waits for the next real release.
+   Deleting a version needs a token with `read:packages` and `delete:packages`
+   (`gh auth refresh -h github.com -s read:packages,delete:packages`); the web
+   package settings page needs no token at all.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
    secret. It runs beside the release rather than before it: a crates.io
    failure leaves the binaries and the image published, and the job is
    idempotent on a re-tag or a re-run.
+
+## Withdrawing a published release
+
+Withdrawing is a human decision, made once, and these are the steps in the order
+that leaves nothing unrecoverable.
+
+1. **Back up first.** A branch, a bundle and a refs snapshot, before any delete:
+   `git branch backup/vX.Y.Z-released-YYYY-MM-DD`, `git bundle create
+   <dir>/vX.Y.Z-all.bundle --all`, `git for-each-ref > <dir>/vX.Y.Z-refs.txt`.
+2. **GitHub Release.** `gh release delete vX.Y.Z` — the release list falls back to
+   the previous version on its own.
+3. **The tag.** Delete it locally and on the remote. A tag *deletion* push is not
+   a change set, but the hooks still take the full chain for a `v*` ref, so expect
+   the heavy gates to run.
+4. **GHCR.** Delete the package versions the release created, not the whole
+   package: the versions from this tag are the ones whose creation time matches the
+   run. This needs `read:packages` and `delete:packages`
+   (`gh auth refresh -h github.com -s read:packages,delete:packages`); the web
+   settings page needs no token. `:tag` and `:latest` ride one version, so this
+   removes `latest` with them, and the packages API cannot re-point a tag — see
+   "What the release workflow does" step 4.
+5. **`main`.** Rewinding it is a separate act with its own gate: `githooks/pre-push`
+   refuses a push that would put a known-vulnerable tree back on `main` (that is
+   the audit gate working, not a hook to bypass). The choice is the human's, and
+   the shapes are: keep `main` where it is, rewind *and* backport the dependency
+   fixes, or rewind under an explicit waiver. A branch that is ahead of `main` by
+   more than documentation needs the rewind question answered before the tag can
+   be re-cut.
+6. **crates.io cannot be un-published.** A published version can only be *yanked*
+   there, which keeps it downloadable and marks it as not for new dependents; if a
+   release reached crates.io, that is the whole of the withdrawal available, and
+   the next version must carry the fix. A release that never reached it needs
+   nothing, but the `CRATES_IO_API_TOKEN` secret has to be valid before the next
+   attempt (`cargo publish` refuses a stale token with `403 authentication
+   failed`).
 
 ## CD test builds: per-commit, per-platform artifacts
 
