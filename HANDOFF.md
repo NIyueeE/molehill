@@ -1864,6 +1864,33 @@ no tag, no release), rewind **and** backport the dependency bumps so main is not
 vulnerable, or rewind with an explicit waiver. Nothing else about the tree differs
 between them.
 
+**How the final merge is to be done (asked 2026-12-12).** Yes — "the branch's
+content wins" needs neither a force-push nor `--no-verify`: make the merge
+commit's tree the branch's tree.
+
+```sh
+git checkout main
+git merge --no-commit --no-ff feat/v1.0.0 || true
+git checkout feat/v1.0.0 -- .        # the branch's tree, wholesale
+git commit -m "Merge branch 'feat/v1.0.0': the 1.0.0 line"
+```
+
+Three variants, and the difference is what happens to anything main picked up in
+the meantime:
+
+- **take the branch's tree** (above): main's interim commits stay in history but
+  vanish from the content. A security patch merged to main meanwhile is silently
+  dropped — that is the cost of a true overwrite.
+- **merge main into the branch first, then let main fast-forward**: every file
+  the branch touched is the branch's, and nothing on main is lost. Prefer this
+  whenever main has moved.
+- **rebase the branch onto main, then fast-forward**: same content, cleaner
+  history, but it rewrites commits that are already pushed.
+
+Today the question is moot: `main` is an **ancestor** of `feat/v1.0.0` and has no
+commit the branch lacks, so the merge is a fast-forward and there is nothing to
+overwrite. The policy only bites if main moves before the final merge.
+
 **Why the GHCR version is blocked.** The `gh` token in this session carries
 `gist, read:org, repo, workflow` — no `read:packages`/`delete:packages` — so
 `gh api /user/packages/container/molehill/versions` answers `403 Need at least
