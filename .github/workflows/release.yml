@@ -360,7 +360,12 @@ jobs:
           MATRIX: ${{ needs.build.result }}
           MACOS: ${{ needs.macos-arm64.result }}
           MACOS_RETRY: ${{ needs.macos-arm64-retry.result }}
+          # Every leg's result as the *dependants* see it, in one line: the
+          # question "what does a stranded attempt look like to a job that needs
+          # it" cost four release runs of guessing.
+          NEEDS: ${{ toJSON(needs) }}
         run: |
+          echo "needs: $NEEDS"
           set -euo pipefail
           if [ "$MATRIX" != success ]; then
             echo "::error::the build matrix finished $MATRIX"
@@ -377,6 +382,13 @@ jobs:
   release:
     name: Create GitHub Release
     needs: artifacts
+    # **Not the implicit `success()`.** A dependent job's default `if` reads
+    # every *transitive* need, and `macos-arm64-retry` is skipped whenever the
+    # first arm64 attempt succeeds -- which silently skipped this job too, so a
+    # release whose arm64 build worked first time published nothing. Measured on
+    # the v1.0.0 run (2026-12-11): every leg green, `every artifact built`
+    # green, and all three publish jobs `skipped` in 0 s.
+    if: ${{ always() && needs.artifacts.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -429,6 +441,13 @@ jobs:
   docker:
     name: Publish to GHCR (scratch image from build artifacts)
     needs: artifacts
+    # **Not the implicit `success()`.** A dependent job's default `if` reads
+    # every *transitive* need, and `macos-arm64-retry` is skipped whenever the
+    # first arm64 attempt succeeds -- which silently skipped this job too, so a
+    # release whose arm64 build worked first time published nothing. Measured on
+    # the v1.0.0 run (2026-12-11): every leg green, `every artifact built`
+    # green, and all three publish jobs `skipped` in 0 s.
+    if: ${{ always() && needs.artifacts.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -479,6 +498,13 @@ jobs:
   publish-crate:
     name: Publish to crates.io
     needs: artifacts
+    # **Not the implicit `success()`.** A dependent job's default `if` reads
+    # every *transitive* need, and `macos-arm64-retry` is skipped whenever the
+    # first arm64 attempt succeeds -- which silently skipped this job too, so a
+    # release whose arm64 build worked first time published nothing. Measured on
+    # the v1.0.0 run (2026-12-11): every leg green, `every artifact built`
+    # green, and all three publish jobs `skipped` in 0 s.
+    if: ${{ always() && needs.artifacts.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
