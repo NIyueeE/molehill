@@ -1808,8 +1808,29 @@ of this class: `Publish to crates.io` died in 8 s with `crates.io answered HTTP
 **404** with one — so the version lookup, whose whole job is to ask before
 publishing, could never succeed. The request now names this repository.
 
-Everything else on this side is done: tag `v1.0.0`, `main` level with
-`feat/v1.0.0`, the record and charts committed, the chain green.
+**And the last leg is a secret, not a defect.** With the `User-Agent` in place the
+lookup answered 404 (the version is absent, as it should be) and `cargo publish`
+ran — then failed with
+
+```
+error: failed to publish molehill-rathole v1.0.0 to registry at https://crates.io
+  the remote server responded with an error (status 403 Forbidden): authentication failed
+```
+
+so `CRATES_IO_API_TOKEN` is expired or revoked and **no change here can fix it**.
+The remedy is the owner's: renew the repository secret, then re-run only that job
+(`gh run rerun <run-id> --failed`) — the workflow at the tag already carries the
+`User-Agent` fix, and the 200/404 logic means a re-run publishes once and skips
+afterwards.
+
+**Where the release stands.** `v1.0.0` is tagged on `6034bbe` and **published**:
+the GitHub Release carries all ten platform artifacts plus `SHA256SUMS`, and the
+GHCR image build ran. Everything else on this side is done: `main` level with
+`feat/v1.0.0`, the record and charts committed, the chain green. The four
+release-tooling defects this cost are all fixed and recorded above (§4.555): the
+changelog extractor's SIGPIPE race, the arm64 second attempt that never fired, the
+publish jobs that were skipped by an implicit `success()`, and the crates.io
+lookup's missing `User-Agent`.
 
 ### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
 
