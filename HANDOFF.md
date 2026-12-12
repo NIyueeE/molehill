@@ -572,12 +572,20 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. Measured at `5e0f3d8`; every later commit is docs, assets, records, workflows or hooks |
+| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured at `5e0f3d8`, and **`src`, `tests` and `Cargo.*` have moved since**, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
 | `just check` | **green** on `feat/v1.0.0` at this commit |
 | `just tag-check` | **no `v1.0.0` tag exists**, by the human's decision on 2026-12-12 (§4.556) |
 | `just interop` | **3 of 3** on this tree |
 
 **Host and harness traps (each cost real time)**
+
+- **The local chain does not build CI's feature legs.** `just check` compiles the
+  test targets with default features only and `just powerset` checks the *library*
+  across combinations, so a `#[cfg]` mistake inside a test file survives both and
+  fails in CI's matrix. After touching cfg-gated test code, build the legs by hand:
+  `cargo test --tests --no-default-features --features server,client,noise,hot-reload,multiplex --no-run`
+  and `--features server,client,transparent`. Two commits on 2026-12-12 were red for
+  exactly this (`cannot find function … in crate`).
 
 - **Fixed ports.** The integration test binds 2333/2334. A killed test leaves its
   binary alive holding them, and every later run fails at startup with

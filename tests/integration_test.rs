@@ -455,12 +455,29 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
              mhd socket buffers: {:?})",
             molehill_rathole::stream_migrations(),
             molehill_rathole::live_pools(),
-            molehill_rathole::mhd_socket_buffers(),
+            mhd_socket_buffers(),
         );
         read += n;
     }
     assert_eq!(got, pattern, "the striped path corrupted the byte stream");
     Ok(())
+}
+
+/// What the kernel granted the `mhd` sockets' buffers, or `None` in a build
+/// without that carrier.
+///
+/// The accessor exists only when `mhd` is compiled in, and this helper is what
+/// keeps a `multiplex`-only build (`--features noise,multiplex`, one of CI's
+/// feature legs) compiling: the striping code is not the carrier's to gate on.
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    molehill_rathole::mhd_socket_buffers()
+}
+
+/// See the `mhd` variant: no datagram carrier, no buffers to report.
+#[cfg(all(feature = "multiplex", not(feature = "mhd")))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    None
 }
 
 /// Push a deterministic pattern through the echo service and verify the
