@@ -245,7 +245,12 @@ own scatter.
    release is created, so a partial checksum list is never published.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
-   then smoke-tests it.
+   then smoke-tests it. **Both tags ride one package version**, so removing a
+   release's images removes `latest` with them, and the packages API cannot point
+   a tag at an existing version — `latest` then waits for the next real release.
+   Deleting a version needs a token with `read:packages` and `delete:packages`
+   (`gh auth refresh -h github.com -s read:packages,delete:packages`); the web
+   package settings page needs no token at all.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
    secret. It runs beside the release rather than before it: a crates.io
    failure leaves the binaries and the image published, and the job is

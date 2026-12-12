@@ -158,10 +158,11 @@ Each is written as symptom → what is unknown → the next experiment → the
 pre-registered pass and rollback. **The pass and rollback criteria are fixed
 before the experiment runs**; a run that changes them afterwards is not evidence.
 
-Three questions are live: B, C and F below. C is the carrier scheduler's record
-in two halves — its first half was archived on 2026-12-10 into
-[`HANDOFF-archive.md`](HANDOFF-archive.md) §4.535, and its second half is the
-resolution and the acceptance run. The closed and superseded open problems are
+Three questions are live: B, C and F below. C is the carrier scheduler's record,
+and it is now a summary: its first half was archived on 2026-12-10 into
+[`HANDOFF-archive.md`](HANDOFF-archive.md) §4.535, and its full text — the
+resolution, the acceptance run and the pinned-carrier rotation (§4.546) — went
+with the rest of the closed exploration on 2026-12-12. The closed and superseded open problems are
 also in the archive, each numbered as a new entry and summarised at the end of
 this section: the seal floor (was A), the first bulk cell (was D), the auto
 policy on an already-open workload (was E), the peers' own leg (was G), the
