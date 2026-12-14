@@ -11,6 +11,10 @@ To use default build settings, run:
 cargo build --release
 ```
 
+The repository's task runner is the same build from one place — `just
+build-release`, with `just` and no arguments listing every recipe by layer — so
+the command below and its tests, gates and measurements have one entry point.
+
 ## Customize the Build
 
 The crate is feature-gated: `[features]` in [Cargo.toml](../Cargo.toml) is the

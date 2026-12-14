@@ -27,6 +27,7 @@ nobody has to read 40 000 lines to find one fact:
 | Question | Answer |
 |---|---|
 | What is where? | [docs/structure.md](docs/structure.md) — the file map and the topic-ownership contract |
+| Where is the page for a topic? | `just doc <words>` searches the pages; with no words it lists them |
 | What is true now, what is open? | [HANDOFF.md](HANDOFF.md) §1 and §4 |
 | Why was this decided, and what did it cost? | `grep '§4.N' HANDOFF-archive.md` — the generated index gives the date, the state, and the `part:line` to read |
 | Have we tried this before? | `just mem-index` once per checkout, then `just mem-query <words>` ranks the record |
@@ -538,9 +539,10 @@ pointers, not copies:
   (`just bench <verb>`), ruff and pyright configured in
   `bench/pyproject.toml`, and the tool adapters that start the subject and every
   peer in `bench/src/bench/targets/` (a new peer is an adapter + a `PEERS` row,
-  never a runner branch). The supporting instruments are
-  `bench/src/bench/utils/`; the engine hash covers the method modules, the
-  adapters and the probes, not the CLI, the plotter or the utilities. Their
+  never a runner branch). The operator harnesses are
+  `bench/src/bench/harnesses/`; the engine hash covers everything else the
+  package holds, minus the declared non-method set in `runner.py` (the CLI, the
+  plotter, the path helpers, the self-check suite and the harnesses). Their
   lint, format and type gates and the waiver rules are
   [docs/lint-policy.md](docs/lint-policy.md) ("Python (ruff)", "Python
   (pyright)").
