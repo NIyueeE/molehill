@@ -86,7 +86,7 @@ device API covers Linux, macOS and the Windows server, and the three audited
 Linux ioctls (attach, offload declaration, tokio fd registration) left this
 crate with it. Its local A/B cost was about 0.6 % on the Linux `screen` L3 arm,
 inside the 15 % materiality floor; the record is in
-[HANDOFF.md](../HANDOFF.md). The batching site is also safe: `udp_batch`
+[HANDOFF-archive.md](../HANDOFF-archive.md). The batching site is also safe: `udp_batch`
 uses `nix`'s safe `recvmmsg`/`sendmmsg`, at a measured 1.4-1.9 % CPU per Gbit
 cost (inside the same floor). The `sysconf(_SC_CLK_TCK)` read is gone, in
 favour of `nix::unistd::sysconf` and integer arithmetic.

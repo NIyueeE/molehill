@@ -20,7 +20,7 @@ responsibilities table below defines which page owns each topic. Deeper docs:
 | `bench/` | the performance model's own uv project: `pyproject.toml` (dependencies, console script, ruff + pyright configuration), `uv.lock` (committed), and the package under `src/bench/` |
 | `.editorconfig` | editor defaults (4-space Rust, 2-space YAML/TOML, md keeps trailing spaces) |
 | `AGENTS.md` | repository rules for AI agents and humans; entry point for every session |
-| `HANDOFF.md` | current working state, decisions, open threads, and this cycle's rounds — read after AGENTS.md |
+| `HANDOFF.md` | current working state, decisions and open threads, with the closed records in `HANDOFF-archive.md` — read after AGENTS.md |
 | `HANDOFF-archive.md` | the closed half: incidents, superseded sweeps, measurement records, retracted diagnoses, and every round no longer current — indexed at the top, numbers unchanged so an older citation still resolves |
 | `CHANGELOG.md` | single source of release notes (Keep a Changelog); gates releases |
 | `CONTRIBUTING.md` / `SECURITY.md` | contributor setup; private vulnerability reporting |

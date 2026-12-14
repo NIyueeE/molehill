@@ -509,9 +509,9 @@ class ArmTurn:
         """Sample the host's pressure and run-queue for the length of the arm.
 
         The host load is the one field of the end-of-arm capture that was not an
-        effect of the arm being wedged (`HANDOFF.md` §4.354), and a single reading at
-        the end cannot say whether the wait came before or after. This writes one
-        line a second, so it can.
+        effect of the arm being wedged (`HANDOFF-archive.md` §4.354), and a single
+        reading at the end cannot say whether the wait came before or after. This
+        writes one line a second, so it can.
         """
         script = (
             "while :; do "
@@ -828,7 +828,7 @@ def _after_arm(camp: Campaign, arm: model.Arm, rnd: int, *, last: bool) -> None:
     diagnostic killed a five-hour sweep after its measurements were safely
     saved — the rule the loop already applies to a cell ("one cell must not kill
     a run") was not applied to its own postlude. A run whose work directory
-    reaches gigabytes per arm (`HANDOFF.md` §4.551, §4.560) makes that a real
+    reaches gigabytes per arm (`HANDOFF-archive.md` §4.551, §4.560) makes that a real
     hour-four event rather than a hypothetical.
 
     The final arm's rebuild is skipped: nothing follows it, and `_finish` tears
@@ -852,7 +852,7 @@ def _after_arm(camp: Campaign, arm: model.Arm, rnd: int, *, last: bool) -> None:
     # only the tool's daemons swapped -- and a soak's twenty minutes of churn
     # leaves sockets, port bindings and shaper state behind. That is the one
     # cross-instance state a defect which appears only when a campaign starts
-    # the tool more than once could live in (`HANDOFF.md` §4.350), so the arms
+    # the tool more than once could live in (`HANDOFF-archive.md` §4.350), so the arms
     # are given their own.
     try:
         _reopen_topology(camp)
@@ -1027,7 +1027,7 @@ def _capture_host_state(camp: Campaign, arm: model.Arm, rnd: int) -> None:
     instance of a campaign that wedges and one that does not. This writes the same
     list for every arm -- socket counts, the kernel's own limits, the qdiscs still
     installed -- so the two can be diffed line by line instead of guessed at
-    (`HANDOFF.md` §4.351).
+    (`HANDOFF-archive.md` §4.351).
     """
     topo = camp.topo
     if topo is None:
@@ -1074,7 +1074,7 @@ def _reopen_topology(camp: Campaign) -> None:
     The campaign's topology is created once (`_open_topology`), which is what made
     every arm share it. Recreating it between arms costs a few seconds and is the
     only way to tell a defect that the *tool* carries from one the *shared
-    namespaces* carry (`HANDOFF.md` §4.350).
+    namespaces* carry (`HANDOFF-archive.md` §4.350).
     """
     backend = camp.backend
     if backend is not None:

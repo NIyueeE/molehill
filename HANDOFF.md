@@ -1,44 +1,46 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-13).** **1.0.0 is not released, and its work sits on
-> `feat/v1.0.0`; there is no `v1.0.0` tag.** The release was published on
-> 2026-12-12 and withdrawn the same day at the human's request: the tag, the
-> GitHub Release and the ten container versions are deleted, and crates.io never
-> received it (§4.556). `main` still carries the merged line — rewinding it is
-> refused by our own `cargo audit`, and the three shapes that choice can take are
-> in §4.556 — while `feat/v1.0.0` runs ahead of it. **PR #9** is open, mergeable
-> and green for the human to merge from the PR view. **Merging and tagging are
-> the human's acts**, and no agent re-creates the tag (§2).
+> **State (2026-12-13, after the history rebuild).** 1.0.0 is not released, and its
+> work sits on `feat/v1.0.0`; there is no `v1.0.0` tag. The release was published on
+> 2026-12-12 and withdrawn the same day at the human's request: the tag, the GitHub
+> Release and the ten container versions are deleted, and crates.io never received
+> it (§4.556). Since the rebuild the branch is fourteen themed commits based on
+> `v0.11.2`; the withdrawn line's history is kept in
+> `backup/v1.0.0-pre-squash-2026-12-13` and its `--all` bundle, and the rebuild is
+> the §8 sanctioned exception (explicitly requested, backed up first). `main` is
+> therefore not an ancestor: the merge is a force push to `main` by the human
+> (`--force-with-lease`; the ruleset admits a repository admin), PR #9 is
+> conflicting by construction, and the PR view runs no CI on this head. The `main`
+> push runs the full chain on the release commit. Merging and tagging are the
+> human's acts, and no agent re-creates the tag (§2).
 >
-> **What closed since the withdrawal.** Three truncations that shared one shape —
-> a stripe group calling a cut stream finished: the ended group held its source
-> half behind a write that could not finish (§4.558), a receive direction ended
-> with its readers' frames still queued (§4.559), and the carrier retired a
-> stream whose reader was still behind (§4.562, three rules). And the L3 claim
-> that answered nothing while both ends read it as healthy: two mechanisms, each
-> now closed by a test, plus the bound both marks carry (§4.552, §4.553 — the
-> field confirmation is the one thing still owed, and §4's Open threads says how
-> it is paid). Every one of those records is in
-> [`HANDOFF-archive.md`](HANDOFF-archive.md) with its number unchanged; this page
-> keeps the live questions and the threads.
+> Three truncations closed since the withdrawal, all of one shape: a stripe group
+> calling a cut stream finished. The ended group held its source half behind a
+> write that could not finish (§4.558); a receive direction ended with its
+> readers' frames still queued (§4.559); the carrier retired a stream whose reader
+> was still behind (§4.562, three rules). The L3 claim that answered nothing while
+> both ends read it as healthy is closed on two mechanisms, each with a test, plus
+> the bound both marks now carry (§4.552, §4.553). The field confirmation is still
+> owed, and "Open threads" below says how it is paid. Those records are in
+> [`HANDOFF-archive.md`](HANDOFF-archive.md) with their numbers unchanged, and
+> this page keeps the live questions.
 >
-> **The release is one ritual away from the human's tag.** The release notes are
-> folded: `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is
-> empty, and the date moves with the day the tag is cut. `just tag-check` now
-> fails **one line only** — the record was measured at `v0.11.2-244-g5e0f3d8` and
-> the code moved since, so **the sweep must be re-run on the release commit**
-> (about five hours, `docs/release.md` step 3), then `just bench gate`, `just
-> bench plot` and the README table. Everything else is ready: `just check` green
-> on this tree, the whole matrix green six times on the fixed code, `cargo
-> publish --dry-run --locked` passing, and of the withdrawn release's rollback
-> only **GHCR `:latest`** still missing — the next real release restores it
-> (§4.556).
+> The tag needs one ritual first. The release notes are already folded:
+> `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is empty, and
+> the date moves with the day the tag is cut. `just tag-check` fails one line
+> only, because the record was measured on the withdrawn line — a revision this
+> history does not contain — so the sweep has to be re-run on the release commit
+> (about five hours, `docs/release.md` step 3), then `just bench gate`,
+> `just bench plot` and the README table. The rest of the checklist already
+> passes on this tree: `just check`, the whole matrix six times on the fixed code,
+> and `cargo publish --dry-run --locked`. Of the withdrawn release's rollback only
+> GHCR `:latest` is still missing, and the next real release restores it (§4.556).
 >
-> **Acceptance and the carrier trade** are §4 C's record and
-> [`docs/benchmarks.md`](docs/benchmarks.md)'s tables — the numbers live there and
-> not here: the move against its own kill switch, the same build pinned to the
-> kernel carrier, and the acceptance run, each with its measured floor beside it.
-> `just bench report` prints every one of them from the record.
+> Acceptance and the carrier trade are §4 C's record and
+> [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
+> kill switch, the same build pinned to the kernel carrier, and the acceptance
+> run, each with its measured floor beside it. `just bench report` prints every
+> one of them from the record.
 
 ## 1. Current state
 
@@ -219,16 +221,20 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Five things are still open, and every one of them is someone's next experiment,
-not a defect nobody has named.
+Five things are open. Each one is the next experiment for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
   mechanisms are closed with tests that fail on the code before them (a retire
   wait that could lose its only wake; a drain answer matched to the wrong ask),
   and both marks a live lane carries are now bounded — a five-second re-arm on
-  the retire wait, a forty-five-second lease on the peer's drain. What is **not**
-  done is the field half: neither mechanism was reproduced on demand, so the next
-  sweep that hits it must confirm it. The instrument is in place and costs
+  the retire wait, a forty-five-second lease on the peer's drain. The lease is
+  read off the **wall clock on the placement path** (a 250 ms gate on the packet
+  that looks), not by the idle sweep: a claim whose flows are all long-lived
+  places no new flow for minutes, and a check that waited for one let a lost
+  cancel keep a lane out of service — found on 2026-12-13, when that dependency
+  cost the `l3` arm its capacity ramp. The field half is still owed: neither
+  mechanism was reproduced on demand, so the next sweep that hits it has to
+  confirm it. The instrument is in place and costs
   nothing: `MOLEHILL_L3_STATS=1` splits `unclaimed` (no claim registers yet) from
   `no_slot` (a registered claim whose members all refuse) and prints
   `draining` / `peer_draining` on every member line
@@ -368,9 +374,10 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured at `5e0f3d8`, and **`src`, `tests` and `Cargo.*` have moved since**, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
-| `just check` | **green** on `feat/v1.0.0` at this commit, with the four new tests in it (two truncation, two L3 drain): 481 lib tests, all eleven test binaries, `integration_test` 24 of 24 |
-| `just tag-check` | **fails one line only, by design**: the record was measured at `v0.11.2-244-g5e0f3d8` and `src`, `tests` and `Cargo.*` moved since, so the review refuses the tag until the sweep is re-run on the release commit. The notes are folded (`[Unreleased]` empty, one dated section), the working tree is clean, and **no `v1.0.0` tag exists** (§4.556) |
+| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured on the withdrawn line, which this history does not contain, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
+| `just bench run` product-only rehearsal (scale 0.2, 2026-12-13) | **green for the product arms**: capacity climbed to the declared 8 streams on control, `molehill` and `l3` (the `l3` arm failed to leave L3 earlier the same day, before the lease fix), half-close 65 536 bytes on all three, and the timeline's clean-stage p99 stayed in the 1.7–3.1 ms family; 87 samples. The peers are absent by design — the sweep that the record needs includes them, and this rehearsal is not a record |
+| `just check` | **green** on `feat/v1.0.0` at this commit: 482 lib tests (this session's seven new ones included — two carrier retirement, four L3 drain/retirement, the stale drain answer), all eleven test binaries, `integration_test` 24 of 24 |
+| `just tag-check` | **fails one line only, by design**: the record was measured on the withdrawn line, which this history does not contain, so the review refuses the tag until the sweep is re-run on the release commit. The notes are folded (`[Unreleased]` empty, one dated section), the working tree is clean, and **no `v1.0.0` tag exists** (§4.556) |
 | `just interop` | **3 of 3** on this tree (archive §4.560) |
 | `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 131 files and compiles (archive §4.560) |
 
@@ -411,7 +418,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 ## 8. Archive index
 
-`HANDOFF-archive.md` holds the research record. Enter it by topic, not by date.
+`HANDOFF-archive.md` holds the research record. Its index at the top is the way in; the body is not in date order.
 
 | topic | what is there |
 |---|---|

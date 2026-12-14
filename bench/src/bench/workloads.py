@@ -782,7 +782,7 @@ def _iperf_cell(
         # one round both reported zero bytes sent *and* zero received, the sink's
         # own log agreeing, while the same binary carried 0.06 to 0.09 Gbit/s in the
         # neighbouring rounds. Averaged in as zeros, that round read as a carrier
-        # stall; classified, it reads as what it is (`HANDOFF.md` §4.287).
+        # stall; classified, it reads as what it is (`HANDOFF-archive.md` §4.287).
         reason = "the client sent no bytes: the sample measured an idle path"
         if not lenient:
             return Cell(
@@ -1956,7 +1956,7 @@ def _one_stage(ctx: Ctx, stage: tuple, params: dict, logs: dict) -> Cell:
     # arm boundary is not the only place the container's page cache can reach the
     # group's limit: the 18-stage release timeline writes for fifty minutes on one
     # arm, and the sample that dies is the instrument, not the path
-    # (`HANDOFF.md` §4.551). The stage boundary is the cheap moment to drop it —
+    # (`HANDOFF-archive.md` §4.551). The stage boundary is the cheap moment to drop it —
     # the leg is about to be re-shaped and re-dialled anyway.
     released = pressure.release(
         threshold=pressure.STAGE_THRESHOLD, why=f"before stage {_label}"
@@ -2289,7 +2289,7 @@ def _run_cell(drift_points: list, logs: dict, series: tuple, stages: list) -> Ce
         "wedge_max_s": wedged["max_s"],
         # The failures a wedge no longer counts: one timed-out request is a slow
         # answer and belongs beside the silence rather than inside it
-        # (`HANDOFF.md` §4.316).
+        # (`HANDOFF-archive.md` §4.316).
         "rtt_timeout_count": wedged["timeouts"],
         "rtt_samples": len([p for p in interaction if p["metric"] == "rtt_ms"]) or None,
     }
@@ -2733,7 +2733,7 @@ def run_transport_loss(ctx: Ctx, params: dict) -> list:
     imposed on**: the server accepts a lane in its own namespace, the drop box listens
     in the visitor's and forwards across the leg, and the client dials the box. A
     single-process cell cannot do that — both its lanes are loopback by construction
-    (`HANDOFF.md` §4.192).
+    (`HANDOFF-archive.md` §4.192).
 
     The box drops the second stream datagram, timestamps the next one through (later
     evidence that the range is missing) and timestamps the first datagram that carries
@@ -2812,7 +2812,7 @@ def run_transport_loss(ctx: Ctx, params: dict) -> list:
                         "fresh",
                         # Seed the lane's round trip first: without it `loss_delay` sits
                         # at its millisecond floor and the path never enters the reading
-                        # (`HANDOFF.md` §4.193).
+                        # (`HANDOFF-archive.md` §4.193).
                         "--warmup-ms",
                         "400",
                     ],

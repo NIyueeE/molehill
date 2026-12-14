@@ -195,7 +195,7 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
   each and the allocator concentrates the spare ones on whichever claim is
   carrying flows), and there is no `l4-mux1` — one stream on a
   two-tunnel pool is `l4-mux2` in a single-flow scenario
-  ([HANDOFF.md](../HANDOFF.md), "The mux×1 gap, measured before touching it").
+  ([HANDOFF-archive.md](../HANDOFF-archive.md), "The mux×1 gap, measured before touching it").
 
 - **A metric is defined once, in code.** Unit, direction, the denominator it is
   a ratio over, the workload kinds that can produce it and the smallest
@@ -1078,7 +1078,7 @@ must act on:
   connection costs L4 and not L3) or the harness (a probe that reports zero
   without saying why) is exactly what has to be established before the scenario
   can order two architectures — the probe must record *why* a connection failed
-  before its rate is quoted. The pattern is recorded in HANDOFF.md as an open
+  before its rate is quoted. The pattern is recorded in HANDOFF-archive.md as an open
   thread, not as a result.
 
   *(Update 2026-10-12: the cause is named — see the history note below. The
@@ -1104,7 +1104,7 @@ must act on:
   a time has no coalescing, and on 2026-11-08 that shape lost 97 % of one
   direction while `bulk-n` read 15.0 Gbit/s before *and* after the fix
   (throughput −0.4 % against a 4.9 % A/A scatter) — see
-  [HANDOFF.md](../HANDOFF.md) §4.117. So a bulk cell cannot price this class of
+  [HANDOFF-archive.md](../HANDOFF-archive.md) §4.117. So a bulk cell cannot price this class of
   defect, and no cell that writes like that relay exists yet.
 
 - **A reorder-window (RACK) change.** RACK needs a *later* packet's
@@ -1112,7 +1112,7 @@ must act on:
   in flight per stream: the many-stream cells go deeper than the three-packet
   threshold, which declares the loss first, and the one-stream cell loses the last
   packet of its flight, which has nothing after it to anchor on. Both were measured
-  null on 2026-11-08 (see [HANDOFF.md](../HANDOFF.md) §4.125) and the change was
+  null on 2026-11-08 (see [HANDOFF-archive.md](../HANDOFF-archive.md) §4.125) and the change was
   reverted, so a reorder-window claim needs a cell the model does not have yet.
 
 - **A carrier microbenchmark as a cross-tool claim.** On a clean loopback cell
@@ -1127,7 +1127,7 @@ must act on:
   semantics — is measured on those rows (see ["Where mhd wins"](#where-mhd-wins-and-where-it-loses-2026-11-19)),
   where every arm is molehill. The release sweep's tunnel-leg table compares
   complete tool paths; it does not isolate one carrier inside each tool. The
-  reorder-window cell does not exist. See [HANDOFF.md](../HANDOFF.md) §4.134 and
+  reorder-window cell does not exist. See [HANDOFF-archive.md](../HANDOFF-archive.md) §4.134 and
   §4.145.
 
 - **A tool's own transport under an impairment outside the release schedule.**
@@ -1897,7 +1897,7 @@ noise. Reproduce it as an arm rather than a build: the catalog carries
 `l3-budget10` (lending on) and `l3-budget10-nolend` (the same topology and the
 same binary with `[transparent.data].lend = false`), so
 `just bench run --arms l3-budget10,l3-budget10-nolend --condition rtt100
---condition-leg tunnel` is the whole experiment; the record is in `HANDOFF.md`.
+--condition-leg tunnel` is the whole experiment; the record is in `HANDOFF-archive.md`.
 
 **Attributing the multiplexing overhead.** The L4 rows above say what
 multiplexing costs (a single flow on a pinned pool carries about half what a
