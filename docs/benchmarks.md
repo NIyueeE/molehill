@@ -59,6 +59,20 @@ and the SLO behaviour are what travel. The topology exists so that an L4 arm
 measured on **the same path**: they differ in the address the visitor dials and
 in the mode written into their configuration.
 
+**What each arm's transport is.** A transport is part of a throughput column, so
+each arm's is stated rather than assumed: the peers run **as they ship** —
+`rathole` states a plain TCP transport on both sides, `nps` runs its default
+(plain), and `frp` writes no `transport` block, so it runs its own default, which
+is **TLS on the `frpc`–`frps` connection since frp 0.50.0** ([frp client
+configuration](https://gofrp.org/zh-cn/docs/reference/client-configures/)). A
+reader comparing frp's throughput with rathole's is comparing an encrypted tunnel
+with a plaintext one. molehill's own L4 arms are not exempt: they run the client
+default `data_enable = true`, so every data channel pays a Noise handshake, which
+is what the `l4` / `l4-plain` pair prices (see "What the model cannot answer").
+No arm is reconfigured to make the columns tighter, because "each tool in its own
+default configuration" is the question this bench asks and a per-arm transport
+cut would be a different one (`HANDOFF-archive.md` §4.561).
+
 An interactive stream's p99 at or under **50 ms**, with an error rate at or
 under **0.5 %**, is the SLO: the break condition of the capacity ramp, the
 dashed line in every chart, and what the gate checks on the clean stages.
@@ -722,6 +736,7 @@ product's own pool width:
 | the death rule (default) | **215.00, 214.98** | 1, 1 | 0, 0 | moved to `tcp` |
 | the quality rule, death rule off | 196.97 | 5 | 5 | moved to `tcp` |
 
+
 215 is what the profile offers, so the death rule recovers the whole stage — its
 two runs sit 0.02 apart while the arm without it sits 24 apart, at 76-87 % of the
 ceiling — and without it the pool spends the stage re-dialing the carrier that is
@@ -750,6 +765,15 @@ policy's failure modes separate. The same `chatty` timeline, two runs an arm:
 |---|---|---|---|
 | the death rule on (default) | 199.92, 199.92 | 1, 2 | 0, 1 |
 | `MOLEHILL_TUNNEL_DEATH_RULE=0` | 138.68, 157.78 | 7, 10 | 12, 12 |
+
+**Read these rows as the definition they were measured under.**
+`churn_per_s` was corrected on 2026-12-13: a setup attempt that never
+established a connection used to be counted as one that did, which raised
+the rate on exactly the arms whose connections were failing. Every
+`churn_per_s` number in this section predates the correction, so a re-run
+does not compare with them — and the correction only widens what they
+say, because the arm that loses tunnels loses the failures it was being
+credited for.
 
 The two arms do not overlap at all, and the one with the rule on is at the load
 generator's own ceiling: 200 connections a second is what the profile offers, and
@@ -974,6 +998,12 @@ meta.
 published. It reports what it saw for every question and fails the ones a human
 must act on:
 
+- **the record itself** — a file that names another model or schema, records an
+  error, carries no `finished` stamp, holds no samples, or declares a profile
+  whose arm set it did not measure. Every other question here reports what it
+  *saw*, and what it sees in such a file is nothing, so their counters all read
+  zero and the verdict came out `gate: PASS`: an empty `{}` and the 0.10.0 soak
+  record both gated PASS before this check existed;
 - **coverage** — every cell the scenarios declared, for every arm;
 - **the bulk spine** — a stage that declared bulk streams carries a throughput
   sample. A stage whose `iperf3` produced nothing still measured its arrivals,
@@ -983,11 +1013,19 @@ must act on:
   are why: the arm's bulk never started and nothing failed;
 - **the endpoint invariant** — no L4 or peer arm dialed the backend it forwards
   to (a transparent arm is the documented exception: the visitor dials the
-  address the client owns, and the client's kernel delivers it);
+  address the client owns, and the client's kernel delivers it). A throughput
+  sample that records no endpoint **fails** the invariant instead of being
+  skipped: a record with `dial_host` removed from every sample gated PASS with
+  "0 samples carry a dialed endpoint";
 - **the SLO on the clean stages** — for the product's own arms; a reference
   peer that misses it is reported with its number and never blocks a tag. A
   clean stage that was measured but carries no round trip **fails** here: it is
   counted, so it cannot be one of the cells a green gate silently skipped;
+- **the half-close cell** — a subject arm must carry the bytes a half-closed
+  visitor is owed, because the cell's claim is categorical. Nothing read the
+  number: an arm reporting 0 gated PASS. A reference peer's 0 is a finding
+  about that peer and is published as one (the v1.0.0 record has frp and nps
+  at 0);
 - **the drift and wedge axes** — a leak is a slope over time and a wedge is an
   interactive silence; a slope is only judged when the run is long enough to
   carry one (fifteen minutes), and a shorter run's slopes are reported as
@@ -1016,7 +1054,10 @@ must act on:
   ceiling is judged instead: a subject arm that stopped **short of the declared
   `streams_max`** fails, because a ramp that broke at three streams is a
   capacity regression and not a host reading. A reference peer's ceiling is
-  reported and never blocks;
+  reported and never blocks. A level that failed for the **instrument**
+  publishes no capacity figure at all: the ramp cell is refused with the
+  instrument's reason, because "the tool sustained N-1 streams" and "the sink
+  never started" are not the same statement;
 - and, with `--baseline`, the **regression half**: the same comparison
   `just bench compare` makes, refused unless the two files' method records
   match.
@@ -1601,9 +1642,11 @@ re-sent **57 % and 61 %** of their datagrams to carry it. Whatever costs the
 
 **What the pool does while it decides**, in the same window: `4 → 5 → 6 → 5 → 6
 → 5` — it grows a kernel tunnel on the class proof, hands the spare back when the
-mix converges, and grows again, twice in 63 seconds. Each retire re-pairs the
-streams it held, and one of the three kernel tunnels ends up idle. That cycle is
-the first candidate for the next release: a policy question, not a carrier one.
+mix converges, and grows again, twice in 63 seconds. Every retirement takes a
+tunnel with nothing on it — no stream, no reserved open, no pinned peer — so the
+cycle's cost is the dials that rebuild the lanes, and one of the three kernel
+tunnels ends up idle. That cycle is the first candidate for the next release: a
+policy question, not a carrier one.
 
 None of these rows is a claim in the model's sense. Three arms in one rotation
 analyse as one arm measured twice, so the contrast reads `directional`: the

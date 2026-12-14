@@ -75,7 +75,35 @@ class PreflightError(RuntimeError):
     """The host cannot run this model; the message says what to do about it."""
 
 
-def preflight(binary: str, need_iperf: bool = True) -> dict:
+def arm_executables(
+    arms: list | None, peer_dir: Path | None = None
+) -> list[tuple[str, Path]]:
+    """Every executable the resolved arms will start, as `(arm role, path)`.
+
+    Asked of the adapters rather than listed here: a deployment launches the
+    set its adapter named, and a check that repeated those paths would be a
+    second copy to go stale. The same binary reached by two roles is reported
+    once.
+    """
+    found: list[tuple[str, Path]] = []
+    seen: set = set()
+    for arm in arms or []:
+        adapter = adapter_for(arm)
+        binaries = adapter.binaries(arm, Path(peer_dir or paths.DEFAULT_PEER_DIR))
+        for role, path in binaries.roles.items():
+            if path in seen:
+                continue
+            seen.add(path)
+            found.append((f"{arm.id} {role}", path))
+    return found
+
+
+def preflight(
+    binary: str,
+    need_iperf: bool = True,
+    arms: list | None = None,
+    peer_dir: Path | None = None,
+) -> dict:
     """Everything the model depends on, checked with its own command.
 
     A model that silently measures less than it claims is worse than one that
@@ -99,20 +127,32 @@ def preflight(binary: str, need_iperf: bool = True) -> dict:
         missing.append("iperf3: not on PATH (install it, or run --scenarios rr-1)")
     if not Path(binary).exists():
         missing.append(f"{binary}: no such binary (build it, or pass --binary)")
+    # **Every arm's own executables, before the first namespace exists.** The
+    # reference tools are fetched separately (`just bench peers fetch`), and a
+    # missing one used to surface as a `FileNotFoundError` when *that* arm
+    # deployed — two hours and four arms into a sweep, spending time on arms
+    # that would never be compared against it. The order is the profile's, so
+    # the control and the product come first, which is exactly why the check
+    # belongs here.
+    for label, path in arm_executables(arms, peer_dir):
+        if not Path(path).exists():
+            missing.append(
+                f"{label}: {path} is missing "
+                "(fetch the reference tools with `just bench peers fetch`)"
+            )
     if missing:
         raise PreflightError(
             "the model cannot run here:\n  - " + "\n  - ".join(missing)
         )
-    stale = topology.Topology.stale()
-    if stale:
-        # Not fatal: `up()` starts by removing them. Recorded because a stale
-        # namespace means a previous run died without its teardown.
-        pass
+    # A stale namespace is not fatal: `up()` starts by removing them. It is
+    # recorded, and `bench doctor` prints it, because a stale namespace means a
+    # previous run died without its teardown — and the reader of a results file
+    # is entitled to know that.
     return {
         "euid": os.geteuid(),
         "tools": {t: shutil.which(t) for t in ("ip", "ss", "tc", "iperf3")},
         "tun": str(Path("/dev/net/tun")),
-        "stale_namespaces": stale,
+        "stale_namespaces": topology.Topology.stale(),
     }
 
 
@@ -316,6 +356,14 @@ def resolve_arms(args, profile: dict | None = None) -> list:
     else:
         arms = model.default_arms()
     arms = [a if a.binary else _with_binary(a, args.binary) for a in arms]
+    # **The A/B pair is validated in both directions.** `--ab-arm` without
+    # `--binary-b` is refused below; `--binary-b` on its own was silently
+    # dropped, so the run was indistinguishable from a single-build one and the
+    # second build never entered the method record either.
+    if getattr(args, "binary_b", None) and not args.ab_arm:
+        raise SystemExit(
+            "--binary-b names the second build of an A/B; pass --ab-arm too"
+        )
     if args.ab_arm:
         if not args.binary_b:
             raise SystemExit("--ab-arm needs --binary-b: an A/B is two builds")
@@ -401,15 +449,30 @@ def probe_startup(reps: int = 3) -> float:
     reader can see how much of a *short* arm the interpreter would have been.
     """
     values: list = []
+    #: How long one `ip netns exec` may take before the reading is given up on.
+    #: It is a diagnostic that runs once, immediately before the first round, so
+    #: a wedged exec would block the whole campaign with no sample and no
+    #: deadline; every other subprocess call in this file is bounded and this
+    #: one was not.
+    bound = 10.0
     for _ in range(reps):
         t0 = time.perf_counter()
-        subprocess.run(
-            topology.Topology.ns_argv(topology.VIS_NS, [sys.executable, "-c", "pass"]),
-            check=False,
-            capture_output=True,
-        )
+        try:
+            subprocess.run(
+                topology.Topology.ns_argv(
+                    topology.VIS_NS, [sys.executable, "-c", "pass"]
+                ),
+                check=False,
+                capture_output=True,
+                timeout=bound,
+            )
+        except subprocess.TimeoutExpired:
+            break
         values.append(time.perf_counter() - t0)
-    return round(statistics.median(values), 4)
+    # A probe that answered none of its attempts is recorded as the bound it
+    # spent, not as zero: the field says "a probe start costs this much", and
+    # zero would read as free.
+    return round(statistics.median(values) if values else bound, 4)
 
 
 class ArmTurn:
@@ -456,7 +519,7 @@ class ArmTurn:
             "cat /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory "
             "2>/dev/null | tr '\n' ' '; "
             "vmstat 1 2 | tail -1; "
-            "sleep 1; done"
+            "done"
         )
         log = self.dir / "pressure.log"
         with log.open("ab") as fh:
@@ -514,8 +577,18 @@ class ArmTurn:
     def tail(self, lines: int = 8) -> dict:
         out = {}
         for role, path in self.logs.items():
+            # **The last few kilobytes, not the file.** These logs stay open
+            # append-only for the whole turn, and a sweep's carrier metrics come
+            # from `debug` logging -- the one state in which this file can be
+            # gigabytes. Reading it whole happens on the not-ready path, i.e. at
+            # the moment the arm has already failed, where a `MemoryError` would
+            # end the campaign instead of reporting one arm.
             with contextlib.suppress(OSError):
-                text = path.read_text(errors="replace").splitlines()[-lines:]
+                with path.open("rb") as fh:
+                    fh.seek(0, 2)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 8192))
+                    text = fh.read().decode(errors="replace").splitlines()[-lines:]
                 out[role] = "\n".join(text)[:2000]
         return out
 
@@ -550,7 +623,14 @@ class ArmTurn:
 #: their cells, i.e. the carrier was idle. A second attempt is what separates the
 #: two, and the first attempt's reason travels in the sample's evidence so the gate
 #: still sees that the cell was lost once.
-INSTRUMENT_FAILURES = ("control socket has closed unexpectedly",)
+INSTRUMENT_FAILURES = (
+    "control socket has closed unexpectedly",
+    # **The sink this harness starts.** A scenario that records this reason is
+    # one whose bulk had nowhere to land; the retry (which restarts the arm, and
+    # therefore the sink) is the route back to a sample that §10 asks for, and
+    # neither this list nor `workloads.INSTRUMENT_FAILURES` matched it.
+    "the iperf3 sink never started",
+)
 
 
 def instrument_failure(cells: list) -> str | None:
@@ -575,8 +655,15 @@ def arm_turn(camp: Campaign, arm: model.Arm, rnd: int, warmup: bool) -> list:
         raise RuntimeError("a scenario runs after the topology is up")
     turn = ArmTurn(camp, arm, rnd)
     samples: list = []
-    _, ready = turn.start()
     try:
+        # **Inside the `try`.** A start that raises -- a peer binary that will
+        # not exec, a readiness probe that wedges -- used to leave its daemons
+        # *and* the pressure shell running with no owner: `stop` is the only
+        # thing that kills them, and this module's opening guarantee is that
+        # teardown is unconditional on an exception or a signal. The
+        # in-namespace daemons are reaped by `topo.down()`; the pressure shell
+        # lives on the host and survived the harness entirely.
+        _, ready = turn.start()
         if not ready:
             reason = (
                 f"not ready: no visitor could reach {arm.dial_host}:"
@@ -727,16 +814,55 @@ def run_campaign(camp: Campaign) -> dict:
             samples = arm_turn(camp, arm, rnd, warmup)
             camp.results["samples"].extend(samples)
             camp.save()
-            _capture_host_state(camp, arm, rnd)
-            # **A fresh topology per arm.** One `Topology` per campaign means every
-            # arm of every round shares the same three namespaces, veths and qdiscs,
-            # with only the tool's daemons swapped -- and a soak's twenty minutes of
-            # churn leaves sockets, port bindings and shaper state behind. That is
-            # the one cross-instance state a defect which appears only when a
-            # campaign starts the tool more than once could live in
-            # (`HANDOFF.md` §4.350), so the arms are given their own.
-            _reopen_topology(camp)
+            _after_arm(camp, arm, rnd, last=rnd == total - 1 and arm is order[-1])
     return camp.results
+
+
+def _after_arm(camp: Campaign, arm: model.Arm, rnd: int, *, last: bool) -> None:
+    """The diagnostics and the fresh topology that follow an arm's samples.
+
+    **Nothing here may end a campaign whose samples are already on disk.** The
+    host capture is a disk write plus a dozen `ss`/`tc`/`sysctl` reads, and the
+    rebuild builds three namespaces; either can fail on a full disk or a wedged
+    tool. Both used to run bare inside the campaign loop, so one failed
+    diagnostic killed a five-hour sweep after its measurements were safely
+    saved — the rule the loop already applies to a cell ("one cell must not kill
+    a run") was not applied to its own postlude. A run whose work directory
+    reaches gigabytes per arm (`HANDOFF.md` §4.551, §4.560) makes that a real
+    hour-four event rather than a hypothetical.
+
+    The final arm's rebuild is skipped: nothing follows it, and `_finish` tears
+    the topology down again — building three namespaces to destroy them was also
+    the last place a *finished* run could exit non-zero with every sample on
+    disk.
+
+    A rebuild that fails is retried once, because the next arm cannot measure
+    without a topology; if the retry fails too the exception stands, and the
+    campaign ends with its samples saved rather than measuring on stale
+    namespaces.
+    """
+    try:
+        _capture_host_state(camp, arm, rnd)
+    except (topology.TopologyError, subprocess.SubprocessError, OSError) as exc:
+        _log(f"    [{arm.id}] host state not captured: {type(exc).__name__}: {exc}")
+    if last:
+        return
+    # **A fresh topology per arm.** One `Topology` per campaign means every arm
+    # of every round shares the same three namespaces, veths and qdiscs, with
+    # only the tool's daemons swapped -- and a soak's twenty minutes of churn
+    # leaves sockets, port bindings and shaper state behind. That is the one
+    # cross-instance state a defect which appears only when a campaign starts
+    # the tool more than once could live in (`HANDOFF.md` §4.350), so the arms
+    # are given their own.
+    try:
+        _reopen_topology(camp)
+        return
+    except (topology.TopologyError, subprocess.SubprocessError, OSError) as exc:
+        _log(
+            f"    [{arm.id}] topology could not be rebuilt "
+            f"({type(exc).__name__}: {exc}); retrying once"
+        )
+    _reopen_topology(camp)
 
 
 def build_results(camp: Campaign, pre: dict, provenance: dict, started: str) -> dict:
@@ -803,7 +929,10 @@ def _prepare(args) -> Campaign:
     arms = with_aa(resolve_arms(args, profile), aa)
     scenarios = resolve_scenarios(args, profile)
     pre = preflight(
-        args.binary, need_iperf=any(s.kind != model.Kind.RR for s in scenarios)
+        args.binary,
+        need_iperf=any(s.kind != model.Kind.RR for s in scenarios),
+        arms=arms,
+        peer_dir=Path(args.peer_dir),
     )
     if args.out and Path(args.out).exists() and not args.force:
         raise SystemExit(
@@ -815,6 +944,22 @@ def _prepare(args) -> Campaign:
     work = Path(args.work or (home / "tmp" / f"bench-{stamp}"))
     out = Path(args.out or (home / "tmp" / f"bench-{stamp}.json"))
     work.mkdir(parents=True, exist_ok=True)
+    # **The results path is proved writable before the first arm, not after it.**
+    # `_write_json` is what first touches `out` — from `camp.save()`, once the
+    # first arm has finished, which for a sweep is fifty minutes in — and a
+    # typo'd or read-only parent used to surface there as a traceback raised
+    # *from* `_finish`, replacing the original error and leaving no file at all.
+    # The probe is a real write, so a missing parent, a read-only mount and a
+    # quota are all seen in the first second.
+    probe = out.with_suffix(out.suffix + ".probe")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        probe.write_text("")
+        probe.unlink()
+    except OSError as exc:
+        raise SystemExit(
+            f"{out}: cannot write results there ({exc}); pick another --out"
+        ) from exc
     method = method_record(profile, scenarios, args, profile_name, arms)
     camp = Campaign(
         args=args,
@@ -956,10 +1101,18 @@ def run(args) -> int:
         # argument error, not a campaign failure: say so before any namespace
         # is built, and without a traceback.
         raise SystemExit(str(e)) from e
-    camp = _prepare(args)
+    # **Inside a handler, before any topology.** Every preflight refusal — not
+    # root, no `iperf3`, no binary, `git describe` refusing an untagged tree —
+    # used to reach the operator as a Python traceback from here, past the
+    # handler below that says `bench: FAILED - ...` and exits 1.
+    try:
+        camp = _prepare(args)
+    except PreflightError as exc:
+        _log(f"bench: FAILED - {exc}")
+        return 1
     topo = topology.Topology(tun_mtu=args.tun_mtu, link_mtu=args.link_mtu)
     t0 = time.perf_counter()
-    old = signal.signal(signal.SIGINT, _sigint)
+    old = {sig: signal.signal(sig, _sigint) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         topo = _open_topology(camp, args)
         camp.results["meta"]["probe_startup_s"] = probe_startup()
@@ -985,7 +1138,8 @@ def run(args) -> int:
         camp.results["meta"]["traceback"] = detail[-4000:]
         return 1
     finally:
-        signal.signal(signal.SIGINT, old)
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
         _finish(camp, topo, t0)
     meta = camp.results["meta"]
     _log(
@@ -1001,8 +1155,19 @@ def _finish(camp: Campaign, topo: topology.Topology, t0: float) -> None:
     """Teardown and the final write, whatever happened above."""
     if camp.backend is not None:
         camp.backend.stop()
-    with contextlib.suppress(Exception):
-        topo.down()
+    # **The live topology, not the one `run()` opened.** Every arm after the
+    # first runs on a `Topology` that `_reopen_topology` built, so `camp.topo` is
+    # the object that owns namespaces and MTU state now; tearing down the
+    # campaign's first instance worked only because `down()` is name-based.
+    live = camp.topo or topo
+    try:
+        live.down()
+    except Exception as exc:  # noqa: BLE001 - teardown must not mask the failure
+        # Said rather than swallowed: a teardown that failed leaves namespaces
+        # behind, and the next run's preflight (`stale_namespaces`) will name
+        # them — but the person reading *this* run's log should not have to
+        # infer that from a later one.
+        _log(f"bench: teardown did not finish: {type(exc).__name__}: {exc}")
     meta = camp.results["meta"]
     meta["finished"] = _now()
     meta["elapsed_s"] = round(time.perf_counter() - t0, 1)

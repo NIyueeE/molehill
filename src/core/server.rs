@@ -5187,6 +5187,23 @@ where
             let mut waited = std::time::Duration::ZERO;
             loop {
                 tokio::select! {
+                    // **The consent wins a tie, and that is a rule, not a habit.**
+                    //
+                    // `peer_done` and this group's own end can be ready in the same
+                    // poll: the peer stops, the group drains and finishes, and the
+                    // runtime does not get back to this loop in between. An unbiased
+                    // pick then takes the second arm for "the offer was declined" —
+                    // and that arm returns `Ok(false)`, which drops a socket the
+                    // group has already handed back (`hand_back` was set *before* the
+                    // offer, so the halves are sitting in their oneshots). `biased`
+                    // makes the order of the arms the answer to that case instead of a
+                    // coin flip, so a consented move always reaches the hand-backs
+                    // below. The
+                    // suite's CI occurrences of a visitor truncated at the drain point
+                    // — 1 004 032 and 6 127 616 bytes of 8 MiB — are consistent with
+                    // this and not proof of it; `HANDOFF-archive.md` §4.558 keeps the
+                    // distinction.
+                    biased;
                     _ = &mut control.peer_done => break,
                     _ = &mut task => {
                         // The group ended with nothing to re-pair: the offer was
@@ -5207,9 +5224,9 @@ where
             // 8 192 bytes of a 16 MB transfer). With this, both ends stop at a frame
             // boundary and drain.
             // A group the peer already drained needs no stop: both directions have
-            // ended and its socket is waiting in `halves`. Only the halves matter.
+            // ended and its socket is waiting in the two oneshots. Only they matter.
             let _ = control.stop.send(true);
-            // **The halves are awaited without a budget, and that is the point.** The
+            // **The hand-backs are awaited without a budget, and that is the point.** The
             // peer has already consented and this end has stopped its send direction,
             // so the socket is in the group's hands: dropping the receiver because a
             // one-second budget expired *closes the visitor's connection* while the
@@ -5218,9 +5235,16 @@ where
             // the machine is busy enough to stretch the drain), and a slow drain is not
             // a reason to kill a transfer — it is a reason to wait. The wait is bounded
             // by the group's own idle watchdog, which aborts both directions after
-            // `FORWARD_IDLE_TIMEOUT`, so `halves` cannot pend forever.
+            // `FORWARD_IDLE_TIMEOUT`, so neither half can pend forever.
+            //
+            // The two come back separately — the source as soon as the send direction
+            // ends, the destination once the receive direction has drained — because
+            // a mover that held the source until both were free deadlocks a
+            // request/response service (`stripe::GroupControl::dest_back`). This end
+            // needs both halves to re-pair the visitor, so it waits for both.
             let draining = std::time::Instant::now();
-            let halves = control.halves.await;
+            let src_back = control.src_back.await;
+            let dest_back = control.dest_back.await;
             if draining.elapsed() >= MOVE_DRAIN_COMPLAIN_AFTER {
                 debug!(
                     group,
@@ -5228,7 +5252,7 @@ where
                     "carrier move: the drain outlasted its budget, and the visitor was kept"
                 );
             }
-            let Ok((read, write)) = halves else {
+            let (Ok(read), Ok(write)) = (src_back, dest_back) else {
                 // The group ended without both directions clean: its frames are not all
                 // here and the socket is gone with it.
                 return Ok(false);

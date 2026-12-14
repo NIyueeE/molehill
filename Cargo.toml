@@ -8,7 +8,12 @@ license = "Apache-2.0"
 repository = "https://github.com/NIyueeE/molehill"
 readme = "README.md"
 build = "build.rs"
-include = ["src/**/*", "tests/**", "LICENSE", "README.md", "build.rs"]
+# Root-anchored on purpose. Cargo ignores `.gitignore` entirely once `include`
+# is set, and an unanchored `LICENSE` / `README.md` / `build.rs` matches that name
+# at *any* depth — so a developer's `bench/.venv` contributed 44 vendored
+# `LICENSE`/`README.md` files to the package, and `cargo publish` refused the
+# dirty tree while `--allow-dirty` would have shipped them.
+include = ["/src/**", "/tests/**", "/LICENSE", "/README.md", "/build.rs"]
 
 # One workspace, one `Cargo.lock`, one dependency resolution.
 #

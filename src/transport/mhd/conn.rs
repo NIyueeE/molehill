@@ -52,7 +52,7 @@ const DEAD_AFTER: Duration = Duration::from_secs(20);
 /// *is* alive), and refuses every visitor that arrives through it. Measured on
 /// the 2026-12-11 release sweep: one claim answered nothing for **5 min 45 s**
 /// while its lanes looked healthy from both ends, and the only thing that brought
-/// it back was an unrelated rebuild (`HANDOFF.md` §4.552). The same wedge appears
+/// it back was an unrelated rebuild (`HANDOFF-archive.md` §4.552). The same wedge appears
 /// in the diagnostic log as 19 s of `none_reason="no eligible stream"` with 1.2 GB
 /// of bytes waiting.
 ///
@@ -308,7 +308,7 @@ const REPAIR_LIMIT: u32 = 64;
 /// budget never refreshes. Measured 2026-12-10 on the bench's `l3-stall`
 /// profile: a 130-byte hole in one stream parked its reader with bytes held,
 /// that claim's forwarding stopped for the rest of the stage, and the stage
-/// carried no bulk at all (`HANDOFF.md` §4.548). Two seconds is three round
+/// carried no bulk at all (`HANDOFF-archive.md` §4.548). Two seconds is three round
 /// trips on the slowest path this bench shapes, and a peer that has stopped
 /// acknowledging for that long is the one the budget was written for.
 const PEER_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1140,7 +1140,7 @@ pub(crate) struct Conn {
     /// The one liveness fact a repair decision needs, and cheaper than deriving it
     /// from the counters: a peer that is still acknowledging has *not* retired the
     /// stream it is parked on, so refusing its repairs is a deadlock rather than
-    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF.md` §4.548).
+    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF-archive.md` §4.548).
     last_ack_at: Option<std::time::Instant>,
     /// Declared-loss ranges that covered a stream's frontier, and those that sat
     /// above it. Only the first kind can unblock a stalled stream.
@@ -1945,7 +1945,20 @@ impl Conn {
         // stream table: measured on a soak, `opened_len` sat at **56**, the lane's
         // ceiling, on both arms that wedged while a clean arm peaked at 4
         // (`HANDOFF-archive.md` §4.358).
-        let closed_both = state.local_fin && state.peer_fin && state.send.unacked() == 0;
+        // **And so is the reader.** The three conditions above are all about the
+        // *send* side and the two `fin`s; none of them says the reader has taken
+        // what arrived. It very often has not: a `fin` leaves only once every
+        // byte before it is acknowledged, and this end acknowledges **arrival**,
+        // not consumption, so a reader that is behind — a visitor socket whose
+        // write is blocked, on a path whose window holds megabytes — is behind
+        // exactly when the peer's `fin` lands. Retiring there threw the rest of
+        // the stream away and answered the next read with a clean end
+        // (`HANDOFF-archive.md` §4.562: a striped group called a truncated receive
+        // direction clean, and the visitor lost 2 760 704 bytes of its echo).
+        let closed_both = state.local_fin
+            && state.peer_fin
+            && state.send.unacked() == 0
+            && state.recv.is_complete();
         // A stream that was opened and never carried a byte has nothing to hand to
         // the peer and no fin to send, so `abandoned` alone never retired it and the
         // reaper skips it too (nothing held). Measured: one entry per lane whose age
@@ -2121,6 +2134,20 @@ impl Conn {
         };
         let taken = state.recv.read_into(blocks, out);
         self.advance_read(taken as u64);
+        // **A stream whose reader has just caught up with the peer's `fin` is
+        // done**, and this is the only place that can notice: retirement waits for
+        // the reader (`settle`), while the caller that also settles a stream —
+        // an acknowledgement, this end's own `finish` — is about the send side and
+        // may have run long ago. Without this the stream would sit in the table
+        // until the lane's reaper, holding a slot and its reader's lease.
+        if taken > 0
+            && self
+                .streams
+                .get(&stream)
+                .is_some_and(|state| state.recv.is_complete())
+        {
+            self.settle(stream);
+        }
         taken
     }
 
@@ -2136,11 +2163,16 @@ impl Conn {
         self.recv_credit > self.advertised + WINDOW / 4
     }
 
-    /// Whether the peer finished that stream, or the whole connection ended.
+    /// Whether the peer finished that stream.
+    ///
+    /// **A closed connection is not a finish.** It used to answer `true` for
+    /// every stream the moment the connection ended, which is the same silent
+    /// truncation one layer down as `HANDOFF-archive.md` §4.562: a reader behind at a
+    /// close read an *end* where the carrier should have said the stream was
+    /// cut. The two are now separate questions — this one and [`Self::cut_short`]
+    /// — and a stream whose bytes are all here finishes normally whatever
+    /// happened to the connection around it.
     pub(crate) fn peer_finished(&self, stream: u32) -> bool {
-        if self.closed.is_some() {
-            return true;
-        }
         self.streams.get(&stream).is_some_and(|s| {
             // An abort ends the stream wherever it is: the peer gave up and
             // whatever is missing will never arrive. A clean finish ends it only
@@ -2148,6 +2180,25 @@ impl Conn {
             // overtook a hole would truncate the stream.
             s.reset.is_some() || (s.peer_fin && s.recv.is_complete())
         })
+    }
+
+    /// Whether the stream can never be completed: the connection is gone and
+    /// what the peer sent was not all of it.
+    ///
+    /// The complement of [`Self::peer_finished`] for a reader, and the reason it
+    /// exists: a reader that stopped at a closed connection would report the
+    /// bytes it had as the whole stream. Nothing can arrive after the
+    /// connection ends, so "the `fin` is here and every byte before it arrived"
+    /// is exactly the set that is still deliverable; everything else was cut,
+    /// and a reader must be able to say so.
+    pub(crate) fn cut_short(&self, stream: u32) -> bool {
+        self.closed.is_some()
+            && self.streams.get(&stream).is_some_and(|s| {
+                s.reset.is_none()
+                    && s.recv
+                        .finished_at()
+                        .is_none_or(|end| s.recv.arrived() < end)
+            })
     }
 
     /// Why that stream was reset, if it was.
@@ -6003,6 +6054,138 @@ mod tests {
         );
     }
 
+    /// **A reader that is behind keeps the bytes the peer finished with.**
+    ///
+    /// Retirement used to be decided on `local_fin && peer_fin && unacked == 0`,
+    /// which says nothing about whether the *reader* has taken what arrived: a
+    /// peer's `fin` leaves only once every byte before it is acknowledged, and
+    /// this end acknowledges **arrival**, not consumption. A reader behind at
+    /// that instant — a visitor socket whose write is blocked, on a path whose
+    /// window holds megabytes — had its remaining bytes discarded and its stream
+    /// removed, so the next read answered a clean end. The stripe group above
+    /// read that as a peer that had said everything and continued the visitor
+    /// with a hole in it (HANDOFF-archive.md §4.562: CI `49058066483` lost 2 760 704
+    /// bytes of an echo and still called the group's receive direction clean).
+    #[test]
+    fn a_reader_that_is_behind_keeps_the_bytes_the_peer_finished_with() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        link.pump(start);
+        let opened = link.a.open();
+        let body = payload(256 * 1024);
+        // What the behind reader took before it stalled.
+        let mut got = vec![0u8; 4096];
+        let mut taken = 0usize;
+        let mut written = 0usize;
+        let mut clock = start;
+        let mut accepted = None;
+        let mut finished = false;
+        let mut out = Vec::new();
+        // The body, then this end's `fin`. The reader takes one small slice and
+        // then stops, which is the state the defect needs.
+        for _ in 0..400 {
+            clock += Duration::from_millis(5);
+            if written < body.len() {
+                written += link.a.write(opened.id, &body[written..]);
+            } else if !finished {
+                link.a.finish(opened.id);
+                finished = true;
+            }
+            link.pump(clock);
+            if accepted.is_none() {
+                accepted = link.b.accept();
+            }
+            let Some(stream) = accepted else { continue };
+            if taken < got.len() {
+                let n = link.b.read(stream.id, &mut got[taken..]);
+                taken += n;
+            }
+            // The peer's `fin` is here once every byte before it was acknowledged,
+            // which this end does on arrival: the reader is behind it by design.
+            let fin = link
+                .b
+                .streams
+                .get(&stream.id)
+                .is_some_and(|state| state.peer_fin);
+            if fin && finished && taken > 0 {
+                break;
+            }
+        }
+        let Some(stream) = accepted else {
+            unreachable!("the stream is named on arrival")
+        };
+        assert!(
+            link.b
+                .streams
+                .get(&stream.id)
+                .is_some_and(|state| state.peer_fin),
+            "the peer's fin arrived while the reader was behind"
+        );
+        out.extend_from_slice(&got[..taken]);
+        // This end finishes its own direction, which is the moment the old rule
+        // retired the stream — with everything the reader had not taken.
+        link.b.finish(stream.id);
+        link.pump(clock);
+        out.extend_from_slice(&take(&mut link.b, stream.id));
+        assert_eq!(
+            out,
+            body,
+            "the reader gets every byte the peer sent: got {} of {}",
+            out.len(),
+            body.len()
+        );
+        // And having taken them all, nothing is left behind: the stream retires.
+        assert!(
+            !link.b.stream_open(stream.id),
+            "the stream is gone once its reader has caught up"
+        );
+    }
+
+    /// **A lane that dies mid-stream is a cut, not an end.**
+    ///
+    /// The reader is the end that can tell: `peer_finished` used to answer a
+    /// blanket `true` for every stream the moment the connection closed, so a
+    /// reader behind at a close reported the bytes it had as the whole stream —
+    /// the truncation §4.562 chased, one layer below the stripe group. The two
+    /// questions are separate now: a stream is finished when its `fin` is here
+    /// and every byte before it arrived, whether or not the connection around it
+    /// survived; anything else was cut, and `StreamIo::poll_read` turns that into
+    /// an error once the bytes that did arrive have been delivered.
+    #[test]
+    fn a_lane_that_dies_mid_stream_is_a_cut_and_not_an_end() {
+        // Ten bytes arrived and the peer said nothing about the end.
+        let mut cut = Conn::new(9, false);
+        let blocks = &mut cut.blocks;
+        let state = cut.streams.entry(2).or_default();
+        state.recv.insert(blocks, 0, &payload(10));
+        assert!(!cut.peer_finished(2), "ten bytes is not a finished stream");
+        assert!(!cut.cut_short(2), "a live lane has not cut anything");
+        cut.close(ResetCode::Aborted);
+        assert!(!cut.peer_finished(2), "a dead lane is not a finish");
+        assert!(cut.cut_short(2), "and it is a cut");
+        assert_eq!(
+            take(&mut cut, 2).len(),
+            10,
+            "the bytes that arrived are still the reader's"
+        );
+        assert!(cut.cut_short(2), "and what follows them is still a cut");
+
+        // The same death on a stream the peer had finished, with every byte here.
+        let mut whole = Conn::new(9, true);
+        let blocks = &mut whole.blocks;
+        let state = whole.streams.entry(4).or_default();
+        state.recv.insert(blocks, 0, &payload(10));
+        state.recv.finish(10);
+        state.peer_fin = true;
+        whole.close(ResetCode::Aborted);
+        assert!(
+            !whole.cut_short(4),
+            "everything the peer sent is here, so nothing was cut"
+        );
+        assert_eq!(take(&mut whole, 4).len(), 10, "the reader gets all of it");
+        assert!(whole.peer_finished(4), "and then the stream ends cleanly");
+    }
+
     /// **The packet numbers wrap, and the stream survives it.**
     ///
     /// The number is a `u32` on the wire: after four billion packets it goes back to zero, and every
@@ -6297,7 +6480,7 @@ mod tests {
     /// stage: the lane stays open, keeps answering keepalives (so [`DEAD_AFTER`]
     /// never fires, because the peer is alive), accepts writes and delivers
     /// nothing, and the claim above it reads as healthy from both ends
-    /// (`HANDOFF.md` §4.552). The ages are what the verdict is made of, so this
+    /// (`HANDOFF-archive.md` §4.552). The ages are what the verdict is made of, so this
     /// test moves the clock rather than the network.
     /// Puts one packet carrying stream bytes on the wire, and says it did.
     ///
@@ -8425,7 +8608,7 @@ mod tests {
     /// repairs leaves the hole unfilled, the base unmoved and the budget unspent
     /// for ever. Measured 2026-12-10: a 130-byte hole parked a lane's reader with
     /// bytes held and the claim carried nothing for the rest of the stage
-    /// (`HANDOFF.md` §4.548).
+    /// (`HANDOFF-archive.md` §4.548).
     #[test]
     fn a_stream_whose_peer_keeps_acknowledging_keeps_repairing() {
         let mut conn = Conn::new(7, true);

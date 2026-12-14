@@ -138,6 +138,39 @@ const FLOW_IDLE_EVICTION: std::time::Duration = std::time::Duration::from_secs(6
 /// taken.
 const DRAIN_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How often a lane waiting for its retire asks to re-check.
+///
+/// The wait is woken by the ask itself; this is the bound on a wake that was
+/// lost (see [`MemberGuard::retired_owned`]). It is not a poll loop: it runs
+/// only for a lane that has been asked to end and is still carrying flows, and
+/// its cost is one timer per lane per interval. Five seconds is short enough
+/// that a lost wake costs the claim a hiccup rather than a rebuild, and long
+/// enough that no handover waits on it.
+const DRAIN_REARM: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a **peer's** drain lasts without being renewed by another ask.
+///
+/// A peer's drain has two ends that must agree: this end stops placing new
+/// flows in the slot and answers readiness, and the dialer retires the lane once
+/// both ends hold nothing. The mark is cleared by the dialer's cancel — and a
+/// cancel can be lost (a control session that goes down, an answer matched to
+/// the wrong ask), which left the slot marked for ever: the claim routed
+/// nothing, the visitor's packets were dropped as `unclaimed`, and only a
+/// rebuild cleared it (`HANDOFF-archive.md` §4.552, §4.553). A lease makes the mark
+/// self-limiting: the dialer's own budget for a drain is thirty seconds, so
+/// after this much silence nobody is waiting on it any more. Renewing the ask
+/// renews the lease, and a cancelled drain clears it at once.
+const PEER_DRAIN_LEASE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How often a claim looks at its peer-drain marks on the placement path.
+///
+/// The lease is a wall-clock bound, so the expiry must not wait for a *new*
+/// flow: a claim carrying only old flows would never run the check, and a mark
+/// that outlives its lease keeps a healthy lane out of service — the very
+/// failure the lease exists to bound. One comparison per packet, and the walk
+/// over four slots at most four times a second.
+const PEER_DRAIN_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// How many flows one claim's placement table remembers.
 ///
 /// A table without a bound is memory an unauthenticated visitor can drive (one
@@ -435,10 +468,16 @@ impl TunHub {
             }
         };
         let Some((endpoint, slot)) = self.routes.pick(&info, self.direction) else {
-            self.routes.stats.count_drop(DropReason::Unclaimed);
+            // Two owners, counted apart: see [`Unpicked`]. The flags ride the
+            // line so one sighting names which retirement is stuck.
+            let why = self.routes.unpicked(&info, self.direction);
+            match why {
+                Unpicked::UnknownClaim => self.routes.stats.count_drop(DropReason::Unclaimed),
+                Unpicked::NoLiveSlot { .. } => self.routes.stats.count_no_slot_by(1),
+            }
             tracing::debug!(
                 target: "molehill::transparent",
-                "l3 device frame unclaimed proto={} src={} dst={}",
+                "l3 device frame unclaimed proto={} src={} dst={} why={why:?}",
                 info.protocol,
                 place_text(info.src, info.src_port),
                 place_text(info.dst, info.dst_port),
@@ -469,6 +508,25 @@ impl TunHub {
     }
 }
 
+/// Why no member slot of a registered claim would take a packet.
+///
+/// The two arms are the two owners of a `pick` that returns nothing: a claim
+/// that has left the routing table, and one whose members have all been asked
+/// to retire and never finished (`HANDOFF-archive.md` §4.552, §4.553).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unpicked {
+    /// No endpoint claims the packet's destination (or source, on the
+    /// receiving side): a registration window, retried by the visitor.
+    UnknownClaim,
+    /// The claim exists and holds `lanes` members, of which `draining` were
+    /// asked to end by this end and `peer_draining` by the peer.
+    NoLiveSlot {
+        lanes: u8,
+        draining: u8,
+        peer_draining: u8,
+    },
+}
+
 /// One member slot's lease: joining a member set takes the slot, dropping the
 /// guard empties it.
 ///
@@ -493,9 +551,25 @@ impl MemberGuard {
     /// The hub does not end a lane: the task that owns the connection does, so
     /// the packets already in flight on it finish first — and no new flow can
     /// have been placed in its slot since the ask, because a draining slot takes
-    /// none (`ClaimSlots::live_slots`). Waiting on the notification rather than
-    /// polling is what keeps a quiet lane from holding its slot until its next
-    /// packet, which may never come.
+    /// none (`ClaimSlots::live_slots`). The wait is woken on the ask, but it also
+    /// re-checks on a timer: a wake nobody received must cost this lane one
+    /// re-arm interval, not the claim.
+    ///
+    /// **Both halves of that are load-bearing.** A `Notify` woken by
+    /// `notify_waiters` stores no permit: it wakes the futures registered at
+    /// that instant, and a `Notified` that has never been polled is not
+    /// registered yet. So a waiter that reads the flag first and registers
+    /// second has a window — the instructions in between — in which the only
+    /// wake this lane will ever get can be lost. It then parks for ever with
+    /// its slot marked draining, which is a claim that routes nothing: every
+    /// new flow is dropped as `Unclaimed`, no counter errors, the lane still
+    /// reads "held and idle", and only a rebuild brings the claim back
+    /// (`HANDOFF-archive.md` §4.552, §4.553). `enable` is tokio's documented way to be
+    /// registered before the condition is read; the flag is Acq/Rel so the
+    /// store that precedes the notify is visible to the load after it. The
+    /// timer is the second half: it bounds any *other* way a wake can be lost
+    /// to [`DRAIN_REARM`], so a stuck mark heals instead of waiting for a
+    /// rebuild.
     /// The wait is *owned* rather than borrowed: it outlives the guard, which
     /// is dropped as the relay returns (vacating the slot) while the wait is
     /// still in scope.
@@ -507,18 +581,21 @@ impl MemberGuard {
         let draining = Arc::clone(&self.draining);
         async move {
             loop {
-                // Armed before the check, so an ask that lands between the two
-                // is not missed (the permit is stored).
-                let notified = Arc::clone(&retire).notified_owned();
+                // Registered before the check: see the method's note.
+                let mut notified = std::pin::pin!(Arc::clone(&retire).notified_owned());
+                notified.as_mut().enable();
                 // The atomic first: this runs on the lane's hot path (once per
                 // relayed packet), and the table's lock is only worth taking
                 // when an ask has actually been made.
-                if draining.load(std::sync::atomic::Ordering::Relaxed)
+                if draining.load(std::sync::atomic::Ordering::Acquire)
                     && routes.should_retire(&endpoint, slot)
                 {
                     return;
                 }
-                notified.await;
+                tokio::select! {
+                    () = notified.as_mut() => {}
+                    () = tokio::time::sleep(DRAIN_REARM) => {}
+                }
             }
         }
     }
@@ -926,6 +1003,48 @@ impl Routes {
         Some(found)
     }
 
+    /// Why [`Self::pick`] found nothing, for the one line a silent claim needs.
+    ///
+    /// `None` from `pick` used to be one word, `Unclaimed`, covering two
+    /// defects with two different owners: a claim that is **not registered**
+    /// (a registration window, which the visitor's transport retries) and a
+    /// claim that is registered but whose every slot has stopped taking new
+    /// flows — a retirement that never finished, which does not heal by
+    /// itself. The field sightings could not tell those apart, which is why
+    /// they stayed open (`HANDOFF-archive.md` §4.552, §4.553); the counts that carry
+    /// the flags are the answer (`l3-stats` prints them per member).
+    fn unpicked(&self, info: &PacketInfo, direction: Direction) -> Unpicked {
+        let Ok(table) = self.table.lock() else {
+            return Unpicked::UnknownClaim;
+        };
+        let Some(endpoint) = table.endpoint_for(info, direction) else {
+            return Unpicked::UnknownClaim;
+        };
+        let Some(claim) = table.lookup_endpoint(&endpoint) else {
+            return Unpicked::UnknownClaim;
+        };
+        let mut lanes = 0u8;
+        let mut draining = 0u8;
+        let mut peer_draining = 0u8;
+        for slot in &claim.slots {
+            if slot.queue.is_none() {
+                continue;
+            }
+            lanes = lanes.saturating_add(1);
+            if slot.draining {
+                draining = draining.saturating_add(1);
+            }
+            if slot.peer_draining {
+                peer_draining = peer_draining.saturating_add(1);
+            }
+        }
+        Unpicked::NoLiveSlot {
+            lanes,
+            draining,
+            peer_draining,
+        }
+    }
+
     /// Note that one flow was seen arriving from one of the claim's lanes.
     ///
     /// Placement is decided on the packets read *from the device*, but a lane
@@ -1124,6 +1243,7 @@ impl Routes {
             // out of it for good.
             entry.draining = false;
             entry.peer_draining = false;
+            entry.peer_drain_at = None;
             entry
                 .flag
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1230,6 +1350,10 @@ struct ClaimSlots {
     /// When the idle sweep last ran, so the table does not walk itself on every
     /// packet.
     swept: std::time::Instant,
+    /// When the peer-drain marks were last looked at (see
+    /// [`PEER_DRAIN_RECHECK`]): the lease is a time bound, so it cannot ride
+    /// the idle sweep, which only runs when a new flow is placed.
+    peer_drain_checked: std::time::Instant,
     /// Woken when a lane of this claim is asked to end, so the task that owns
     /// it notices without polling (see [`MemberGuard::retired`]).
     retire: Arc<Notify>,
@@ -1252,6 +1376,8 @@ struct MemberSlot {
     /// from the other side. So this flag stops placement and nothing else: this
     /// end reports readiness, and the dialer decides.
     peer_draining: bool,
+    /// When the peer's drain was last asked for, for the lease above.
+    peer_drain_at: Option<Instant>,
     /// The same mark, readable without the routing table's lock.
     ///
     /// The lane's own task asks "was I asked to end?" on **every** packet it
@@ -1303,6 +1429,7 @@ impl Default for MemberSlot {
             queue: None,
             draining: false,
             peer_draining: false,
+            peer_drain_at: None,
             flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             counters: LaneCounters::default(),
             remote: None,
@@ -1326,6 +1453,7 @@ impl ClaimSlots {
             retired: Vec::new(),
             generation: 0,
             swept: std::time::Instant::now(),
+            peer_drain_checked: std::time::Instant::now(),
             retire: Arc::new(Notify::new()),
         }
     }
@@ -1450,7 +1578,9 @@ impl ClaimSlots {
     fn retire(&mut self, slot: usize) -> bool {
         if let Some(entry) = self.slots.get_mut(slot) {
             entry.draining = true;
-            entry.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Release: the waiter reads it with Acquire so the store is visible
+            // after its registration (see `MemberGuard::retired_owned`).
+            entry.flag.store(true, std::sync::atomic::Ordering::Release);
         }
         self.retire.notify_waiters();
         self.slots.get(slot).is_some_and(|entry| entry.flows == 0)
@@ -1483,6 +1613,7 @@ impl ClaimSlots {
     fn peer_drain(&mut self, slot: usize) -> bool {
         if let Some(entry) = self.slots.get_mut(slot) {
             entry.peer_draining = true;
+            entry.peer_drain_at = Some(std::time::Instant::now());
         }
         self.slots.get(slot).is_some() && self.drain_ready(slot)
     }
@@ -1491,7 +1622,29 @@ impl ClaimSlots {
     fn peer_undrain(&mut self, slot: usize) {
         if let Some(entry) = self.slots.get_mut(slot) {
             entry.peer_draining = false;
+            entry.peer_drain_at = None;
         }
+    }
+
+    /// Drop peer drains nobody has renewed inside [`PEER_DRAIN_LEASE`].
+    ///
+    /// Returns how many slots came back into service, so the caller can say so:
+    /// a mark that expires is a cancel that never arrived, and that is worth one
+    /// line.
+    fn expire_peer_drains(&mut self, now: Instant) -> usize {
+        let mut expired = 0usize;
+        for entry in &mut self.slots {
+            let Some(at) = entry.peer_drain_at else {
+                continue;
+            };
+            if !entry.peer_draining || now.saturating_duration_since(at) < PEER_DRAIN_LEASE {
+                continue;
+            }
+            entry.peer_draining = false;
+            entry.peer_drain_at = None;
+            expired += 1;
+        }
+        expired
     }
 
     /// Which slot the lane with this id holds, if any.
@@ -1538,6 +1691,20 @@ impl ClaimSlots {
     fn route(&mut self, info: &PacketInfo) -> Option<usize> {
         let key = flow::key(info);
         let now = std::time::Instant::now();
+        // A peer's drain nobody renewed is a cancel that never arrived. It is a
+        // wall-clock lease, so it expires on the packet path and not on the
+        // idle sweep: a claim whose flows are all old never places a new one,
+        // and the mark would then keep a healthy lane out of service.
+        if now.saturating_duration_since(self.peer_drain_checked) >= PEER_DRAIN_RECHECK {
+            self.peer_drain_checked = now;
+            let expired = self.expire_peer_drains(now);
+            if expired > 0 {
+                tracing::debug!(
+                    expired,
+                    "l3: a peer drain went unanswered past its lease; the slot takes flows again"
+                );
+            }
+        }
         if let Some(entry) = self.flows.get_mut(&key) {
             entry.last_seen = now;
             return Some(entry.slot);
@@ -1929,7 +2096,7 @@ fn spawn_stats_reporter(hub: Arc<TunHub>) {
             tracing::info!(
                 target: "molehill::transparent",
                 "l3-stats: role={role} forwarded={} dropped(not_ip={} malformed={} \
-                 unclaimed={} no_channel={}) channel_errors={} read_gap_max_ms={} \
+                 unclaimed={} no_slot={} no_channel={}) channel_errors={} read_gap_max_ms={} \
                  read_gap_at_ms={} write_gap_max_ms={} write_gap_at_ms={} \
                  queue_wait_max_ms={} \
                  offered_per_s={} forwarded_per_s={}",
@@ -1937,6 +2104,7 @@ fn spawn_stats_reporter(hub: Arc<TunHub>) {
                 stats.dropped_not_ip.load(std::sync::atomic::Ordering::Relaxed),
                 stats.dropped_malformed.load(std::sync::atomic::Ordering::Relaxed),
                 stats.dropped_unclaimed.load(std::sync::atomic::Ordering::Relaxed),
+                stats.dropped_no_slot.load(std::sync::atomic::Ordering::Relaxed),
                 stats
                     .dropped_no_channel
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -2382,6 +2550,227 @@ mod tests {
             routes.pick(&other, Direction::Destination),
             Some((web, slot)),
             "a peer-draining lane takes no new flows"
+        );
+    }
+
+    /// **A peer's drain that is never renewed must not block the claim for
+    /// ever.**
+    ///
+    /// The mark is cleared by the dialer's cancel, and a cancel can be lost: a
+    /// control session that goes down, or an answer matched to the wrong ask
+    /// (§4.553). The slot then takes no new flow for good — the claim routes
+    /// nothing, the visitor's packets are dropped as `unclaimed`, and only a
+    /// rebuild clears it. The lease is what makes that state self-limiting: the
+    /// dialer's own budget for a drain is thirty seconds, so a mark nobody has
+    /// renewed for [`PEER_DRAIN_LEASE`] has nobody waiting on it any more.
+    #[test]
+    fn a_peer_drain_nobody_renews_goes_back_into_service() {
+        let routes = Routes::new();
+        let web = claim();
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
+        let slot = routes
+            .join(web, queue, Some(LaneId::new(51)), None, FrameFormat::Vnet)
+            .unwrap();
+
+        // A flow placed before the peer's ask: it keeps its slot throughout.
+        let first = ip::parse(&packet_on_port(40_012)).unwrap();
+        assert_eq!(
+            routes.pick(&first, Direction::Destination),
+            Some((web, slot))
+        );
+
+        // The peer asks, and the ask is honoured: a *new* flow is not placed.
+        assert_eq!(routes.begin_drain(&web, LaneId::new(51)), Some(false));
+        let second = ip::parse(&packet_on_port(40_014)).unwrap();
+        assert_eq!(routes.pick(&second, Direction::Destination), None);
+
+        // Renewed inside the lease: still out, and the lease restarts.
+        assert_eq!(routes.begin_drain(&web, LaneId::new(51)), Some(false));
+        assert_eq!(routes.pick(&second, Direction::Destination), None);
+
+        // The lease is a wall-clock bound on the placement path, not a
+        // new-flow counter: back-date the mark past the lease (and the check
+        // clock with it), then send the *same flow's* packet. That packet
+        // places nothing new — it takes the fast path — and it must still
+        // clear the mark, because a claim carrying only old flows would
+        // otherwise never run the check, and a lost cancel would keep the lane
+        // out of service for ever.
+        {
+            let mut table = routes.table.lock().unwrap();
+            let claim = table.lookup_endpoint_mut(&web).unwrap();
+            let before = std::time::Instant::now();
+            assert!(
+                claim.slots[slot].peer_draining,
+                "inside the lease nobody renews it and nobody waits on it yet"
+            );
+            claim.slots[slot].peer_drain_at = Some(
+                before
+                    .checked_sub(PEER_DRAIN_LEASE + std::time::Duration::from_millis(1))
+                    .unwrap_or(before),
+            );
+            claim.peer_drain_checked = before.checked_sub(PEER_DRAIN_RECHECK).unwrap_or(before);
+        }
+        assert_eq!(
+            routes.pick(&first, Direction::Destination),
+            Some((web, slot)),
+            "an established flow keeps its slot"
+        );
+        assert!(
+            !routes.member_stats()[slot].peer_draining,
+            "the lease expires on a packet that places no new flow"
+        );
+
+        // The lane takes new flows again, and a fresh ask still works.
+        let third = ip::parse(&packet_on_port(40_016)).unwrap();
+        assert_eq!(
+            routes.pick(&third, Direction::Destination),
+            Some((web, slot)),
+            "a drain nobody renewed puts the lane back in service"
+        );
+        assert_eq!(routes.begin_drain(&web, LaneId::new(51)), Some(false));
+        let fourth = ip::parse(&packet_on_port(40_018)).unwrap();
+        assert_eq!(routes.pick(&fourth, Direction::Destination), None);
+    }
+
+    /// **A drain mark whose wake was lost still ends the lane.**
+    ///
+    /// A `Notify` woken by `notify_waiters` stores no permit: it wakes the
+    /// futures registered at that instant. A waiter that reads the flag first
+    /// and registers second can therefore miss the only ask its lane will ever
+    /// get — and then the slot stays marked draining for good, so every new
+    /// flow for the claim is dropped as `Unclaimed` while the lane still reads
+    /// "held and idle", and nothing but a rebuild brings the claim back
+    /// (`HANDOFF-archive.md` §4.552, §4.553). The re-arm in
+    /// [`MemberGuard::retired_owned`] is what this test pins: here the mark is
+    /// written **without** a notify, which is exactly what a lost wake looks
+    /// like from the waiter's side, and the wait must still end.
+    ///
+    /// The wait is polled once *before* the mark so it is parked when the state
+    /// changes, and time is paused so the re-arm is what ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_mark_whose_wake_was_lost_still_ends_the_lane() {
+        let routes = std::sync::Arc::new(Routes::new());
+        let web = claim();
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
+        let slot = routes
+            .join(web, queue, Some(LaneId::new(31)), None, FrameFormat::Vnet)
+            .unwrap();
+        let (retire, draining) = routes.retire_watch(&web, slot);
+        let guard = MemberGuard {
+            routes: std::sync::Arc::clone(&routes),
+            endpoint: web,
+            slot,
+            retire,
+            draining,
+        };
+        let mut wait = std::pin::pin!(guard.retired_owned());
+        // Parked, because nothing has asked yet.
+        tokio::select! {
+            () = wait.as_mut() => panic!("the wait ended before any ask"),
+            () = tokio::task::yield_now() => {}
+        }
+        // The ask, made without its notification: the state the waiter has to
+        // survive.
+        {
+            let mut table = routes.table.lock().unwrap();
+            let claim = table.lookup_endpoint_mut(&web).unwrap();
+            let entry = claim.slots.get_mut(slot).unwrap();
+            entry.draining = true;
+            entry.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), wait.as_mut())
+                .await
+                .is_ok(),
+            "a drain mark whose wake was lost still ends the lane"
+        );
+    }
+
+    /// **A packet a registered claim cannot place says which retirement is
+    /// stuck.**
+    ///
+    /// `pick` returning nothing used to be one word — `Unclaimed` — for a claim
+    /// that is gone and for a claim whose every member has been asked to retire
+    /// and never finished. The second does not heal by itself (the claim reads
+    /// "held and idle" and needs a rebuild), and the field sightings could not
+    /// tell them apart (`HANDOFF-archive.md` §4.552, §4.553). The explanation carries
+    /// the flags, so one sighting names the owner.
+    #[test]
+    fn a_packet_a_claim_cannot_place_names_the_stuck_retirement() {
+        let routes = Routes::new();
+        let web = claim();
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
+        let slot = routes
+            .join(web, queue, Some(LaneId::new(41)), None, FrameFormat::Vnet)
+            .unwrap();
+        let info = ip::parse(&packet_on_port(40_004)).unwrap();
+
+        // A live member places it, so nothing is explained.
+        assert_eq!(
+            routes.pick(&info, Direction::Destination),
+            Some((web, slot))
+        );
+
+        // The peer asks this claim's only member to stop taking flows. The
+        // flow already placed keeps its slot — that is the placement table's
+        // promise — so the packet that finds nothing is a *new* flow.
+        let fresh = ip::parse(&packet_on_port(40_008)).unwrap();
+        assert_eq!(routes.begin_drain(&web, LaneId::new(41)), Some(false));
+        assert_eq!(routes.pick(&fresh, Direction::Destination), None);
+        assert_eq!(
+            routes.unpicked(&fresh, Direction::Destination),
+            Unpicked::NoLiveSlot {
+                lanes: 1,
+                draining: 0,
+                peer_draining: 1,
+            },
+            "the claim holds one member and the peer is draining it"
+        );
+
+        // A packet no claim owns is the registration window, not a stuck
+        // retirement: the two arms must not be one word again.
+        let mut other_address = packet_on_port(40_006);
+        other_address[16..20].copy_from_slice(&[10, 99, 0, 2]);
+        let elsewhere = ip::parse(&other_address).unwrap();
+        assert_eq!(routes.pick(&elsewhere, Direction::Destination), None);
+        assert_eq!(
+            routes.unpicked(&elsewhere, Direction::Destination),
+            Unpicked::UnknownClaim
+        );
+    }
+
+    /// The other half of the previous test: this end's **own** mark, which only
+    /// a client sets (it is the end that asks a lane to end and then retires
+    /// it). Kept apart rather than `cfg`-ed mid-test: the Windows leg builds the
+    /// server without a client, and an ungated test that called `retire_lane`
+    /// broke exactly there.
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_local_retire_is_the_other_stuck_mark() {
+        let routes = Routes::new();
+        let web = claim();
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
+        let slot = routes
+            .join(web, queue, Some(LaneId::new(43)), None, FrameFormat::Vnet)
+            .unwrap();
+        // One flow placed in the lane, so the ask is not "idle already".
+        let placed = ip::parse(&packet_on_port(40_012)).unwrap();
+        assert_eq!(
+            routes.pick(&placed, Direction::Destination),
+            Some((web, slot))
+        );
+        assert!(!routes.retire_lane(&web, slot));
+        // The flow already placed keeps its slot; a *new* one finds none.
+        let info = ip::parse(&packet_on_port(40_014)).unwrap();
+        assert_eq!(routes.pick(&info, Direction::Destination), None);
+        assert_eq!(
+            routes.unpicked(&info, Direction::Destination),
+            Unpicked::NoLiveSlot {
+                lanes: 1,
+                draining: 1,
+                peer_draining: 0,
+            },
+            "a local retire is a different sentence from a peer's drain"
         );
     }
 

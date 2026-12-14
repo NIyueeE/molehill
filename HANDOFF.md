@@ -1,71 +1,59 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-12).** **1.0.0 is not released, and its work sits on
-> `feat/v1.0.0`.** The release was published at 05:47 UTC and withdrawn the same
-> day at the human's request: the tag, the GitHub Release and the ten container
-> versions are deleted, and crates.io never received it (§4.556). `main` still
-> carries the merged line — rewinding it is refused by our own `cargo audit`, and
-> the three shapes that choice can take are in §4.556 — while `feat/v1.0.0` runs
-> ahead of it with documentation only, and **PR #9** is open for the human to
-> merge from the PR view. **Merging and tagging are the human's acts**; no agent
-> pushes to `main` on its own initiative again, and none re-creates the tag (§2).
+> **State (2026-12-13).** **1.0.0 is not released, and its work sits on
+> `feat/v1.0.0`; there is no `v1.0.0` tag.** The release was published on
+> 2026-12-12 and withdrawn the same day at the human's request: the tag, the
+> GitHub Release and the ten container versions are deleted, and crates.io never
+> received it (§4.556). `main` still carries the merged line — rewinding it is
+> refused by our own `cargo audit`, and the three shapes that choice can take are
+> in §4.556 — while `feat/v1.0.0` runs ahead of it. **PR #9** is open, mergeable
+> and green for the human to merge from the PR view. **Merging and tagging are
+> the human's acts**, and no agent re-creates the tag (§2).
 >
-> **The release evidence is done, and it still describes this tree.** The sweep
-> was re-measured on the line: revision `v0.11.2-244-g5e0f3d8`, clean tree,
-> fingerprint `62554af22f0922e8`, **170 triples**, 4 h 47 m, and `just bench gate`
-> **PASS** without a baseline (108 staged cells, none without a throughput
-> sample; the endpoint invariant on 104 samples; the SLO on four clean cells;
-> capacity and drift). Since that revision every commit is docs, `assets/`,
-> `benches/records/`, `.github/workflows/` or `githooks/` — `src`, `tests`,
-> `Cargo.*` and `bench/src/bench` are unchanged, which is exactly the check
-> `githooks/pre-tag` makes. The l3 arm is **29 of 29 cells green, all eighteen
-> stages carrying a throughput sample** (§4.554), and the four short l3
-> diagnostics are green.
+> **What closed since the withdrawal.** Three truncations that shared one shape —
+> a stripe group calling a cut stream finished: the ended group held its source
+> half behind a write that could not finish (§4.558), a receive direction ended
+> with its readers' frames still queued (§4.559), and the carrier retired a
+> stream whose reader was still behind (§4.562, three rules). And the L3 claim
+> that answered nothing while both ends read it as healthy: two mechanisms, each
+> now closed by a test, plus the bound both marks carry (§4.552, §4.553 — the
+> field confirmation is the one thing still owed, and §4's Open threads says how
+> it is paid). Every one of those records is in
+> [`HANDOFF-archive.md`](HANDOFF-archive.md) with its number unchanged; this page
+> keeps the live questions and the threads.
 >
-> **Acceptance, one run, A/B with its own A/A twin** (§4 C): clean throughput
-> **12.210 Gbit/s** against 8.470 with the move off (A/A 12.077, **+44.15 %**),
-> CPU per carried Gbit **0.535 s** against 0.885 (**−39.52 %**), interactive p99
-> 1.835 / 1.718 / 1.715 ms — 7 % above the twin, larger than the run's 5.4 %
-> resolution, so the tail is **unresolved** rather than level — `rr-16` p99 7.31 /
-> 6.95 / 6.88 ms inside that run's 11.2 % floor (no regression claimed), and
-> `capacity` **8 of 8** with `slo_broken` 0 at L1-L8. Every row is a median over
-> the measured rounds, warm-up excluded; `just bench report` prints these.
+> **The release is one ritual away from the human's tag.** The release notes are
+> folded: `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is
+> empty, and the date moves with the day the tag is cut. `just tag-check` now
+> fails **one line only** — the record was measured at `v0.11.2-244-g5e0f3d8` and
+> the code moved since, so **the sweep must be re-run on the release commit**
+> (about five hours, `docs/release.md` step 3), then `just bench gate`, `just
+> bench plot` and the README table. Everything else is ready: `just check` green
+> on this tree, the whole matrix green six times on the fixed code, `cargo
+> publish --dry-run --locked` passing, and of the withdrawn release's rollback
+> only **GHCR `:latest`** still missing — the next real release restores it
+> (§4.556).
 >
-> **Against a pinned carrier, in the same rotation** (§4.546): the kernel carrier
-> is 14 % faster (14.167 against 12.197 Gbit/s) and pays for it on the tail (p99
-> 2.324 against 1.590 ms) and on cores (8.20 against 6.46), so under "latency,
-> then throughput, then CPU" no single carrier dominates the default. The pool's
-> **width** and its `4 -> 5 -> 6 -> 5 -> 6 -> 5` cycle are where the remaining
-> throughput went.
->
-> **What is still open.** The scheduler items in §4: a move needs four megabytes
-> and a full second, so a slow-and-small cell (`loss5@tunnel`) never triggers one
-> (§4 C's tail, §4 F); there is no continuous path-quality estimate (the rate and
-> retransmit rules ship off, each refuted by its own A/B); the pool's churn is
-> priced but not fixed. And the one that matters for a release: **a claim that
-> answers nothing while both ends read it as healthy** (§4.552, §4.553) — bounded
-> and repaired, **not explained**, which is why no long green run exists at a log
-> level that does not itself distort the measurement.
->
-> **Where the working record went.** The dated status log, the numbered rounds
-> §4.510-§4.534 and the open problems A, D, E, G, H, I are in
-> [`HANDOFF-archive.md`](HANDOFF-archive.md), numbers unchanged; the closed 1.0.0
-> exploration followed them on 2026-12-12 (§8). §4 keeps the live questions and
-> the decisions' current cost.
+> **Acceptance and the carrier trade** are §4 C's record and
+> [`docs/benchmarks.md`](docs/benchmarks.md)'s tables — the numbers live there and
+> not here: the move against its own kill switch, the same build pinned to the
+> kernel carrier, and the acceptance run, each with its measured floor beside it.
+> `just bench report` prints every one of them from the record.
 
 ## 1. Current state
 
 | fact | value |
 |---|---|
-| branch | `feat/v1.0.0`, clean tree, ahead of `main` by documentation commits only; **no `v1.0.0` tag** |
+| branch | `feat/v1.0.0`, clean tree, **code commits beyond `main`**: dependency majors, the `mhd` buffer read-back, the move's consent fix, the suite's log filter, three truncation fixes (§4.558, §4.559, §4.562) and three L3 rules (§4.552, §4.553); **no `v1.0.0` tag** |
 | pull request | **#9**, `feat/v1.0.0` -> `main`; the human merges it from the PR view, never an agent |
 | version / dialect | `1.0.0`; wire **6.0**, unreleased — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.0.0.json`, measured at `5e0f3d8`; `just bench gate` **PASS** without a baseline (a re-baseline release: the record is the next baseline) |
-| release notes | `## [1.0.0] - 2026-12-10`, exactly one dated section, `[Unreleased]` empty |
+| release record | `benches/records/results-bench-v1.0.0.json`, measured at `5e0f3d8`; `just bench gate` **PASS** without a baseline. **Stale relative to this tree** (`src`, `tests`, `Cargo.*` moved since), so the human's re-run replaces it before the tag |
+| release notes | **`## [1.0.0] - 2026-12-13` is the one dated section and `[Unreleased]` is empty** — the three §4.562 fixes and the bench-review corrections are folded in, and the section's date is provisional: it must be the day the tag is cut, so it moves with the human's re-tag (AGENTS.md §5). `pre-tag` does not check the day, so that is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
+| open, blocking the tag | **nothing in the code; two acts of the release ritual, both the human's.** The sweep has to be re-run on the release commit (the record describes a tree that no longer exists; it is the one line `just tag-check` fails, §7), then the merge and the tag. What is open *in the product* is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, GHCR `:latest`, three bench leftovers, and the scheduler gaps behind §4 B/C/F |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -158,21 +146,24 @@ Each is written as symptom → what is unknown → the next experiment → the
 pre-registered pass and rollback. **The pass and rollback criteria are fixed
 before the experiment runs**; a run that changes them afterwards is not evidence.
 
-Three questions are live: B, C and F below. C is the carrier scheduler's record,
-and it is now a summary: its first half was archived on 2026-12-10 into
-[`HANDOFF-archive.md`](HANDOFF-archive.md) §4.535, and its full text — the
-resolution, the acceptance run and the pinned-carrier rotation (§4.546) — went
-with the rest of the closed exploration on 2026-12-12. The closed and superseded open problems are
-also in the archive, each numbered as a new entry and summarised at the end of
-this section: the seal floor (was A), the first bulk cell (was D), the auto
-policy on an already-open workload (was E), the peers' own leg (was G), the
-first record under the standard (was H), the transparent-path recovery (was I)
-and its three follow-ups. The record of every question closed before this cycle
-(§4.1-§4.382, the mhd engine's development, the L3 cycle, the mux and carrier
-work) is in the archive with its numbers unchanged.
+Three questions are live: **B**, **C** and **F** below. C is the carrier
+scheduler's record: what it decides, what that decision cost, and the two policy
+questions still open on it.
 
-Current per-decision numbers live in `docs/benchmarks.md`; C carries the trade
-they were read in.
+**The numbered records §4.546-§4.562 closed, and on 2026-12-13 they moved to
+[`HANDOFF-archive.md`](HANDOFF-archive.md), numbers unchanged** — the scheduler's
+pinned-carrier rotation, the fixed-on-the-way list, the two truncation cycles
+(§4.558, §4.559, §4.562), the L3 claim's silence (§4.552, §4.553) and the two
+verification rounds (§4.560, §4.561). §4.556 stays here: one rollback item is
+still open. What each of them left behind is collected once below, in **Open
+threads**, so nothing closed is mistaken for live work. A reference to `§4.NNN`
+with no page named is in the archive once NNN is above §4.545, and in this file
+otherwise.
+
+The record of every question closed before this cycle (§4.1-§4.382, the mhd
+engine's development, the L3 cycle, the mux and carrier work) is in the archive
+with its numbers unchanged. Current per-decision numbers live in
+`docs/benchmarks.md`; C carries the trade they were read in.
 
 ### B. The soak's wedge is not reproducible
 
@@ -208,8 +199,10 @@ a drain point. The evidence in one line each:
 What is still allowed to change is a *prior* and the pool's width policy: no
 configuration key, no per-arm carrier field, no policy under a pin. The open
 candidate is a **policy** question, not a carrier one — the pool cycles
-`4 -> 5 -> 6 -> 5 -> 6 -> 5` inside one 63-second window and re-pairs each retired
-tunnel's streams (§4.546).
+`4 -> 5 -> 6 -> 5 -> 6 -> 5` inside one 63-second window, one size change per
+50 ms maintenance tick, and every one of those retirements takes an *empty*
+tunnel — no stream, no reserved open, no pinned peer — so the cycle costs the
+dials and not cut streams (§4.546, corrected 2026-12-13).
 
 ### F. The 5 %-loss tail cannot rank arms at this stage length
 
@@ -224,364 +217,67 @@ the distance between the third-worst samples of five draws from one distribution
 the earlier claim ("where packets are lost the product's tail is the tightest of the four") is withdrawn as one draw of three
 samples. What would reopen it: a stage long enough, or a probe concurrent enough, to put a thousand requests in the cell. That is a
 model change and belongs in the plan, not in a release.
+### Open threads (what the closed records left)
 
-### §4.546 The scheduler against a pinned carrier: what the 14 % is (2026-12-10)
+Five things are still open, and every one of them is someone's next experiment,
+not a defect nobody has named.
 
-Three arms in one rotation answer "should the pool have chosen the other carrier
-for this traffic in the first place": the shipping default, the **same build with
-`MOLEHILL_DATA_CARRIER=tcp`** (a forced carrier stands the policy down, so every
-stream rides the kernel carrier), and the default again as the run's A/A twin.
-`stage` / `cost` / `clean`, four rounds, `~/tmp/dec-clean.json`, fingerprint
-`702f3fdc011c03fb`.
+- **The L3 claim that goes silent: fix in, field confirmation pending.** Two
+  mechanisms are closed with tests that fail on the code before them (a retire
+  wait that could lose its only wake; a drain answer matched to the wrong ask),
+  and both marks a live lane carries are now bounded — a five-second re-arm on
+  the retire wait, a forty-five-second lease on the peer's drain. What is **not**
+  done is the field half: neither mechanism was reproduced on demand, so the next
+  sweep that hits it must confirm it. The instrument is in place and costs
+  nothing: `MOLEHILL_L3_STATS=1` splits `unclaimed` (no claim registers yet) from
+  `no_slot` (a registered claim whose members all refuse) and prints
+  `draining` / `peer_draining` on every member line
+  ([archive](HANDOFF-archive.md) §4.552, §4.553).
+- **A move's drain was seen to take twelve seconds** — one stripe's end arrived
+  ten seconds after its last frame, the move survived it, and what the delay
+  costs is latency, not correctness. Why is unmeasured
+  ([archive](HANDOFF-archive.md) §4.562, end of cause 3).
+- **GHCR `:latest` is still missing** from the withdrawn release's rollback; the
+  next real release restores it (§4.556 below).
+- **Three bench leftovers**, none in the release's path: the four `analysis.py`
+  verdict bugs (they affect `compare` and a baseline comparison, not the
+  single-round gate), the `udp-blast` probe's own ceiling (not in the `sweep`
+  profile), and the `frp` arm's default transport — decided, and documented on the
+  benchmarks page rather than reconfigured ([archive](HANDOFF-archive.md) §4.561).
+- **The scheduler gaps** are §4 B, C and F: a move needs volume and duration, so
+  a slow-and-small cell never triggers one; there is no continuous path-quality
+  estimate (two rules ship off, each refuted by its own A/B); and the pool's width
+  cycles `4 → 5 → 6 → 5 → 6 → 5` inside one 63-second window. Each has a measured
+  price and a pre-registered next experiment.
 
-| cell, `clean` | default | kernel pinned | A/A |
-|---|---|---|---|
-| throughput | 12.197 Gbit/s | **14.167** | 12.282 |
-| CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
-| interactive p99 | **1.590 ms** | 2.324 | 1.701 |
-| cores used (mean over the window) | **6.46** | 8.20 | 6.47 |
+### §4.556 The 1.0.0 release was withdrawn the same day, and two pieces of the rollback are still open (2026-12-12)
 
-The run's verdict is `directional`: each difference clears its materiality floor
-and its interval excludes zero, but four rounds cannot reach the significance this
-scatter needs (p 0.125 against alpha_eff 0.125). Pinning is 14 % faster and pays
-46 % on the tail and 27 % on cores; against the datagram carrier alone (kill-switch
-arm, 8.470 Gbit/s, p99 1.718 ms) the default is ahead on both axes at once.
+`v1.0.0` was tagged and published at 05:47 UTC on 2026-12-12 and withdrawn within
+hours at the human's request. What is **done**: the GitHub Release, the tag (locally
+and on the remote) and all ten GHCR versions are deleted, and the pre-delete backup
+exists as `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs
+snapshot under `~/tmp/`. The full account, including why `main`'s rewind is a
+human's choice rather than a hook to bypass, is in `HANDOFF-archive.md` §4.556, and
+the procedure it produced is now the "Withdrawing a published release" section of
+[`docs/release.md`](docs/release.md).
 
-`mhd` is not the explanation: in one 63-second window `clean` moved 93 GB, of
-which the datagram lanes carried 0.7 GB, and at `loss1@tunnel` 8.8 MB of 24.5 GB
-while re-sending 57 % and 61 % of their datagrams. The window's detail — per-tunnel
-byte counts, the pool's growth cycle, both legs' windows — is
-`HANDOFF-archive.md`, "Former §4.546".
+What is still open, both operational and both the human's:
 
-### §4.547-§4.551 Fixed on the way here, in one place
-
-Five entries, each with its full text in `HANDOFF-archive.md` under "The 1.0.0
-line's closed exploration":
-
-- **§4.547 the interop matrix could not start the released binary** — a test that
-  wrote one config for both sides, so the previous release's binary refused a key
-  the new one had renamed. Fixed by writing each side its own.
-- **§4.548 the l3 arm's bulk holes (a rebuild storm)** — `offered` unreported read
-  as silence, so a claim rebuilt itself repeatedly; and a hole nothing repaired
-  held a reader. Fixed: no report is not silence, the budget is 30 s, the silence
-  paths share one rebuild cooldown, and the verdict is logged at `DEBUG`.
-- **§4.549 a rebuilt claim lost its lane to the allocator** — its emptiness is an
-  artefact of the rebuild, so it is not a donor for 30 s (`ClaimLoad::fresh`).
-- **§4.550 the 2026-12-11 sweep died in the instrument** — a failed sample is
-  retried with a **fresh sink**, a harness-bound timeout counts as the
-  instrument's, and a probe that times out is "not ready yet".
-- **§4.551 SIGKILLed samples were the container's page cache** — the run's own
-  artifacts pin the group's `memory.max`, and the largest process dies; the recipe
-  now releases the page cache at **every stage** and every arm
-  (`bench/src/bench/utils/pressure.py`), and a signalled sample writes `kill.txt`
-  (the signal, the cgroup's `memory.events`, the parent's pid) so the next kill
-  names its killer.
-
-### §4.552 The l3 refusal: a claim that answers nothing while both ends read it as healthy (2026-12-11, mitigated; mechanism open)
-
-The 2026-12-11 sweep lost two of the l3 arm's eighteen stages to `unable to
-connect to server` — 135 s of connect timeouts each, while the same stages'
-interactive, datagram and churn series ran normally. Read from the artifacts, it
-is one contiguous **5 min 45 s** outage of one claim (`10.99.0.1:2402`), which
-recovered at an unrelated rebuild at `07:12:46`:
-
-```
-stage            sample window        bulk sample
-rate100_shallow  07:03:57 → 07:06:00  exit 0
-loss1_rate100    07:07:01 → 07:09:17  exit 1   <- first timeout
-jitter           07:10:19 → 07:12:34  exit 1   <- still failing
-rtt100@tunnel    07:12:45 → 07:14:52  exit 0   <- recovered
-```
-
-Three readings narrowed it, and each is a fact about *invisibility*:
-
-1. the visitor's SYN was **blackholed, not refused** (`Connection timed out`);
-2. the tool knew nothing for five minutes: the client logged one line in the whole
-   window, a lane handed from the bulk claim to the interactive one at exactly the
-   stage boundary, then silence until the rebuild;
-3. the repairs for the earlier stalls stayed silent, because the allocator's
-   snapshot read the claim as healthy — one lane held, no flows, no shortfall.
-
-The short diagnostic that holds those two conditions (`--profile l3-shaped`) ran
-twice, **green every cell**: the shapes are the surface, not the cause.
-
-**What the next run established, and what it did not.** The same schedule with
-both daemons at `RUST_LOG=molehill=debug` did *not* reproduce the outage, and it
-ruled out the first explanation: the 25 500 `l3 frame dropped with no lane` lines
-are all `lane_absent=false` — the lane present and its queue full — which is the
-hub's 128-batch queue working as designed on healthy bulk stages. What it *did*
-establish is the state the outage needs: a carrier lane that holds **1.2 GB** and
-puts no stream packet on the wire for **19 s** (`none_reason="no eligible
-stream"`), and one that starves for **67 s** while a single stream shows
-**14 167 453** retransmissions and the application's last 13 KiB never reaches the
-wire. Both accept writes and answer keepalives throughout, so every signal the
-claim has says "healthy".
-
-Two invariants now hold whatever the mechanism was (§4.555's commit `76e4225`):
-
-1. **`mhd` ends a lane whose acknowledged byte prefix has not moved for fifteen
-   seconds** while it holds bytes (`STALL_DEAD_AFTER`), so the pool replaces it.
-   The *prefix*, not "nothing was sent": the 67 s lane was emitting repairs the
-   whole time. Blocked on the peer's credit is excluded — that is the far end's
-   reader and a fresh lane inherits it. Fifteen is above the twelve this carrier
-   has been measured to recover a real stall in, below the twenty after which the
-   peer is called gone (which it cannot be: it answers keepalives). In the run
-   that measured it, one lane passed fifteen seconds and no other reached 204 ms.
-2. **The claim's silence verdict counts refused frames**, not only accepted ones:
-   `fed` stops moving exactly while a full queue refuses, so the verdict could not
-   be reached in the state it exists for.
-
-### §4.553 The claim that answers nothing reproduces at debug, and the diagnostic's rate is not the sweep's (2026-12-11, open)
-
-A second and third diagnostic run of the release timeline (`--profile full
---scenarios timeline --arms l3`, both daemons at debug, one round) lost cells in
-**five of eighteen** stages on the third: `loss5`, `rate20`, `mtu1280@tunnel`,
-`rate100_shallow@tunnel` and an instrument death on `jitter`. Four facts from it:
-
-- the per-frame trace settles what the failure is not: claim 2402 carried **10,
-  2, 0** frames a minute through `loss5` and **18, 2, 6** through `rate20`,
-  against **640 324** in the stage before and **132 512-331 439** after — so the
-  claim carried nothing at all for two minutes and then resumed, rather than
-  serving what it held and refusing the rest;
-- `l3 device frame unclaimed` fired **25** times for that claim in the whole run,
-  not the thousands a refusal would produce; no TUN reader died; no drain was in
-  force;
-- the two errors name the two halves: `unable to connect to server` (the control
-  connection timing out) and `unable to connect stream` (control established,
-  data stream timing out), and both ends placed only **three** of the five
-  connections an `iperf3 -P 4` run opens, in equal number.
-
-**The rate is not a measurement.** That run took 1 h 47 m against the schedule's
-~55 min, and the per-stage cache release fired with the group at **13 311 MiB of
-13 312** by its last stage: `RUST_LOG=molehill=debug` writes ~500 MB a stage,
-which is more than the container absorbs between stages. A daemon starved by its
-own logging is a different experiment from the one the sweep runs, so **five of
-eighteen may not be quoted as a failure rate** — the INFO-level sweep's two are
-the number, and the current build has none.
-
-**The instrument for the next attempt exists already and costs nothing.**
-`spawn_stats_reporter` prints, once a second at **`INFO`** and gated only on
-`MOLEHILL_MHD_STATS=1`, the per-end `forwarded` and
-`dropped(not_ip, malformed, unclaimed, no_channel)`, the read/write/queue gaps and
-the offered rate. Run the eighteen-stage diagnostic at that setting and the column
-that stops names the owner: `malformed` climbing is a frame that never parsed;
-`unclaimed` is no live slot or no claim in the table; `no_channel` with
-`lane_absent=false` is the lane's queue; `forwarded` frozen while
-`offered_per_s > 0` is read-and-lost inside; a large `read_gap_max_ms` is the
-device no longer handing frames over, and the owner is the kernel or the routing
-rather than this tool. The command is §7's, with `--binary ~/tmp/arm-l3-stats`.
-
-### §4.554 The release sweep's l3 arm is clean, and the old record's holes are gone (2026-12-11)
-
-The release sweep (`--profile sweep`, INFO, six arms, measured at
-`v0.11.2-244-g5e0f3d8`) ran its `l3` arm to **29 of 29 cells green**: the eighteen
-stages, the drift cell, nine capacity cells and half-close. The number that
-matters is not "green" but that **every stage carried a throughput sample**, which
-the previous record's l3 arm could not say:
-
-| cell | old record (`b7a8f59`) | this run (`5e0f3d8`) |
-|---|---|---|
-| `loss5@tunnel` | **no sample** | 0.01 Gbit/s |
-| `udp_throttled@tunnel` | **no sample** | 22.45 Gbit/s |
-| `udp_rtt_p99_ms` available | 2 of 18 stages | 16 of 18 stages |
-| stages with a bulk sample | 16 of 18 | **18 of 18** |
-
-**One cell used the one retry the method allows**: `udp_throttled@tunnel`'s first
-attempt hit the harness bound at 286 s and its post-failure dial probe answered
-nothing; the retry carried 22.45 Gbit/s at 0 % UDP loss and p99 4.0 ms, and
-`retried_after` keeps the first reason in the cell's evidence. One retried cell in
-eighteen stages is a weaker claim than none and is reported as such.
-
-**The four short l3 diagnostics are green on the release binary** (`l3-stall` 5/5,
-`l3-pair` 8/8, `l3-jitter` 5/5, `l3-shaped` 5/5, INFO, one round each). They are
-the profiles this defect's history was built on, so this is the regression check,
-not a second measurement.
-
-**What this does not settle**: §4.552's mechanism. Three readings survive — the two
-repairs above, the earlier ones (`379141d`, `6a74e3b`), or the alignment being
-rarer than one sweep — and one INFO run cannot separate them.
-
-### §4.555 Four release-tooling defects, all fixed (2026-12-11 .. 2026-12-12)
-
-Publishing 1.0.0 failed four times before it produced a release, each failure a
-defect in this repository rather than in the product. Full texts are in
-`HANDOFF-archive.md`; the fixes are in the tree and the reasons are worth carrying:
-
-1. **the changelog extractor raced its own reader.** `githooks/changelog-notes`
-   piped the CHANGELOG into an `awk` that stops at the end of the section; the
-   writer's EPIPE is a failed pipeline under `pipefail`, and whether it happens
-   depends only on how much the pipe buffer absorbed — it passed locally and
-   failed on the runner. **No `awk` in that file is fed through a pipe now**
-   (here-strings, so an early `exit` truncates a string). A local pass of a hook
-   proves nothing about a runner when the hook has a short-lived reader.
-2. **the macOS arm64 second attempt never fired.** A stranded job reports
-   `cancelled` on itself and `skipped` to its dependants; the leg accepted only
-   the first spelling. It now accepts both.
-3. **the publish jobs ran only when the arm64 retry ran.** A job with `needs` gets
-   the implicit `success()` over every **transitive** need, so a skipped retry leg
-   silently skipped `Create GitHub Release`, `Publish to GHCR` and
-   `Publish to crates.io` — a release whose arm64 build worked first time
-   published nothing. All three now say `if: always() && needs.artifacts.result ==
-   'success'`, and `every artifact built` echoes `toJSON(needs)`.
-4. **the crates.io lookup sent no `User-Agent`.** crates.io answers 403 to an API
-   request that does not identify itself (verified: 403 bare, 404 with one), so
-   the step whose job is to ask before publishing could never succeed.
-
-### §4.556 The 1.0.0 release was withdrawn the same day, and half the rollback is blocked (2026-12-12, open)
-
-`v1.0.0` was tagged on `6034bbe` and published at **05:47 UTC**: the GitHub
-Release with eleven assets (ten platform archives plus `SHA256SUMS`) and the GHCR
-image. Within hours the human asked for a **full rollback** — main rewind, tag,
-GitHub Release, GHCR package. What that came to:
-
-| step | state |
+| item | state |
 |---|---|
-| GitHub Release | **deleted** (`gh release delete v1.0.0`; the release list shows v0.11.2 as latest again) |
-| tag `v1.0.0` | **deleted** locally and on the remote (the deletion push ran the full chain) |
-| local backup | branch `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs snapshot under `~/tmp/`, taken **before** anything was removed |
-| crates.io | never published (`cargo publish` was refused with `403 Forbidden: authentication failed`; `CRATES_IO_API_TOKEN` is stale) |
-| **`main` rewind** | **blocked** — see below |
-| **GHCR package versions** | **deleted** (ten versions from the two attempts; see below) |
+| `CRATES_IO_API_TOKEN` | **renewed and configured (2026-12-12).** The owner registered a new token; it is now the repository secret (updated 13:33 UTC) and it authenticates against this crate — an authorised call that cannot change state answers `404` ("no version 0.0.0") rather than `403`, which is how `docs/release.md` says a replaced token is checked without publishing. crates.io still has only 0.11.2, so the first real publish of 1.0.0 is the proof that its `publish-new` scope is there |
+| GHCR `:latest` | **unset** — it rode the deleted 1.0.0 version, `v0.11.2`'s version never carried it, and the packages API cannot re-point a tag; it returns with the next real release |
+### Archive pointers
 
-**Why the rewind is blocked, and why it should not be forced.** The pre-merge main
-was `663c972`, and `cargo audit` on *that* tree reports **5 vulnerabilities**:
-RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3), RUSTSEC-2026-0626 (`snow` 0.10.0)
-and RUSTSEC-2026-0649/0650/0659 (`serde_json` 1.0.154) — every one of them fixed
-by this release's dependency work, which is why the *current* tree audits clean.
-`git push --force-with-lease origin main 663c972` was refused by
-`githooks/pre-push` for exactly that reason: it would put five known advisories
-back on main. Bypassing takes `--no-verify`, which `AGENTS.md` §4 forbids, so the
-choice is the human's and it has three shapes: keep main merged (the branch tip,
-no tag, no release), rewind **and** backport the dependency bumps so main is not
-vulnerable, or rewind with an explicit waiver. Nothing else about the tree differs
-between them.
-
-**How the final merge is to be done (asked 2026-12-12).** Yes — "the branch's
-content wins" needs neither a force-push nor `--no-verify`: make the merge
-commit's tree the branch's tree.
-
-```sh
-git checkout main
-git merge --no-commit --no-ff feat/v1.0.0 || true
-git checkout feat/v1.0.0 -- .        # the branch's tree, wholesale
-git commit -m "Merge branch 'feat/v1.0.0': the 1.0.0 line"
-```
-
-Three variants, and the difference is what happens to anything main picked up in
-the meantime:
-
-- **take the branch's tree** (above): main's interim commits stay in history but
-  vanish from the content. A security patch merged to main meanwhile is silently
-  dropped — that is the cost of a true overwrite.
-- **merge main into the branch first, then let main fast-forward**: every file
-  the branch touched is the branch's, and nothing on main is lost. Prefer this
-  whenever main has moved.
-- **rebase the branch onto main, then fast-forward**: same content, cleaner
-  history, but it rewrites commits that are already pushed.
-
-Today the question is moot: `main` is an **ancestor** of `feat/v1.0.0` and has no
-commit the branch lacks, so the merge is a fast-forward and there is nothing to
-overwrite. The policy only bites if main moves before the final merge.
-
-**The GHCR versions, and what deleting them cost.** The two attempts left **ten**
-versions in `ghcr.io/niyueee/molehill` (each was a multi-arch index plus its four
-platform manifests), of which only the index carried tags; all ten were created
-2026-12-12 and all ten are now deleted, with `v0.11.2` and older untouched. The
-`gh` token had no `read:packages`/`delete:packages`, so the owner ran
-`gh auth refresh -h github.com -s read:packages,delete:packages` through the device
-flow first. **One side effect: `latest` is now unset.** `release.yml` pushes
-`latest` beside the ref tag, so the 1.0.0 push had moved `latest` onto the version
-that was just removed; v0.11.2's own version only ever carried `v0.11.2`, and the
-packages API cannot re-point a tag onto an existing version. `latest` comes back
-with the next real release, or with a manifest copy pushed by a token that also
-has `write:packages` — neither is worth doing for a withdrawn release.
-
-### §4.557 Every dependency moved to its newest release, majors included (2026-12-12)
-
-The tree had 17 root dependencies with a compatible update available, three of them
-behind a **major** (`notify` 8, `parking_lot` 0.12, `nix` 0.31), and the lockfile
-still pinned `ecdsa 0.17.0` — yanked upstream, and the only thing `cargo audit`
-had to say. The human's instruction was to leave no technical debt, so all of it
-moved in one pass, and the whole chain re-verified:
-
-| surface | before → after |
-|---|---|
-| Rust roots | `backon` 1.6→1.7, `pin-project` 1.1.13→1.2.0, `tun-rs` 2.8.12→2.8.21, `vergen`/`vergen-gitcl` 10.0.2→10.1.0, `libc` 0.2.189→0.2.191, `nix` 0.31.3→**0.32.0**, `notify` 8.2→**9.0**, `parking_lot` 0.12.5→**0.13.0**; the rest of the graph (`tokio` 1.54.2, `clap` 4.6.10, `anyhow` 1.0.105, `rand` 0.10.5, …) moved inside its requirements |
-| lockfile | `ecdsa` 0.17.0 → **0.17.1** (not yanked), `chacha20` 0.10.2, `wit-bindgen` and the `windows_*` 0.53 tail pruned |
-| `deny.toml` | the `chacha20@0.10.1` advisory waiver **deleted** — it had gone stale (`yanked-not-detected` on every run: the tree resolves 0.10.2, which is not yanked); `BSL-1.0` **allowed**, because `notify` 9 brings `xxhash-rust` 0.8.21 under it (permissive, OSI-approved, GPL-compatible, notice-only obligation) |
-| bench python | `uv lock --upgrade`: `numpy` 2.5.5, `matplotlib`'s `python-dateutil` 4.0.0 (+`tzdata`, −`six`), 18 packages, lock consistent |
-| GitHub Actions | 10 pins refreshed by SHA to their newest release — `upload-artifact` v7.0.2, `download-artifact` v8.0.2, `rust-cache` v2.9.3, **`setup-uv` v5 → v10.4.2**, `install-action` v2.91.0, the three `docker/*` v7.4.0/v4.8.0/v4.4.1, `ghaction-upx` v4.1.0, and `dtolnay/rust-toolchain` to the current `stable` head; `checkout` v7.0.1 and `setup-just` v4 were already newest |
-
-**Why this is safe to claim.** `just check` green end to end (three clippy passes,
-the serial suite, audit, deny, outdated, ruff, pyright, the bench selfcheck),
-`just powerset` green (**every feature combination**, which is where a major bump
-usually bites), `just interop` 3 of 3, and **`just l3-accept` 16 PASS / 0 FAIL** —
-the last one matters because `nix` and `tun-rs` are exactly the TUN and socket-option
-path it exercises. `cargo outdated --root-deps-only` now prints "All dependencies
-are up to date"; `cargo audit` has nothing to report; `cargo deny check` is
-`advisories ok, bans ok, licenses ok, sources ok` with only duplicate-version
-warnings (`multiple-versions = "warn"`, informational).
-
-**What it costs the release.** `Cargo.lock`, `Cargo.toml` and `deny.toml` are all
-inside the set `githooks/pre-tag` compares against the record's revision, so the
-sweep the human is about to re-run **must** be measured on this commit or later —
-the same caveat the two doc-side commits carried. No behaviour changed: no public
-API, no default, no wire byte. `notify` 9 changed its own internals (`xxhash-rust`)
-and `nix` 0.32 its feature names, not this crate's calls.
-
-### Archive pointers (the text is in `HANDOFF-archive.md`; numbers continue the record)
-
-- **The 1.0.0 line's closed exploration (moved 2026-12-12).** Everything §3 and
-  §4 no longer carry: the superseded `c8b8e6f` baseline, **§4 C** in full, the
-  whole of **§4.546**, **§4.547-§4.551**, **§4.555** and §5's plan history. Read
-  it there before re-deriving anything.
-- **§4.535 — former §4 C, first half (2026-12-06 to 2026-12-08).** The 19 % drift
-  of the pre-move policy; the bounded wedge and the picker defect it exposed; the
-  bulk-free tunnel a conversational open now prefers; the scheduler line closed
-  out by four measurements, none of which beat the default; the 2026-12-07
-  acceptance record; the peer-driven drain, reverted; the instrument work that
-  followed. Verdict: no change to the *choice* could be proved to pay.
-- **§4.536 — former §4 A, the seal floor (historical).** The lane cipher costs
-  **0.78 s** of CPU per carried Gbit where the record layer's 32 KiB records cost
-  **0.51**, and on a clean path that is the whole of mhd's **79 %** of the kernel
-  carrier's bulk; every namable cause was measured and dismissed, leaving context
-  (an opening: a seal on its own task, pass under 0.6 s/Gbit). Not worth a round
-  on this tree — `mhd` carries the tail, not the bytes.
-- **§4.537 — former §4 D, the first bulk cell (62 %).** On the plan's two-cell
-  criterion the automatic session read **62 %** of the kernel carrier in
-  `bulk-1` and **81 %** in `bulk-n`, because the class arrives after the streams
-  opened and a running stream was never moved. The decision recorded was **no
-  prior**. Superseded by the move in C's second half.
-- **§4.538 — former §4 E, the automatic policy on an already-open workload.** It
-  converged end to end (three "adding one tunnel on the short carrier", one "the
-  mix converged", 36 and 31 placements, no fallbacks) and changed nothing, for
-  D's reason. Superseded by the move.
-- **§4.539 — former §4 G, the peers' own leg.** Every staged table put the
-  impairment on the **visitor** leg, the hop no tool owns, so the shaped stages
-  tied; `--condition-leg tunnel` moved the same condition onto the hop the tool
-  does own and the ranking changed with the leg. It leaves the criterion the
-  benchmarks page now applies to such a table.
-- **§4.540 — former §4 H, the first record under the 定型 bench, and its merge
-  checklist.** Superseded by `p3330`, the installed release record; kept for the
-  method change and the publishing incident.
-- **§4.541 — former §4 I, the transparent-path recovery thread, closed by
-  `p3330`.** A six-arm release run was red on the gate with **13** failures, all
-  `l3`; the thread ends with the transparent path trusted again.
-- **§4.542 — former §4 I.1, the release run after the fix and its four
-  papercuts (2026-11-26).** All four closed and pinned by checks on the harness;
-  the release path still waited on the product fix the run exposed.
-- **§4.543 — former §4 I.2, the wandering wedge as one defect (2026-11-29).** A
-  lane's backlog outliving the path it was measured on, then two kept fixes (the
-  mix target debounced for 500 ms, a rebuilt service ignoring drop reports for
-  two seconds), then a green `p3330`.
-- **§4.544 — former §4 I.3, the advisory that blocked the release gate
-  (resolved 2026-11-30).** `RUSTSEC-2026-0620` failed `just check`, and therefore
-  the push; the entry lists the three paths a human could choose.
-- **§4.545 — former §1, the cost gate of 2026-10-27 and the release-state table
-  of 2026-12-03.** The only `cpu_s_per_gbit` measurement of the pre-swap tree
-  (§5's phase 6 is judged on that metric), plus the long form of the plan-file
-  authority rule, which §1 now states in three lines.
-
+The numbered records this page has moved — the closed questions A, D, E, G, H,
+I, the 1.0.0 exploration, the dependency pass, the release-tooling entries, and
+on 2026-12-13 the truncation and L3 cycle (§4.546-§4.562, §4.556 excepted) —
+are in [`HANDOFF-archive.md`](HANDOFF-archive.md) with their numbers unchanged:
+§4.1-§4.545 under the topics in §8, §4.546-§4.562 under "The truncation cycle
+and the L3 claim: closed records". Each moved record says what it settled; none
+of them is open work. Read the archive's Contents before re-deriving anything: a
+question that looks new is very likely one that closed with a measurement
+already in it.
 
 ## 5. Architecture decisions
 
@@ -656,12 +352,14 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 - `sudo -n env MOLEHILL_MHD_STATS=1 just bench run --profile sweep --out ~/tmp/<name>.json --force`
   — the full sweep, six arms, ~5 hours at scale 1. `just bench gate <file>` judges
   it; add `--baseline <record>` for the regression half.
-- **A diagnostic of the l3 arm** — one hour, and the one this project's open
-  defect is measured with:
+- **A diagnostic of the l3 arm** — about an hour, and the instrument the L3
+  record asks the next sweep to use:
   `just bench run --profile full --scenarios timeline --arms l3 --rounds 1 --warmup-rounds 0 --no-aa --binary ~/tmp/arm-l3-stats --out ~/tmp/l3.json --force`,
   where that wrapper is `exec env MOLEHILL_MHD_STATS=1 target/release/molehill "$@"`.
   `MOLEHILL_MHD_STATS=1` prints the per-end drop breakdown once a second at
-  **`INFO`** and costs nothing measurable (§4.553). For a *trace* instead, use
+  **`INFO`** and costs nothing measurable; `unclaimed` / `no_slot` and the
+  per-member `draining` / `peer_draining` flags are what name a stuck
+  retirement (§4.553, archive). For a *trace* instead, use
   `RUST_LOG=molehill=debug` — knowing that it writes ~500 MB a stage and that a
   daemon starved by its own logging is not the same experiment.
 - `just interop`, `just l3-accept` — dialect refusal and the L3 acceptance run.
@@ -670,12 +368,21 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. Measured at `5e0f3d8`; every later commit is docs, assets, records, workflows or hooks |
-| `just check` | **green** on `feat/v1.0.0` at this commit |
-| `just tag-check` | **no `v1.0.0` tag exists**, by the human's decision on 2026-12-12 (§4.556) |
-| `just interop` | **3 of 3** on this tree |
+| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured at `5e0f3d8`, and **`src`, `tests` and `Cargo.*` have moved since**, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
+| `just check` | **green** on `feat/v1.0.0` at this commit, with the four new tests in it (two truncation, two L3 drain): 481 lib tests, all eleven test binaries, `integration_test` 24 of 24 |
+| `just tag-check` | **fails one line only, by design**: the record was measured at `v0.11.2-244-g5e0f3d8` and `src`, `tests` and `Cargo.*` moved since, so the review refuses the tag until the sweep is re-run on the release commit. The notes are folded (`[Unreleased]` empty, one dated section), the working tree is clean, and **no `v1.0.0` tag exists** (§4.556) |
+| `just interop` | **3 of 3** on this tree (archive §4.560) |
+| `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 131 files and compiles (archive §4.560) |
 
 **Host and harness traps (each cost real time)**
+
+- **The local chain does not build CI's feature legs.** `just check` compiles the
+  test targets with default features only and `just powerset` checks the *library*
+  across combinations, so a `#[cfg]` mistake inside a test file survives both and
+  fails in CI's matrix. After touching cfg-gated test code, build the legs by hand:
+  `cargo test --tests --no-default-features --features server,client,noise,hot-reload,multiplex --no-run`
+  and `--features server,client,transparent`. Two commits on 2026-12-12 were red for
+  exactly this (`cannot find function … in crate`).
 
 - **Fixed ports.** The integration test binds 2333/2334. A killed test leaves its
   binary alive holding them, and every later run fails at startup with
@@ -708,6 +415,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | topic | what is there |
 |---|---|
+| **The truncation cycle and the L3 claim** (moved 2026-12-13) | §4.546-§4.562 with their numbers unchanged: the scheduler's pinned-carrier rotation, the three truncation fixes of §4.558/§4.559/§4.562, the L3 claim's silence and the two mechanisms behind it (§4.552/§4.553), the two verification rounds (§4.560/§4.561) and the fixed-on-the-way list (§4.547-§4.551) |
 | **The 1.0.0 line's closed exploration** (2026-12-12) | the superseded `c8b8e6f` baseline; **§4 C** in full (the carrier choice and the move at a drain point); **§4.546** in full (the three-arm pinned-carrier run and the pool's windows); **§4.547-§4.551** (the interop fix, the two l3 fixes, the instrument and page-cache incidents); **§4.555** in full (the four release-tooling defects); and **§5's** plan history — D0-D5, the 2026-11-06 order and the reading list |
 | The transparent-L3 cycle | closed records from the L3 work, including the three fixes measurement refused |
 | Carrier evolution | the mhd carrier's design history: lanes, pool, striping, sealing, the stride metric |

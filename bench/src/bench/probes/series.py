@@ -217,9 +217,13 @@ def run_churn(target: tuple, args) -> None:
         # The same split the interactive mode states, because a visitor's setup is
         # what the TCP comparison is made of and it is not one number: `connect_ms`
         # is everything up to the request leaving, `echo_ms` the wait for the reply.
-        if split is None:
-            emit("setup_ms", total)
-        else:
+        #
+        # **A failed attempt emits no `setup_ms`.** `ping` has already emitted its
+        # own `error`, and the elapsed time of a dial that timed out is not a
+        # connection: counting it made `churn_per_s` ("connections established per
+        # second") rise on the stages whose connections were failing, and put a
+        # five-second value into the `churn_setup` tail.
+        if split is not None:
             emit("setup_ms", total, connect_ms=split[0], echo_ms=split[1])
         next_at += period
         left = next_at - time.perf_counter()
