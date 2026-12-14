@@ -92,7 +92,7 @@ public_key = "{NOISE_CLIENT_PUBLIC}"
 #: The client half: its own private key and the server's public key. The
 #: control channel is always KK; the data planes follow `data_enable`.
 #:
-#: **`data_enable` is an arm parameter, not a constant** (`HANDOFF.md` §4.105).
+#: **`data_enable` is an arm parameter, not a constant** (`HANDOFF-archive.md` §4.105).
 #: The product's default is `false` — a plain data plane, one Noise handshake per
 #: *control* session and none per data stream — and every arm here used to write
 #: `true`, so the published numbers described a data plane a default deployment
@@ -649,7 +649,7 @@ class Topology:
             # cache makes the *first* attempt slower than the five-second bound —
             # measured 2026-12-11: the sweep died on the first arm with
             # `TimeoutExpired` from this very call, because the recipe had just
-            # dropped the cache (`HANDOFF.md` §4.551). The retry re-pages it.
+            # dropped the cache (`HANDOFF-archive.md` §4.551). The retry re-pages it.
             try:
                 r = run(
                     self.ns_argv(VIS_NS, [sys.executable, "-c", code, host, str(port)]),

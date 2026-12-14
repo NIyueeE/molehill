@@ -153,7 +153,7 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
   目录是 `l3`(产品默认,每条认领一条车道)与 `l3-budget10`(各认领共享的 carrier 预算
   ——L3 拓扑有五条认领,于是十条车道起始为每条两条,分配器会把空闲的那些集中到正在承
   载流量的认领上);而 `l4-mux1` 已不在目录中——"两条隧道池上的单条流"对应单流场景下的
-  `l4-mux2`(见 [HANDOFF.md](../HANDOFF.md)「The mux×1 gap, measured before
+  `l4-mux2`(见 [HANDOFF-archive.md](../HANDOFF-archive.md)「The mux×1 gap, measured before
   touching it」)。
 
 - **一个指标只在代码里定义一次。** 单位、方向、它作为比值时所用的分母、能够
@@ -845,7 +845,7 @@ sudo -n just bench --arm id=l3-deep,txqueuelen=20000
   三轮 readiness 探针在整整 30 秒内连不上暴露端口),L3 臂一次都没有。这究竟是架构本身
   (每连接状态,或者一条访客连接在 L4 上多花的临时端口)、还是 harness 的问题(探针报零
   却不说为什么),正是这个场景能够给两种架构排序之前必须查清的事——探针必须先记录
-  连接**为什么**失败,它的速率才值得引用。这一模式作为未决线索记在 HANDOFF.md,不是
+  连接**为什么**失败,它的速率才值得引用。这一模式作为未决线索记在 HANDOFF-archive.md,不是
   结论。
 
    *(2026-10-12 更新:原因已查明——见下文历史注记。探针现在会统计失败的连接
@@ -864,12 +864,12 @@ sudo -n just bench --arm id=l3-deep,txqueuelen=20000
   `recvmsg` 就取回整段，所以"一次调用只取一个报文"的代价在其中永远不出现。而一次一个
   1 349 字节数据报的路径没有合并：2026-11-08 那种形状单向丢了 97%，而 `bulk-n` 在修复前
   后都读到 15.0 Gbit/s（throughput −0.4%，A/A 抖动 4.9%）——见
-  [HANDOFF.md](../HANDOFF.md) §4.117。所以 bulk 格子给不了这类缺陷的定价，而一个按那种
+  [HANDOFF-archive.md](../HANDOFF-archive.md) §4.117。所以 bulk 格子给不了这类缺陷的定价，而一个按那种
   转发器形状写入的格子目前还不存在。
 
 - **重排窗口（RACK）一类改动。** RACK 需要"更晚的包被确认"才能定锚，而没有任何格子把每条流的
   在飞包维持在 2–3 个：多流格子比三包阈值更深、阈值会先判损，单流格子丢的往往是 flight 里最后一个
-  包、后面没有可锚的东西。两者在 2026-11-08 都测成零结果（见 [HANDOFF.md](../HANDOFF.md) §4.125），
+  包、后面没有可锚的东西。两者在 2026-11-08 都测成零结果（见 [HANDOFF-archive.md](../HANDOFF-archive.md) §4.125），
   改动已回退；所以重排窗口的声明需要一个模型目前还没有的格子。
 
 - **carrier 微基准不能直接当作跨工具 claim。** clean loopback 格子上,mhd 的往返约
@@ -880,7 +880,7 @@ sudo -n just bench --arm id=l3-deep,txqueuelen=20000
   每流恢复、跨流无队头阻塞、可选 datagram 语义——由那些表测量(见
   [「mhd 在哪里赢」](#mhd-在哪里赢在哪里输-2026-11-19)),其中每个臂都是 molehill。
   发布 sweep 的隧道腿表比较的是完整工具路径,并没有在每个工具内部隔离出同一个
-  carrier;重排窗口格子也不存在。见 [HANDOFF.md](../HANDOFF.md) §4.134 与 §4.145。
+  carrier;重排窗口格子也不存在。见 [HANDOFF-archive.md](../HANDOFF-archive.md) §4.134 与 §4.145。
 
 - **发布日程之外的损伤下,工具自己的传输。** 已发布的隧道腿表覆盖服务端与客户端
   之间那一跳上声明的 `@tunnel` 阶段。别的条件或腿需要专门跑一轮;访客腿表量的不是
@@ -1424,7 +1424,7 @@ materiality 10%、符号一致 1.0,并且越过本轮 A/A 地板)。同样比较
 里。复现用的是**臂**而不是另外构建的二进制:目录里就有 `l3-budget10`(开着出借)与
 `l3-budget10-nolend`(同一拓扑、同一个二进制,只是 `[transparent.data].lend = false`),
 所以 `just bench run --arms l3-budget10,l3-budget10-nolend --condition rtt100
---condition-leg tunnel` 就是全部实验;完整记录在 `HANDOFF.md`。
+--condition-leg tunnel` 就是全部实验;完整记录在 `HANDOFF-archive.md`。
 
 **给多路复用开销做归因。** 上面 L4 各行说明多路复用要花多少(池上单条流大约只有独占连接的一半吞吐,而每字节 CPU 约为两倍);这些 CPU 去了哪里,由 `bench/src/bench/utils/mux/gap_profile.sh` 回答:它用 `perf` 在一条 iperf3 流穿过一条隧道时同时采样两端守护进程,并按守护进程打印最热的符号。本机上的形态是:**约 35% 在内核、约 15% 在 libc 的内存例程、mux 自己的 Rust 代码每个符号只有几个百分点**——每个叶子都很小,总量落在「每字节要拷贝几次、要几次系统调用」上,而不是某个热点函数。这与下文 TUN 路径得到的结论一致,也正是候选方案都是结构性的原因(一个包被拷贝几次、一次成帧写入多大),而不是去优化某个函数。
 

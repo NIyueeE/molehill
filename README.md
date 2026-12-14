@@ -283,7 +283,7 @@ decision — see [AGENTS.md](./AGENTS.md) §3):
 - [Internals](./docs/internals.md) — how control/data channels work
 - [Contributing](./CONTRIBUTING.md) — setup and workflow
 - [Security](./SECURITY.md) — reporting vulnerabilities
-- [`HANDOFF.md`](./HANDOFF.md) — current working state; planned work and future design documents
+- [`HANDOFF.md`](./HANDOFF.md) — the current working state and the open threads; the closed records are in [`HANDOFF-archive.md`](./HANDOFF-archive.md)
 
 ## Development
 

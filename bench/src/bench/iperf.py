@@ -14,7 +14,7 @@ conventions in it are what several numbers mean:
 * a **killed client is evidence**: a negative exit names its signal, and the
   container's cgroup counters are written beside it (`kill.txt`), because the
   sample's `iperf3` is what the kernel kills when the group's page cache fills
-  and "`exit -9`" alone cost an hour of guessing (`HANDOFF.md` §4.551).
+  and "`exit -9`" alone cost an hour of guessing (`HANDOFF-archive.md` §4.551).
 
 The module has no dependencies outside the standard library and no knowledge of
 any arm: it was the soak sweep's, and it is the model's now that the sweep is a
@@ -42,7 +42,7 @@ def _signal_name(rc: int | None) -> str | None:
     `subprocess` reports a signalled child as a negative return code, so `-9` is
     `SIGKILL` — and *who* sent it is the question a record has to answer, because
     a killed `iperf3` carried nothing while its path may have been fine
-    (`HANDOFF.md` §4.551).
+    (`HANDOFF-archive.md` §4.551).
     """
     if rc is None or rc >= 0:
         return None

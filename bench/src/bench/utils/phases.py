@@ -78,7 +78,7 @@ MARKER = "mhd-stats:"
 #: nothing …`, `mhd-stats: waiting for the connection lock …` — so a reader that
 #: took the *last* marked line read one of those instead: two fields, no phase
 #: names, and every table empty while the log held a hundred correct ones
-#: (`HANDOFF.md` §4.532).
+#: (`HANDOFF-archive.md` §4.532).
 CUMULATIVE = "cumulative phase timings"
 
 

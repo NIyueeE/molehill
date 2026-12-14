@@ -151,7 +151,7 @@ def run_interactive(target: tuple, args) -> None:
     own, and the wedge metric cannot tell that from a tool that stopped answering.
     The field is on every line — success and failure alike — because a silence is
     made of failures, so the number that attributes it has to travel with them
-    (`HANDOFF.md` §4.518).
+    (`HANDOFF-archive.md` §4.518).
     """
     period = args.interval_ms / 1000.0
     end = _deadline(args)

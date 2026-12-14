@@ -233,7 +233,7 @@ remote_bind_addr = "0.0.0.0:5202" # 在服务端暴露的公网地址
 - [内部原理](./docs/internals.md) — 控制通道和数据通道的工作原理
 - [贡献指南](./CONTRIBUTING.md) — 环境搭建与工作流
 - [安全策略](./SECURITY.md) — 漏洞报告
-- [`HANDOFF.md`](./HANDOFF.md) — 当前工作状态；计划中的工作和将来的设计文档
+- [`HANDOFF.md`](./HANDOFF.md) — 当前工作状态与未决线索；已关闭的记录在 [`HANDOFF-archive.md`](./HANDOFF-archive.md)
 
 ## 开发
 

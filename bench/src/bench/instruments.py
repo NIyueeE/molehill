@@ -466,7 +466,7 @@ def wedges(points: list, silence_s: float = WEDGE_SILENCE_S) -> dict:
     # after a success that began later; reading the file's order made a run of
     # failures that were interleaved with successes in real time look like one
     # continuous silence — measured as 175 s on an arm whose successful round trips
-    # never gapped more than 3.1 s (`HANDOFF.md` §4.321).
+    # never gapped more than 3.1 s (`HANDOFF-archive.md` §4.321).
     attempts = sorted(
         (p for p in points if p.get("started_at") is not None),
         key=lambda p: p["started_at"],
@@ -495,8 +495,9 @@ def wedges(points: list, silence_s: float = WEDGE_SILENCE_S) -> dict:
     # **A single failed attempt is a slow request, not a silence.** The probe is
     # serial and gives up after its own timeout, so one timed-out request spans
     # exactly that timeout — measured at 10.01 s in three separate soaks, a length
-    # that cannot vary with the path (`HANDOFF.md` §4.316). A wedge is a stretch in
-    # which the tool answered *nothing*, which takes at least two consecutive
+    # that cannot vary with the path (`HANDOFF-archive.md` §4.316). A wedge is a
+    # stretch in which the tool answered *nothing*, which takes at least two
+    # consecutive
     # failures; `rtt_timeout_count` carries the ones this no longer calls wedges.
     silent = [
         (start, end, tries)
@@ -613,7 +614,7 @@ def worst_lane_duplicate_pct(
     The largest, not the mean: a carrier whose recovery path re-sends what the peer
     already holds does it to *one or two* lanes while the rest look healthy, and that is
     the state this metric names. A mean over lanes dilutes it by however many lanes the
-    run happened to have (`HANDOFF.md` §4.186).
+    run happened to have (`HANDOFF-archive.md` §4.186).
 
     `None` when no lane cleared the floor, or when the logs carry no window lines at
     all — the second is what a run without the switch looks like, and it must read as an

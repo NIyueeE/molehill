@@ -1134,8 +1134,8 @@ TIMELINES: dict[str, tuple] = {
     # them** (two runs, every cell green): the surface is not the condition but
     # what a fifty-minute schedule accumulates, so this profile's job is to prove
     # a fix still carries those shapes, not to be the reproducer
-    # (`HANDOFF.md` §4.552; the cause turned out to be a carrier lane whose queue
-    # filled and never drained, which any stage can hide).
+    # (`HANDOFF-archive.md` §4.552; the cause turned out to be a carrier lane whose
+    # queue filled and never drained, which any stage can hide).
     "l3-shaped": (
         ("clean", 30.0),
         ("jitter", 120.0),
@@ -1335,8 +1335,8 @@ class Arm:
     #: default deployment runs: `data_enable` defaults to `false` in the product,
     #: which is a plain data plane — one Noise handshake per control session and
     #: none per data stream. `l4-plain` is the arm that measures that one
-    #: (`HANDOFF.md` §4.105), and until it existed the bench had never measured the
-    #: data plane a user gets without asking.
+    #: (`HANDOFF-archive.md` §4.105), and until it existed the bench had never
+    #: measured the data plane a user gets without asking.
     #:
     #: It matters because a stream's opening shape differs: on a Noise lane the
     #: tunnel hello rides the handshake's opening message and its acknowledgement
@@ -1461,7 +1461,7 @@ ARM_CATALOG: dict = {
     # transparent claim's (`[transparent.noise].data_enable` defaults to `false`).
     # One knob apart from `l4`, which makes the pair a measurement of the
     # encryption's cost and of the opening shape that goes with it — see
-    # `Arm.noise_data` and `HANDOFF.md` §4.157.
+    # `Arm.noise_data` and `HANDOFF-archive.md` §4.157.
     "l4-plain": Arm("l4-plain", "l4", noise_data=False),
     # `pool_cap` writes `[client.data].tunnels`, so these arms are the pool
     # *pinned* at 2 / 8 connections — the arm's width, not a cap it may grow to.
@@ -1512,7 +1512,7 @@ ARM_CATALOG: dict = {
     # The sweep's own row name. **Not** the product's default data plane: it inherits
     # `noise_data = True`, so every data stream pays a Noise handshake — which is
     # what every published sweep measured before `l4-plain` existed, and why the
-    # label is the row name and not "default" (`HANDOFF.md` §4.128).
+    # label is the row name and not "default" (`HANDOFF-archive.md` §4.128).
     "molehill": Arm("molehill", "l4", label="molehill"),
 }
 
@@ -2149,7 +2149,7 @@ PROFILES |= {
     # the same probes — so a silence here is a silence the harness can see, and
     # the two arms can be compared for symmetry. **Diagnostic, never a gate**:
     # it produces `wedge_count` and cannot support a verdict on its own
-    # (HANDOFF.md §4.517).
+    # (HANDOFF-archive.md §4.517).
     "wedge": {
         "what": (
             "the interactive silence the soak reports, provoked: the product "
@@ -2531,7 +2531,7 @@ class Kind:
 #: it is the stall. Two samples in one D4 run reported `cpu_s_per_gbit` 3 762 and
 #: `wire_per_visitor_byte` 436.8 from cells that had carried under half a
 #: megabit, i.e. numbers about a queue that never moved rather than about the
-#: tool (`HANDOFF.md` §4.200). Below this rate those two metrics are absent, and
+#: tool (`HANDOFF-archive.md` §4.200). Below this rate those two metrics are absent, and
 #: `offered_gbps` — which is a measurement, not a ratio — is still reported, so
 #: the stall is visible rather than hidden. It lives here because it decides
 #: whether a metric exists, and the method fingerprint has to move with it.

@@ -4768,7 +4768,8 @@ believed at the time; no number here is a measurement of the current code.
   the declaration is the lever), and the UDP-GSO read side segments even with
   the declaration on this kernel (UDP offload is TX-only here); TCP TSO is
   the win. The probe is in-repo:
-  [`benches/scripts/l3/tcp_tso_census.py`](benches/scripts/l3/tcp_tso_census.py)
+  `benches/scripts/l3/tcp_tso_census.py` *(removed since; the path is kept as
+  history, not as a link)*
   (method:
   two netns, one routed TUN hop, a userspace shuttle that relays frames
   whole; the UDP control (`gso_probe5.py`, kept out of the repo — it needs a

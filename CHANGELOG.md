@@ -9,223 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0] - 2026-12-13
 
-### Changed
-
-- The bench's gate refuses a record there is nothing to judge. A file that names
-  another model or schema, records an error, was cut short, holds no samples, or
-  declares a profile whose arms it did not measure used to print `gate: PASS`
-  with every counter at zero — an empty file did, and so did a 0.10.0 soak
-  record. The endpoint invariant and the clean-stage SLO now fail when their own
-  input is absent instead of reporting a checked zero, and the `half-close` cell
-  is judged: a product arm that delivers fewer bytes than a half-closed visitor
-  is owed fails the gate, where an arm reporting 0 passed
-  ([Benchmarks](docs/benchmarks.md#the-gate)).
-
-- Two metrics report what they measured. `udp_gap_p99_ms` took its gaps from the
-  probe's loss markers as well as from its replies, and a marker is written
-  *after* the five-second attempt timeout — one lost datagram on a `loss5`
-  stage wrote a ~5000 ms "arrival gap". `churn_per_s` counted connections that
-  never established: a setup attempt that timed out was recorded as one that
-  succeeded, which raised the rate on exactly the stages whose connections were
-  failing. Both now match their declared definitions, so a run measured before
-  this change is not comparable with one measured after it.
-
-- A capacity ramp that stopped on the instrument publishes no capacity figure at
-  all. A level that died to a sink that never started was recorded as "the tool
-  sustained N-1 streams", which the analysis reads as a capacity regression.
-
-- The bench harness cannot lose an arm or a results file to its own diagnostics.
-  A daemon that dies mid-stage reports an absent CPU time instead of a negative
-  one (and a negative cost per carried gigabit); the post-arm host capture and
-  topology rebuild are guarded, and the final arm's pointless rebuild is
-  skipped; a start that raises can no longer leave its daemons and the pressure
-  sampler running; `SIGTERM` unwinds like Ctrl-C instead of killing the process
-  with its namespaces in place; teardown deletes the namespaces whatever the MTU
-  restore did; a preflight refusal prints the message it was written to print;
-  an unwritable `--out` is refused in the first second rather than after the
-  first arm; and a missing reference-tool binary is a first-second refusal
-  naming `just bench peers fetch`, not a `FileNotFoundError` two hours into a
-  sweep.
-
-### Fixed
-
-- A stream the peer has finished is no longer dropped while its reader is
-  still behind. The carrier retired a stream once both `fin`s had crossed and
-  this end's bytes were acknowledged, which says nothing about whether the
-  reader had taken what arrived: a `fin` leaves only after the bytes before it
-  are acknowledged, and an acknowledgement means *arrived*, not *read*. A
-  reader behind at that instant — a visitor socket whose write is blocked, on a
-  path whose window holds megabytes — had the rest of its stream discarded and
-  its next read answered with a clean end. A moved connection could therefore
-  lose a window's worth of reply and still report both directions clean: the
-  whole-matrix macOS leg read 5 627 904 of 8 388 608 bytes that way, with the
-  transfer's own log saying the visitor had written every byte. A stream now
-  retires only when its reader has caught up with the peer's `fin`, and the
-  reader retires it there, so nothing is left in the stream table waiting for
-  an acknowledgement that already happened.
-
-- A lane that dies mid-stream is reported as a cut, not as an end. The
-  carrier answered "the peer finished this stream" for *every* stream the
-  moment the connection closed, so a reader that was still behind took the
-  bytes it had for the whole stream and everything above it saw a clean short
-  read — the same failure as the entry above, one layer lower. A stream now
-  ends cleanly when its `fin` is here and every byte before it arrived,
-  whether or not the connection around it survived; a stream whose lane ended
-  with bytes missing or unterminated hands its reader those bytes and then an
-  error, which the forwarding layer reports as a broken connection instead of
-  forwarding a hole.
-
-- A carrier move whose socket comes back late no longer loses the bytes the
-  old backend connection still owed the visitor. The client kept a moved
-  connection for five seconds; the server waits for its own receive direction
-  to drain before pairing again, and that wait is deliberately unbounded, so a
-  slow drain left nothing to continue on: the re-pair dialled a **second**
-  backend connection and the reply still queued on the first was dropped
-  silently (measured: 3 930 112 of 8 388 608 bytes, one move, the connection
-  parked twelve seconds before the lookup). The connection is now kept for a
-  minute — the table's bound is its size, not the clock — and a re-pair that
-  finds no connection to continue **fails** instead of opening a second one,
-  so the failure is a closed visitor rather than a short reply.
-
-- A group that ended while its destination was catching up no longer drops the
-  frames its stripe readers had already handed over. The receive direction ended
-  on "every reader is gone", but a closed reorder channel still holds its queued
-  messages — so a carrier move on a connection whose destination was backed up
-  lost the tail of the stream, delivered as a clean end of file rather than an
-  error (seen in CI: 65 536 bytes of a 8 MiB transfer, two frames). It now ends
-  where it always should have: when the channel is closed **and** drained.
-
-- A carrier move can no longer stall on its own drain. A stopped group hands the
-  two halves of its socket back at different times — the source half the moment
-  its send direction ends, the destination half only once its receive direction
-  has finished writing — because waiting for both at once deadlocks any
-  request/response service behind the tunnel: the backend answers only what its
-  peer has read, and the half still being held *was* that peer. The re-pair then
-  found no continuation, opened a second backend connection, and the visitor's
-  transfer ended at a clean EOF part-way through (seen in CI: 3 432 448 of
-  8 388 608 bytes, the reply's tail left on the abandoned connection). The
-  continuation is now parked as soon as the source half arrives, with the
-  destination carried as a promise it still is, and the re-paired group reads
-  while the old one finishes.
-
-- The published crate carries the crate and nothing else. `Cargo.toml`'s
-  `include` list is root-anchored, so a local `bench/.venv` no longer contributes
-  vendored `LICENSE`/`README.md` files to `cargo package` — and `cargo publish`
-  no longer refuses a committed tree because of files it was about to ship.
-
-- A carrier move no longer mis-reads a client's consent as a refusal. The move
-  asks the client to stop first and waits for that answer before it stops its
-  own direction; when the answer and the group's own end arrived together the
-  wait could take the second for the first and drop a connection the group had
-  already handed back.
-
-### Known gaps
-
-- **A transparent claim went silent for minutes with every signal reading
-  healthy, and two mechanisms behind it are fixed here.** Both are marks a live
-  lane must see cleared: a slot asked to retire (`draining`), and a slot the
-  peer asked to stop taking flows (`peer_draining`). Either one staying set
-  drops every new flow for the claim — the visitor's SYN disappears rather than
-  being refused — while the lane reads held and idle and nothing reports a
-  fault; a rebuild was the only cure. The retire wait could miss its only wake
-  (`notify_waiters` stores no permit, and the waiter registered after reading
-  the flag), and a drain *answer* could be matched to the wrong ask (answers are
-  keyed by service and lane id, and a claim mints its lane ids from 1, so a
-  cancelled drain's ack answered the next ask and the cancel was never sent).
-  The wait now registers before it checks and re-checks on a timer, every
-  terminal answer cancels the peer's mark, a peer's drain is a **lease** that
-  expires when nobody has renewed it, and `MOLEHILL_L3_STATS` splits
-  `unclaimed` into `unclaimed` / `no_slot` with the per-member flags, so a next
-  sighting names the end. The sighting itself was never reproduced on demand,
-  so this release does not claim the state is unreachable — it claims the two
-  mechanisms are closed and that the counters now point at the owner
-  (`HANDOFF-archive.md` §4.552, §4.553).
-
-- **A moved connection that cannot be continued is closed, not continued.** A
-  carrier move hands the visitor's backend connection back to this end and the
-  next pairing picks it up; if that hand-back never arrives, the pairing now
-  fails rather than opening a second backend connection, because a second
-  connection is a hole in the middle of a stream. The trade is deliberate — a
-  closed visitor over a silently short reply — and the three rules that make the
-  hand-over exact are in `### Fixed` above. One thread inside it is measured and
-  open: a move's drain has been seen to take twelve seconds (one stripe's end
-  arrived ten seconds after the last frame), which the rules above survive but
-  do not explain (`HANDOFF-archive.md` §4.562).
-
-- A carrier decision is still learned after a session's first streams have
-  opened, and a move is offered only to a connection that has carried four
-  megabytes for a full second, so a cold bulk transfer spends its first seconds
-  on the datagram carrier. The drain point is what bridges the rest: a
-  connection that has proved itself bulk is stopped at a frame boundary and
-  paired again on the other carrier, so the transfer finishes there. What the
-  gap still costs is measurable on the same build, in two pairings of four
-  rounds each: against its own kill switch the clean cell reads **12.210
-  Gbit/s against 8.470**, and against the same build **pinned to the kernel
-  carrier** — a separate three-arm rotation — it reads **12.197 against
-  14.167**. So the move recovers most of what pinning buys without pinning
-  anything, and a deployment that knows its traffic is bulk can still pin
-  `MOLEHILL_DATA_CARRIER=tcp` and take the last 14 %. Both are directional;
-  [Benchmarks](docs/benchmarks.md#against-a-pinned-carrier-in-one-run-2026-12-10-this-model)
-  owns the method and the rows.
-
-- The pool's **width** is where the remaining throughput is lost, not the
-  carrier's speed. A session that proves itself bulk grows a kernel tunnel,
-  then hands the spare back when the mix converges, then grows it again — inside
-  one 63-second window: `4 → 5 → 6 → 5 → 6 → 5`, ending with three kernel
-  tunnels of which one carries nothing and two carry the transfer (46.2 GB and
-  46.1 GB), while the datagram lanes carry 0.7 GB of the 93 GB the window
-  moved. Every retirement takes a tunnel with nothing on it — no stream, no
-  reserved open, no pinned peer — so what the cycle costs is the dials that
-  rebuild the lanes, never a cut stream. Whether closing that cycle recovers the
-  gap above is unmeasured.
-
-- A move is triggered by **volume and duration**, not by a connection that is
-  slow. On `loss5@tunnel` the source is itself held to 56 KB/s by the same path,
-  so the four-megabyte and one-second gates never both hold inside a stage:
-  measured, 0 class proofs, 0 offers, 0 moves, and the default stays bimodal
-  (0.04-1.97 Gbit/s across runs). A trigger keyed on a connection's rate is the
-  recorded next instrument; two discriminators tried before it — the carrier's
-  ARQ re-send share, and a destination-parking share of the group's life — both
-  failed to separate the cells.
-
-- The scheduler reacts to two kinds of event — a service's class, and a tunnel
-  that dies under traffic — and not to a path that degrades quietly. The two
-  rules that read a quality signal (`MOLEHILL_TUNNEL_CARRIER_RULE`,
-  `MOLEHILL_TUNNEL_RATE_RULE`) ship **off**, and each one's own A/B failed to
-  show it beating the death rule: the sender's counters see what the path
-  dropped and not what the peer's queue refused. The missing instrument is a
-  peer-side report of what it received; until it exists, a deployment whose
-  path degrades gradually has the kill switch and the pin, and nothing
-  automatic.
-
-- Historical soak wedges have not been reproduced on demand, so this release
-  does not claim to have fixed them. A wedge is a visitor stream that stops
-  moving while the path and the process both stay up, and the soak's
-  `wedge_count` axis exists to catch it. Five focused runs since the sightings,
-  about eleven thousand samples an arm, read 0, and the final release
-  sweep has no in-cell wedge. A run that wedges reports it; a run that does not
-  does not prove the state unreachable, so the axis stays in the gate. A
-  silence between stages is reported with its location and is not judged as an
-  in-cell wedge
-  ([Benchmarks](docs/benchmarks.md#the-standard-what-this-bench-is-for-and-what-it-may-claim)).
-
-- A fresh connection still pays a stream open that TCP multiplexing avoids.
-  The current per-decision `churn-16` measurement reads p99 7.03 ms on mhd
-  against 6.64 on TCP, with 2 481 against 2 617 completed connections per
-  second; reused `rr-16` connections are within 21 % on p99. These are
-  cross-run readings with an A/A twin in each run, so they are directional at
-  the percent level rather than a release-sweep ranking
-  ([Benchmarks](docs/benchmarks.md#what-a-fresh-connection-costs-per-carrier-2026-11-12)).
-
-- A visitor waiting for a data channel is shed after ten seconds, not
-  twenty-five. Five pairing waits of five seconds each held a queue slot and a
-  socket for 25 s, then closed the visitor anyway; a browser in front of the proxy
-  gives up long before. Two waits still cover a legitimate slow open — a pool that
-  has to dial a tunnel, which the client bounds at 15 s — and the second one is the
-  retry that re-asks for the channels the first wanted. Measured on `churn-16`,
-  `bulk-n` and `rr-16` against each run's own A/A twin: no regression, and
-  `churn-16`'s tail moved from 20.4 to 19.4 ms inside its own scatter.
-
 ### Added
 
 - **A live visitor connection moves to the other carrier at a drain point**, and it
@@ -418,6 +201,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bench's gate refuses a record there is nothing to judge. A file that names
+  another model or schema, records an error, was cut short, holds no samples, or
+  declares a profile whose arms it did not measure used to print `gate: PASS`
+  with every counter at zero — an empty file did, and so did a 0.10.0 soak
+  record. The endpoint invariant and the clean-stage SLO now fail when their own
+  input is absent instead of reporting a checked zero, and the `half-close` cell
+  is judged: a product arm that delivers fewer bytes than a half-closed visitor
+  is owed fails the gate, where an arm reporting 0 passed
+  ([Benchmarks](docs/benchmarks.md#the-gate)).
+
+- Two metrics report what they measured. `udp_gap_p99_ms` took its gaps from the
+  probe's loss markers as well as from its replies, and a marker is written
+  *after* the five-second attempt timeout — one lost datagram on a `loss5`
+  stage wrote a ~5000 ms "arrival gap". `churn_per_s` counted connections that
+  never established: a setup attempt that timed out was recorded as one that
+  succeeded, which raised the rate on exactly the stages whose connections were
+  failing. Both now match their declared definitions, so a run measured before
+  this change is not comparable with one measured after it.
+
+- A capacity ramp that stopped on the instrument publishes no capacity figure at
+  all. A level that died to a sink that never started was recorded as "the tool
+  sustained N-1 streams", which the analysis reads as a capacity regression.
+
+- The bench harness cannot lose an arm or a results file to its own diagnostics.
+  A daemon that dies mid-stage reports an absent CPU time instead of a negative
+  one (and a negative cost per carried gigabit); the post-arm host capture and
+  topology rebuild are guarded, and the final arm's pointless rebuild is
+  skipped; a start that raises can no longer leave its daemons and the pressure
+  sampler running; `SIGTERM` unwinds like Ctrl-C instead of killing the process
+  with its namespaces in place; teardown deletes the namespaces whatever the MTU
+  restore did; a preflight refusal prints the message it was written to print;
+  an unwritable `--out` is refused in the first second rather than after the
+  first arm; and a missing reference-tool binary is a first-second refusal
+  naming `just bench peers fetch`, not a `FileNotFoundError` two hours into a
+  sweep.
+
 - The bench retries an `iperf3` sample that failed in **setup** — under two
   seconds, with "unable to receive control message", "control socket" or
   "connection refused" in its reason — once, and records that it did. A sample
@@ -474,16 +293,333 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either side of the ring (`assets/molehill.svg`). It is drawn for a light and a
   dark page, and follows the reader's colour scheme.
 
-### Security
+- The bench is the product's only feedback channel. A release record may claim a
+  per-cell fact — the SLO held, a wedge or none,
+  the capacity ramp, a categorical cell, which side of a declared threshold a
+  reading falls on — and it may not claim that one arm is faster than
+  another: one round carries no noise estimate of its own, and a twin of the same
+  arm has been measured 1.5 % away from itself on a bulk cell. A difference claim
+  belongs to `compare` (three rounds, a warm-up and an A/A twin, ~400 s), and the
+  release record is the coverage and stability artifact. Both rules, the trust
+  checklist behind them and the revision rule are
+  [Benchmarks, "The standard"](docs/benchmarks.md#the-standard-what-this-bench-is-for-and-what-it-may-claim).
+- The release schedule covers the deployment classes on the leg where each one
+  actually happens. Eighteen stages: ten on the visitor's connection (a
+  healthy path bracketing the walk, distance, light loss and the same loss with a
+  queue that does not tail-drop, heavy loss, a 20 and a 100 Mbit uplink, the same
+  100 Mbit with an 11 ms queue, a mobile path losing and rate-capped at once, and
+  jitter) and seven on the tunnel's — the hop the tool owns and the only place
+  a carrier's own transport can be measured (distance, light and heavy loss,
+  bufferbloat, a 1 280-byte MTU, UDP policed, UDP refused). Two of the visitor
+  rows are pairs that vary one parameter (a queue depth at one loss rate, then
+  at one rate) and four conditions are walked on both legs, which is the
+  controlled comparison the page now states: a reading from one leg is never
+  compared with a reading from the other. The schedule is one release run of about
+  five hours for six arms; `just bench gate` refuses a record missing a declared
+  cell so coverage cannot shrink silently. Measured before it was written down: a
+  1 280-byte MTU on the *visitor* leg moved no arm's reading (control 41.39, rathole
+  8.96, molehill 3.82 Gbit/s against the clean cell's 40.45 / 9.83 / 4.00), and 1 %
+  loss with a 100 Mbit cap put every arm on the shaper's own number — the class
+  belongs on the leg that owns it or it measures the harness.
 
-- `curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620 (a scalar
-  multiplication bug in that crate's AVX-512 backend). `snow` 0.10.3 carries
-  that requirement itself, so the fix travels with the ordinary dependency: the
-  vendored copy this branch carried while 0.10.0 was the newest release is
-  gone, and the crate published to crates.io resolves the same `snow` the
-  binaries are built from.
+- A session that carries only bulk services moves its pool to the kernel
+  carrier. The pool has read each service's class and used it to place
+  *streams*; the tunnels themselves stayed on whatever carrier the endpoint
+  preferred, so a client whose services are all bulk — a backup host, a mirror —
+  kept every tunnel on the datagram carrier and its bulk traffic with it, at the
+  gap the [benchmarks page](docs/benchmarks.md) records between the two carriers
+  on a clean path. The pool now moves: the spare dial goes out on the kernel
+  carrier and the over-represented carrier's idle tunnels are given back one per
+  tick, so nothing carrying traffic is ever removed and a stream always finishes
+  on the tunnel it started on. One datagram tunnel stays warm, because the class
+  is a measurement that a later service can revise, and a flow that turns out
+  conversational should land on a lane rather than pay a cold grow. A forced
+  carrier (`MOLEHILL_DATA_CARRIER`) now stands the whole mix policy down, not only
+  this half of it: before, a run pinned to `mhd` still grew kernel-carrier spares
+  as soon as a second service's class appeared, so a pinned arm did not measure
+  the carrier it named.
+- Records are sealed with AES-256-GCM, keyed from the Noise handshake. The KK
+  handshake is unchanged — it is what authenticates both ends and where the
+  session's secrets come from — but the cipher that runs on every record is now
+  `ring`'s AES-256-GCM, under keys derived through HKDF from the handshake's
+  split and transcript (the transcript as salt, the direction's half as input
+  key material), instead of the pattern's ChaCha20-Poly1305. One AEAD was a third
+  of the data path's cycles — 17.4 % opening and 15.4 % sealing, sampled on a
+  release build carrying bulk — and at record size it costs 0.371 ns per
+  byte against ChaCha20-Poly1305's 0.526 (`just primitives` prices both). On
+  the bench model's eight-stream bulk cell a run that the tool, not the visitor,
+  filled carried 15.36 against 12.78 Gbit/s and spent 12.7 % less CPU per
+  Gbit; a host phase where the visitor only offers 9.8 Gbit/s measures no
+  difference on that cell, which is all such a cell can say. The mixed cell's
+  interactive tail is unchanged: p99 4.07 ms against 4.96, inside that run's own
+  scatter, p50 identical. The record's two-byte length header is now
+  authenticated as associated data, which the handshake's own transport mode
+  never did. This is a wire change: both ends upgrade together (dialect 6.0).
+- The pool decides a carrier per service, from what that service carried.
+  Which carrier suits a service is a property of the *workload* as much as of the
+  path — measured on the leg the carrier crosses, a conversational flow's
+  interactive tail is 11× tighter on the datagram carrier at 1 % loss while a bulk
+  flow carries 2.8× more on the kernel one — and one deployment carries both. The
+  pool reads each service's class from what its channels moved (a megabyte crossed,
+  or a channel that ended under 64 KiB), sends a bulk service's new streams to
+  the kernel carrier and a conversational service's to a tunnel no bulk stream
+  occupies, and needs no configuration key to do it. A service nobody has watched
+  stays where the pool already rides, a stream that is already running is never
+  moved, and the preference always falls through to the least-loaded tunnel, so a
+  wrong guess costs throughput and never a visitor.
+- A sealed `mhd` channel on an established lane no longer waits for an opening
+  acknowledgement. The plain path dropped that wait when stream registration was
+  introduced; the sealed path kept it, so every new channel paid one round trip
+  before it could carry a byte, and every visitor's channel setup paid it on a
+  high-latency path. `DERIVED_REGISTERED_SELECTOR` (`0x04`) carries the same claim
+  the plain selector makes — sealed, and the lane is already registered, so no
+  answer is owed. Measured with 100 ms each way: a visitor's channel setup falls
+  from 400 ms to 200 ms (the rest is the channel's own arrival), a channel open
+  from p50 200 213 µs to 24 µs, and the mixed cell's interactive latency from
+  p50 601 ms / p99 up to 4 179 ms to p50 401 ms / p99 401 ms — the same number
+  the control arm with no tool in the path reports. A claim the server cannot honour
+  refuses that one stream, as the plain selector's already does.
+- A busy lane keeps credit back for a small stream's request. The opening
+  reserve was keyed on the bytes a stream has ever written, so a chat stream that
+  had carried megabytes over its life looked like bulk to it: when one bulk stream
+  with a blocked reader held the connection's credit, the next request had nowhere
+  to go. Measured on a 20 Mbit/s path under four bulk streams, a long-lived
+  interactive stream stopped for 105 seconds; with `SMALL_STREAM_RESERVE`
+  keeping eight payloads for any stream whose unacknowledged flight is small, every
+  measured round carried interactive traffic through the same step. The reserve is
+  taken inside the peer's credit, so no frame overruns the advertised window.
+- A packet whose stream is small is re-sent on the path's own round trip. The
+  retransmission timer's small-flight rule tested the *lane's* packet count, and a
+  lane carrying bulk always has a wide flight, so the interactive packet inside it
+  climbed the whole timeout ladder: on the same 20 Mbit/s step the p99 was
+  2 391–4 946 ms; judged on the path's round trip with no backoff it reads
+  215–1 605 ms in the rounds that measured, against the control arm's 502.
+- An `mhd` stream no longer pays a Noise handshake of its own. A lane's first
+  stream runs the KK handshake and its secret becomes the lane root; every later
+  stream on that lane seals with a key derived from `(root, direction, stream id)`.
+  The handshake phase of a channel open falls from 1 221 µs to 11 µs, a channel
+  open under a bulk transfer from p50 1 414 µs / p99 41 ms to 211 µs / 9 ms, and
+  the mixed clean cell's interactive p99 from 29–48 ms to 7.4–8.7 ms — for 13 %
+  of the clean-path throughput. Forward secrecy on this carrier is now per lane
+  rather than per stream; `MOLEHILL_MHD_SEAL=0` turns the path off for one process.
+- The carrier's AEAD is AES-256-GCM through `ring`, at 671 ns for a
+  1 400-byte packet against 2 805 ns for the ChaCha20-Poly1305 it replaces. On a
+  clean path, `bulk-n` reads 85 % of its unsealed throughput instead of 54 %.
+- The carrier comparison states its leg. The mhd-versus-TCP tables in
+  `docs/benchmarks.md` and its Chinese mirror now say that every row but `clean`
+  was measured with the condition on the *visitor* leg, so those rows price a
+  visitor-side impairment rather than a carrier on an impaired path, and the
+  lossy-path advantage claim is gone: the two carriers had never been compared on
+  the leg they share, and the first such run (5 % loss, 100 ms, `bulk-1`) has the
+  TCP carrier 1.6× ahead on throughput with mhd's interactive tail 20–30 % tighter.
+  `docs/configuration.md` says the same in one row.
+
+- The benchmark can measure the carrier directly. A new
+  `transport` scenario runs the protocol harness twice per arm — a raw TCP socket
+  on the control arm against an mhd stream on a tool arm — with the listener in
+  the server namespace and the dialer in the visitor's, so the traffic crosses the
+  shaped path rather than loopback. Four declared metrics come out of it: open,
+  first byte, the wait after the first byte, and the harness's own error rate. The
+  numbers they produce are the carrier's alone: an mhd stream opens in 3 µs
+  against a TCP connect's 48, and a round trip costs 2.5× the bare socket's.
+
+- A lossy path costs mhd most of its bulk throughput, and that is an open defect
+  rather than a documented trade-off. On the leg the carrier crosses, a 5 %-loss
+  100 ms path carries 0.11 Gbit/s against the clean cell's 3.71, and a 1 %-loss
+  20 ms path carries 0.74 against the other carrier's 2.10. The cause is
+  measured: the window's growth phase ends at the connection's first loss and never
+  resumes, so on that 1 %-loss cell it sits at 1.1 MB against its own 5 MiB
+  ceiling, refusing 1 900 writes a second with 3.4 MB queued behind it. Eight
+  mechanisms have failed to move it, and the eighth — ending the growth phase only
+  when the loss came with a standing queue — bought 66 % on the 5 %-loss cell and
+  cost 16 % interactive failures on a rotating path, so it was reverted.
+  [Internals](docs/internals.md#multiplexing) states the
+  defect and what it means: nothing above the window decides a rate, so the window's
+  growth rule is the whole send-rate policy.
+- This is a re-baseline release for the benchmark. The engine changed —
+  `bench/src/bench/model.py` gained the `l4-plain` arm and `Arm.noise_data`, so
+  runs can measure the plain data plane, and the registry gained
+  `mhd_lane_dup_pct`, the busiest carrier lane's share of the bytes it re-sent.
+  A published record gathered by a different engine is not a comparable
+  baseline, so `just bench gate` runs without `--baseline` and the record
+  this release produces becomes the next baseline; the release notes say that
+  rather than implying a comparison the fingerprints would refuse. See
+  [docs/release.md](docs/release.md) and, for what the new metric means and when
+  it is absent, [Benchmarks](docs/benchmarks.md).
+
+- Each carrier now has a stated path condition, measured on the leg the carrier
+  crosses. mhd is the carrier for an impaired path and TCP is the carrier for a
+  clean one and for bulk. On an unshaped cell TCP is ahead on every axis (4.80
+  against 3.71 Gbit/s, 0.12 against 0.16 ms at p99, and less than half the CPU per
+  carried Gbit). On a path that loses packets mhd's interactive tail is 11×
+  tighter at 1 % loss and 3.8× at 5 % — one lost segment costs the kernel TCP
+  carrier its 200 ms minimum retransmission timeout, while mhd repairs inside the
+  next round trip — and it carries less bulk at both loss rates (0.74 against
+  2.10 Gbit/s, 0.11 against 0.13). The fallback keeps its meaning: it fires when a
+  session cannot be *established*, which is a different question from which carrier
+  is faster. The table, its method and its costs are in
+  [Benchmarks](docs/benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19).
+
+- The congestion window's ceiling follows the path rather than sitting at a flat
+  2 MiB. A loopback path's bandwidth-delay product is a small fraction of that, and
+  the difference was a standing queue every small request waited behind: the first
+  clean stage of the staged sweep reads 12.8–23.8 ms at p99 in the good case, where
+  the flat ceiling read 135–291 ms once the bulk spine passed eight gigabits a
+  second. A shaped path keeps its old window, because its product really is
+  megabytes.
+- A stripe group no longer widens, because nothing could use the width it
+  grew. A group starts on the one data channel the pairing gave it and used to
+  grow one more each time a send direction parked for the dwell and then moved
+  again. A group that widens mid-transfer has to move frames between channels,
+  which reorders them, so the number the growth produced had one reader — a
+  debug line — and no path consumed it. The observation stays: a parked group
+  that then moved is still logged with how long it waited. The width is now
+  whatever the pairing decided, `MOLEHILL_STRIPE_COUNT` included.
+
+- Two wire frame classes nothing sent are gone. A v5 carrier declared an
+  unreliable datagram frame and an unreliable whole-IP-packet frame. No sender in
+  this dialect ever produced either — a UDP service and a transparent claim both
+  ride reliable streams — so the connection acknowledged them and dropped them.
+  The tags are removed rather than carried as dead numbers: the packet kinds are
+  now `Ack`, `Stream`, `Credit` and `Reset`, and the decoder refuses anything
+  else. Both ends ship together inside this dialect, so no compatibility question
+  arises; a peer that sends a retired tag is refused on the packet.
+
+- The carrier's credit window is sixteen megabytes, not thirty-two. The
+  window is what a lane's buffers are made of on both ends — the receive blocks
+  a stream may hold, and the send buffer's ceiling, which is written in terms of
+  it — so the resident cost of a lane scales with this one number. On the
+  benchmark's four-lane cell the peak resident set falls from a median of
+  370-438 MiB to 254-265 MiB across two interleaved A/Bs, with CPU per
+  carried Gbit and throughput inside the run's own scatter, and the gates that
+  are not about memory hold (`bulk-n` under one percent loss, 16 of 16 L3
+  acceptance checks). The trade is on a long path: a lane stays full while its
+  window covers `bandwidth × RTT`, so 16 MiB holds about 650 Mbit/s across
+  200 ms where 32 MiB held 1.3 Gbit/s — a deployment that needs that rate on a
+  long path raises `[client.data].tunnels`, which costs 0.5-0.8 MiB of resident
+  memory per lane per end.
+- The receive buffer keeps arrived bytes in pooled blocks, not one growing
+  vector per piece. A piece used to be a `Vec` that doubled as data arrived and
+  was allocated afresh for every datagram that started one, so a lane's
+  footprint was the peak its receive buffer ever reached and the allocator kept
+  that heap afterwards. Received bytes now live in 16 KiB blocks taken from a
+  per-connection pool and given back the moment the reader passes them: a
+  drained lane holds none, and the only slack is the last block of a run.
+  Measured on the cost cell as an interleaved A/B against the build before it,
+  resident peak 663-694 → 373-436 MiB, with CPU per carried Gbit and
+  throughput unmoved and the receiver's copy-in phase 0.023 → 0.0161 s/Gbit.
+- The carrier's send buffer is a queue of the writer's records, not one
+  growing vector. Acknowledging a prefix used to memmove everything still
+  owed down to the front — megabytes per acknowledgement at a 32 MiB window —
+  and a chunk is now dropped whole instead. A packet draws its payload from the
+  queue across record boundaries, straight into the run the socket is given, so
+  the packetisation does not fragment. Measured on the cost cell: the sender's
+  acknowledgement phase 0.0401 → 0.0287 s/Gbit, throughput 7.5 → 9.7 Gbit/s,
+  CPU per carried Gbit 0.723 → 0.645, resident peak 496 → 628-774 MiB (the cell
+  carries 30 % more, so more is in flight).
+- BREAKING: `mhd` is now a native multi-stream carrier, and the KCP engine
+  it was renamed from is deleted. A lane — one UDP connection of the pool —
+  carries its own reliable streams: TCP forwarding, the transparent path and
+  UDP services all ride one. Each stream is addressed by a byte offset, so a
+  lost datagram costs one stream a round trip and never stalls the connection,
+  and the connection acknowledges with a 64-bit bitmap. There is no yamux above
+  an `mhd` lane and no KCP segment queue below it; yamux remains the TCP
+  carrier's multiplexer. Noise is per stream, so every data channel is still
+  encrypted exactly when `data_enable` says so. No configuration key
+  changes: the data plane's keys were already carrier-neutral.
+- The process sizes its runtime instead of taking one thread per core. A
+  molehill process now starts `min(4, available cores)` worker threads, and
+  `TOKIO_WORKER_THREADS` overrides it. The data plane is a few tasks that never
+  block, so a worker per core spends real CPU looking for work: on the benchmark
+  host the same delivered bytes cost about a third more CPU at one thread per
+  core than at four, for both carriers. Throughput moves far less than cost, and
+  a deployment that serves many concurrent services can raise the count.
+- BREAKING: the data-plane carrier is named `mhd`. The carrier is this
+  repository's own implementation, so it carries this project's name instead
+  of another project's. The rename is end to end: the feature (`kcp` →
+  `mhd`), the carrier name the registration puts on the wire (`"kcp"` →
+  `"mhd"`), the diagnostic switch (`MOLEHILL_DATA_CARRIER=kcp` → `=mhd`), the
+  statistics switch (`MOLEHILL_KCP_STATS` → `MOLEHILL_MHD_STATS`), and the
+  status API's per-tunnel counters (`kcp_datagrams_out` / `kcp_retransmits` →
+  `mhd_datagrams_out` / `mhd_retransmits`). No configuration key changes:
+  the data plane's keys were already carrier-neutral.
+- BREAKING: the wire dialect is 6.0. The registration carries the carrier
+  name, so renaming the carrier is a wire change, and a wire change is a new
+  dialect — and the carrier's own packets changed with the engine. A 5.x peer
+  is refused on the connection it happens on, with the version it sent;
+  upgrading means upgrading both ends.
 
 ### Fixed
+
+- A stream the peer has finished is no longer dropped while its reader is
+  still behind. The carrier retired a stream once both `fin`s had crossed and
+  this end's bytes were acknowledged, which says nothing about whether the
+  reader had taken what arrived: a `fin` leaves only after the bytes before it
+  are acknowledged, and an acknowledgement means *arrived*, not *read*. A
+  reader behind at that instant — a visitor socket whose write is blocked, on a
+  path whose window holds megabytes — had the rest of its stream discarded and
+  its next read answered with a clean end. A moved connection could therefore
+  lose a window's worth of reply and still report both directions clean: the
+  whole-matrix macOS leg read 5 627 904 of 8 388 608 bytes that way, with the
+  transfer's own log saying the visitor had written every byte. A stream now
+  retires only when its reader has caught up with the peer's `fin`, and the
+  reader retires it there, so nothing is left in the stream table waiting for
+  an acknowledgement that already happened.
+
+- A lane that dies mid-stream is reported as a cut, not as an end. The
+  carrier answered "the peer finished this stream" for *every* stream the
+  moment the connection closed, so a reader that was still behind took the
+  bytes it had for the whole stream and everything above it saw a clean short
+  read — the same failure as the entry above, one layer lower. A stream now
+  ends cleanly when its `fin` is here and every byte before it arrived,
+  whether or not the connection around it survived; a stream whose lane ended
+  with bytes missing or unterminated hands its reader those bytes and then an
+  error, which the forwarding layer reports as a broken connection instead of
+  forwarding a hole.
+
+- A carrier move whose socket comes back late no longer loses the bytes the
+  old backend connection still owed the visitor. The client kept a moved
+  connection for five seconds; the server waits for its own receive direction
+  to drain before pairing again, and that wait is deliberately unbounded, so a
+  slow drain left nothing to continue on: the re-pair dialled a **second**
+  backend connection and the reply still queued on the first was dropped
+  silently (measured: 3 930 112 of 8 388 608 bytes, one move, the connection
+  parked twelve seconds before the lookup). The connection is now kept for a
+  minute — the table's bound is its size, not the clock — and a re-pair that
+  finds no connection to continue **fails** instead of opening a second one,
+  so the failure is a closed visitor rather than a short reply.
+
+- A group that ended while its destination was catching up no longer drops the
+  frames its stripe readers had already handed over. The receive direction ended
+  on "every reader is gone", but a closed reorder channel still holds its queued
+  messages — so a carrier move on a connection whose destination was backed up
+  lost the tail of the stream, delivered as a clean end of file rather than an
+  error (seen in CI: 65 536 bytes of a 8 MiB transfer, two frames). It now ends
+  where it always should have: when the channel is closed **and** drained.
+
+- A carrier move can no longer stall on its own drain. A stopped group hands the
+  two halves of its socket back at different times — the source half the moment
+  its send direction ends, the destination half only once its receive direction
+  has finished writing — because waiting for both at once deadlocks any
+  request/response service behind the tunnel: the backend answers only what its
+  peer has read, and the half still being held *was* that peer. The re-pair then
+  found no continuation, opened a second backend connection, and the visitor's
+  transfer ended at a clean EOF part-way through (seen in CI: 3 432 448 of
+  8 388 608 bytes, the reply's tail left on the abandoned connection). The
+  continuation is now parked as soon as the source half arrives, with the
+  destination carried as a promise it still is, and the re-paired group reads
+  while the old one finishes.
+
+- The published crate carries the crate and nothing else. `Cargo.toml`'s
+  `include` list is root-anchored, so a local `bench/.venv` no longer contributes
+  vendored `LICENSE`/`README.md` files to `cargo package` — and `cargo publish`
+  no longer refuses a committed tree because of files it was about to ship.
+
+- A carrier move no longer mis-reads a client's consent as a refusal. The move
+  asks the client to stop first and waits for that answer before it stops its
+  own direction; when the answer and the group's own end arrived together the
+  wait could take the second for the first and drop a connection the group had
+  already handed back.
 
 - A carrier lane whose **acknowledged byte prefix stops moving** for fifteen
   seconds while it holds bytes is now **ended**, so the pool replaces it instead
@@ -1095,265 +1231,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   narrowed one dead stream at a time until the lane carried nothing, with no
   symptom beyond the sender reporting that the peer's credit was blocking it.
 
-### Changed
+### Security
 
+- `curve25519-dalek` is 5.1.0, which closes RUSTSEC-2026-0620 (a scalar
+  multiplication bug in that crate's AVX-512 backend). `snow` 0.10.3 carries
+  that requirement itself, so the fix travels with the ordinary dependency: the
+  vendored copy this branch carried while 0.10.0 was the newest release is
+  gone, and the crate published to crates.io resolves the same `snow` the
+  binaries are built from.
 
+### Known gaps
 
-- The bench is the product's only feedback channel. A release record may claim a
-  per-cell fact — the SLO held, a wedge or none,
-  the capacity ramp, a categorical cell, which side of a declared threshold a
-  reading falls on — and it may not claim that one arm is faster than
-  another: one round carries no noise estimate of its own, and a twin of the same
-  arm has been measured 1.5 % away from itself on a bulk cell. A difference claim
-  belongs to `compare` (three rounds, a warm-up and an A/A twin, ~400 s), and the
-  release record is the coverage and stability artifact. Both rules, the trust
-  checklist behind them and the revision rule are
-  [Benchmarks, "The standard"](docs/benchmarks.md#the-standard-what-this-bench-is-for-and-what-it-may-claim).
-- The release schedule covers the deployment classes on the leg where each one
-  actually happens. Eighteen stages: ten on the visitor's connection (a
-  healthy path bracketing the walk, distance, light loss and the same loss with a
-  queue that does not tail-drop, heavy loss, a 20 and a 100 Mbit uplink, the same
-  100 Mbit with an 11 ms queue, a mobile path losing and rate-capped at once, and
-  jitter) and seven on the tunnel's — the hop the tool owns and the only place
-  a carrier's own transport can be measured (distance, light and heavy loss,
-  bufferbloat, a 1 280-byte MTU, UDP policed, UDP refused). Two of the visitor
-  rows are pairs that vary one parameter (a queue depth at one loss rate, then
-  at one rate) and four conditions are walked on both legs, which is the
-  controlled comparison the page now states: a reading from one leg is never
-  compared with a reading from the other. The schedule is one release run of about
-  five hours for six arms; `just bench gate` refuses a record missing a declared
-  cell so coverage cannot shrink silently. Measured before it was written down: a
-  1 280-byte MTU on the *visitor* leg moved no arm's reading (control 41.39, rathole
-  8.96, molehill 3.82 Gbit/s against the clean cell's 40.45 / 9.83 / 4.00), and 1 %
-  loss with a 100 Mbit cap put every arm on the shaper's own number — the class
-  belongs on the leg that owns it or it measures the harness.
+- **A transparent claim went silent for minutes with every signal reading
+  healthy, and two mechanisms behind it are fixed here.** Both are marks a live
+  lane must see cleared: a slot asked to retire (`draining`), and a slot the
+  peer asked to stop taking flows (`peer_draining`). Either one staying set
+  drops every new flow for the claim — the visitor's SYN disappears rather than
+  being refused — while the lane reads held and idle and nothing reports a
+  fault; a rebuild was the only cure. The retire wait could miss its only wake
+  (`notify_waiters` stores no permit, and the waiter registered after reading
+  the flag), and a drain *answer* could be matched to the wrong ask (answers are
+  keyed by service and lane id, and a claim mints its lane ids from 1, so a
+  cancelled drain's ack answered the next ask and the cancel was never sent).
+  The wait now registers before it checks and re-checks on a timer, every
+  terminal answer cancels the peer's mark, a peer's drain is a **lease** that
+  expires when nobody has renewed it, and `MOLEHILL_L3_STATS` splits
+  `unclaimed` into `unclaimed` / `no_slot` with the per-member flags, so a next
+  sighting names the end. The sighting itself was never reproduced on demand,
+  so this release does not claim the state is unreachable — it claims the two
+  mechanisms are closed and that the counters now point at the owner
+  (`HANDOFF-archive.md` §4.552, §4.553).
 
-- A session that carries only bulk services moves its pool to the kernel
-  carrier. The pool has read each service's class and used it to place
-  *streams*; the tunnels themselves stayed on whatever carrier the endpoint
-  preferred, so a client whose services are all bulk — a backup host, a mirror —
-  kept every tunnel on the datagram carrier and its bulk traffic with it, at the
-  gap the [benchmarks page](docs/benchmarks.md) records between the two carriers
-  on a clean path. The pool now moves: the spare dial goes out on the kernel
-  carrier and the over-represented carrier's idle tunnels are given back one per
-  tick, so nothing carrying traffic is ever removed and a stream always finishes
-  on the tunnel it started on. One datagram tunnel stays warm, because the class
-  is a measurement that a later service can revise, and a flow that turns out
-  conversational should land on a lane rather than pay a cold grow. A forced
-  carrier (`MOLEHILL_DATA_CARRIER`) now stands the whole mix policy down, not only
-  this half of it: before, a run pinned to `mhd` still grew kernel-carrier spares
-  as soon as a second service's class appeared, so a pinned arm did not measure
-  the carrier it named.
-- Records are sealed with AES-256-GCM, keyed from the Noise handshake. The KK
-  handshake is unchanged — it is what authenticates both ends and where the
-  session's secrets come from — but the cipher that runs on every record is now
-  `ring`'s AES-256-GCM, under keys derived through HKDF from the handshake's
-  split and transcript (the transcript as salt, the direction's half as input
-  key material), instead of the pattern's ChaCha20-Poly1305. One AEAD was a third
-  of the data path's cycles — 17.4 % opening and 15.4 % sealing, sampled on a
-  release build carrying bulk — and at record size it costs 0.371 ns per
-  byte against ChaCha20-Poly1305's 0.526 (`just primitives` prices both). On
-  the bench model's eight-stream bulk cell a run that the tool, not the visitor,
-  filled carried 15.36 against 12.78 Gbit/s and spent 12.7 % less CPU per
-  Gbit; a host phase where the visitor only offers 9.8 Gbit/s measures no
-  difference on that cell, which is all such a cell can say. The mixed cell's
-  interactive tail is unchanged: p99 4.07 ms against 4.96, inside that run's own
-  scatter, p50 identical. The record's two-byte length header is now
-  authenticated as associated data, which the handshake's own transport mode
-  never did. This is a wire change: both ends upgrade together (dialect 6.0).
-- The pool decides a carrier per service, from what that service carried.
-  Which carrier suits a service is a property of the *workload* as much as of the
-  path — measured on the leg the carrier crosses, a conversational flow's
-  interactive tail is 11× tighter on the datagram carrier at 1 % loss while a bulk
-  flow carries 2.8× more on the kernel one — and one deployment carries both. The
-  pool reads each service's class from what its channels moved (a megabyte crossed,
-  or a channel that ended under 64 KiB), sends a bulk service's new streams to
-  the kernel carrier and a conversational service's to a tunnel no bulk stream
-  occupies, and needs no configuration key to do it. A service nobody has watched
-  stays where the pool already rides, a stream that is already running is never
-  moved, and the preference always falls through to the least-loaded tunnel, so a
-  wrong guess costs throughput and never a visitor.
-- A sealed `mhd` channel on an established lane no longer waits for an opening
-  acknowledgement. The plain path dropped that wait when stream registration was
-  introduced; the sealed path kept it, so every new channel paid one round trip
-  before it could carry a byte, and every visitor's channel setup paid it on a
-  high-latency path. `DERIVED_REGISTERED_SELECTOR` (`0x04`) carries the same claim
-  the plain selector makes — sealed, and the lane is already registered, so no
-  answer is owed. Measured with 100 ms each way: a visitor's channel setup falls
-  from 400 ms to 200 ms (the rest is the channel's own arrival), a channel open
-  from p50 200 213 µs to 24 µs, and the mixed cell's interactive latency from
-  p50 601 ms / p99 up to 4 179 ms to p50 401 ms / p99 401 ms — the same number
-  the control arm with no tool in the path reports. A claim the server cannot honour
-  refuses that one stream, as the plain selector's already does.
-- A busy lane keeps credit back for a small stream's request. The opening
-  reserve was keyed on the bytes a stream has ever written, so a chat stream that
-  had carried megabytes over its life looked like bulk to it: when one bulk stream
-  with a blocked reader held the connection's credit, the next request had nowhere
-  to go. Measured on a 20 Mbit/s path under four bulk streams, a long-lived
-  interactive stream stopped for 105 seconds; with `SMALL_STREAM_RESERVE`
-  keeping eight payloads for any stream whose unacknowledged flight is small, every
-  measured round carried interactive traffic through the same step. The reserve is
-  taken inside the peer's credit, so no frame overruns the advertised window.
-- A packet whose stream is small is re-sent on the path's own round trip. The
-  retransmission timer's small-flight rule tested the *lane's* packet count, and a
-  lane carrying bulk always has a wide flight, so the interactive packet inside it
-  climbed the whole timeout ladder: on the same 20 Mbit/s step the p99 was
-  2 391–4 946 ms; judged on the path's round trip with no backoff it reads
-  215–1 605 ms in the rounds that measured, against the control arm's 502.
-- An `mhd` stream no longer pays a Noise handshake of its own. A lane's first
-  stream runs the KK handshake and its secret becomes the lane root; every later
-  stream on that lane seals with a key derived from `(root, direction, stream id)`.
-  The handshake phase of a channel open falls from 1 221 µs to 11 µs, a channel
-  open under a bulk transfer from p50 1 414 µs / p99 41 ms to 211 µs / 9 ms, and
-  the mixed clean cell's interactive p99 from 29–48 ms to 7.4–8.7 ms — for 13 %
-  of the clean-path throughput. Forward secrecy on this carrier is now per lane
-  rather than per stream; `MOLEHILL_MHD_SEAL=0` turns the path off for one process.
-- The carrier's AEAD is AES-256-GCM through `ring`, at 671 ns for a
-  1 400-byte packet against 2 805 ns for the ChaCha20-Poly1305 it replaces. On a
-  clean path, `bulk-n` reads 85 % of its unsealed throughput instead of 54 %.
-- The carrier comparison states its leg. The mhd-versus-TCP tables in
-  `docs/benchmarks.md` and its Chinese mirror now say that every row but `clean`
-  was measured with the condition on the *visitor* leg, so those rows price a
-  visitor-side impairment rather than a carrier on an impaired path, and the
-  lossy-path advantage claim is gone: the two carriers had never been compared on
-  the leg they share, and the first such run (5 % loss, 100 ms, `bulk-1`) has the
-  TCP carrier 1.6× ahead on throughput with mhd's interactive tail 20–30 % tighter.
-  `docs/configuration.md` says the same in one row.
+- **A moved connection that cannot be continued is closed, not continued.** A
+  carrier move hands the visitor's backend connection back to this end and the
+  next pairing picks it up; if that hand-back never arrives, the pairing now
+  fails rather than opening a second backend connection, because a second
+  connection is a hole in the middle of a stream. The trade is deliberate — a
+  closed visitor over a silently short reply — and the three rules that make the
+  hand-over exact are in `### Fixed` above. One thread inside it is measured and
+  open: a move's drain has been seen to take twelve seconds (one stripe's end
+  arrived ten seconds after the last frame), which the rules above survive but
+  do not explain (`HANDOFF-archive.md` §4.562).
 
-- The benchmark can measure the carrier directly. A new
-  `transport` scenario runs the protocol harness twice per arm — a raw TCP socket
-  on the control arm against an mhd stream on a tool arm — with the listener in
-  the server namespace and the dialer in the visitor's, so the traffic crosses the
-  shaped path rather than loopback. Four declared metrics come out of it: open,
-  first byte, the wait after the first byte, and the harness's own error rate. The
-  numbers they produce are the carrier's alone: an mhd stream opens in 3 µs
-  against a TCP connect's 48, and a round trip costs 2.5× the bare socket's.
+- A carrier decision is still learned after a session's first streams have
+  opened, and a move is offered only to a connection that has carried four
+  megabytes for a full second, so a cold bulk transfer spends its first seconds
+  on the datagram carrier. The drain point is what bridges the rest: a
+  connection that has proved itself bulk is stopped at a frame boundary and
+  paired again on the other carrier, so the transfer finishes there. What the
+  gap still costs is measurable on the same build, in two pairings of four
+  rounds each: against its own kill switch the clean cell reads **12.210
+  Gbit/s against 8.470**, and against the same build **pinned to the kernel
+  carrier** — a separate three-arm rotation — it reads **12.197 against
+  14.167**. So the move recovers most of what pinning buys without pinning
+  anything, and a deployment that knows its traffic is bulk can still pin
+  `MOLEHILL_DATA_CARRIER=tcp` and take the last 14 %. Both are directional;
+  [Benchmarks](docs/benchmarks.md#against-a-pinned-carrier-in-one-run-2026-12-10-this-model)
+  owns the method and the rows.
 
-- A lossy path costs mhd most of its bulk throughput, and that is an open defect
-  rather than a documented trade-off. On the leg the carrier crosses, a 5 %-loss
-  100 ms path carries 0.11 Gbit/s against the clean cell's 3.71, and a 1 %-loss
-  20 ms path carries 0.74 against the other carrier's 2.10. The cause is
-  measured: the window's growth phase ends at the connection's first loss and never
-  resumes, so on that 1 %-loss cell it sits at 1.1 MB against its own 5 MiB
-  ceiling, refusing 1 900 writes a second with 3.4 MB queued behind it. Eight
-  mechanisms have failed to move it, and the eighth — ending the growth phase only
-  when the loss came with a standing queue — bought 66 % on the 5 %-loss cell and
-  cost 16 % interactive failures on a rotating path, so it was reverted.
-  [Internals](docs/internals.md#multiplexing) states the
-  defect and what it means: nothing above the window decides a rate, so the window's
-  growth rule is the whole send-rate policy.
-- This is a re-baseline release for the benchmark. The engine changed —
-  `bench/src/bench/model.py` gained the `l4-plain` arm and `Arm.noise_data`, so
-  runs can measure the plain data plane, and the registry gained
-  `mhd_lane_dup_pct`, the busiest carrier lane's share of the bytes it re-sent.
-  A published record gathered by a different engine is not a comparable
-  baseline, so `just bench gate` runs without `--baseline` and the record
-  this release produces becomes the next baseline; the release notes say that
-  rather than implying a comparison the fingerprints would refuse. See
-  [docs/release.md](docs/release.md) and, for what the new metric means and when
-  it is absent, [Benchmarks](docs/benchmarks.md).
+- The pool's **width** is where the remaining throughput is lost, not the
+  carrier's speed. A session that proves itself bulk grows a kernel tunnel,
+  then hands the spare back when the mix converges, then grows it again — inside
+  one 63-second window: `4 → 5 → 6 → 5 → 6 → 5`, ending with three kernel
+  tunnels of which one carries nothing and two carry the transfer (46.2 GB and
+  46.1 GB), while the datagram lanes carry 0.7 GB of the 93 GB the window
+  moved. Every retirement takes a tunnel with nothing on it — no stream, no
+  reserved open, no pinned peer — so what the cycle costs is the dials that
+  rebuild the lanes, never a cut stream. Whether closing that cycle recovers the
+  gap above is unmeasured.
 
-- Each carrier now has a stated path condition, measured on the leg the carrier
-  crosses. mhd is the carrier for an impaired path and TCP is the carrier for a
-  clean one and for bulk. On an unshaped cell TCP is ahead on every axis (4.80
-  against 3.71 Gbit/s, 0.12 against 0.16 ms at p99, and less than half the CPU per
-  carried Gbit). On a path that loses packets mhd's interactive tail is 11×
-  tighter at 1 % loss and 3.8× at 5 % — one lost segment costs the kernel TCP
-  carrier its 200 ms minimum retransmission timeout, while mhd repairs inside the
-  next round trip — and it carries less bulk at both loss rates (0.74 against
-  2.10 Gbit/s, 0.11 against 0.13). The fallback keeps its meaning: it fires when a
-  session cannot be *established*, which is a different question from which carrier
-  is faster. The table, its method and its costs are in
-  [Benchmarks](docs/benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19).
+- A move is triggered by **volume and duration**, not by a connection that is
+  slow. On `loss5@tunnel` the source is itself held to 56 KB/s by the same path,
+  so the four-megabyte and one-second gates never both hold inside a stage:
+  measured, 0 class proofs, 0 offers, 0 moves, and the default stays bimodal
+  (0.04-1.97 Gbit/s across runs). A trigger keyed on a connection's rate is the
+  recorded next instrument; two discriminators tried before it — the carrier's
+  ARQ re-send share, and a destination-parking share of the group's life — both
+  failed to separate the cells.
 
-- The congestion window's ceiling follows the path rather than sitting at a flat
-  2 MiB. A loopback path's bandwidth-delay product is a small fraction of that, and
-  the difference was a standing queue every small request waited behind: the first
-  clean stage of the staged sweep reads 12.8–23.8 ms at p99 in the good case, where
-  the flat ceiling read 135–291 ms once the bulk spine passed eight gigabits a
-  second. A shaped path keeps its old window, because its product really is
-  megabytes.
-- A stripe group no longer widens, because nothing could use the width it
-  grew. A group starts on the one data channel the pairing gave it and used to
-  grow one more each time a send direction parked for the dwell and then moved
-  again. A group that widens mid-transfer has to move frames between channels,
-  which reorders them, so the number the growth produced had one reader — a
-  debug line — and no path consumed it. The observation stays: a parked group
-  that then moved is still logged with how long it waited. The width is now
-  whatever the pairing decided, `MOLEHILL_STRIPE_COUNT` included.
+- The scheduler reacts to two kinds of event — a service's class, and a tunnel
+  that dies under traffic — and not to a path that degrades quietly. The two
+  rules that read a quality signal (`MOLEHILL_TUNNEL_CARRIER_RULE`,
+  `MOLEHILL_TUNNEL_RATE_RULE`) ship **off**, and each one's own A/B failed to
+  show it beating the death rule: the sender's counters see what the path
+  dropped and not what the peer's queue refused. The missing instrument is a
+  peer-side report of what it received; until it exists, a deployment whose
+  path degrades gradually has the kill switch and the pin, and nothing
+  automatic.
 
-- Two wire frame classes nothing sent are gone. A v5 carrier declared an
-  unreliable datagram frame and an unreliable whole-IP-packet frame. No sender in
-  this dialect ever produced either — a UDP service and a transparent claim both
-  ride reliable streams — so the connection acknowledged them and dropped them.
-  The tags are removed rather than carried as dead numbers: the packet kinds are
-  now `Ack`, `Stream`, `Credit` and `Reset`, and the decoder refuses anything
-  else. Both ends ship together inside this dialect, so no compatibility question
-  arises; a peer that sends a retired tag is refused on the packet.
+- Historical soak wedges have not been reproduced on demand, so this release
+  does not claim to have fixed them. A wedge is a visitor stream that stops
+  moving while the path and the process both stay up, and the soak's
+  `wedge_count` axis exists to catch it. Five focused runs since the sightings,
+  about eleven thousand samples an arm, read 0, and the final release
+  sweep has no in-cell wedge. A run that wedges reports it; a run that does not
+  does not prove the state unreachable, so the axis stays in the gate. A
+  silence between stages is reported with its location and is not judged as an
+  in-cell wedge
+  ([Benchmarks](docs/benchmarks.md#the-standard-what-this-bench-is-for-and-what-it-may-claim)).
 
-- The carrier's credit window is sixteen megabytes, not thirty-two. The
-  window is what a lane's buffers are made of on both ends — the receive blocks
-  a stream may hold, and the send buffer's ceiling, which is written in terms of
-  it — so the resident cost of a lane scales with this one number. On the
-  benchmark's four-lane cell the peak resident set falls from a median of
-  370-438 MiB to 254-265 MiB across two interleaved A/Bs, with CPU per
-  carried Gbit and throughput inside the run's own scatter, and the gates that
-  are not about memory hold (`bulk-n` under one percent loss, 16 of 16 L3
-  acceptance checks). The trade is on a long path: a lane stays full while its
-  window covers `bandwidth × RTT`, so 16 MiB holds about 650 Mbit/s across
-  200 ms where 32 MiB held 1.3 Gbit/s — a deployment that needs that rate on a
-  long path raises `[client.data].tunnels`, which costs 0.5-0.8 MiB of resident
-  memory per lane per end.
-- The receive buffer keeps arrived bytes in pooled blocks, not one growing
-  vector per piece. A piece used to be a `Vec` that doubled as data arrived and
-  was allocated afresh for every datagram that started one, so a lane's
-  footprint was the peak its receive buffer ever reached and the allocator kept
-  that heap afterwards. Received bytes now live in 16 KiB blocks taken from a
-  per-connection pool and given back the moment the reader passes them: a
-  drained lane holds none, and the only slack is the last block of a run.
-  Measured on the cost cell as an interleaved A/B against the build before it,
-  resident peak 663-694 → 373-436 MiB, with CPU per carried Gbit and
-  throughput unmoved and the receiver's copy-in phase 0.023 → 0.0161 s/Gbit.
-- The carrier's send buffer is a queue of the writer's records, not one
-  growing vector. Acknowledging a prefix used to memmove everything still
-  owed down to the front — megabytes per acknowledgement at a 32 MiB window —
-  and a chunk is now dropped whole instead. A packet draws its payload from the
-  queue across record boundaries, straight into the run the socket is given, so
-  the packetisation does not fragment. Measured on the cost cell: the sender's
-  acknowledgement phase 0.0401 → 0.0287 s/Gbit, throughput 7.5 → 9.7 Gbit/s,
-  CPU per carried Gbit 0.723 → 0.645, resident peak 496 → 628-774 MiB (the cell
-  carries 30 % more, so more is in flight).
-- BREAKING: `mhd` is now a native multi-stream carrier, and the KCP engine
-  it was renamed from is deleted. A lane — one UDP connection of the pool —
-  carries its own reliable streams: TCP forwarding, the transparent path and
-  UDP services all ride one. Each stream is addressed by a byte offset, so a
-  lost datagram costs one stream a round trip and never stalls the connection,
-  and the connection acknowledges with a 64-bit bitmap. There is no yamux above
-  an `mhd` lane and no KCP segment queue below it; yamux remains the TCP
-  carrier's multiplexer. Noise is per stream, so every data channel is still
-  encrypted exactly when `data_enable` says so. No configuration key
-  changes: the data plane's keys were already carrier-neutral.
-- The process sizes its runtime instead of taking one thread per core. A
-  molehill process now starts `min(4, available cores)` worker threads, and
-  `TOKIO_WORKER_THREADS` overrides it. The data plane is a few tasks that never
-  block, so a worker per core spends real CPU looking for work: on the benchmark
-  host the same delivered bytes cost about a third more CPU at one thread per
-  core than at four, for both carriers. Throughput moves far less than cost, and
-  a deployment that serves many concurrent services can raise the count.
-- BREAKING: the data-plane carrier is named `mhd`. The carrier is this
-  repository's own implementation, so it carries this project's name instead
-  of another project's. The rename is end to end: the feature (`kcp` →
-  `mhd`), the carrier name the registration puts on the wire (`"kcp"` →
-  `"mhd"`), the diagnostic switch (`MOLEHILL_DATA_CARRIER=kcp` → `=mhd`), the
-  statistics switch (`MOLEHILL_KCP_STATS` → `MOLEHILL_MHD_STATS`), and the
-  status API's per-tunnel counters (`kcp_datagrams_out` / `kcp_retransmits` →
-  `mhd_datagrams_out` / `mhd_retransmits`). No configuration key changes:
-  the data plane's keys were already carrier-neutral.
-- BREAKING: the wire dialect is 6.0. The registration carries the carrier
-  name, so renaming the carrier is a wire change, and a wire change is a new
-  dialect — and the carrier's own packets changed with the engine. A 5.x peer
-  is refused on the connection it happens on, with the version it sent;
-  upgrading means upgrading both ends.
+- A fresh connection still pays a stream open that TCP multiplexing avoids.
+  The current per-decision `churn-16` measurement reads p99 7.03 ms on mhd
+  against 6.64 on TCP, with 2 481 against 2 617 completed connections per
+  second; reused `rr-16` connections are within 21 % on p99. These are
+  cross-run readings with an A/A twin in each run, so they are directional at
+  the percent level rather than a release-sweep ranking
+  ([Benchmarks](docs/benchmarks.md#what-a-fresh-connection-costs-per-carrier-2026-11-12)).
+
+- A visitor waiting for a data channel is shed after ten seconds, not
+  twenty-five. Five pairing waits of five seconds each held a queue slot and a
+  socket for 25 s, then closed the visitor anyway; a browser in front of the proxy
+  gives up long before. Two waits still cover a legitimate slow open — a pool that
+  has to dial a tunnel, which the client bounds at 15 s — and the second one is the
+  retry that re-asks for the channels the first wanted. Measured on `churn-16`,
+  `bulk-n` and `rr-16` against each run's own A/A twin: no regression, and
+  `churn-16`'s tail moved from 20.4 to 19.4 ms inside its own scatter.
 
 ## [0.11.2] - 2026-10-20
 
