@@ -157,10 +157,13 @@ only third-party runtime dependency is the optional `plot` extra.
    Benchmarks section with them and their numbers.
    The release review enforces the provenance half of this step: the results
    file records the revision it was measured at, and `githooks/pre-tag` fails
-   the tag if `src/`, `tests/`, `Cargo.*`, `build.rs` or `bench/src/bench/` changed
-   between that revision and the reviewed commit. This prevents a chart from
-   describing code that is no longer in the release. Doc and asset commits
-   after the sweep are fine; that is how the ritual lands it.
+   the tag if `src/`, `Cargo.*`, `build.rs` or `bench/src/bench/` changed between
+   that revision and the reviewed commit. That is what the measurement priced,
+   and a chart describing code that is no longer in the release is what the
+   check prevents. A test change is not in the list: a test is in neither the
+   artifact nor the harness, so fixing one cannot make a published number
+   describe different code. Doc and asset commits after the sweep are fine; that
+   is how the ritual lands it.
 5. `just bench gate benches/records/results-bench-vX.Y.Z.json \
    --baseline benches/records/results-bench-v<previous>.json`
    — the gate: coverage (every cell the scenarios declared), the bulk spine (a

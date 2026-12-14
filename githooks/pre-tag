@@ -107,9 +107,18 @@ fi
 # The numbers must describe *this* state (AGENTS.md §10, "prove provenance").
 # The results file records the revision it was measured at, and the ritual
 # commits it after the run, so that revision is an ancestor. What must not have
-# happened is a *code* change in between: the artifact would then describe code
-# that is no longer here, which no reader of the chart can see. Doc and asset
-# commits after the sweep are fine — that is how the ritual lands it.
+# happened is a change to what was measured: the artifact (src, Cargo.*,
+# build.rs) or the method that priced it (bench/src/bench). Doc, asset and
+# workflow commits after the sweep are fine — that is how the ritual lands it.
+#
+# **`tests/` is not in that list, deliberately.** A test is in neither the
+# artifact nor the harness: it cannot make a measured number describe different
+# code. Included, it only ever rejected a tag for a fix that changed no shipped
+# byte — measured on 2026-12-14, when two test-side port fixes (a squatted dead
+# port, and a reservation that landed in the kernel's ephemeral pool) pushed
+# the release commit behind the branch for no reason a reader of the record
+# could care about. If a contract changed, `src` changed with it and this check
+# still sees it.
 if exists_at "benches/records/results-bench-v${version}.json"; then
   measured="$(at "benches/records/results-bench-v${version}.json" \
     | python3 -c 'import json,sys
@@ -122,7 +131,7 @@ print((rev[0] if isinstance(rev, list) else rev) or "")' \
   elif ! git rev-parse --verify --quiet "${measured}^{commit}" >/dev/null; then
     echo "  note  the results file was measured at '${measured}', not a commit here"
   else
-    drift="$(git diff --name-only "${measured}..${commit}" -- src tests build.rs \
+    drift="$(git diff --name-only "${measured}..${commit}" -- src build.rs \
       Cargo.toml Cargo.lock 'bench/src/bench' 2>/dev/null || true)"
     if [ -n "$drift" ]; then
       fail "the results file was measured at ${measured}, but code changed since — re-run the sweep on the release commit (docs/release.md, step 3): $(printf '%s ' $drift)"

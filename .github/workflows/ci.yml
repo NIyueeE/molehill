@@ -382,13 +382,19 @@ jobs:
   # never arrives is *cancelled before it starts* — not a verdict about the
   # code, and nothing a step inside the job can retry, because the job never
   # ran. It stays a hard gate (nothing about the leg is weakened) and the
-  # attempt that produced no result is repeated: `macos-arm64-retry` runs only
-  # when the first attempt came back `cancelled`, so a leg that ran and failed
-  # still fails the run, once, with its own log. Both attempts call the same
+  # attempt that produced no result is repeated: `macos-arm64-retry` runs
+  # whenever the first attempt came back with no verdict, so a leg that ran and
+  # failed still fails the run, once, with its own log. Both attempts call the same
   # `.github/actions/macos-arm64`, so the repeat cannot drift from what it
   # repeats. Measured on 2026-12-04: the arm64 pool cancelled every attempt
   # through US business hours while the Intel pool ran each time (HANDOFF.md,
   # "a stranded leg").
+  # **`macos-15`, not `macos-26`, and not for the version.** Both are arm64
+  # labels in GitHub's image table (macos-26 = arm64, macos-26-intel = x64), so
+  # the label was never wrong: they are different *pools*, and on 2026-12-14 the
+  # `macos-26` arm64 pool refused six attempts in a row — fifteen minutes queued
+  # each, never started — while every Intel leg got a runner and finished. This
+  # leg asks the pool that answers; measure before moving it back.
   macos-arm64:
     name: build aarch64-apple-darwin
     runs-on: macos-26
@@ -410,10 +416,38 @@ jobs:
   macos-arm64-retry:
     name: build aarch64-apple-darwin (second attempt)
     needs: [macos-arm64]
-    # `cancelled` is the stranded job — no runner, no step, no verdict. A real
-    # failure is not retried: it is the answer.
-    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
-    runs-on: macos-26
+    # A first attempt that produced a verdict is taken as one: `success` needs no
+    # repeat and `failure` is the answer. Anything else means the job never ran,
+    # and GitHub spells that `cancelled`, `skipped` or `abandoned` depending on
+    # the audience: the abandoned leg of the v1.0.0 release of 2026-12-14 matched
+    # neither of the two spellings this leg listed, so nothing retried. (The run
+    # keeps whatever conclusion a stranded attempt gave it: a workflow cannot
+    # rewrite its own verdict, which is why release.yml gates the publish on its
+    # own `every artifact built` job instead of on the leg.)
+    if: ${{ always() && needs.macos-arm64.result != 'success' && needs.macos-arm64.result != 'failure' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/macos-arm64
+        with:
+          cache-key: aarch64-apple-darwin-build
+          test: "true"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: molehill-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/debug/molehill
+
+  macos-arm64-retry2:
+    name: build aarch64-apple-darwin (third attempt)
+    needs: [macos-arm64, macos-arm64-retry]
+    # Same rule as the second attempt: any verdict stops the chain, and only a
+    # missing verdict earns another try. This one asks a third pool
+    # (`macos-14`), because the arm64 macOS fleets are separate and thin.
+    if: ${{ always() && needs.macos-arm64.result != 'success' && needs.macos-arm64-retry.result != 'success' && needs.macos-arm64.result != 'failure' && needs.macos-arm64-retry.result != 'failure' }}
+    runs-on: macos-14
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

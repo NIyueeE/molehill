@@ -31,6 +31,15 @@ inputs:
     description: "'true' to run the test suite on this leg."
     required: false
     default: "false"
+  package-tag:
+    description: >-
+      Non-empty: package the binary into a release archive named for this tag.
+    required: false
+    default: ""
+  artifact-name:
+    description: "Non-empty: upload the produced archive under this name."
+    required: false
+    default: ""
   cache-key:
     description: >-
       rust-cache key. One per workflow, because the entries hold different
@@ -68,3 +77,27 @@ runs:
         dir="${{ inputs.profile }}"
         [ "$dir" = dev ] && dir=debug
         "./target/${{ inputs.target }}/$dir/${{ inputs.exe }}" --help
+
+    # The release packages the same way whichever pool built it, so the step
+    # lives here: three attempt jobs times ten lines of packaging is exactly the
+    # drift this action exists to prevent.
+    - name: Package
+      if: inputs.package-tag != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        name="molehill-${{ inputs.package-tag }}-${{ inputs.target }}"
+        mkdir -p "$name"
+        cp "target/${{ inputs.target }}/release/${{ inputs.exe }}" "$name/"
+        cp LICENSE README.md README.zh.md "$name/"
+        tar czf "${name}.tar.gz" "$name"
+
+    - name: Upload artifact
+      if: inputs.artifact-name != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          molehill-*.tar.gz
+          molehill-*.zip
+        if-no-files-found: error
