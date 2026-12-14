@@ -681,26 +681,25 @@ def verdict(cmp: Comparison) -> dict:
     """
     metric = model.METRICS[cmp.metric]
     if not cmp.values_a or not cmp.values_b:
-        return {
-            "metric": cmp.metric,
-            "unit": metric.unit,
-            "a": cmp.label_a,
-            "b": cmp.label_b,
-            "verdict": "unavailable",
-            "delta_pct": None,
-            "delta_abs": None,
-            "median_a": None,
-            "median_b": None,
-            "threshold": None,
-            "sign_agreement": None,
-            "rounds": [len(cmp.values_a), len(cmp.values_b)],
-            "better": None,
-            "reason": (
-                f"{cmp.label_a}: {len(cmp.values_a)} samples, "
-                f"{cmp.label_b}: {len(cmp.values_b)}"
-            ),
-        }
+        return _unavailable_verdict(
+            metric,
+            cmp,
+            f"{cmp.label_a}: {len(cmp.values_a)} samples, "
+            f"{cmp.label_b}: {len(cmp.values_b)}",
+        )
     pairs = _aligned(cmp.values_a, cmp.rounds_a, cmp.values_b, cmp.rounds_b)
+    if not pairs:
+        # Both arms have the metric, but no **round** has both. A metric one arm
+        # carries and the other only carries in other rounds cannot be paired, and
+        # a paired test needs the pairing: this used to reach `statistics.median`
+        # with an empty list and take the whole report down, which is how a run of
+        # two arms with different stage coverage crashed instead of saying so.
+        return _unavailable_verdict(
+            metric,
+            cmp,
+            f"{cmp.label_a}: rounds {sorted(set(cmp.rounds_a))}, "
+            f"{cmp.label_b}: rounds {sorted(set(cmp.rounds_b))} — no shared round",
+        )
     base = _verdict_base(pairs, metric, cmp.noise, cmp.seed)
     base |= {"metric": cmp.metric, "a": cmp.label_a, "b": cmp.label_b}
     base["verdict"] = _verdict_state(base)
@@ -709,6 +708,31 @@ def verdict(cmp: Comparison) -> dict:
         base["better"] = cmp.label_a if improved else cmp.label_b
     base["fragile"] = _fragile(pairs, metric, cmp.noise, cmp.seed, base)
     return base
+
+
+def _unavailable_verdict(metric: model.Metric, cmp, reason: str) -> dict:
+    """A comparison that cannot be made, in the shape every reader already knows.
+
+    `unavailable` is a *verdict*, not an error: the run says which two things were
+    not comparable and why, instead of crashing the report or printing a difference
+    computed over unequal populations.
+    """
+    return {
+        "metric": cmp.metric,
+        "unit": metric.unit,
+        "a": cmp.label_a,
+        "b": cmp.label_b,
+        "verdict": "unavailable",
+        "delta_pct": None,
+        "delta_abs": None,
+        "median_a": None,
+        "median_b": None,
+        "threshold": None,
+        "sign_agreement": None,
+        "rounds": [len(cmp.values_a), len(cmp.values_b)],
+        "better": None,
+        "reason": reason,
+    }
 
 
 def _verdict_base(
@@ -1181,6 +1205,17 @@ KIND_COLUMNS: dict = {
     "rr": ("rate_per_s", "rtt_p99_ms", "setup_p50_ms", "wire_per_visitor_byte"),
     "udp": ("udp_loss_pct", "udp_recv_mbit", "udp_gap_p99_ms", "udp_rtt_p99_ms"),
     "udp-ladder": ("udp_loss_pct", "udp_recv_mbit", "cpu_s_per_gbit"),
+    # The protocol harness's four numbers, in the order a reader asks them: what a
+    # round trip costs, what an open costs, what the tail after the first byte
+    # costs, and whether any of it failed.
+    # One number, because the cell asks one question: how late the repair is.
+    "transport_loss": ("transport_loss_detect_us",),
+    "transport": (
+        "transport_first_byte_p99_us",
+        "transport_open_p99_us",
+        "transport_recovery_p99_us",
+        "transport_stream_error_rate_pct",
+    ),
 }
 
 
@@ -1656,16 +1691,44 @@ def _verdict_line(entry: dict) -> str:
 
 
 def _ramp(results: dict, lines: list) -> list:
-    """A capacity ramp that carried nothing is not a reading."""
+    """How far each arm climbed, and whether that is far enough to publish.
+
+    The level *where* a tool breaks the SLO is the measurement, so `_slo` does
+    not judge a ramp level — which is why the **ceiling** is checked here. A
+    subject arm that stops short of the declared `streams_max` has not shown the
+    capacity the release claims, and before this it printed a line and passed: a
+    ramp that broke at three streams was green as long as it broke at something.
+    A reference peer is reported with its number and never blocks, since its
+    ceiling is a finding about the peer.
+    """
     failures: list = []
+    params_of = {
+        s["id"]: s.get("params", {})
+        for s in results.get("meta", {}).get("scenarios", [])
+    }
     for summary_cell in results.get("summary", {}).get("cells", []):
         if summary_cell["cell"] != "ramp":
             continue
+        ceiling = params_of.get(summary_cell["scenario"], {}).get("streams_max")
         for arm, stats in summary_cell["arms"].items():
+            subject = _arm_kind(results, arm) in SUBJECT_KINDS
             streams = (stats["metrics"].get("capacity_streams") or {}).get("median")
-            lines.append(f"capacity: {arm} sustained {streams} stream(s)")
-            if streams == 0 and _arm_kind(results, arm) in SUBJECT_KINDS:
+            if streams is None:
+                lines.append(f"capacity: {arm} measured no level")
+                if subject:
+                    failures.append(f"capacity: {arm} produced no level to read")
+                continue
+            lines.append(f"capacity: {arm} sustained {streams} of {ceiling} stream(s)")
+            if not subject:
+                continue
+            if streams == 0:
                 failures.append(f"capacity: {arm} carried no level that met the SLO")
+            elif ceiling and streams < ceiling:
+                failures.append(
+                    f"capacity: {arm} sustained {streams} of the {ceiling} streams "
+                    f"the release claims — a ramp that broke early is a capacity "
+                    f"regression, not a host reading"
+                )
     return failures
 
 
@@ -1860,7 +1923,16 @@ def _endpoints(results: dict, lines: list) -> list:
 
 
 def _slo(results: dict, lines: list) -> list:
-    """The clean stages must meet the SLO — for the product's own arms."""
+    """The clean stages must meet the SLO — for the product's own arms.
+
+    A **stage** is a cell a timeline held, which is what `_is_clean` reads: a
+    capacity level and a ramp's or a run's summary cell carry the clean
+    condition too, and they are judged by their own rules (`_ramp` for the
+    ceiling, `_drift` for the slope). The second thing this refuses is silence:
+    a clean stage that was measured and carries no `rtt_p99_ms` used to be
+    counted as "gated" and say nothing at all, which is the one shape that can
+    turn an unmeasured stage into a green gate.
+    """
     failures: list = []
     clean = 0
     for summary_cell in results.get("summary", {}).get("cells", []):
@@ -1869,19 +1941,28 @@ def _slo(results: dict, lines: list) -> list:
         for arm, stats in summary_cell["arms"].items():
             if _arm_kind(results, arm) not in SUBJECT_KINDS:
                 continue
+            if not stats.get("rounds"):
+                # Nothing was measured here at all: `_coverage` names it, and a
+                # second message about one hole is not a second finding.
+                continue
             clean += 1
+            where = f"{arm} / {summary_cell['scenario']}[{summary_cell['cell']}]"
             p99 = (stats["metrics"].get("rtt_p99_ms") or {}).get("median")
             errors = (stats["metrics"].get("rtt_error_rate_pct") or {}).get("median")
-            if p99 is not None and p99 > model.SLO_RTT_P99_MS:
+            if p99 is None:
                 failures.append(
-                    f"SLO: {arm} / {summary_cell['scenario']}"
-                    f"[{summary_cell['cell']}] p99 {p99} ms > "
+                    f"SLO: {where} measured {stats['rounds']} round(s) but carries "
+                    f"no rtt_p99_ms — a clean stage that cannot be gated is not a "
+                    f"clean stage that passed"
+                )
+            elif p99 > model.SLO_RTT_P99_MS:
+                failures.append(
+                    f"SLO: {where} p99 {p99} ms > "
                     f"{model.SLO_RTT_P99_MS} ms on a clean stage"
                 )
             if errors is not None and errors > model.SLO_ERROR_RATE_PCT:
                 failures.append(
-                    f"SLO: {arm} / {summary_cell['scenario']}"
-                    f"[{summary_cell['cell']}] error rate {errors} % > "
+                    f"SLO: {where} error rate {errors} % > "
                     f"{model.SLO_ERROR_RATE_PCT} % on a clean stage"
                 )
     lines.append(f"SLO: {clean} clean-stage cells gated")
@@ -1889,6 +1970,14 @@ def _slo(results: dict, lines: list) -> list:
 
 
 def _is_clean(results: dict, summary_cell: dict) -> bool:
+    """Whether a cell is a **clean stage**: a timeline hold, cleanly conditioned.
+
+    `hold_s` is the discriminator, and it is the stage's own fact: only a stage
+    is held for a length of time. A capacity level, a ramp's summary and a run's
+    summary all carry `condition: clean` — they are aggregates with their own
+    gate rules (`_ramp`, `_drift`), and judging them against the *stage* SLO
+    reports a cell that was never a stage.
+    """
     scenario = summary_cell["scenario"]
     cell = summary_cell["cell"]
     for sample in results.get("samples", []):
@@ -1896,7 +1985,7 @@ def _is_clean(results: dict, summary_cell: dict) -> bool:
             continue
         evidence = sample.get("evidence") or {}
         if "condition" in evidence:
-            return evidence["condition"] == "clean"
+            return evidence["condition"] == "clean" and "hold_s" in evidence
     return False
 
 
@@ -1971,12 +2060,7 @@ def _drift(results: dict, lines: list) -> list:
         for arm, stats in summary_cell["arms"].items():
             if _arm_kind(results, arm) not in SUBJECT_KINDS:
                 continue
-            wedges = (stats["metrics"].get("wedge_count") or {}).get("median")
-            if wedges:
-                worst = (stats["metrics"].get("wedge_max_s") or {}).get("median")
-                failures.append(
-                    f"wedge: {arm} went silent {wedges:.0f} time(s), longest {worst} s"
-                )
+            failures.extend(_judge_wedges(results, summary_cell, arm, lines))
             if not long_enough:
                 continue
             for metric, limit in thresholds.items():
@@ -1985,3 +2069,62 @@ def _drift(results: dict, lines: list) -> list:
                     failures.append(f"drift: {arm} {metric} {value} exceeds {limit}")
     lines.append("drift: checked the run cells' slopes and wedges")
     return failures
+
+
+def _judge_wedges(results: dict, summary_cell: dict, arm: str, lines: list) -> list:
+    """Whether an arm's silences are a verdict, and were they inside a stage.
+
+    **Only a silence inside a stage is a verdict on the tool.** The stretch between
+    two stages is where the harness changes the path and waits for the leg to go
+    quiet; nothing there is a sample of the product, and judging it made the axis a
+    coin flip: one build read 0 to 7 wedges on the same schedule, and the
+    stage-boundary silence was the whole of it in two release sweeps whose every
+    measured cell was clean (`HANDOFF.md` §4 I.2). A boundary silence is still
+    reported with the length every investigation needs.
+    """
+    wedges = (summary_cell["arms"][arm]["metrics"].get("wedge_count") or {}).get(
+        "median"
+    )
+    if not wedges:
+        return []
+    spans = _wedge_spans(results, summary_cell["scenario"], arm)
+    if not spans:
+        # A record measured before the axis carried locations. Nothing says which half
+        # of the schedule the silence was in, so the verdict stands as it always did:
+        # an unknown is not an excuse.
+        worst = (summary_cell["arms"][arm]["metrics"].get("wedge_max_s") or {}).get(
+            "median"
+        )
+        return [f"wedge: {arm} went silent {wedges:.0f} time(s), longest {worst} s"]
+    detail = (
+        " ("
+        + "; ".join(f"{span['length_s']} s {span['where']}" for span in spans)
+        + ")"
+        if spans
+        else ""
+    )
+    inside = [span for span in spans if str(span.get("where", "")).startswith("inside")]
+    if inside:
+        worst = max(span["length_s"] for span in inside)
+        return [
+            (
+                f"wedge: {arm} went silent {len(inside):.0f} time(s) inside a stage, "
+                f"longest {worst} s{detail}"
+            )
+        ]
+    lines.append(
+        f"wedge: {arm} was silent only between stages{detail} — reported, not "
+        "judged: that stretch is the harness changing the path"
+    )
+    return []
+
+
+def _wedge_spans(results: dict, scenario: str, arm: str) -> list:
+    """The run cell's silence locations, from the samples that produced them."""
+    for sample in results.get("samples", []):
+        if sample.get("cell") != "run" or sample.get("arm") != arm:
+            continue
+        if sample.get("scenario") != scenario:
+            continue
+        return (sample.get("evidence") or {}).get("wedge_spans") or []
+    return []

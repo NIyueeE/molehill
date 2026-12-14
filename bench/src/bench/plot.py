@@ -45,15 +45,18 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 from bench import analysis, model
+
+if TYPE_CHECKING:
+    # The backend is bound on first use by `_backend()`, so these names are what
+    # the type checker reads while the module itself imports nothing from
+    # matplotlib: the tables below are pure, and a gate that renders one must
+    # not need the plot extra.
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
 
 #: One house style, decided once: readability over decoration.
 DPI = 130
@@ -83,6 +86,25 @@ ARM_COLORS = (
     "#4e342e",
     "#37474f",
 )
+
+
+def _backend() -> tuple[ModuleType, type[Line2D], type[Patch]]:
+    """The plotting backend, bound on first use.
+
+    The figures need the plot extra and the tables do not, so the backend cannot
+    be imported at module level: the model's selfcheck renders one table in a
+    plain environment, and a `bench run` must never need the plotter's
+    dependencies. Every function that draws calls this first; after the first
+    call it is three dictionary lookups.
+    """
+    import matplotlib  # noqa: PLC0415 - optional extra
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: PLC0415 - optional extra
+    from matplotlib.lines import Line2D  # noqa: PLC0415 - optional extra
+    from matplotlib.patches import Patch  # noqa: PLC0415 - optional extra
+
+    return plt, Line2D, Patch
 
 
 @dataclass(frozen=True)
@@ -423,6 +445,7 @@ def udp_points(run: Run) -> list:
 # --- figure plumbing --------------------------------------------------------
 def apply_style() -> None:
     """Set the one house style every figure is drawn in."""
+    plt, _, _ = _backend()
     plt.rcParams.update(
         {
             "font.size": FONT,
@@ -495,6 +518,7 @@ def footer(fig, run: Run, extra: str = "") -> None:
 
 def save(fig, out: Path) -> None:
     """Write one figure and say where (a silent render is a lost figure)."""
+    plt, _, _ = _backend()
     fig.savefig(out, dpi=DPI, bbox_inches="tight", pad_inches=0.28, facecolor="white")
     plt.close(fig)
     print(f"wrote {out}")
@@ -574,10 +598,11 @@ def log_limits(ax, values: list, floor: float) -> None:
 # --- the master: the stage timeline ----------------------------------------
 def timeline_legend() -> list:
     """The master's encoding, stated once (a per-panel legend covers data)."""
+    _, line2d, patch = _backend()
     return [
-        Line2D([], [], lw=1.4, color="0.35", label="stage p50 (interactive)"),
-        Line2D([], [], lw=1.0, ls="--", color="0.35", label="stage p99"),
-        Line2D(
+        line2d([], [], lw=1.4, color="0.35", label="stage p50 (interactive)"),
+        line2d([], [], lw=1.0, ls="--", color="0.35", label="stage p99"),
+        line2d(
             [],
             [],
             ls="--",
@@ -585,10 +610,55 @@ def timeline_legend() -> list:
             color=SLO_COLOR,
             label=f"SLO p99 {model.SLO_RTT_P99_MS:g} ms",
         ),
-        Patch(color=CLEAN_FACE, label="clean stage"),
-        Patch(color=DEGRADED_FACE, label="degraded stage"),
-        Line2D([], [], ls="", marker="x", color="0.55", label="no reading"),
+        patch(color=CLEAN_FACE, label="clean stage"),
+        patch(color=DEGRADED_FACE, label="degraded stage"),
+        line2d([], [], ls=":", lw=1.1, color="0.35", label="leg boundary"),
+        line2d([], [], ls="", marker="x", color="0.55", label="no reading"),
     ]
+
+
+def stage_legs(cells: list) -> list:
+    """The leg each staged cell imposed its condition on, from the cell's name.
+
+    The name is the record (`loss1@tunnel`), so a figure never has to re-derive
+    the schedule: a stage whose name carries no leg is the default one, the
+    visitor's own connection.
+    """
+    return [
+        cell["cell"].split("@", 1)[1] if "@" in cell["cell"] else model.DEFAULT_LEG
+        for cell in cells
+    ]
+
+
+def mark_legs(axes: list, cells: list) -> None:
+    """Draw where the schedule moves from one leg to the other, and name both.
+
+    A two-leg schedule is two experiments on one axis. Where the leg changes is
+    the one thing on the figure a reader cannot infer from the numbers, and
+    comparing a reading across it is the mistake the leg dimension exists to
+    prevent — so the boundary is drawn and each run of stages is labelled with
+    the leg it imposed its condition on.
+    """
+    legs = stage_legs(cells)
+    if len(set(legs)) == 1:
+        return
+    start = 0
+    for index in range(1, len(legs) + 1):
+        if index < len(legs) and legs[index] == legs[start]:
+            continue
+        if index < len(legs):
+            for ax in axes:
+                ax.axvline(index - 0.5, color="0.35", ls=":", lw=1.1, zorder=1.5)
+        axes[0].annotate(
+            f"{legs[start]} leg",
+            ((start + index - 1) / 2.0, 1.015),
+            xycoords=("data", "axes fraction"),
+            ha="center",
+            va="bottom",
+            fontsize=FONT - 1,
+            color="0.35",
+        )
+        start = index
 
 
 def rtt_panel(ax, run: Run, scenario: str, cells: list, arm: str) -> None:
@@ -663,6 +733,7 @@ def render_timeline(run: Run, out: Path, title: str) -> None:
     bands, with the per-stage bulk throughput in a second panel when the
     scenario produced any.
     """
+    plt, _, _ = _backend()
     scenario = richest_staged(run)
     cells = stage_cells(run, scenario) if scenario else []
     if not cells or not run.arms:
@@ -685,12 +756,19 @@ def render_timeline(run: Run, out: Path, title: str) -> None:
             bulk_panel(axes[row][1], run, scenario, cells, arm)
     axes[-1][0].set_xticks(range(len(cells)), labels=[cell["cell"] for cell in cells])
     for label in axes[-1][0].get_xticklabels():
-        label.set_rotation(30)
+        label.set_rotation(40)
         label.set_ha("right")
+        label.set_fontsize(FONT - 1)
+    # `sharex` shares the ticks, not the labels: every lower panel draws them, so
+    # an eighteen-stage schedule printed the same row of names twice, on top of
+    # itself. The left one keeps them.
+    for extra in axes[-1][1:]:
+        extra.tick_params(labelbottom=False)
+    mark_legs([row[0] for row in axes], cells)
     fig.legend(
         handles=timeline_legend(),
         loc="upper center",
-        ncol=6,
+        ncol=7,
         bbox_to_anchor=(0.5, 0.965),
         fontsize=FONT - 0.5,
     )
@@ -765,6 +843,7 @@ def render_stages(run: Run, out: Path, title: str) -> None:
     worst single round trip, and an `x` is an arm this cell measured nothing
     for: which arm holds the tail, per condition, at a glance.
     """
+    plt, _, _ = _backend()
     panels = [
         (scenario, cell["cell"])
         for scenario in run.scenarios_of(model.Kind.STAGED)
@@ -850,6 +929,7 @@ def render_capacity(run: Run, out: Path, title: str) -> None:
     the SLO line and each arm's last sustainable level marked: the level is the
     answer, and the curve shows how close the next one came to losing it.
     """
+    plt, _, _ = _backend()
     scenarios = run.scenarios_of(model.Kind.CAPACITY)
     if not scenarios or not run.arms:
         return
@@ -944,6 +1024,7 @@ def render_udp(run: Run, out: Path, title: str) -> None:
     against the offered rate, one line per arm: the rate where a curve leaves
     the diagonal is the answer.
     """
+    plt, _, _ = _backend()
     points = udp_points(run)
     if not points or not run.arms:
         return
@@ -987,6 +1068,7 @@ def drift_panel(ax, run: Run, scenario: str, panel: DriftPanel, base: float) -> 
     the summary's own number, and a level without its slope cannot say whether
     anything leaked.
     """
+    _, line2d, _ = _backend()
     unit = model.METRICS[panel.slope_metric].unit
     handles = []
     for arm in run.arms:
@@ -1002,7 +1084,7 @@ def drift_panel(ax, run: Run, scenario: str, panel: DriftPanel, base: float) -> 
             )
         slope = run.median(scenario, "run", arm, panel.slope_metric)
         label = f"{arm}: no slope" if slope is None else f"{arm}: {slope:+.3f} {unit}"
-        handles.append(Line2D([], [], color=color, lw=1.4, label=label))
+        handles.append(line2d([], [], color=color, lw=1.4, label=label))
     ax.set_ylabel(panel.label, fontsize=FONT)
     ax.margins(y=0.25)  # headroom, so the legend does not sit on the lines
     ax.legend(handles=handles, loc="upper left", ncol=min(len(handles), 3))
@@ -1014,6 +1096,7 @@ def render_drift(run: Run, out: Path, title: str) -> None:
     RSS, open descriptors and threads from the run cell's own samples, with the
     summary's slope per minute in the legend: a leak is a slope, not a level.
     """
+    plt, _, _ = _backend()
     scenario = drift_scenario(run)
     panels = [
         panel
@@ -1061,6 +1144,7 @@ def render_cost(run: Run, out: Path, title: str) -> None:
     run with several such cells groups the bars by cell, because one average
     across the schedule would hide which condition the CPU went to.
     """
+    plt, _, patch = _backend()
     cells = cost_cells(run)
     if not cells or not run.arms:
         return
@@ -1097,7 +1181,7 @@ def render_cost(run: Run, out: Path, title: str) -> None:
     )
     ax.set_ylabel("CPU-seconds per carried Gbit (lower is better)")
     ax.legend(
-        handles=[Patch(color=run.color(arm), label=arm) for arm in run.arms],
+        handles=[patch(color=run.color(arm), label=arm) for arm in run.arms],
         loc="upper left",
         ncol=min(len(run.arms), 3),
     )
@@ -1112,6 +1196,101 @@ def render_cost(run: Run, out: Path, title: str) -> None:
     )
     footer(fig, run, extra=_cost_note(run, cells))
     fig.tight_layout(rect=(0, footer_reserve(fig), 1, 0.93))
+    save(fig, out)
+
+
+#: Kinds that already own a panel. A scenario of any other kind is one cell per
+#: arm and goes into the exposures panel instead.
+PANELLED_KINDS = (
+    model.Kind.STAGED,
+    model.Kind.CAPACITY,
+    model.Kind.UDP_LADDER,
+    model.Kind.RECONNECT,
+    model.Kind.TRANSPORT,
+    model.Kind.TRANSPORT_LOSS,
+    model.Kind.UDP,
+)
+
+
+def exposure_cells(run: Run) -> list:
+    """Every (scenario, metric, cell) a run carries that no other figure shows.
+
+    A release sweep now includes cells that answer "does the tool keep a
+    promise" rather than "how fast is it" — a half-closed visitor still gets its
+    answer, a fan-out of flows still fits. Without this list those readings were
+    in the file and in no chart.
+    """
+    out: list = []
+    for scenario in run.scenario_ids():
+        if run.kind(scenario) in PANELLED_KINDS:
+            continue
+        spec = model.SCENARIOS.get(scenario)
+        if spec is None or not spec.headline:
+            continue
+        out.extend(
+            (scenario, spec.headline, entry["cell"]) for entry in run.cells(scenario)
+        )
+    return out
+
+
+def render_cells(run: Run, out: Path, title: str) -> None:
+    """The exposure cells: one bar per arm, each cell on its own scale.
+
+    A **zero bar is the finding** here — a tool that delivered nothing after a
+    visitor's half-close draws nothing — so every bar carries its value, while a
+    cell with no reading at all is an `x` above the axis, which is a different
+    statement from a zero.
+
+    One axes per cell, not one axes for all of them: these cells carry different
+    units (Gbit/s, 1/s, bytes) and their ranges differ by five orders of
+    magnitude, so a shared y-axis draws the bulk bars as a line on the floor.
+    """
+    plt, _, _ = _backend()
+    cells = exposure_cells(run)
+    if not cells or not run.arms:
+        return
+    fig, axes = plt.subplots(
+        1, len(cells), figsize=(2.5 * len(cells) + 2.4, 4.6), squeeze=False
+    )
+    for ax, (scenario, metric, cell) in zip(axes[0], cells, strict=True):
+        spec = model.METRICS[metric]
+        values = [run.median(scenario, cell, arm, metric) for arm in run.arms]
+        drawn = [value for value in values if value is not None]
+        top = max(drawn) if drawn and max(drawn) > 0 else 1.0
+        ax.set_ylim(0, top * 1.18)
+        for slot, (arm, value) in enumerate(zip(run.arms, values, strict=True)):
+            if value is None:
+                ax.plot([slot], [0.0], marker="x", ms=4, color="0.55", clip_on=False)
+                continue
+            ax.bar(slot, value, width=0.8, color=run.color(arm))
+            ax.annotate(
+                f"{value:g}",
+                (slot, value),
+                ha="center",
+                va="bottom",
+                fontsize=FONT - 1.5,
+                color="0.25",
+            )
+        ax.set_xticks(
+            range(len(run.arms)),
+            labels=run.arms,
+            rotation=30,
+            ha="right",
+            fontsize=FONT - 1,
+        )
+        ax.set_title(f"{scenario} [{cell}]" if cell else scenario, fontsize=FONT, pad=6)
+        ax.set_ylabel(f"{metric} ({spec.unit})", fontsize=FONT - 1)
+    fig.suptitle(
+        caption(
+            title,
+            "exposure cells — one bar per arm, each on its own scale; "
+            "a zero bar is a reading, x is none",
+        ),
+        y=0.97,
+        fontsize=FONT + 3,
+    )
+    footer(fig, run)
+    fig.tight_layout(rect=(0, footer_reserve(fig), 1, 0.92))
     save(fig, out)
 
 
@@ -1139,8 +1318,23 @@ def table_header(labels: list) -> list:
     return [row_line(["arm", *labels]), "|---" * (len(labels) + 1) + "|"]
 
 
+def split_by_leg(names: list) -> list:
+    """Cell names grouped by the leg they were measured on, in schedule order.
+
+    A table that puts a visitor-leg column beside a tunnel-leg column invites the
+    one comparison the schedule forbids — the two are different experiments — so
+    every table is emitted per leg. A name with no `@leg` was measured on the
+    default leg, the visitor's own connection.
+    """
+    groups: dict = {}
+    for name in names:
+        leg = name.split("@", 1)[1] if "@" in name else model.DEFAULT_LEG
+        groups.setdefault(leg, []).append(name)
+    return list(groups.items())
+
+
 def headline_section(run: Run) -> list:
-    """One table per scenario: the metric its claim rests on, per cell and arm."""
+    """One table per scenario and leg: the metric its claim rests on, per arm."""
     sections: list = []
     for scenario in run.scenario_ids():
         metric = run.headline(scenario)
@@ -1148,26 +1342,42 @@ def headline_section(run: Run) -> list:
         if metric not in model.METRICS or not cells:
             continue
         unit = model.METRICS[metric].unit
-        lines = [f"#### {scenario} — {metric} ({unit})", ""]
-        lines += table_header([cell["cell"] or scenario for cell in cells])
-        for arm in run.arms:
-            lines.append(
-                row_line(
-                    [
-                        arm,
-                        *[
-                            reading(run, scenario, cell["cell"], arm, metric)
-                            for cell in cells
-                        ],
-                    ]
+        # **Two names for one cell.** A scenario with a single cell writes it with an
+        # empty name, and the table has to *label* that column with the scenario while
+        # looking the reading up under the name the record actually stored: substituting
+        # one for the other read the half-close table as `-` for every arm while the
+        # record carried 65 536 bytes (`HANDOFF.md` §4 I).
+        keys = [cell["cell"] for cell in cells]
+        labels = [key or scenario for key in keys]
+        for leg, leg_names in split_by_leg(labels):
+            columns = [
+                index for index, label in enumerate(labels) if label in leg_names
+            ]
+            lines = [f"#### {scenario} — {metric} ({unit}) — {leg} leg", ""]
+            lines += table_header([labels[index] for index in columns])
+            for arm in run.arms:
+                lines.append(
+                    row_line(
+                        [
+                            arm,
+                            *[
+                                reading(run, scenario, keys[index], arm, metric)
+                                for index in columns
+                            ],
+                        ]
+                    )
                 )
-            )
-        sections += [*lines, ""]
+            sections += [*lines, ""]
     return ["### Headline metric per cell", "", *sections] if sections else []
 
 
 def stage_section(run: Run) -> list:
-    """Per stage: the interactive p99, the statistic the SLO is stated in."""
+    """Per stage: the interactive p99, the statistic the SLO is stated in.
+
+    Emitted per leg, because the leg is the experiment: the same condition on the
+    visitor's connection and on the hop the tool owns are two different questions
+    and a single table put them in adjacent columns.
+    """
     rows = [
         (scenario, cell["cell"])
         for scenario in run.scenarios_of(model.Kind.STAGED)
@@ -1179,20 +1389,74 @@ def stage_section(run: Run) -> list:
     labels = [
         cell if len(scenarios) == 1 else f"{scenario} {cell}" for scenario, cell in rows
     ]
-    lines = ["### Per stage: interactive p99 (ms)", "", *table_header(labels)]
-    lines += [
-        row_line(
-            [
-                arm,
-                *[
-                    reading(run, scenario, cell, arm, "rtt_p99_ms")
-                    for scenario, cell in rows
-                ],
-            ]
-        )
-        for arm in run.arms
+    blocks: list = []
+    for leg, leg_labels in split_by_leg(labels):
+        keep = [
+            row for row, label in zip(rows, labels, strict=True) if label in leg_labels
+        ]
+        lines = [
+            f"### Per stage: interactive p99 (ms) — {leg} leg",
+            "",
+            *table_header(leg_labels),
+        ]
+        lines += [
+            row_line(
+                [
+                    arm,
+                    *[
+                        reading(run, scenario, cell, arm, "rtt_p99_ms")
+                        for scenario, cell in keep
+                    ],
+                ]
+            )
+            for arm in run.arms
+        ]
+        blocks += [*lines, ""]
+    return blocks
+
+
+def throughput_section(run: Run) -> list:
+    """Per stage: the bulk spine, leg-split like everything else.
+
+    The figure draws this under each arm's tail, and the release table quotes it,
+    so it belongs in the printed tables too: a published throughput number whose
+    only home is a `jq` extraction is a number a reader cannot reproduce.
+    """
+    rows = [
+        (scenario, cell["cell"])
+        for scenario in run.scenarios_of(model.Kind.STAGED)
+        for cell in stage_cells(run, scenario)
     ]
-    return [*lines, ""]
+    if not rows:
+        return []
+    scenarios = {scenario for scenario, _ in rows}
+    labels = [
+        cell if len(scenarios) == 1 else f"{scenario} {cell}" for scenario, cell in rows
+    ]
+    blocks: list = []
+    for leg, leg_labels in split_by_leg(labels):
+        keep = [
+            row for row, label in zip(rows, labels, strict=True) if label in leg_labels
+        ]
+        lines = [
+            f"### Per stage: bulk throughput (Gbit/s) — {leg} leg",
+            "",
+            *table_header(leg_labels),
+        ]
+        lines += [
+            row_line(
+                [
+                    arm,
+                    *[
+                        reading(run, scenario, cell, arm, "throughput_gbps")
+                        for scenario, cell in keep
+                    ],
+                ]
+            )
+            for arm in run.arms
+        ]
+        blocks += [*lines, ""]
+    return blocks
 
 
 def udp_section(run: Run) -> list:
@@ -1319,6 +1583,7 @@ def tables(run: Run, title: str) -> str:
     ]
     lines += headline_section(run)
     lines += stage_section(run)
+    lines += throughput_section(run)
     lines += udp_section(run)
     lines += drift_section(run)
     lines += cost_section(run)
@@ -1331,6 +1596,7 @@ FIGURES = (
     ("timeline", render_timeline),
     ("stages", render_stages),
     ("capacity", render_capacity),
+    ("cells", render_cells),
     ("udp", render_udp),
     ("drift", render_drift),
     ("cost", render_cost),
@@ -1348,7 +1614,10 @@ def parse_args(argv) -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=None,
-        help="where the PNGs go (default: the results file's own directory)",
+        help=(
+            "where the PNGs go (default: ./bench-charts/<run stem>/, so a record's "
+            "own directory — which is a data directory — is never written to)"
+        ),
     )
     parser.add_argument(
         "--markdown", action="store_true", help="print the tables to stdout"
@@ -1363,10 +1632,23 @@ def main(argv=None) -> int:
     """Render every figure the file supports, and the tables on request."""
     args = parse_args(argv)
     run = load_run(args.results)
+    # Bound here, where its absence is a sentence a reader can act on rather
+    # than a traceback from the first figure.
+    try:
+        _backend()
+    except ImportError as exc:
+        print(f"bench plot: matplotlib is unavailable ({exc})", file=sys.stderr)
+        print("run it through the project extra: just bench plot ...", file=sys.stderr)
+        return 1
     apply_style()
-    out_dir = args.out_dir or args.results.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"bench-{run.meta.get('fingerprint') or 'unfingerprinted'}"
+    # **Never beside the record.** A record's own directory is where the committed
+    # release artefacts live (`benches/records/`), and a default that wrote PNGs there
+    # put stray `bench-*.png` files next to them twice during the v1.0.0 run
+    # (`HANDOFF.md` §4 I). The default is a directory of its own under the working
+    # directory, named after the run, so a render never lands in a data directory.
+    out_dir = args.out_dir or Path.cwd() / "bench-charts" / stem
+    out_dir.mkdir(parents=True, exist_ok=True)
     for name, render in FIGURES:
         render(run, out_dir / f"{stem}-{name}.png", args.title)
     if args.markdown:

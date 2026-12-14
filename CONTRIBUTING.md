@@ -7,7 +7,7 @@ Users start at [README.md](README.md).
 
 ```bash
 just setup        # activate git hooks + install missing check tools
-just check        # run the full chain (same as CI)
+just check        # run the full chain (pre-commit + pre-push; CI adds the jobs below)
 ```
 
 `just setup` installs the four cargo check tools (machete, audit, outdated,
@@ -19,17 +19,14 @@ separate global install.
 
 ## Check gates
 
-The authoritative gate tables — every command, what it does, and what to do
-when a gate blocks you — are in [docs/checks.md](docs/checks.md). Fast gates run
-on every commit, heavy gates on every push. CI runs the same chain via
-`just check` plus the jobs it cannot cover: the feature powerset, the
-per-feature test matrix, the minimal-size build, the musl checks and the
-platform builds.
+The gate tables in [docs/checks.md](docs/checks.md) list each command, what it
+does, and how to unblock it. Fast gates run on every commit and heavy gates on
+every push. CI runs `just check`, then adds the feature powerset, the per-feature
+test matrix, the minimal-size build, the musl checks and the platform builds.
 
-The full discipline — including when a lint waiver is acceptable — lives in
-[AGENTS.md](AGENTS.md) §2 and [docs/lint-policy.md](docs/lint-policy.md). In
-short: fix code first; waivers are code-level, minimal scope, with a reason
-comment; never weaken the checks.
+[AGENTS.md](AGENTS.md) §2 and [docs/lint-policy.md](docs/lint-policy.md) define
+when a lint waiver is acceptable. Fix the code first; keep waivers code-level,
+minimal, and explained in a comment. Never weaken the checks.
 
 ## Commit messages
 
@@ -54,11 +51,11 @@ just powerset     # cargo hack feature powerset (what CI's features job runs)
 
 ## Releases
 
-Releases are tag-driven and changelog-gated — contributors never publish
-directly. Record user-visible changes under `## [Unreleased]` in
+Releases are tag-driven and require a changelog entry. Contributors do not
+publish directly. Record user-visible changes under `## [Unreleased]` in
 [CHANGELOG.md](CHANGELOG.md) in the same commit as the change. The mechanics
 are documented in [docs/release.md](docs/release.md).
 
 ## Reporting vulnerabilities
 
-Do **not** open a public issue — see [SECURITY.md](SECURITY.md).
+Report vulnerabilities through the private channel in [SECURITY.md](SECURITY.md).

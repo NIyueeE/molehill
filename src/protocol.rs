@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::LazyLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::config::ServiceType;
 
@@ -73,6 +73,11 @@ impl std::fmt::Debug for ProtocolVersion {
 ///   `Vnet` and keeps the virtio-net header/GSO path; any pair with a plain-IP
 ///   device negotiates `Ip`, and the Linux side converts.
 ///
+/// v6.0 is the carrier redesign: the data plane's own carrier (`mhd`) replaces
+/// the KCP session, which is why the registration's carrier name changes with
+/// it. Both ends upgrade together; a v5.x peer is refused on the connection it
+/// happens on, with the version it actually sent.
+///
 /// v5.0's number, kept for the refusal tests: a v5.0 peer must be turned away
 /// with the version it actually sent.
 #[cfg(test)]
@@ -81,7 +86,7 @@ pub const PROTO_V5_0_VERSION: ProtocolVersion = ProtocolVersion::new(5, 0);
 /// The dialect this build *speaks*: the version it puts in the hellos it
 /// originates. It is deliberately separate from [`SUPPORTED_PROTO_VERSIONS`],
 /// because a server has to keep serving the dialects it no longer speaks.
-pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(5, 2);
+pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(6, 0);
 
 /// The dialect a *server* accepts, and the only one it speaks.
 ///
@@ -97,13 +102,60 @@ pub const SUPPORTED_PROTO_VERSIONS: [ProtocolVersion; 1] = [CURRENT_PROTO_VERSIO
 const HELLO_PREFIX_LEN: usize = 3;
 
 /// First byte of every byte stream between client and server (TCP
-/// connections and KCP sessions alike): `PLAIN_SELECTOR` is followed by
+/// connections and mhd sessions alike): `PLAIN_SELECTOR` is followed by
 /// the postcard hello, `NOISE_SELECTOR` by the Noise handshake. The
 /// opt-in session-resume selector (`0x02`, `noise_resume.rs`) is a
 /// third value on the same byte, and an old peer rejects it the same way
 /// it rejects an unknown protocol version.
 pub const PLAIN_SELECTOR: u8 = 0x00;
 pub const NOISE_SELECTOR: u8 = 0x01;
+/// Sealed with a key derived from the lane's handshake, not by a handshake of
+/// its own.
+///
+/// The stream has no Noise session: its connection seals every packet with the
+/// key `(lane root, direction, stream id)` derives, and the peer knows the same
+/// root. This byte is the first *plaintext* of such a stream, and it is readable
+/// because the frame's own sealed flag told the receiver to open the payload
+/// first — which is why the flag lives in the header rather than being inferred
+/// from lane state.
+///
+/// Gated on `mhd`: only that carrier can produce it, and a build without it has
+/// no reader for the constant.
+#[cfg(feature = "mhd")]
+pub const DERIVED_SELECTOR: u8 = 0x02;
+
+/// Plain **and** the lane is already registered, so no open acknowledgement follows.
+///
+/// A lane's first stream is what registers it: the server reserves its tunnel
+/// slot against the session nonce and answers `Ack::Ok`, which the client waits
+/// for. Every later stream on that lane carries the same nonce, names the same
+/// service and is admitted the same way — the acknowledgement proves a fact the
+/// previous stream already proved, and paying a round trip for it puts one
+/// connection setup in front of every visitor.
+///
+/// So the client **states its belief on the wire** instead of both ends inferring
+/// it from their own state. That matters: if the client believed "registered"
+/// while the server did not, an inferred rule would have each end wait for the
+/// other. With this byte the server can see the claim, and a claim it cannot
+/// honour is refused as that one stream rather than as a stall (`mhd` only; a
+/// build without the carrier has no reader for it).
+#[cfg(feature = "mhd")]
+pub const REGISTERED_SELECTOR: u8 = 0x03;
+
+/// Sealed with the lane's root, **and** the lane is registered: no acknowledgement follows.
+///
+/// The same claim [`REGISTERED_SELECTOR`] makes, for a stream whose bytes are sealed
+/// instead of plain. Both facts matter together: the lane's root proves the session,
+/// and the registration was proved by the lane's first stream, so a later stream has
+/// nothing new to hear back. Without this byte the sealed path had to wait for an
+/// acknowledgement the plain path had already stopped waiting for — measured as **one
+/// round trip inside every channel open** on a shaped path, 200 213 µs at p50 over 264
+/// opens in a round (`HANDOFF-archive.md` §4.303), and paid again by every visitor's pairing.
+///
+/// The trade is the same one `REGISTERED_SELECTOR` takes: a claim the server cannot
+/// honour refuses **that stream**, not the lane, and the pool rebuilds it.
+#[cfg(feature = "mhd")]
+pub const DERIVED_REGISTERED_SELECTOR: u8 = 0x04;
 
 pub type Digest = [u8; HASH_WIDTH_IN_BYTES];
 
@@ -113,8 +165,8 @@ pub type Digest = [u8; HASH_WIDTH_IN_BYTES];
 pub enum Carrier {
     #[serde(rename = "tcp")]
     Tcp,
-    #[serde(rename = "kcp")]
-    Kcp,
+    #[serde(rename = "mhd")]
+    Mhd,
 }
 
 impl Carrier {
@@ -125,7 +177,7 @@ impl Carrier {
     pub fn from_data_carrier(c: crate::transport::carrier::Carrier) -> Carrier {
         match c {
             crate::transport::carrier::Carrier::Tcp => Carrier::Tcp,
-            crate::transport::carrier::Carrier::Kcp => Carrier::Kcp,
+            crate::transport::carrier::Carrier::Mhd => Carrier::Mhd,
         }
     }
 }
@@ -175,7 +227,7 @@ pub struct ServiceRegistration {
     /// Public address the service is exposed at, chosen by the client.
     pub bind_addr: SocketAddr,
     /// The data-plane carrier this service's tunnels will use
-    /// (`tcp`/`kcp`, client-declared). The server validates it against its
+    /// (`tcp`/`mhd`, client-declared). The server validates it against its
     /// own capabilities and lazily opens its listeners on first use.
     pub carrier: Carrier,
     /// Receive buffer size for UDP datagrams of this service. Ignored for
@@ -353,6 +405,16 @@ pub enum SessionCmd {
     /// outlived the budget, or the replacement never came up), and a claim with
     /// a lane nobody may use is worse than the carrier it was trying to leave.
     CancelDrain(ServiceId, [u8; 4]),
+    /// One channel of a named group could not be opened, so that group can never
+    /// complete and the pairing waiting for it should stop waiting.
+    ///
+    /// The server waits out `PAIR_WAIT_BUDGET` for every gather attempt because a
+    /// channel that never arrives produces no event it can see. A refusal, unlike
+    /// a silence, is knowable at once, and the difference is five seconds of a
+    /// held visitor plus every channel of that group that did arrive
+    /// (§4.460). The group is the one the server named in
+    /// `CreateDataChannelForStripe`, so both ends mean the same gather.
+    ChannelRefused(ServiceId, [u8; 4]),
 }
 
 /// Upper bound for the encoded size of a [`SessionCmd`] frame: a registration
@@ -364,7 +426,7 @@ pub const MAX_SESSION_CMD_LEN: usize = MAX_REGISTRATION_LEN + 64;
 /// A v4 session carries acks and commands on one stream, and the client tells
 /// them apart from the first byte: a framed ack starts with its length's *high*
 /// byte, which is `0` while the frame stays under 256 bytes, whereas every
-/// command tag a session can receive is `1..=4` (the v3-only tag `0` is never
+/// command tag a session can receive is `1..=8` (the v3-only tag `0` is never
 /// sent in a session). A longer reason would move that high byte into the
 /// command-tag range and make the two frames indistinguishable, so the writer
 /// shortens the reason instead: the ack frame is `2 + 1 (tag) + varint(len) +
@@ -458,7 +520,7 @@ impl std::fmt::Display for Ack {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub enum ControlChannelCmd {
     /// The v3 command a server used to send; no v4 build constructs it, and
     /// the client refuses it if a peer in that dialect sends one.
@@ -658,7 +720,7 @@ pub const MAX_UDP_HEADER_LEN: usize = 32;
 // through the zero-allocation `read_slice` path instead.
 #[cfg_attr(
     not(feature = "client"),
-    allow(dead_code, reason = "client-only owned UDP payload")
+    expect(dead_code, reason = "client-only owned UDP payload")
 )]
 #[derive(Debug)]
 pub struct UdpTraffic {
@@ -721,6 +783,10 @@ async fn read_udp_header<T: AsyncRead + Unpin>(reader: &mut T, hdr_len: u8) -> R
         .with_context(|| "Failed to deserialize UdpHeader")
 }
 
+/// A peer sending more than the service's buffer holds is a condition that
+/// repeats per datagram, so it is said once and then left at `debug`.
+static OVERSIZED_UDP: crate::logging::RepeatNotice = crate::logging::RepeatNotice::new();
+
 /// Drain the payload of an oversized datagram so that the stream framing stays
 /// in sync, then report the packet as dropped.
 async fn skip_oversized_payload<T: AsyncRead + Unpin>(
@@ -728,7 +794,10 @@ async fn skip_oversized_payload<T: AsyncRead + Unpin>(
     len: u16,
     from: SocketAddr,
 ) -> Result<()> {
-    warn!("Dropping oversized UDP packet from {from}, {len} bytes");
+    OVERSIZED_UDP.report(
+        || warn!("Dropping oversized UDP packet from {from}, {len} bytes"),
+        || debug!("Dropping oversized UDP packet from {from}, {len} bytes"),
+    );
     // Bounded by `u16::MAX`, so this cannot grow unreasonably.
     let mut sink = vec![0u8; len as usize];
     // Note: tokio's `read_exact` resolves to `io::Result<usize>` (bytes read)
@@ -746,7 +815,7 @@ impl UdpTraffic {
     /// per-packet allocations.
     #[cfg_attr(
         not(any(feature = "client", feature = "server")),
-        allow(dead_code, reason = "used by both run modes")
+        expect(dead_code, reason = "used by both run modes")
     )]
     pub async fn write_frame<T: AsyncWrite + Unpin>(
         writer: &mut T,
@@ -767,7 +836,7 @@ impl UdpTraffic {
     /// channel.
     #[cfg_attr(
         not(feature = "client"),
-        allow(dead_code, reason = "client-only UDP read path")
+        expect(dead_code, reason = "client-only UDP read path")
     )]
     pub async fn read<T: AsyncRead + Unpin>(
         reader: &mut T,
@@ -797,7 +866,7 @@ impl UdpTraffic {
     /// `scratch[..len]`. The oversized-packet policy is identical.
     #[cfg_attr(
         not(feature = "server"),
-        allow(dead_code, reason = "server-only zero-allocation read path")
+        expect(dead_code, reason = "server-only zero-allocation read path")
     )]
     pub async fn read_slice<T: AsyncRead + Unpin>(
         reader: &mut T,
@@ -1012,7 +1081,10 @@ impl IpTraffic {
 
 struct PacketLength {
     hello: usize,
-    #[cfg(feature = "client")]
+    /// Read by [`read_ack`], which exists for a client and for a server that
+    /// carries mhd (see that function); the gate is repeated here and in
+    /// `new` because a field, its initialiser and its reader have to agree.
+    #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
     ack: usize,
     #[cfg(feature = "server")]
     auth: usize,
@@ -1031,14 +1103,14 @@ impl PacketLength {
         let username = "default";
         let d = digest(username.as_bytes());
         let hello = Self::encoded_len(&Hello::ControlChannelHello(CURRENT_PROTO_VERSION, d));
-        #[cfg(feature = "client")]
+        #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
         let ack = Self::encoded_len(&Ack::Ok);
 
         #[cfg(feature = "server")]
         let auth = Self::encoded_len(&Auth(d));
         PacketLength {
             hello,
-            #[cfg(feature = "client")]
+            #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
             ack,
             #[cfg(feature = "server")]
             auth,
@@ -1055,9 +1127,7 @@ static PACKET_LEN: LazyLock<PacketLength> = LazyLock::new(PacketLength::new);
 /// refused loudly, and — this is what an old server does to a newer client — by
 /// closing without a reply, which that client turns into a typed "server is too
 /// old" error instead of a retry loop.
-pub async fn read_hello<T: AsyncRead + AsyncWrite + Unpin>(
-    conn: &mut T,
-) -> Result<(ProtocolVersion, Hello)> {
+pub async fn read_hello<T: AsyncRead + Unpin>(conn: &mut T) -> Result<(ProtocolVersion, Hello)> {
     // The version is read before the digest on purpose. A peer from another
     // dialect may send a hello of a *different* width (v5.0 is one byte
     // narrower), and a fixed-width read of the current hello would sit waiting
@@ -1087,21 +1157,33 @@ pub async fn read_hello<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// The prologue a stream of a **multiplexed tunnel** opens with: the service it
-/// serves, and the tunnel carrying it.
+/// serves, the tunnel carrying it, and the **stripe group** that asked for it.
 ///
-/// Eight raw bytes, the same shape [`write_lane_prologue`] uses for a claim's
-/// lane, and for the same reason: the receiving end has to be able to talk about
-/// the *connection* a stream arrived on, and a service id alone cannot say which
-/// one it was.
+/// Twelve raw bytes. The service and the tunnel are the same shape
+/// [`write_lane_prologue`] uses for a claim's lane, and for the same reason: the
+/// receiving end has to be able to talk about the *connection* a stream arrived
+/// on, and a service id alone cannot say which one it was.
+///
+/// The group is what makes a channel belong to the request that asked for it.
+/// Without it the server took whichever channel reached its queue first, so with
+/// several opens in flight a visitor's own channel could be handed to another
+/// visitor — measured as a pairing p99 of 20.1 ms beside a worst channel open of
+/// 7.6 ms in the same second, and as a pairing *median* below the open's. Zero
+/// means "no group": a plain visitor's channel, which the shared queue serves.
+///
+/// This rides a dialect that is not released yet (`6.0`), so it is an extension
+/// in place rather than a new number (AGENTS.md §5).
 #[cfg(all(feature = "client", feature = "multiplex"))]
 pub async fn write_tunnel_prologue<T: AsyncWrite + Unpin>(
     conn: &mut T,
     service_id: ServiceId,
     tunnel: TunnelId,
+    group: u32,
 ) -> Result<()> {
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 12];
     buf[..4].copy_from_slice(&service_id.0);
-    buf[4..].copy_from_slice(&tunnel.0);
+    buf[4..8].copy_from_slice(&tunnel.0);
+    buf[8..].copy_from_slice(&group.to_be_bytes());
     conn.write_all(&buf)
         .await
         .with_context(|| "Failed to write the v5 tunnel prologue")?;
@@ -1113,32 +1195,44 @@ pub async fn write_tunnel_prologue<T: AsyncWrite + Unpin>(
 #[cfg(all(feature = "server", feature = "multiplex"))]
 pub async fn read_tunnel_prologue<T: AsyncRead + Unpin>(
     conn: &mut T,
-) -> Result<(ServiceId, TunnelId)> {
-    let mut buf = [0u8; 8];
+) -> Result<(ServiceId, TunnelId, u32)> {
+    let mut buf = [0u8; 12];
     conn.read_exact(&mut buf)
         .await
         .with_context(|| "Failed to read the v5 tunnel prologue")?;
     let mut service = [0u8; 4];
     let mut tunnel = [0u8; 4];
     service.copy_from_slice(&buf[..4]);
-    tunnel.copy_from_slice(&buf[4..]);
-    Ok((ServiceId(service), TunnelId(tunnel)))
+    tunnel.copy_from_slice(&buf[4..8]);
+    let group = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    Ok((ServiceId(service), TunnelId(tunnel), group))
 }
 
-/// Write the 4-byte service prologue that opens every stream of a v4 data
-/// plane: a direct data channel (right after its hello) and every stream
-/// inside a multiplexed tunnel alike.
+/// Write the prologue that opens a direct data channel: the service it carries,
+/// and the **stripe group** that asked for it.
 ///
-/// A v4 session carries N services, so the server can no longer infer the
-/// service from the session nonce — the binding is explicit, and it is four
-/// raw bytes, never a varint, so a reader knows exactly how many bytes to
-/// consume before any application data can follow.
+/// A v4 session carries N services, so the server cannot infer the service from
+/// the session nonce — the binding is explicit, and it is raw bytes, never a
+/// varint, so a reader knows exactly how many to consume before any application
+/// data can follow.
+///
+/// The group is four more bytes, and it is what makes a channel belong to the
+/// request that asked for it. Without it the server hands a channel to whichever
+/// visitor takes one from the shared queue first, and — because the queue wakes
+/// *every* waiting pairing for every arrival — a visitor's wait is the number of
+/// times it loses that draw. Measured at ten wakes per arrival: a median of five
+/// losses and a hundredth losing about a hundred. Zero means "no group", which is
+/// a visitor that did not arrive through a stripe request.
 #[cfg(feature = "client")]
 pub async fn write_stream_prologue<T: AsyncWrite + Unpin>(
     conn: &mut T,
     service_id: ServiceId,
+    group: u32,
 ) -> Result<()> {
-    conn.write_all(&service_id.0)
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(&service_id.0);
+    buf[4..].copy_from_slice(&group.to_be_bytes());
+    conn.write_all(&buf)
         .await
         .with_context(|| "Failed to write the v4 service prologue")?;
     conn.flush().await?;
@@ -1147,12 +1241,15 @@ pub async fn write_stream_prologue<T: AsyncWrite + Unpin>(
 
 /// Read the prologue written by [`write_stream_prologue`].
 #[cfg(feature = "server")]
-pub async fn read_stream_prologue<T: AsyncRead + Unpin>(conn: &mut T) -> Result<ServiceId> {
-    let mut buf = [0u8; std::mem::size_of::<ServiceId>()];
+pub async fn read_stream_prologue<T: AsyncRead + Unpin>(conn: &mut T) -> Result<(ServiceId, u32)> {
+    let mut buf = [0u8; 8];
     conn.read_exact(&mut buf)
         .await
         .with_context(|| "Failed to read the v4 service prologue")?;
-    Ok(ServiceId(buf))
+    let mut service = [0u8; 4];
+    service.copy_from_slice(&buf[..4]);
+    let group = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    Ok((ServiceId(service), group))
 }
 
 /// The prologue a **lane** opens with: the service it serves, and the identity
@@ -1192,24 +1289,6 @@ pub async fn write_lane_prologue<T: AsyncWrite + Unpin>(
 /// registered service before it reads (`read_channel_prologue` reads the
 /// service id, then the lane half). Both go through the same constants here,
 /// so the two cannot drift apart.
-/// Read the **lane half** of a prologue: the four bytes that follow the
-/// service id, and only they.
-///
-/// Split so the server can use it on the path it actually has: a direct data
-/// channel's prologue is the first thing on the channel, so its *width* has to
-/// be known before anything is read, and the width is a property of the
-/// registered service (`read_channel_prologue` looks the service up, reads its
-/// id, then calls this for the lane that follows). The whole-prologue form is
-/// what the round-trip test pins.
-#[cfg(mh_l3_server)]
-pub async fn read_lane_half<T: AsyncRead + Unpin>(conn: &mut T) -> Result<LaneId> {
-    let mut lane = [0u8; 4];
-    conn.read_exact(&mut lane)
-        .await
-        .with_context(|| "Failed to read the v4 lane prologue")?;
-    Ok(LaneId(lane))
-}
-
 #[cfg(all(test, mh_l3_client, mh_l3_server))]
 pub async fn read_lane_prologue<T: AsyncRead + Unpin>(conn: &mut T) -> Result<(ServiceId, LaneId)> {
     let mut buf = [0u8; 8];
@@ -1235,7 +1314,11 @@ pub async fn read_auth<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Resul
 /// Fixed-size acks (auth result) keep using `read_ack`; variable-size ones
 /// (`RegisterRejected` carries a reason string) are exchanged through
 /// u16-length-prefixed frames via the helpers below.
-#[cfg(feature = "client")]
+///
+/// The mhd pump reads a stream open's acknowledgement on **both** sides — the
+/// client's lane and the one the listener accepted — so a server that carries
+/// mhd needs this as much as a client does.
+#[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
 pub async fn read_ack<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Result<Ack> {
     let mut bytes = vec![0u8; PACKET_LEN.ack];
     conn.read_exact(&mut bytes)
@@ -1300,38 +1383,122 @@ pub async fn write_register_result<T: AsyncWrite + Unpin>(conn: &mut T, ack: &Ac
     Ok(())
 }
 
+/// The body width a control command's tag selects.
+///
+/// One table, read by the reader and by [`ControlFrame::complete`] alike, so a
+/// frame cannot be considered whole by one and unfinished by the other. Every
+/// width is fixed because the command's *shape* is fixed: a varint field would
+/// move the frame's length with its value and the reader could not know how much
+/// to wait for.
+#[cfg(feature = "client")]
+fn cmd_suffix(tag: u8) -> Result<usize> {
+    Ok(match tag {
+        // The two tag-only commands.
+        0 | 1 => 0,
+        // A service id.
+        2 | 3 => 4,
+        // The stripe request: service, group, index, count.
+        4 => 10,
+        // The lane report: service, lane, offered, refused, sequence.
+        5 => 17,
+        // The drain answer: service, lane, state.
+        6 => 9,
+        // The tunnel health report: service, tunnel, emitted, re-sent, handed,
+        // sequence.
+        7 => 21,
+        // The group release: service and group.
+        8 => 8,
+        tag => bail!("Unknown control channel command tag {tag:#x}"),
+    })
+}
+
+/// One control-channel command frame under construction.
+///
+/// A frame is a tag byte plus a body whose width the tag decides, so reading one
+/// takes two reads — and a caller that drops the future between them loses a byte
+/// the socket has already handed up, after which every later frame is read one
+/// byte out of phase. A `tokio::select!` does exactly that whenever its other
+/// branch wins, and the client's command loop is one.
+///
+/// So the bytes live in the caller's own state and a dropped future resumes the
+/// same frame. Two details make that true: [`AsyncReadExt::read`] is used rather
+/// than `read_exact` (a cancelled `read` leaves the socket untouched, a cancelled
+/// `read_exact` has already consumed whatever it copied), and the tag's width is
+/// resolved the moment the tag lands.
+#[cfg(feature = "client")]
+#[derive(Debug, Default)]
+pub struct ControlFrame {
+    /// A tag byte plus the widest body any command has.
+    buf: [u8; 22],
+    /// How many bytes of the frame in flight are already in `buf`.
+    filled: usize,
+    /// The frame's whole width, once its tag is in.
+    width: Option<usize>,
+}
+
+#[cfg(feature = "client")]
+impl ControlFrame {
+    /// No frame in flight: the state before the first one, and after each
+    /// delivery.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; 22],
+            filled: 0,
+            width: None,
+        }
+    }
+
+    /// Read until the frame in flight is whole.
+    async fn complete<T: AsyncRead + Unpin>(&mut self, conn: &mut T) -> Result<()> {
+        loop {
+            // The width is resolved on every pass, because a pass may have been
+            // the one that landed the tag.
+            if self.width.is_none() && self.filled >= 1 {
+                self.width = Some(1 + cmd_suffix(self.buf[0])?);
+            }
+            let want = self.width.unwrap_or(1);
+            if self.filled >= want {
+                return Ok(());
+            }
+            let read = conn
+                .read(&mut self.buf[self.filled..want])
+                .await
+                .with_context(|| "Failed to read cmd")?;
+            if read == 0 {
+                bail!("Failed to read cmd: the control channel ended mid-frame");
+            }
+            self.filled += read;
+        }
+    }
+
+    /// Drop the frame just delivered, so the next read starts a fresh one.
+    const fn reset(&mut self) {
+        self.filled = 0;
+        self.width = None;
+    }
+}
+
 /// Read one control-channel command.
 ///
 /// Tag-dispatched: the tag alone decides how many bytes follow, which is what
 /// keeps every session command value-independent in length. Read-only for the
-/// same reason as [`read_register_result`].
+/// same reason as [`read_register_result`], and cancellation-safe through
+/// [`ControlFrame`] — see its own note for why that matters.
 #[cfg(feature = "client")]
-pub async fn read_control_cmd<T: AsyncRead + Unpin>(conn: &mut T) -> Result<ControlChannelCmd> {
-    // 1 tag byte + the largest suffix below (the tunnel health report's 21
-    // bytes: service, tunnel, emitted, re-sent, handed over, sequence).
-    let mut buf = [0u8; 22];
-    conn.read_exact(&mut buf[..1])
-        .await
-        .with_context(|| "Failed to read cmd")?;
-    let suffix = match buf[0] {
-        0 => return Ok(ControlChannelCmd::CreateDataChannel),
-        1 => return Ok(ControlChannelCmd::HeartBeat),
-        2 | 3 => 4,
-        4 => 10,
-        // The lane report is 17 bytes (service + four fields + sequence); the
-        // tunnel report is 21 (the same, plus the bytes handed over).
-        5 => 17,
-        7 => 21,
-        6 => 9,
-        // The group release: service and group, the same fixed-width pair the
-        // stripe request carries.
-        8 => 8,
-        tag => bail!("Unknown control channel command tag {tag:#x}"),
-    };
-    conn.read_exact(&mut buf[1..=suffix])
-        .await
-        .with_context(|| "Failed to read cmd")?;
+pub async fn read_control_cmd<T: AsyncRead + Unpin>(
+    conn: &mut T,
+    frame: &mut ControlFrame,
+) -> Result<ControlChannelCmd> {
+    frame.complete(conn).await?;
+    frame.reset();
+    let buf = &frame.buf;
+    let suffix = cmd_suffix(buf[0])?;
+    let buf = &buf[..=suffix];
     Ok(match buf[0] {
+        // The two tag-only commands never reach a body arm.
+        0 => ControlChannelCmd::CreateDataChannel,
+        1 => ControlChannelCmd::HeartBeat,
         2 | 3 => {
             let service_id: ServiceId = postcard::from_bytes(&buf[1..=suffix])
                 .with_context(|| "Failed to deserialize cmd")?;
@@ -1404,7 +1571,7 @@ pub async fn read_control_cmd<T: AsyncRead + Unpin>(conn: &mut T) -> Result<Cont
                 postcard::from_bytes(&buf[1..11]).with_context(|| "Failed to deserialize cmd")?;
             ControlChannelCmd::CreateDataChannelForStripe(service_id, group, index, count)
         }
-        // The suffix table above already refused every other tag.
+        // `cmd_suffix` above already refused every other tag.
         tag => bail!("Unknown control channel command tag {tag:#x}"),
     })
 }
@@ -1918,6 +2085,69 @@ mod tests {
         );
     }
 
+    /// A frame whose read is dropped between the tag and its body resumes the
+    /// same frame instead of eating the tag.
+    ///
+    /// This is the defect `ControlFrame` exists for: the client's command loop
+    /// reads inside a `tokio::select!`, so a read that has consumed the tag and
+    /// then loses the race is dropped — and the next read, starting over, would
+    /// take the body's first byte for a tag, after which every later frame is one
+    /// byte out of phase. The test drives exactly that: the tag arrives, the read
+    /// is cancelled, then the body arrives.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn a_control_command_survives_a_cancelled_read() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let service = ServiceId::new(7);
+        let framed =
+            postcard::to_stdvec(&ControlChannelCmd::CreateDataChannelFor(service)).unwrap();
+        // The tag alone: enough to land the frame's width, not its body.
+        tx.write_all(&framed[..1]).await.unwrap();
+
+        let mut frame = ControlFrame::new();
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            read_control_cmd(&mut rx, &mut frame),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the body has not arrived yet");
+
+        tx.write_all(&framed[1..]).await.unwrap();
+        assert_eq!(
+            read_control_cmd(&mut rx, &mut frame).await.unwrap(),
+            ControlChannelCmd::CreateDataChannelFor(service),
+            "the frame resumes: the tag read before the cancellation is not lost"
+        );
+
+        // And the stream is still in phase.
+        let heartbeat = postcard::to_stdvec(&ControlChannelCmd::HeartBeat).unwrap();
+        tx.write_all(&heartbeat).await.unwrap();
+        assert_eq!(
+            read_control_cmd(&mut rx, &mut frame).await.unwrap(),
+            ControlChannelCmd::HeartBeat
+        );
+    }
+
+    /// A peer that dribbles a frame out one byte at a time still produces it
+    /// whole.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn a_control_command_arrives_one_byte_at_a_time() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let service = ServiceId::new(0x0102_0304);
+        let framed = postcard::to_stdvec(&ControlChannelCmd::ServiceDropped(service)).unwrap();
+        for byte in &framed {
+            tx.write_all(std::slice::from_ref(byte)).await.unwrap();
+        }
+        let mut frame = ControlFrame::new();
+        assert_eq!(
+            read_control_cmd(&mut rx, &mut frame).await.unwrap(),
+            ControlChannelCmd::ServiceDropped(service)
+        );
+    }
+
     #[cfg(feature = "client")]
     #[tokio::test]
     async fn read_control_cmd_dispatches_every_variant() {
@@ -1943,7 +2173,9 @@ mod tests {
             tx.write_all(&postcard::to_stdvec(&cmd).unwrap())
                 .await
                 .unwrap();
-            let back = read_control_cmd(&mut rx).await.unwrap();
+            let back = read_control_cmd(&mut rx, &mut ControlFrame::new())
+                .await
+                .unwrap();
             assert_eq!(
                 format!("{back:?}"),
                 format!("{cmd:?}"),
@@ -1961,7 +2193,9 @@ mod tests {
 
         let (mut tx, mut rx) = duplex(64);
         tx.write_all(&[0x7f]).await.unwrap();
-        let err = read_control_cmd(&mut rx).await.unwrap_err();
+        let err = read_control_cmd(&mut rx, &mut ControlFrame::new())
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("Unknown control channel command tag"));
     }
 
@@ -1988,7 +2222,7 @@ mod tests {
         for version in [
             ProtocolVersion::new(0, 0),
             PROTO_V5_0_VERSION,
-            ProtocolVersion::new(6, 0),
+            ProtocolVersion::new(5, 2),
             ProtocolVersion::new(99, 0),
         ] {
             let (mut tx, mut rx) = duplex(64);
@@ -2019,13 +2253,18 @@ mod tests {
         let (mut tx, mut rx) = duplex(64);
         let service = ServiceId::new(0x0BAD_F00D);
         let tunnel = TunnelId::new(0x0000_1234);
-        write_tunnel_prologue(&mut tx, service, tunnel)
+        write_tunnel_prologue(&mut tx, service, tunnel, u32::from_be_bytes([1, 2, 3, 4]))
             .await
             .unwrap();
-        let (read_service, read_tunnel) = read_tunnel_prologue(&mut rx).await.unwrap();
+        let (read_service, read_tunnel, group) = read_tunnel_prologue(&mut rx).await.unwrap();
         assert_eq!(read_service, service);
         assert_eq!(read_tunnel, tunnel);
         assert_eq!(read_tunnel.get(), 0x1234);
+        assert_eq!(
+            group,
+            u32::from_be_bytes([1, 2, 3, 4]),
+            "the group is what makes a channel belong to the request that asked for it"
+        );
     }
 
     /// A lane's prologue is eight fixed bytes — the service, then the lane —
@@ -2052,25 +2291,35 @@ mod tests {
     /// and nothing else precedes a v4 stream's first byte.
     #[cfg(all(feature = "client", feature = "server"))]
     #[tokio::test]
-    async fn stream_prologue_is_four_raw_bytes() {
+    async fn stream_prologue_is_eight_raw_bytes() {
         use tokio::io::duplex;
         use tokio::time::{Duration, timeout};
 
         let (mut tx, mut rx) = duplex(64);
         let id = ServiceId::new(0xdead_beef);
-        write_stream_prologue(&mut tx, id).await.unwrap();
+        let group = 0x0102_0304;
+        write_stream_prologue(&mut tx, id, group).await.unwrap();
 
-        let mut raw = [0u8; 4];
+        let mut raw = [0u8; 8];
         rx.read_exact(&mut raw).await.unwrap();
-        assert_eq!(raw, [0xde, 0xad, 0xbe, 0xef], "the id must be big-endian");
+        assert_eq!(
+            raw[..4],
+            [0xde, 0xad, 0xbe, 0xef],
+            "the id must be big-endian"
+        );
+        assert_eq!(
+            raw[4..],
+            [0x01, 0x02, 0x03, 0x04],
+            "the group is what makes a channel belong to the request that asked for it"
+        );
 
-        // Exactly four: a fifth byte would shift every payload that follows.
+        // Exactly eight: a ninth byte would shift every payload that follows.
         let mut extra = [0u8; 1];
         assert!(
             timeout(Duration::from_millis(50), rx.read(&mut extra))
                 .await
                 .is_err(),
-            "the prologue must be exactly four bytes"
+            "the prologue must be exactly eight bytes"
         );
     }
 
@@ -2084,8 +2333,8 @@ mod tests {
         for raw in [0u32, 1, 0xdead_beef, u32::MAX] {
             let (mut tx, mut rx) = duplex(64);
             let id = ServiceId::new(raw);
-            write_stream_prologue(&mut tx, id).await.unwrap();
-            assert_eq!(read_stream_prologue(&mut rx).await.unwrap(), id);
+            write_stream_prologue(&mut tx, id, 0).await.unwrap();
+            assert_eq!(read_stream_prologue(&mut rx).await.unwrap(), (id, 0));
         }
     }
 
@@ -2103,14 +2352,14 @@ mod tests {
             postcard::to_stdvec(&Hello::DataChannelHello(CURRENT_PROTO_VERSION, nonce)).unwrap();
         assert_eq!(hello.len(), PacketLength::new().hello);
         tx.write_all(&hello).await.unwrap();
-        write_stream_prologue(&mut tx, id).await.unwrap();
+        write_stream_prologue(&mut tx, id, 0).await.unwrap();
 
         let (version, back) = read_hello(&mut rx).await.unwrap();
         assert_eq!(version, CURRENT_PROTO_VERSION);
         assert!(matches!(back, Hello::DataChannelHello(_, n) if n == nonce));
         // Only now, and only after the hello, does the server read the
         // prologue: it is what names the service the channel carries.
-        assert_eq!(read_stream_prologue(&mut rx).await.unwrap(), id);
+        assert_eq!(read_stream_prologue(&mut rx).await.unwrap(), (id, 0));
     }
 
     /// The current hello is 35 bytes (tag, two-byte version, digest). The
@@ -2143,7 +2392,7 @@ mod tests {
         tx.write_all(&hello).await.unwrap();
         let err = read_hello(&mut rx).await.unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("Supported versions: [v5.2]"), "{msg}");
+        assert!(msg.contains("Supported versions: [v6.0]"), "{msg}");
         assert!(msg.contains("got v5."), "{msg}");
     }
 
@@ -2470,6 +2719,21 @@ mod tests {
         let back = read_session_cmd(&mut rx).await.unwrap();
         assert!(matches!(back, SessionCmd::CancelDrain(..)));
 
+        // A refused channel names the group the server asked for, so the pairing
+        // waiting on it can fail that attempt at once (§4.460).
+        write_session_cmd(
+            &mut tx,
+            &SessionCmd::ChannelRefused(ServiceId::new(9), [0xde, 0xad, 0xbe, 0xef]),
+        )
+        .await
+        .unwrap();
+        let back = read_session_cmd(&mut rx).await.unwrap();
+        assert!(matches!(
+            back,
+            SessionCmd::ChannelRefused(id, group)
+                if id == ServiceId::new(9) && group == [0xde, 0xad, 0xbe, 0xef]
+        ));
+
         // The answer: tag 6, then service, lane and state — 9 bytes, whatever
         // the values are (the state is one byte, not a varint).
         let (mut tx, mut rx) = duplex(64);
@@ -2480,7 +2744,9 @@ mod tests {
         ])
         .await
         .unwrap();
-        let back = read_control_cmd(&mut rx).await.unwrap();
+        let back = read_control_cmd(&mut rx, &mut ControlFrame::new())
+            .await
+            .unwrap();
         assert!(matches!(
             back,
             ControlChannelCmd::LaneDrainAck(id, lane, state)
@@ -2493,9 +2759,13 @@ mod tests {
         tx.write_all(&[6, 0, 0, 0, 7, 1, 2, 3, 4, 0, 1])
             .await
             .unwrap();
-        let first = read_control_cmd(&mut rx).await.unwrap();
+        let first = read_control_cmd(&mut rx, &mut ControlFrame::new())
+            .await
+            .unwrap();
         assert!(matches!(first, ControlChannelCmd::LaneDrainAck(..)));
-        let second = read_control_cmd(&mut rx).await.unwrap();
+        let second = read_control_cmd(&mut rx, &mut ControlFrame::new())
+            .await
+            .unwrap();
         assert!(matches!(second, ControlChannelCmd::HeartBeat));
     }
 

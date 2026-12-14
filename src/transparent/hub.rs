@@ -16,7 +16,9 @@
 //! replacement is in flight — is *empty*, and the packets placed in it are
 //! dropped and counted exactly as the single-channel path counted the packets
 //! of a channel that had ended; the surviving lanes are untouched. A lane's slot
-//! never moves: a replaced channel takes the slot its predecessor left.
+//! never moves: a replaced channel takes the slot its predecessor left. If the
+//! last member leaves, the claim leaves the table too; its replacement restores
+//! the negotiated wire format when it joins.
 //!
 //! **Placement is a table, not a modulus.** A flow is placed once, on its first
 //! packet, into the least-loaded live slot (ties broken by the flow hash, which
@@ -35,7 +37,9 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
@@ -221,6 +225,20 @@ impl TunHub {
         self.routes.stats()
     }
 
+    /// Forget a claim: its slots, and the flows the table had placed in them.
+    ///
+    /// A rebuilt claim is a **new** claim at the same address. The flows the previous
+    /// one had placed point into slots whose members are gone, so a new visitor's first
+    /// packet is placed where nothing carries it and dropped — measured 2026-11-24: an
+    /// arm whose timeline had been through a block and a rebuild carried the whole
+    /// schedule at 4 Gbit/s and then timed out at the *first* level of the capacity ramp
+    /// until the table forgot those flows by itself (`HANDOFF.md` §4 I).
+    pub fn forget_claim(&self, endpoint: &Endpoint) {
+        if let Ok(mut table) = self.routes.table.lock() {
+            table.remove(endpoint);
+        }
+    }
+
     /// Every member slot of every claim this hub carries, live or empty:
     /// which slot carried how much, and which ones a replacement window cost.
     pub fn member_stats(&self) -> Vec<MemberStat> {
@@ -284,7 +302,8 @@ impl TunHub {
     }
 
     /// Give one data channel a slot in `endpoint`'s member set and register its
-    /// queue for it.
+    /// queue for it. The channel's start command fixes the claim's wire format;
+    /// joining restores it when the previous last member removed the claim.
     ///
     /// The set's width is *discovered*, not declared: it is the widest the
     /// claim has been seen to hold at once, so a channel that never becomes a
@@ -294,11 +313,12 @@ impl TunHub {
     fn join(
         &self,
         endpoint: Endpoint,
-        queue: mpsc::Sender<Bytes>,
+        queue: mpsc::Sender<(Instant, Bytes)>,
         lane: Option<LaneId>,
         carrier: Option<Carrier>,
+        wire: FrameFormat,
     ) -> Result<MemberGuard> {
-        let slot = self.routes.join(endpoint, queue, lane, carrier)?;
+        let slot = self.routes.join(endpoint, queue, lane, carrier, wire)?;
         // A claim that vanished between the two calls leaves the lane with a
         // wake nobody will ring: it simply never retires, which is the safe
         // direction.
@@ -385,6 +405,10 @@ impl TunHub {
                     tracing::debug!(tun = %self.name, "TUN read ended: {e}");
                     return;
                 }
+                // A bounded drain can return while the device is still ready.
+                // Yield between batches so a bulk reader cannot monopolize the
+                // worker that serves interactive flows and rebuilds.
+                tokio::task::yield_now().await;
             }
         });
     }
@@ -412,6 +436,13 @@ impl TunHub {
         };
         let Some((endpoint, slot)) = self.routes.pick(&info, self.direction) else {
             self.routes.stats.count_drop(DropReason::Unclaimed);
+            tracing::debug!(
+                target: "molehill::transparent",
+                "l3 device frame unclaimed proto={} src={} dst={}",
+                info.protocol,
+                place_text(info.src, info.src_port),
+                place_text(info.dst, info.dst_port),
+            );
             return;
         };
         let Some(wire) = self.routes.wire_format(&endpoint) else {
@@ -421,6 +452,7 @@ impl TunHub {
             self.routes.stats.count_no_channel_by(1);
             return;
         };
+        trace_frame(&endpoint, slot, self.direction, &info);
         let mut batch = batches.remove(&(endpoint, slot)).unwrap_or_default();
         let converted = frame::device_to_wire(frame, self.format, wire, scratch, &mut |out| {
             batch.push(out, wire)
@@ -662,6 +694,32 @@ pub struct MemberStat {
     pub flows: usize,
 }
 
+impl MemberStat {
+    /// Does this slot's lane satisfy the claim's lane allotment *right now*?
+    ///
+    /// Three things have to hold, and the middle one is the defect this method
+    /// exists for: **a lane whose carrier the claim has abandoned cannot deliver
+    /// the claim's traffic**, so counting it as though it were serving leaves the
+    /// claim convinced it holds the lanes it was allotted while nothing it has can
+    /// carry a byte. The peer then asks for a replacement, this end refuses it,
+    /// and the only dial left is the allocator's own — measured 2026-11-23 on a
+    /// claim whose carrier moved off a policed UDP path: `Ignoring a data channel
+    /// request for 2: the claim holds the lanes it was allotted`, seconds after
+    /// `mhd is reachable again`, and the claim carried nothing for the rest of the
+    /// run (`HANDOFF.md` §4 I).
+    ///
+    /// `carrier` is `None` when the slot's dialing end could not say: counting it
+    /// is the conservative answer, because refusing a replacement on a guess is
+    /// the failure this method removes.
+    #[must_use]
+    pub fn satisfies_allotment(&self, endpoint: Endpoint, chosen: Carrier) -> bool {
+        self.endpoint == endpoint
+            && self.live
+            && !self.draining
+            && self.carrier.is_none_or(|carrier| carrier == chosen)
+    }
+}
+
 /// The routing state of one hub, without the device.
 ///
 /// Split from [`TunHub`] on purpose: the member sets and the placement rule are
@@ -698,6 +756,10 @@ impl Routes {
 
     /// Take a slot in `endpoint`'s member set and register `queue` for it.
     ///
+    /// The lane's wire format is restored before placement: a claim whose last
+    /// member left was removed from the table, and its replacement must not
+    /// recreate it without the format its frames carry.
+    ///
     /// A claim starts as one slot and a join that finds every slot taken widens
     /// the set by one: the claim is holding more members at once than it ever
     /// has, which is the one case a set has to grow for — and the reason the
@@ -705,18 +767,21 @@ impl Routes {
     fn join(
         &self,
         endpoint: Endpoint,
-        queue: mpsc::Sender<Bytes>,
+        queue: mpsc::Sender<(Instant, Bytes)>,
         lane: Option<LaneId>,
         carrier: Option<Carrier>,
+        wire: FrameFormat,
     ) -> Result<usize> {
         let mut table = self
             .table
             .lock()
             .map_err(|_| anyhow::anyhow!("the TUN routing table is poisoned"))?;
         if let Some(claim) = table.lookup_endpoint_mut(&endpoint) {
+            claim.set_wire(endpoint, wire)?;
             return Ok(claim.place(endpoint, queue, lane, carrier));
         }
         let mut claim = ClaimSlots::new();
+        claim.wire = Some(wire);
         let slot = claim.place(endpoint, queue, lane, carrier);
         table.insert(endpoint, claim);
         Ok(slot)
@@ -739,8 +804,7 @@ impl Routes {
                     let flag = claim
                         .slots
                         .get(slot)
-                        .map(|entry| Arc::clone(&entry.flag))
-                        .unwrap_or_default();
+                        .map_or_default(|entry| Arc::clone(&entry.flag));
                     (Arc::clone(&claim.retire), flag)
                 })
             })
@@ -816,13 +880,7 @@ impl Routes {
             .lock()
             .map_err(|_| anyhow::anyhow!("the TUN routing table is poisoned"))?;
         if let Some(claim) = table.lookup_endpoint_mut(&endpoint) {
-            match claim.wire {
-                Some(existing) if existing != format => {
-                    bail!("claim {endpoint} already carries {existing:?} frames, not {format:?}");
-                }
-                Some(_) => {}
-                None => claim.wire = Some(format),
-            }
+            claim.set_wire(endpoint, format)?;
             return Ok(());
         }
         let mut claim = ClaimSlots::new();
@@ -849,10 +907,23 @@ impl Routes {
     /// remembered — which is what makes a lane change (a lane joining, a lane
     /// being lent) unable to move a flow that is already talking.
     fn pick(&self, info: &PacketInfo, direction: Direction) -> Option<(Endpoint, usize)> {
-        let mut table = self.table.lock().ok()?;
-        let endpoint = table.endpoint_for(info, direction)?;
-        let slot = table.lookup_endpoint_mut(&endpoint)?.route(info)?;
-        Some((endpoint, slot))
+        let (found, new) = {
+            let mut table = self.table.lock().ok()?;
+            let endpoint = table.endpoint_for(info, direction)?;
+            let claim = table.lookup_endpoint_mut(&endpoint)?;
+            let known = claim.flows.len();
+            let slot = claim.route(info)?;
+            // Placement happens once per flow, so "the table grew" is exactly
+            // "this packet is a new flow" — and the trace below is emitted once
+            // for it rather than once per packet. The lock is released before
+            // the line is written: a subscriber can block, and this mutex is the
+            // one every lane on both ends takes.
+            ((endpoint, slot), claim.flows.len() > known)
+        };
+        if new {
+            trace_placement(found.0, found.1, direction, info);
+        }
+        Some(found)
     }
 
     /// Note that one flow was seen arriving from one of the claim's lanes.
@@ -988,10 +1059,12 @@ impl Routes {
                     // answer: a refusal is as much evidence as an acceptance.
                     entry.counters.offer(count, bytes);
                     let lane_absent = entry.queue.is_none();
-                    let sent = entry
-                        .queue
-                        .as_ref()
-                        .is_some_and(|queue| queue.try_send(frames.freeze()).is_ok());
+                    // The batch carries when it was offered: a queue that is
+                    // accepted but not drained is the one wait this path can
+                    // have and no counter sees, so the pump ages it.
+                    let sent = entry.queue.as_ref().is_some_and(|queue| {
+                        queue.try_send((Instant::now(), frames.freeze())).is_ok()
+                    });
                     if sent {
                         entry.forwarded += count;
                         entry.counters.enqueued_packets += count;
@@ -1002,6 +1075,17 @@ impl Routes {
                         // apart: a full queue is this end's backpressure, an
                         // absent lane is a replacement window.
                         entry.counters.refuse(count, bytes, lane_absent);
+                        // **And said out loud, at debug.** A frame that finds no
+                        // lane and a frame that never arrives are the same silence
+                        // in every other log this end has: the transparent path's
+                        // recovery was chased for two days as a product defect while
+                        // this was the one question nobody could answer from the
+                        // record (`HANDOFF.md` §4 I).
+                        tracing::debug!(
+                            target: "molehill::transparent",
+                            "l3 frame dropped with no lane claim={endpoint} slot={slot} \
+                             lane_absent={lane_absent} packets={count}"
+                        );
                     }
                     sent
                 }
@@ -1023,9 +1107,8 @@ impl Routes {
     /// member's death.
     ///
     /// A claim whose last member went is removed: a claim nobody carries has no
-    /// routing to answer, and the packets for it are counted as having no
-    /// channel, exactly as the single-channel path counted them when its channel
-    /// ended.
+    /// routing to answer, and later packets for it are counted as unclaimed until
+    /// a replacement joins. The replacement restores the claim's wire format.
     fn vacate(&self, endpoint: &Endpoint, slot: usize) {
         let Ok(mut table) = self.table.lock() else {
             return;
@@ -1155,7 +1238,7 @@ struct ClaimSlots {
 /// One lane's place in a claim's set.
 struct MemberSlot {
     /// The queue of the lane that holds this slot, while one does.
-    queue: Option<mpsc::Sender<Bytes>>,
+    queue: Option<mpsc::Sender<(Instant, Bytes)>>,
     /// Set when the claim's owner has asked this lane to end: new flows are
     /// placed elsewhere, and the lane's task stops once the flows it already
     /// has are gone (`flows` reaches zero).
@@ -1247,12 +1330,28 @@ impl ClaimSlots {
         }
     }
 
+    /// Fix the claim's wire format, or refuse a lane that disagrees with it.
+    ///
+    /// A replacement restores the format when the previous last member removed
+    /// the claim from the routing table; without that, the new lane joins but
+    /// every device frame is dropped before the lane lookup.
+    fn set_wire(&mut self, endpoint: Endpoint, wire: FrameFormat) -> Result<()> {
+        match self.wire {
+            Some(existing) if existing != wire => {
+                bail!("claim {endpoint} already carries {existing:?} frames, not {wire:?}");
+            }
+            Some(_) => {}
+            None => self.wire = Some(wire),
+        }
+        Ok(())
+    }
+
     /// Take the lowest empty slot, widening the set by one when every slot is
     /// taken. Returns the slot's index.
     fn place(
         &mut self,
         endpoint: Endpoint,
-        queue: mpsc::Sender<Bytes>,
+        queue: mpsc::Sender<(Instant, Bytes)>,
         lane: Option<LaneId>,
         carrier: Option<Carrier>,
     ) -> usize {
@@ -1580,16 +1679,26 @@ where
 {
     let stats = hub.stats();
     let (reader, mut writer) = tokio::io::split(conn);
-    let (tx, mut rx) = mpsc::channel::<Bytes>(QUEUE);
-    let guard = hub.join(endpoint, tx, lane, carrier)?;
+    let (tx, mut rx) = mpsc::channel::<(Instant, Bytes)>(QUEUE);
+    let guard = hub.join(endpoint, tx, lane, carrier, wire)?;
     let slot = guard.slot;
+    // One line per join: this is the moment a claim becomes **routable** on this
+    // end (`Routes::pick` consults the table that `join` fills), so the counters
+    // that read `live=true` and the frames that stop being dropped as unclaimed
+    // both start here. Without it, "the peer never dialled a lane" and "the peer
+    // dialled and this end refused it" are the same silence.
+    tracing::debug!(
+        target: "molehill::transparent",
+        "l3 lane joined claim={endpoint} slot={slot} lane={lane:?} carrier={carrier:?}"
+    );
 
     // The pump is one `write_all` per batch: the reader already framed every
     // packet, so a batch of N packets costs one syscall and one carrier
     // segment run instead of N of each.
     let pump_stats = Arc::clone(&stats);
     let pump = tokio::spawn(async move {
-        while let Some(batch) = rx.recv().await {
+        while let Some((offered_at, batch)) = rx.recv().await {
+            pump_stats.note_queue_wait(offered_at.elapsed());
             if writer.write_all(&batch).await.is_err() {
                 break;
             }
@@ -1626,9 +1735,24 @@ where
                     // virtio-net header first — so the parse starts past it.
                     let Some(info) = claimed_frame_info(&endpoint, frame, hub.direction(), wire) else {
                         stats.count_drop(DropReason::Unclaimed);
+                        // Named, because this counter reads one per flow: a
+                        // frame that parsed as IP and still did not match the
+                        // claim it arrived on is either the wrong packet on the
+                        // right lane or the right packet with the wrong
+                        // addresses, and only the five-tuple says which.
+                        if let Ok(info) = frame_info(frame, wire) {
+                            tracing::debug!(
+                                target: "molehill::transparent",
+                                "l3 frame unclaimed claim={endpoint} slot={slot} proto={} src={} dst={}",
+                                info.protocol,
+                                place_text(info.src, info.src_port),
+                                place_text(info.dst, info.dst_port),
+                            );
+                        }
                         continue;
                     };
                     hub.touch(&endpoint, &info);
+                    trace_frame_in(&endpoint, slot, hub.direction(), &info);
                     if let Err(e) = hub.inject_wire(frame, wire).await {
                         break Err(anyhow::Error::from(e))
                             .with_context(|| format!("Failed to inject a packet for {endpoint}"));
@@ -1657,6 +1781,101 @@ where
     drop(guard);
     pump.abort();
     result
+}
+
+/// One frame reaching this end from a lane: the other half of
+/// [`trace_frame`].
+///
+/// Together the pair brackets the carrier: a frame logged here was delivered by
+/// it, so a packet that appears as `out` on one end and never as `in` on the
+/// other was lost between the two — and one that appears as `in` and still
+/// never reaches the visitor was lost after it, in this end's own device.
+fn trace_frame_in(endpoint: &Endpoint, slot: usize, direction: Direction, info: &PacketInfo) {
+    if !tracing::enabled!(target: "molehill::transparent", tracing::Level::DEBUG) {
+        return;
+    }
+    tracing::debug!(
+        target: "molehill::transparent",
+        "l3 frame in claim={endpoint} slot={slot} key={:016x} end={} proto={} src={} dst={}",
+        flow::key(info),
+        match direction {
+            Direction::Source => "client",
+            Direction::Destination => "server",
+        },
+        info.protocol,
+        place_text(info.src, info.src_port),
+        place_text(info.dst, info.dst_port),
+    );
+}
+
+/// One frame leaving the device for a lane: the per-packet half of
+/// [`trace_placement`].
+///
+/// Placement says where a flow went; this says whether a particular packet ever
+/// left at all. A flow whose first reply is missing is either "this end never
+/// had that packet" or "this end had it and the loss is further on", and no
+/// counter can tell those apart — a frame the device hands over is counted as
+/// `forwarded` either way.
+///
+/// `DEBUG`, and one line per packet: a trace to be turned on for minutes, never
+/// left on.
+fn trace_frame(endpoint: &Endpoint, slot: usize, direction: Direction, info: &PacketInfo) {
+    if !tracing::enabled!(target: "molehill::transparent", tracing::Level::DEBUG) {
+        return;
+    }
+    tracing::debug!(
+        target: "molehill::transparent",
+        "l3 frame out claim={endpoint} slot={slot} key={:016x} end={} proto={} src={} dst={}",
+        flow::key(info),
+        match direction {
+            Direction::Source => "client",
+            Direction::Destination => "server",
+        },
+        info.protocol,
+        place_text(info.src, info.src_port),
+        place_text(info.dst, info.dst_port),
+    );
+}
+
+/// One placement, on the record: the line that makes a *flow's* fate legible.
+///
+/// Placement is the only decision this path makes about a flow, and it is made
+/// once — so a flow that never gets a reply can be traced from the end that
+/// placed it: which claim, which member slot, and the identity both ends
+/// compute for it ([`flow::key`]). Without this line a stalled flow in an
+/// acceptance run is a `timed out after 0/200 round trips` with no way to tell
+/// "never placed" from "placed and then lost", which is the ambiguity that kept
+/// two defects open.
+///
+/// `DEBUG`, and one line per **new flow**, not per packet: a per-flow trace.
+fn trace_placement(endpoint: Endpoint, slot: usize, direction: Direction, info: &PacketInfo) {
+    if !tracing::enabled!(target: "molehill::transparent", tracing::Level::DEBUG) {
+        return;
+    }
+    tracing::debug!(
+        target: "molehill::transparent",
+        "l3 flow placed claim={endpoint} slot={slot} key={:016x} end={} proto={} src={} dst={}",
+        flow::key(info),
+        match direction {
+            Direction::Source => "client",
+            Direction::Destination => "server",
+        },
+        info.protocol,
+        place_text(info.src, info.src_port),
+        place_text(info.dst, info.dst_port),
+    );
+}
+
+/// An address with its port, when the packet carries one.
+///
+/// A portless packet — ICMP, and every fragment after the first — has no port to
+/// print, and the trace says so rather than inventing one.
+fn place_text(addr: IpAddr, port: Option<u16>) -> String {
+    match (addr, port) {
+        (IpAddr::V6(ip), Some(port)) => format!("[{ip}]:{port}"),
+        (addr, Some(port)) => format!("{addr}:{port}"),
+        (addr, None) => addr.to_string(),
+    }
 }
 
 /// The parsed packet, when the frame is one this service claimed.
@@ -1712,6 +1931,7 @@ fn spawn_stats_reporter(hub: Arc<TunHub>) {
                 "l3-stats: role={role} forwarded={} dropped(not_ip={} malformed={} \
                  unclaimed={} no_channel={}) channel_errors={} read_gap_max_ms={} \
                  read_gap_at_ms={} write_gap_max_ms={} write_gap_at_ms={} \
+                 queue_wait_max_ms={} \
                  offered_per_s={} forwarded_per_s={}",
                 stats.forwarded.load(std::sync::atomic::Ordering::Relaxed),
                 stats.dropped_not_ip.load(std::sync::atomic::Ordering::Relaxed),
@@ -1725,6 +1945,7 @@ fn spawn_stats_reporter(hub: Arc<TunHub>) {
                 stats.max_read_gap_at_ms.load(std::sync::atomic::Ordering::Relaxed),
                 stats.max_write_gap_ms.load(std::sync::atomic::Ordering::Relaxed),
                 stats.max_write_gap_at_ms.load(std::sync::atomic::Ordering::Relaxed),
+                stats.max_queue_wait_ms.load(std::sync::atomic::Ordering::Relaxed),
                 stats
                     .device_offered_rate
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -1817,6 +2038,55 @@ mod tests {
     use crate::transparent::ip::PacketInfo;
     use std::net::{IpAddr, Ipv4Addr};
 
+    /// One member slot's stat, with only the fields the allotment rule reads
+    /// given values: the rule is about liveness, draining and carrier, and a
+    /// test that spells out every counter would hide which three matter.
+    fn slot(live: bool, draining: bool, carrier: Option<Carrier>) -> MemberStat {
+        MemberStat {
+            endpoint: Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)), 2401),
+            slot: 0,
+            live,
+            draining,
+            peer_draining: false,
+            lane: None,
+            carrier,
+            forwarded: 0,
+            counters: LaneCounters::default(),
+            remote: None,
+            retired: Vec::new(),
+            no_channel: 0,
+            active_flows: 0,
+            flows: 0,
+        }
+    }
+
+    /// **The defect of 2026-11-23, as a rule.** A claim's allotment is satisfied
+    /// by lanes that can still carry its traffic. A lane whose carrier the claim
+    /// has left is live in the hub's table and useless to the claim: counting it
+    /// made the client refuse the peer's replacement and carry nothing for the
+    /// rest of the run (`HANDOFF.md` §4 I).
+    #[test]
+    fn a_lane_on_an_abandoned_carrier_does_not_satisfy_the_allotment() {
+        let endpoint = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)), 2401);
+        let on_mhd = slot(true, false, Some(Carrier::Mhd));
+        let on_tcp = slot(true, false, Some(Carrier::Tcp));
+        let draining = slot(true, true, Some(Carrier::Mhd));
+        let gone = slot(false, false, Some(Carrier::Mhd));
+        let unknown = slot(true, false, None);
+
+        assert!(on_mhd.satisfies_allotment(endpoint, Carrier::Mhd));
+        assert!(!on_mhd.satisfies_allotment(endpoint, Carrier::Tcp));
+        assert!(on_tcp.satisfies_allotment(endpoint, Carrier::Tcp));
+        assert!(!draining.satisfies_allotment(endpoint, Carrier::Mhd));
+        assert!(!gone.satisfies_allotment(endpoint, Carrier::Mhd));
+        // A slot whose dialing end could not say which carrier it rides is
+        // counted: refusing a replacement on a guess is the failure being fixed.
+        assert!(unknown.satisfies_allotment(endpoint, Carrier::Tcp));
+        // Another claim's lane is never this claim's allotment.
+        let other = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)), 2402);
+        assert!(!on_mhd.satisfies_allotment(other, Carrier::Mhd));
+    }
+
     /// One IPv4/TCP packet with `payload` bytes after its headers, and a total
     /// length that agrees with the bytes it carries — which is what makes it
     /// parseable, and therefore routable.
@@ -1875,8 +2145,10 @@ mod tests {
         let web = claim();
         // A queue of one: the second batch cannot be accepted while the first
         // is still in it.
-        let (queue, held) = mpsc::channel::<Bytes>(1);
-        let slot = routes.join(web, queue, None, None).unwrap();
+        let (queue, held) = mpsc::channel::<(Instant, Bytes)>(1);
+        let slot = routes
+            .join(web, queue, None, None, FrameFormat::Vnet)
+            .unwrap();
 
         let batch = |packet: &[u8]| {
             let mut frames = bytes::BytesMut::new();
@@ -1920,8 +2192,10 @@ mod tests {
     fn a_missing_lane_is_counted_apart_and_remembered_when_replaced() {
         let routes = Routes::new();
         let web = claim();
-        let (first, held) = mpsc::channel::<Bytes>(4);
-        let slot = routes.join(web, first, Some(LaneId::new(7)), None).unwrap();
+        let (first, held) = mpsc::channel::<(Instant, Bytes)>(4);
+        let slot = routes
+            .join(web, first, Some(LaneId::new(7)), None, FrameFormat::Vnet)
+            .unwrap();
 
         let mut frames = bytes::BytesMut::new();
         crate::protocol::IpTraffic::encode_into(&mut frames, &packet_for_claim()).unwrap();
@@ -1964,9 +2238,9 @@ mod tests {
 
         // A replacement takes a slot of its own: it starts from nothing, so
         // two lanes of one claim cannot lend each other's evidence.
-        let (second, _held2) = mpsc::channel::<Bytes>(4);
+        let (second, _held2) = mpsc::channel::<(Instant, Bytes)>(4);
         let slot = routes
-            .join(web, second, Some(LaneId::new(8)), None)
+            .join(web, second, Some(LaneId::new(8)), None, FrameFormat::Vnet)
             .unwrap();
         let after = routes.member_stats()[slot].clone();
         assert_eq!(after.lane.map(|lane| lane.id), Some(LaneId::new(8)));
@@ -1996,11 +2270,15 @@ mod tests {
         let routes = Routes::new();
         let loaded = claim();
         let idle = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)), 9999);
-        let (q1, held1) = mpsc::channel::<Bytes>(4);
-        let (q2, held2) = mpsc::channel::<Bytes>(4);
+        let (q1, held1) = mpsc::channel::<(Instant, Bytes)>(4);
+        let (q2, held2) = mpsc::channel::<(Instant, Bytes)>(4);
         // Both claims' first lanes are id 1 — that is the collision.
-        routes.join(loaded, q1, Some(LaneId::new(1)), None).unwrap();
-        routes.join(idle, q2, Some(LaneId::new(1)), None).unwrap();
+        routes
+            .join(loaded, q1, Some(LaneId::new(1)), None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(idle, q2, Some(LaneId::new(1)), None, FrameFormat::Vnet)
+            .unwrap();
 
         // The peer reports what it offered the LOADED claim's lane.
         routes.note_remote(loaded, LaneId::new(1), 1_549_173, 637_950, 1);
@@ -2061,9 +2339,9 @@ mod tests {
     fn a_drain_is_asked_by_lane_and_answers_whether_this_end_is_empty() {
         let routes = Routes::new();
         let web = claim();
-        let (queue, _held) = mpsc::channel::<Bytes>(4);
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
         let slot = routes
-            .join(web, queue, Some(LaneId::new(11)), None)
+            .join(web, queue, Some(LaneId::new(11)), None, FrameFormat::Vnet)
             .unwrap();
 
         // A lane this end does not hold: the peer is told so rather than being
@@ -2119,9 +2397,9 @@ mod tests {
     fn a_lane_whose_flows_went_quiet_is_drain_ready() {
         let routes = Routes::new();
         let web = claim();
-        let (queue, _held) = mpsc::channel::<Bytes>(4);
+        let (queue, _held) = mpsc::channel::<(Instant, Bytes)>(4);
         let slot = routes
-            .join(web, queue, Some(LaneId::new(21)), None)
+            .join(web, queue, Some(LaneId::new(21)), None, FrameFormat::Vnet)
             .unwrap();
 
         // A flow is placed in the lane and is talking right now: a drain has to
@@ -2162,8 +2440,12 @@ mod tests {
         let web = claim();
         let (first, mut rx_first) = mpsc::channel(4);
         let (second, mut rx_second) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
         assert_eq!(
             routes.member_stats().len(),
             2,
@@ -2207,7 +2489,7 @@ mod tests {
         for (slot, queue) in [(0usize, &mut rx_first), (1usize, &mut rx_second)] {
             match flows.iter().find(|(placed, _)| *placed == slot) {
                 Some((_, packet)) => {
-                    let frames = queue.try_recv().unwrap();
+                    let (_, frames) = queue.try_recv().unwrap();
                     assert_eq!(
                         &frames[4 + crate::protocol::VNET_HDR_LEN..],
                         &packet[..],
@@ -2238,7 +2520,9 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
         let info = ip::parse(&packet_on_port(40_000)).unwrap();
         assert_eq!(
             routes.pick(&info, Direction::Destination).unwrap().1,
@@ -2247,7 +2531,9 @@ mod tests {
         );
 
         let (second, _rx_second) = mpsc::channel(4);
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
         assert_eq!(
             routes.pick(&info, Direction::Destination).unwrap().1,
             0,
@@ -2269,8 +2555,12 @@ mod tests {
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
         let (second, _rx_second) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
         routes.vacate(&web, 1);
         assert!(!routes.member_stats()[1].live);
 
@@ -2292,7 +2582,9 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
         let info = ip::parse(&packet_on_port(40_000)).unwrap();
         assert_eq!(routes.pick(&info, Direction::Destination).unwrap().1, 0);
         assert_eq!(routes.member_stats()[0].flows, 1);
@@ -2372,8 +2664,12 @@ mod tests {
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
         let (second, _rx_second) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
 
         // A flow in slot 0, and one in slot 1, so both lanes are carrying
         // something.
@@ -2427,8 +2723,12 @@ mod tests {
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
         let (second, _rx_second) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
         assert!(routes.retire_lane(&web, 1), "an empty lane is idle");
 
         // The lane ends (its task drops the guard).
@@ -2441,7 +2741,9 @@ mod tests {
         // A replacement joins it: it is a routing target again.
         let (replacement, _rx_replacement) = mpsc::channel(4);
         assert_eq!(
-            routes.join(web, replacement, None, None).unwrap(),
+            routes
+                .join(web, replacement, None, None, FrameFormat::Vnet)
+                .unwrap(),
             1,
             "the replacement inherits the freed slot"
         );
@@ -2579,9 +2881,19 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
-        assert_eq!(routes.join(web, first, None, None).unwrap(), 0);
+        assert_eq!(
+            routes
+                .join(web, first, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            0
+        );
         let (second, _rx_second) = mpsc::channel(4);
-        assert_eq!(routes.join(web, second, None, None).unwrap(), 1);
+        assert_eq!(
+            routes
+                .join(web, second, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            1
+        );
         assert_eq!(routes.member_stats().len(), 2);
 
         routes.vacate(&web, 0);
@@ -2591,7 +2903,9 @@ mod tests {
 
         let (replacement, _rx_replacement) = mpsc::channel(4);
         assert_eq!(
-            routes.join(web, replacement, None, None).unwrap(),
+            routes
+                .join(web, replacement, None, None, FrameFormat::Vnet)
+                .unwrap(),
             0,
             "the replacement inherits the slot its predecessor held"
         );
@@ -2607,9 +2921,19 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
-        assert_eq!(routes.join(web, first, None, None).unwrap(), 0);
+        assert_eq!(
+            routes
+                .join(web, first, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            0
+        );
         let (second, _rx_second) = mpsc::channel(4);
-        assert_eq!(routes.join(web, second, None, None).unwrap(), 1);
+        assert_eq!(
+            routes
+                .join(web, second, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            1
+        );
         assert_eq!(routes.member_stats().len(), 2);
     }
 
@@ -2622,9 +2946,11 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (tx, mut rx_first) = mpsc::channel(4);
-        let first_slot = routes.join(web, tx, None, None).unwrap();
+        let first_slot = routes.join(web, tx, None, None, FrameFormat::Vnet).unwrap();
         let (spare, mut rx_second) = mpsc::channel(4);
-        let second_slot = routes.join(web, spare, None, None).unwrap();
+        let second_slot = routes
+            .join(web, spare, None, None, FrameFormat::Vnet)
+            .unwrap();
         assert_eq!(
             (first_slot, second_slot),
             (0, 1),
@@ -2702,8 +3028,12 @@ mod tests {
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
         let (second, _rx_second) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
-        routes.join(web, second, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
+        routes
+            .join(web, second, None, None, FrameFormat::Vnet)
+            .unwrap();
 
         let packet = packet_on_port(40_000);
         let info = ip::parse(&packet).unwrap();
@@ -2726,7 +3056,9 @@ mod tests {
         // there again, so it never moved.
         let (replacement, mut rx_replacement) = mpsc::channel(4);
         assert_eq!(
-            routes.join(web, replacement, None, None).unwrap(),
+            routes
+                .join(web, replacement, None, None, FrameFormat::Vnet)
+                .unwrap(),
             placed,
             "the replacement inherits the dead member's slot"
         );
@@ -2745,6 +3077,68 @@ mod tests {
         assert_eq!(routes.member_stats()[placed].forwarded, 1);
     }
 
+    /// A replacement restores the claim's negotiated wire format after the last
+    /// member removed the claim from the routing table. Without this the lane is
+    /// live but every device frame is dropped before the lane lookup.
+    #[test]
+    fn a_replacement_restores_the_wire_format_after_the_last_member_left() {
+        let routes = Routes::new();
+        let web = claim();
+        routes.set_wire_format(web, FrameFormat::Vnet).unwrap();
+        let (first, _rx_first) = mpsc::channel(4);
+        assert_eq!(
+            routes
+                .join(web, first, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            0
+        );
+
+        routes.vacate(&web, 0);
+        assert!(
+            routes.member_stats().is_empty(),
+            "the last member removed the claim"
+        );
+        assert_eq!(routes.wire_format(&web), None);
+
+        let (replacement, mut rx_replacement) = mpsc::channel(4);
+        assert_eq!(
+            routes
+                .join(web, replacement, None, None, FrameFormat::Vnet)
+                .unwrap(),
+            0,
+            "the replacement starts a fresh claim"
+        );
+        assert_eq!(
+            routes.wire_format(&web),
+            Some(FrameFormat::Vnet),
+            "and restores the format its lanes carry"
+        );
+
+        let packet = packet_for_claim();
+        let info = ip::parse(&packet).unwrap();
+        let (endpoint, slot) = routes.pick(&info, Direction::Destination).unwrap();
+        assert_eq!((endpoint, slot), (web, 0));
+        let mut batch = Batch::default();
+        batch.push(&frame_of(&packet), FrameFormat::Vnet).unwrap();
+        assert!(routes.flush(&endpoint, slot, batch));
+        assert!(
+            rx_replacement.try_recv().is_ok(),
+            "the replacement carries the flow"
+        );
+        assert_eq!(routes.member_stats()[0].forwarded, 1);
+
+        // The restoration does not weaken the negotiation invariant: another
+        // lane cannot change the recreated claim's format before taking a slot.
+        let (conflict, _rx_conflict) = mpsc::channel(4);
+        assert!(
+            routes
+                .join(web, conflict, None, None, FrameFormat::Ip)
+                .is_err(),
+            "another lane cannot change the recreated claim's wire format"
+        );
+        assert_eq!(routes.member_stats().len(), 1);
+    }
+
     /// A claim nobody carries any more is not a routing answer: the last
     /// member's departure takes it out of the table, and the packets for it are
     /// unclaimed until a member comes back.
@@ -2753,7 +3147,9 @@ mod tests {
         let routes = Routes::new();
         let web = claim();
         let (first, _rx_first) = mpsc::channel(4);
-        routes.join(web, first, None, None).unwrap();
+        routes
+            .join(web, first, None, None, FrameFormat::Vnet)
+            .unwrap();
         let info = ip::parse(&packet_for_claim()).unwrap();
         assert!(routes.pick(&info, Direction::Destination).is_some());
 
@@ -2768,7 +3164,9 @@ mod tests {
     fn an_unclaimed_packet_is_not_picked() {
         let routes = Routes::new();
         let (tx, _rx) = mpsc::channel(4);
-        routes.join(claim(), tx, None, None).unwrap();
+        routes
+            .join(claim(), tx, None, None, FrameFormat::Vnet)
+            .unwrap();
 
         let info = PacketInfo {
             protocol: crate::transparent::ip::TCP,

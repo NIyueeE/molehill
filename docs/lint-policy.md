@@ -36,11 +36,18 @@ Fix the code first; a waiver is the last resort, and only code-level:
   once the lint stops firing, preventing stale allows), fall back to
   `#[allow(clippy::lint_name)]`;
 - minimal scope: a single statement or one function; never function groups,
-  module-level `#![allow(...)]`, or crate-level relaxation;
+  module-level `#![allow(...)]`, or crate-level relaxation — the three
+  exceptions in "Module-level waivers" are the only module-level waivers;
 - a one-line reason comment at the waiver point is mandatory (plus a linked
   issue, if any).
 
-Only two legitimate scenarios:
+An item that is dead only in some feature combinations is waived where it is
+declared, with `#[cfg_attr(not(feature = "…"), expect(lint, reason = "…"))]`:
+the expectation then exists only in the builds that need it, and goes stale
+everywhere else. The condition has to select exactly the builds where the lint
+fires — `expect` reports an expectation nothing fulfils.
+
+A waiver is legitimate in only two scenarios:
 
 1. **genuinely unavoidable** — the business need demands it and no equally
    reasonable alternative exists;
@@ -84,20 +91,32 @@ uses `nix`'s safe `recvmmsg`/`sendmmsg`, at a measured 1.4-1.9 % CPU per Gbit
 cost (inside the same floor). The `sysconf(_SC_CLK_TCK)` read is gone, in
 favour of `nix::unistd::sysconf` and integer arithmetic.
 
-## Test modules (the one sanctioned module-level waiver)
+## Module-level waivers (the three sanctioned exceptions)
 
-A `#[cfg(test)] mod tests` may carry a module-level
-`#![expect(clippy::unwrap_used, reason = "tests unwrap values they just
-constructed")]`, extended with `expect_used`, `panic` or
-`assertions_on_constants` only when that test needs it. A test's failure path
-*is* a panic, so waiving per call would bury the assertion under `.expect()`
-noise.
+A module-level waiver is a last resort, and these three are the only ones.
 
-A shared test-support module may carry a module-level `#![allow(dead_code)]`
-(today `tests/common/mod.rs`): each integration binary compiles the module but
-calls a subset of the helpers, so `expect` would be unfulfilled in a binary
-that uses every helper. This is the second and last module-level exception;
-production modules get neither.
+1. A `#[cfg(test)] mod tests` may carry a module-level
+   `#![expect(clippy::unwrap_used, reason = "tests unwrap values they just
+   constructed")]`, extended with `expect_used`, `panic` or
+   `assertions_on_constants` only when that test needs it. A test's failure path
+   *is* a panic, so waiving per call would bury the assertion under `.expect()`
+   noise.
+
+2. A shared test-support module may carry a module-level `#![allow(dead_code)]`
+   (today `tests/common/mod.rs`): each integration binary compiles the module but
+   calls a subset of the helpers, so `expect` would be unfulfilled in a binary
+   that uses every helper.
+
+3. A module that exists only to **instrument feature-gated paths** may carry one
+   `#![cfg_attr(not(all(feature = "…", …)), allow(dead_code, reason = "…"))]`
+   (today `src/transport/stats.rs`), when **every item in it is used by the
+   default feature set**. The waiver is absent in that set, so the shipped build
+   still catches an item that has died; what it hides elsewhere is only "the
+   feature that records into this is off". Per-item `expect` cannot express
+   that: the module's readers (the reporter `lib.rs` spawns, the stripe layer)
+   are compiled in every build and its writers are not, and the conditions
+   differ per item, so an expectation exact for one is unfulfilled for another.
+   `allow` is the fallback the discipline permits when `expect` cannot be exact.
 
 ## Python (ruff)
 
@@ -113,7 +132,7 @@ equivalent of `#[expect(clippy::...)]` plus its reason comment.
 `just py-lint` runs `ruff check` and `ruff format --check`; `just py-fmt`
 applies the formatter's fixes.
 
-The selected set is deliberately wider than "the code already passes":
+The selected set deliberately goes beyond the code's current needs:
 `B` (bugbear, e.g. `zip(strict=)`), `E7` (ambiguous `l`/`O`/`I` names, which
 the base rules cannot see), `ARG` (an unused argument is a dead parameter or
 a stale signature), `PTH` (these tools build and read paths constantly),

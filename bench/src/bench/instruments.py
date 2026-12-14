@@ -22,12 +22,14 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
-from bench import hostinfo, topology
+from bench import hostinfo, model, topology
 
 #: The `/proc/<pid>/io` fields this model reads. `rchar`/`wchar` count bytes at
 #: the syscall boundary, so their ratio to `syscr`/`syscw` is the I/O *shape* —
@@ -91,6 +93,24 @@ def cpu_ticks(pids: dict) -> dict:
     return out
 
 
+def cpu_split_ticks(pids: dict) -> dict:
+    """User and system ticks per role, from `/proc/<pid>/stat`.
+
+    Recorded beside the sum because the sum cannot say what to fix: work in the
+    kernel is syscalls and copies across the boundary, work in user space is the
+    copies and the locks. Two carriers with the same `cpu_s_per_gbit` can need
+    opposite fixes, and this is the one counter that tells them apart without a
+    profiler — the container has no `perf` and no `CAP_NET_RAW`, which is why it
+    is here.
+    """
+    out: dict = {}
+    for role, pid in pids.items():
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            fields = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()
+            out[role] = {"user": int(fields[11]), "sys": int(fields[12])}
+    return out
+
+
 def proc_io(pids: dict) -> dict:
     out: dict = {}
     for role, pid in pids.items():
@@ -126,6 +146,7 @@ def snapshot(topo: topology.Topology, pids: dict) -> dict:
     return {
         "t": time.time(),
         "cpu": cpu_ticks(pids),
+        "cpu_split": cpu_split_ticks(pids),
         "io": proc_io(pids),
         "dev": topo.dev(),
         "qdisc": topo.qdisc(),
@@ -139,6 +160,12 @@ def delta(before: dict, after: dict) -> dict:
         role: round((after["cpu"].get(role, 0) - ticks) / topology.CLK_TCK, 4)
         for role, ticks in before["cpu"].items()
     }
+    split: dict = {"user": {}, "sys": {}}
+    for role, was in before.get("cpu_split", {}).items():
+        now = after.get("cpu_split", {}).get(role, {})
+        for part in ("user", "sys"):
+            if part in was and part in now:
+                split[part][role] = round((now[part] - was[part]) / topology.CLK_TCK, 4)
     wire: dict = {}
     for key, a in after["dev"].items():
         b = before["dev"].get(key)
@@ -182,6 +209,8 @@ def delta(before: dict, after: dict) -> dict:
         "elapsed_s": round(after["t"] - before["t"], 4),
         "cpu_s": cpu,
         "cpu_s_total": round(sum(cpu.values()), 4),
+        "cpu_user_s": split["user"],
+        "cpu_sys_s": split["sys"],
         "io": io,
         "syscalls": sum(c["syscr"] + c["syscw"] for c in io.values()),
         "wire": wire,
@@ -309,6 +338,11 @@ def counter_metrics(sample: dict, peaks: dict, device_io: bool = True) -> dict:
     """
     window = max(sample.get("elapsed_s", 0.0), 1e-9)
     offered = visitor_bytes(sample)
+    carried = offered * 8 / window / 1e9
+    # A ratio over a stalled cell describes the stall. `offered_gbps` stays a
+    # reading either way: it is what the visitor actually offered, which is the
+    # fact a reader needs when the two ratios go absent (`model.MIN_RATIO_GBPS`).
+    ratios = carried >= model.MIN_RATIO_GBPS
     link = wire_of(sample)
     packets = packets_of(sample)
     calls = sample.get("syscalls", 0)
@@ -319,14 +353,14 @@ def counter_metrics(sample: dict, peaks: dict, device_io: bool = True) -> dict:
         for d in sample.get("drops", {}).values()
     )
     return {
-        "offered_gbps": round(offered * 8 / window / 1e9, 4) if offered else None,
+        "offered_gbps": round(carried, 4) if offered else None,
         "cpu_s_per_gbit": (
-            round(sample["cpu_s_total"] / (offered * 8 / 1e9), 4) if offered else None
+            round(sample["cpu_s_total"] / (offered * 8 / 1e9), 4) if ratios else None
         ),
         "cpu_cores": round(sample["cpu_s_total"] / window, 3),
         "bytes_per_syscall": (round(moved / calls, 1) if calls and device_io else None),
         "syscalls_per_s": round(calls / window, 1) if calls and device_io else None,
-        "wire_per_visitor_byte": round(link / offered, 4) if offered else None,
+        "wire_per_visitor_byte": round(link / offered, 4) if ratios else None,
         "mean_carried_packet_b": round(link / packets, 1) if packets else None,
         "rss_peak_mib": (
             round(peaks["rss_kib"] / 1024, 1) if peaks.get("rss_kib") else None
@@ -420,25 +454,62 @@ def wedges(points: list, silence_s: float = WEDGE_SILENCE_S) -> dict:
     0.0 rather than the longest gap (which is the slowest answer, and that is
     [`rtt_max_ms`]'s to report).
     """
-    attempts = [p for p in points if p.get("started_at") is not None]
+    # **Ordered by when each attempt began, not by where it landed in the file.**
+    # The probe appends a failure when it gives up, which is up to its own timeout
+    # after a success that began later; reading the file's order made a run of
+    # failures that were interleaved with successes in real time look like one
+    # continuous silence — measured as 175 s on an arm whose successful round trips
+    # never gapped more than 3.1 s (`HANDOFF.md` §4.321).
+    attempts = sorted(
+        (p for p in points if p.get("started_at") is not None),
+        key=lambda p: p["started_at"],
+    )
     if len(attempts) < MIN_WEDGE_POINTS:
-        return {"count": None, "max_s": None}
+        # Every key the measured shape carries: a caller that reads `timeouts`
+        # or `spans` beside the count is reading one shape, not two.
+        return {"count": None, "max_s": None, "timeouts": None, "spans": []}
     spans: list = []
     run_start = None
     last_end = 0.0
+    failures = 0
+    run_failures = 0
     for point in attempts:
         if point.get("metric") == "error":
+            failures += 1
+            run_failures += 1
             run_start = point["started_at"] if run_start is None else run_start
             last_end = point["t"]
         elif run_start is not None:
-            spans.append(last_end - run_start)
+            spans.append((run_start, last_end, run_failures))
             run_start = None
+            run_failures = 0
     if run_start is not None:
-        spans.append(last_end - run_start)
-    silent = [span for span in spans if span > silence_s]
+        spans.append((run_start, last_end, run_failures))
+    # **A single failed attempt is a slow request, not a silence.** The probe is
+    # serial and gives up after its own timeout, so one timed-out request spans
+    # exactly that timeout — measured at 10.01 s in three separate soaks, a length
+    # that cannot vary with the path (`HANDOFF.md` §4.316). A wedge is a stretch in
+    # which the tool answered *nothing*, which takes at least two consecutive
+    # failures; `rtt_timeout_count` carries the ones this no longer calls wedges.
+    silent = [
+        (start, end, tries)
+        for start, end, tries in spans
+        if tries > 1 and end - start > silence_s
+    ]
     return {
         "count": len(silent),
-        "max_s": round(max(spans), 3) if spans else 0.0,
+        "max_s": round(max((end - start for start, end, _ in silent), default=0.0), 3),
+        "timeouts": failures,
+        # **Where each silence was.** A count and a length say a tool stopped
+        # answering; they cannot say *when*, and on a staged run the answer is the
+        # whole finding: a silence between two stages is the tool adapting to a path
+        # the harness had just changed, and one inside a stage is the tool failing on
+        # a path it was being measured on. Reading the two as one number sent an
+        # investigation to the wrong stage three sweeps in a row (`HANDOFF.md` §4 I.2).
+        "spans": [
+            {"start": round(start, 3), "end": round(end, 3), "tries": tries}
+            for start, end, tries in silent
+        ],
     }
 
 
@@ -479,7 +550,13 @@ def host_provenance(with_calibration: bool = True) -> dict:
     every run, and two runs whose probes disagree are refused (see
     `analysis.comparability`).
     """
-    info = {"identity": hostinfo.host_identity(), "kernel": platform.release()}
+    info = {
+        "identity": hostinfo.host_identity(),
+        "kernel": platform.release(),
+        # The load the run started under: the one number that says whether this
+        # machine was in a state to be measured at all.
+        "loadavg": hostinfo.host_load(),
+    }
     if with_calibration:
         info["calibration"] = hostinfo.host_calibration()
         info["loopback"] = hostinfo.host_loopback()
@@ -489,3 +566,109 @@ def host_provenance(with_calibration: bool = True) -> dict:
 def unavailable(reason: str) -> dict:
     """One typed absence, in the shape the results file stores."""
     return {"reason": reason}
+
+
+#: One per-lane window line: the ledger's send/repair counts and the lane's identity.
+#:
+#: `sent` is stream bytes handed to packets and `rep` the part that was a range already
+#: sent once, so their ratio is the duplicate share; the lane and its role name the
+#: series, because four to eight of them report per connection and an average over them
+#: hides exactly the state this number exists to show.
+LANE_WINDOW = re.compile(
+    r"mhd window .*?lane=(?P<lane>\d+) role=\"(?P<role>[a-z]+)\".*?"
+    r"ledger=sent=(?P<sent>\d+) rep=(?P<rep>\d+)\("
+)
+
+#: How much of the busiest lane's traffic a lane must carry to be counted.
+#:
+#: A fraction rather than a byte count, because the count is workload-dependent and a
+#: hardcoded one is the kind of constant that silently describes the wrong lanes. The
+#: first version used 1 MiB and read **98.6 %** on every arm and round: it had selected
+#: the tunnels' control connections, which post a few megabytes and re-send almost all
+#: of them. A tenth of the busiest lane separates a lane that carries bulk from one that
+#: carries a greeting, on any cell.
+LANE_SHARE_OF_BUSIEST = 0.10
+
+
+def worst_lane_duplicate_pct(
+    paths: list[Path],
+    since: float,
+    until: float,
+    share_of_busiest: float = LANE_SHARE_OF_BUSIEST,
+):
+    """The busiest lane's share of posted bytes that were a re-send, and its evidence.
+
+    Reads the daemons' own per-lane window lines (`MOLEHILL_MHD_STATS=1` with
+    `RUST_LOG=molehill=debug`), keeps the ones inside the measured window, sums each
+    lane's `sent` and `rep`, and answers the **largest** `rep / sent` among the lanes
+    that posted at least `floor` bytes.
+
+    The largest, not the mean: a carrier whose recovery path re-sends what the peer
+    already holds does it to *one or two* lanes while the rest look healthy, and that is
+    the state this metric names. A mean over lanes dilutes it by however many lanes the
+    run happened to have (`HANDOFF.md` §4.186).
+
+    `None` when no lane cleared the floor, or when the logs carry no window lines at
+    all — the second is what a run without the switch looks like, and it must read as an
+    absence rather than as a clean zero.
+    """
+    lanes: dict = {}
+    lines = 0
+    for path in paths:
+        with contextlib.suppress(OSError), path.open(errors="replace") as handle:
+            for line in handle:
+                if "mhd window" not in line:
+                    continue
+                match = LANE_WINDOW.search(line)
+                if match is None:
+                    continue
+                stamp = _epoch(line[:26])
+                if stamp is None or not (since <= stamp <= until):
+                    continue
+                lines += 1
+                key = (match.group("role"), match.group("lane"))
+                entry = lanes.setdefault(key, {"sent": 0, "rep": 0})
+                entry["sent"] += int(match.group("sent"))
+                entry["rep"] += int(match.group("rep"))
+    busiest = max((value["sent"] for value in lanes.values()), default=0)
+    counted = {
+        key: value
+        for key, value in lanes.items()
+        if value["sent"] >= share_of_busiest * busiest
+    }
+    evidence = {
+        "window_s": round(until - since, 2),
+        "lines": lines,
+        "lanes": len(lanes),
+        "lanes_counted": len(counted),
+        "share_of_busiest": share_of_busiest,
+        "busiest_lane_bytes": busiest,
+        "worst": None,
+    }
+    if not counted:
+        return None, evidence
+    (role, lane), worst = max(
+        counted.items(), key=lambda item: item[1]["rep"] / max(item[1]["sent"], 1)
+    )
+    share = 100.0 * worst["rep"] / max(worst["sent"], 1)
+    evidence["worst"] = {
+        "role": role,
+        "lane": lane,
+        "sent": worst["sent"],
+        "rep": worst["rep"],
+    }
+    return round(share, 2), evidence
+
+
+def _epoch(stamp: str):
+    """A log line's ISO-8601 UTC instant as a POSIX timestamp, or `None`.
+
+    The daemons write `2026-11-09T06:31:50.645933Z`, and the stage window it is
+    compared against is `time.time()`. `fromisoformat` reads the trailing `Z` as UTC, so
+    the subtraction is instant-to-instant; a naive stamp would be read as local time and
+    select the wrong seconds on the one host that ran it.
+    """
+    try:
+        return datetime.fromisoformat(stamp).timestamp()
+    except ValueError:
+        return None

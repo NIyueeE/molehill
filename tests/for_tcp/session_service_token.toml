@@ -1,9 +1,10 @@
 # Fixture for `a_foreign_service_token_rejects_only_that_service`.
 #
-# A v4 session authenticates once with `[client].default_token`; every service
-# then proves its own credential. `same` names the server's token explicitly,
-# `foreign` names another one — the server owns no per-service token table, so
-# the first is accepted and the second is refused on its own.
+# A session authenticates with the token of the service that starts it, and
+# every service on it proves that credential again. `same` names the server's
+# token explicitly and is accepted; `foreign` names another one, so the client
+# dials a session of its own for it, which the server refuses at
+# authentication — the sibling's session carries on.
 
 [client]
 # the token is shared with every other fixture and is not a credential

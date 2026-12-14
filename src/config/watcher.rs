@@ -187,6 +187,16 @@ fn calculate_events(old: &Config, new: &Config) -> Option<Vec<ConfigChange>> {
         return Some(vec![ConfigChange::General(Box::new(new.clone()))]);
     }
 
+    // The server's block is process-level, exactly like the L3 client's: the
+    // server owns no per-service configuration, so there is nothing inside it
+    // to diff into incremental events and an edit has to restart the instance.
+    // Without this an edit to `[server]` would produce no event at all — the
+    // running server would keep the old token, whitelist and listeners while
+    // the watcher moved on, which is the one outcome worse than a restart.
+    if old.server != new.server {
+        return Some(vec![ConfigChange::General(Box::new(new.clone()))]);
+    }
+
     let mut ret = vec![];
 
     if old.client != new.client {
@@ -268,6 +278,42 @@ mod test {
             transparent: None,
         };
         assert_eq!(calculate_events(&server_a, &server_a), None);
+    }
+
+    /// An edit *inside* `[server]` restarts the instance. The presence check
+    /// above answers a block that appeared or disappeared; this one answers a
+    /// token, a whitelist or a listener address that changed while the block
+    /// stayed — the case that used to produce no event at all, leaving the
+    /// running server on the old configuration with nothing in the log.
+    #[test]
+    fn a_server_block_edit_restarts_the_instance() {
+        let with_token = |token: &str| Config {
+            server: Some(ServerConfig {
+                default_token: token.into(),
+                ..Default::default()
+            }),
+            client: None,
+            transparent: None,
+        };
+        let old = with_token("old-token");
+        let new = with_token("new-token");
+        assert_eq!(
+            calculate_events(&old, &new),
+            Some(vec![ConfigChange::General(Box::new(new.clone()))]),
+            "an edit inside the block must restart, not be ignored"
+        );
+
+        // Beside a client block the answer is the same: a server edit is not a
+        // service-level event, whatever else the file carries.
+        let mut old = old;
+        old.client = Some(ClientConfig::default());
+        let mut new = new;
+        new.client = Some(ClientConfig::default());
+        assert_eq!(
+            calculate_events(&old, &new),
+            Some(vec![ConfigChange::General(Box::new(new.clone()))]),
+            "a server edit beside a client block restarts too"
+        );
     }
 
     /// The L3 client's block is process-level, like `[server]`'s: an edit to it

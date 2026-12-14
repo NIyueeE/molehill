@@ -33,6 +33,12 @@ use crate::protocol::FrameFormat;
 /// slack for growth.
 pub use crate::transparent::frame::MAX_FRAME as MAX_PACKET;
 
+/// The most device frames one drain may visit before returning to the async
+/// loop. A continuously busy device otherwise keeps `try_recv` spinning without
+/// yielding the worker, and every interactive flow sharing the device waits
+/// behind the bulk reader.
+pub const DRAIN_BATCH: usize = 32;
+
 /// One attached TUN interface.
 pub struct Tun {
     device: AsyncDevice,
@@ -70,18 +76,27 @@ impl Tun {
     }
 
     /// Wait until at least one frame is ready, then hand **every** frame the
-    /// device has to `visit`, and return once it runs dry.
+    /// device has to `visit`, up to [`DRAIN_BATCH`], and return once it runs dry
+    /// or reaches that bound.
     ///
     /// This is the batching window. It ends the moment the device has nothing
     /// left to give, so a batch never waits on a timer and an idle path is
     /// handed over (and written) as promptly as a single-packet read would
     /// have been: what changes is how many packets share one hand-over, not
-    /// when the first of them moves.
+    /// when the first of them moves. The bound is what keeps a continuously
+    /// busy device from holding the worker indefinitely.
     pub async fn drain(&self, buf: &mut [u8], visit: &mut impl FnMut(&[u8])) -> io::Result<()> {
         self.device.readable().await?;
+        let mut frames = 0;
         loop {
             match self.device.try_recv(buf) {
-                Ok(read) => visit(&buf[..read]),
+                Ok(read) => {
+                    visit(&buf[..read]);
+                    frames += 1;
+                    if frames >= DRAIN_BATCH {
+                        return Ok(());
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(e) => return Err(e),
             }

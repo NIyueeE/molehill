@@ -8,7 +8,7 @@ use std::path::Path;
 use tokio::fs;
 
 #[cfg(feature = "carrier")]
-use crate::common::constants::MAX_TRANSPARENT_LANES;
+use crate::common::constants::{DEFAULT_CLAIM_LANES, MAX_TRANSPARENT_LANES};
 use crate::common::constants::{
     DEFAULT_MAX_UDP_WORKERS, DEFAULT_UDP_BUFFER_SIZE, MAX_UDP_WORKERS_CAP,
 };
@@ -43,7 +43,7 @@ impl From<&str> for MaskedString {
 /// Wire stack of the control channel: plain bytes or Noise.
 ///
 /// Only the control channel, which is always TCP. The data plane's own carrier
-/// is chosen at runtime (KCP, falling back to TCP) and is not a key.
+/// is chosen at runtime (mhd, falling back to TCP) and is not a key.
 #[derive(Debug, Serialize, Deserialize, Copy, Clone, PartialEq, Eq, Default)]
 #[doc(hidden)]
 pub enum TransportType {
@@ -100,7 +100,10 @@ pub struct ClientServiceConfig {
     /// is the adaptive default of [`crate::common::constants::backoff_cap`].
     pub retry_backoff_max: Option<u64>,
     /// Override `[client].default_token` for this service only — e.g. to
-    /// authenticate against a server that has its own token.
+    /// authenticate against a server that has its own token. The control
+    /// session this service starts authenticates with it (a service that names
+    /// another token therefore gets a session of its own), and the service's
+    /// registration proves it again.
     pub token: Option<MaskedString>,
     /// Override `[client.control].default_remote_addr` for this service
     /// only: the service's control channel (and, by default, its data
@@ -401,7 +404,7 @@ pub struct ClientControlConfig {
 ///
 /// Neither the *shape* of the data plane nor its *carrier* is a key: a
 /// forwarding service always multiplexes ([`ClientServiceConfig::uses_pool`]), a
-/// transparent claim never does, and the carrier is chosen at runtime (KCP,
+/// transparent claim never does, and the carrier is chosen at runtime (mhd,
 /// falling back to TCP).
 #[cfg(feature = "multiplex")]
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
@@ -735,11 +738,11 @@ impl ClientModel {
 /// A removed key is not left to `deny_unknown_fields`: that says *what* is
 /// wrong but not what to do about it, and a config whose owner believes a
 /// behaviour is still configured is worse off than one that fails to start.
-/// For one release the key is therefore accepted and warned about; the entry is
-/// then deleted, and `deny_unknown_fields` rejects it from that release on.
-/// Paths are `client.services.*.health_check`-shaped, `*` matching any table
-/// key. The advice names the replacement the reader has to write, so the
-/// warning is an upgrade instruction rather than a complaint.
+/// The key is therefore refused by name, with the replacement the reader has
+/// to write, before the strict parse runs — one start, one message, every
+/// offending key listed. Paths are `client.services.*.health_check`-shaped,
+/// `*` matching any table key. The advice names the replacement, so the
+/// refusal is an upgrade instruction rather than a complaint.
 const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.data.default_count",
@@ -756,24 +759,24 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.data.tcp",
         "the next release",
-        "the data plane's carrier is chosen at runtime now (KCP, falling back to TCP), so it is not \
+        "the data plane's carrier is chosen at runtime now (mhd, falling back to TCP), so it is not \
          a row to write: move its `tunnels` up into `[client.data].tunnels`",
     ),
     (
         "client.data.kcp",
         "the next release",
-        "the data plane's carrier is chosen at runtime now (KCP, falling back to TCP), so it is not \
+        "the data plane's carrier is chosen at runtime now (mhd, falling back to TCP), so it is not \
          a row to write: move its `tunnels` up into `[client.data].tunnels`",
     ),
     (
         "client.data.default_carrier",
         "the next release",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); remove the key",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); remove the key",
     ),
     (
         "client.services.*.carrier",
         "the next release",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); a service's own \
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a service's own \
          `tunnels` is the data-plane key it may still write",
     ),
     (
@@ -907,7 +910,7 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
 /// with a bare "unknown field", which tells an operator *that* something is
 /// wrong without telling them what to write. One start, one message: an
 /// operator fixing the file has to run the binary once, not once per key.
-fn reject_removed_keys(doc: &mut toml::Value) -> Result<()> {
+fn reject_removed_keys(doc: &toml::Value) -> Result<()> {
     let mut found: Vec<String> = Vec::new();
     for (pattern, version, advice) in REMOVED_KEYS {
         let segments: Vec<&str> = pattern.split('.').collect();
@@ -1023,21 +1026,21 @@ const UNRELEASED_KEYS: &[(&str, &str)] = &[
     ),
     (
         "transparent.data.tcp",
-        "a transparent client's carrier is chosen at runtime (KCP, falling back to TCP), so the \
+        "a transparent client's carrier is chosen at runtime (mhd, falling back to TCP), so the \
          lane budget is not a row per carrier: move its `tunnels` up into `[transparent.data]`",
     ),
     (
         "transparent.data.kcp",
-        "a transparent client's carrier is chosen at runtime (KCP, falling back to TCP), so the \
+        "a transparent client's carrier is chosen at runtime (mhd, falling back to TCP), so the \
          lane budget is not a row per carrier: move its `tunnels` up into `[transparent.data]`",
     ),
     (
         "transparent.data.default_carrier",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); remove the key",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); remove the key",
     ),
     (
         "transparent.claims.*.carrier",
-        "the carrier is chosen at runtime (KCP, falling back to TCP); a claim's own `tunnels` is \
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a claim's own `tunnels` is \
          the key it may still write",
     ),
     (
@@ -1104,11 +1107,11 @@ impl Config {
     /// Parse and validate a config document. Crate-visible because the model
     /// modules' own tests go through it: it is the only thing that validates.
     pub(crate) fn from_str(s: &str) -> Result<Config> {
-        // Parse to a document first: a removed key has to be seen (and taken
-        // out) before the strict struct parse, which rejects unknown fields.
-        let mut doc: toml::Value =
-            toml::from_str(s).with_context(|| "Failed to parse the config")?;
-        reject_removed_keys(&mut doc)?;
+        // Parse to a document first: a removed key has to be seen before the
+        // strict struct parse, which rejects unknown fields with a bare
+        // message that names neither the replacement nor every offender.
+        let doc: toml::Value = toml::from_str(s).with_context(|| "Failed to parse the config")?;
+        reject_removed_keys(&doc)?;
         reject_moved_tables(&doc)?;
         reject_unreleased_keys(&doc)?;
         let mut config: Config =
@@ -1523,16 +1526,19 @@ impl Config {
         Ok(())
     }
 
-    /// Refuse a lane budget that cannot give every claim a connection of its
-    /// own.
+    /// Refuse a lane budget a transparent client cannot hold: one that cannot
+    /// give every claim a connection of its own, or one above the cap.
     ///
     /// A claim's lane **is** a carrier connection — a transparent client never
     /// multiplexes — so a budget below the number of claims drawing on that
     /// carrier cannot be honoured: some claim would have no carrier at all. One
-    /// lane per claim is therefore both the default (when the key is unwritten)
-    /// and the floor, and the message names the count to write instead. The
-    /// upper bound is a resource guard, not a pool ceiling: `tunnels` here is
-    /// [`MAX_TRANSPARENT_LANES`], not [`MAX_MUX_TUNNELS_CAP`].
+    /// lane per claim is therefore the floor, and the message names the count
+    /// to write instead. The upper bound is a resource guard, not a pool
+    /// ceiling: `tunnels` here is [`MAX_TRANSPARENT_LANES`], not
+    /// [`MAX_MUX_TUNNELS_CAP`], and it applies to the budget the client
+    /// resolves — the written one, or the default of [`DEFAULT_CLAIM_LANES`]
+    /// per claim — so a claim count whose default exceeds it is refused with
+    /// the same advice rather than silently dialled.
     ///
     /// Run on the L3 model's own block, before it is lowered: the key the
     /// message names is the one the reader wrote.
@@ -1544,10 +1550,29 @@ impl Config {
                 return Ok(());
             }
             let block = "[transparent.data]";
+            let cap = usize::from(MAX_TRANSPARENT_LANES);
             let Some(written) = transparent.written_budget() else {
+                let default = transparent.lane_budget();
+                if default > cap {
+                    let advice = if claims > cap {
+                        format!(
+                            "split the claims across clients: {claims} claims need one lane \
+                             each, which is already above {cap}"
+                        )
+                    } else {
+                        format!(
+                            "write `{block}.tunnels = {cap}`, or split the claims across clients"
+                        )
+                    };
+                    bail!(
+                        "`{block}.tunnels` is not configured, and this client's {claims} claims \
+                         default to {default} carrier connections ({claims} × \
+                         {DEFAULT_CLAIM_LANES}), above the {cap} a transparent client may hold \
+                         on one carrier; {advice}"
+                    );
+                }
                 return Ok(());
             };
-            let cap = usize::from(MAX_TRANSPARENT_LANES);
             if written > cap {
                 bail!(
                     "`{block}.tunnels = {written}` is above the {cap} carrier connections a \
@@ -2563,8 +2588,8 @@ bind_addr = "0.0.0.0:2333"
 
     #[test]
     fn test_a_config_without_removed_keys_is_untouched() {
-        // The strip must not report (or remove) anything from a current config
-        // — otherwise every reload would log a warning that is not true.
+        // The refusal must not fire on a current config — otherwise a file that
+        // carries nothing removed would not start.
         let config = r#"
 [client]
 default_token = "t"
@@ -2576,8 +2601,8 @@ default_remote_addr = "example.com:2333"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:6080"
 "#;
-        let mut doc: toml::Value = toml::from_str(config).unwrap();
-        reject_removed_keys(&mut doc).expect("a current config must pass untouched");
+        let doc: toml::Value = toml::from_str(config).unwrap();
+        reject_removed_keys(&doc).expect("a current config must pass untouched");
         assert!(Config::from_str(&with_noise(config)).is_ok());
     }
 

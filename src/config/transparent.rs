@@ -125,7 +125,7 @@ pub struct TransparentDataConfig {
     ///
     /// The same key a forwarding client writes, because a lane is the same
     /// physical thing a pool's tunnel is — one carrier connection — and the
-    /// carrier itself is chosen at runtime (KCP, falling back to TCP).
+    /// carrier itself is chosen at runtime (mhd, falling back to TCP).
     pub tunnels: Option<u16>,
     /// Whether a claim's idle lanes may be lent to a sibling claim carrying more
     /// flows than lanes (`lend = false` keeps the equal split static).
@@ -187,14 +187,17 @@ impl TransparentClientConfig {
         }
     }
 
-    /// One claim's lane count: an equal share of the lane budget, never
-    /// below one.
+    /// One claim's lane count at start: an equal share of the lane budget,
+    /// never below one.
     ///
-    /// Equal share is the whole policy for now, and it is deliberately static:
-    /// it is a function of the configuration, so the capacity a deployment
-    /// offers does not depend on what it happened to be doing a minute ago.
-    /// Lending a lane that an idle claim is not using is the next step, and the
-    /// one that needs its own measurement (HANDOFF.md, L15).
+    /// The equal share is the starting policy, and it is a function of the
+    /// configuration alone, so the capacity a deployment offers does not
+    /// depend on what it happened to be doing a minute ago. What moves after
+    /// that is lending: with `[transparent.data].lend` on (the default) a lane
+    /// an idle claim is not using may be lent to a sibling carrying more flows
+    /// than lanes — never a claim's last one — and with it off the split stays
+    /// static. The measurement behind the default is HANDOFF.md, "Lending,
+    /// measured".
     pub(crate) fn claim_lanes(&self) -> usize {
         (self.lane_budget() / self.claims().max(1)).max(1)
     }
@@ -510,6 +513,57 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
         );
     }
 
+    /// The cap is on the budget the client resolves, not only on the one the
+    /// operator wrote: a claim count whose default (two lanes each) exceeds it
+    /// is refused with the budget to write, not silently dialled. 512 claims
+    /// default to exactly 1024 lanes and load.
+    #[test]
+    fn a_default_lane_budget_above_the_cap_is_refused() {
+        let config_with = |claims: usize| {
+            let entries: Vec<String> = (0..claims)
+                .map(|i| {
+                    format!(
+                        "[transparent.claims.c{i}]\nremote_bind_addr = \"10.99.{}.{}:8443\"\n",
+                        i / 250,
+                        i % 250 + 1
+                    )
+                })
+                .collect();
+            let entries = entries.concat();
+            format!(
+                r#"
+[transparent]
+default_token = "t"
+tun = "l3test0"
+
+[transparent.control]
+default_remote_addr = "example.com:2333"
+
+[transparent.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+{entries}
+"#
+            )
+        };
+
+        let err = format!("{:#}", Config::from_str(&config_with(513)).unwrap_err());
+        assert!(
+            err.contains("[transparent.data].tunnels")
+                && err.contains("1026")
+                && err.contains("1024"),
+            "the refusal must name the key, the default and the cap: {err}"
+        );
+
+        let at_cap = Config::from_str(&config_with(512)).unwrap();
+        assert_eq!(
+            at_cap.into_l3_client().unwrap().client.unwrap().services["c0"].transparent_lanes,
+            DEFAULT_CLAIM_LANES,
+            "at the cap every claim still gets the default share"
+        );
+    }
+
     /// A budget below the claim count is refused with the number to write: a
     /// claim's lane is a connection of its own, so some claim would otherwise
     /// have no carrier at all.
@@ -646,9 +700,9 @@ remote_bind_addr = "10.99.0.1:8443"
     /// A claim never multiplexes: it has no pool to size, so its lanes are
     /// connections of its own and `tunnels` is a budget rather than a width.
     /// The carrier is not a key anywhere, which is what this pins: a claim over
-    /// KCP is what the runtime chooses when the path carries it.
+    /// mhd is what the runtime chooses when the path carries it.
     #[test]
-    fn a_kcp_carrier_is_not_a_key_a_claim_can_write() {
+    fn a_mhd_carrier_is_not_a_key_a_claim_can_write() {
         let config = r#"
 [transparent]
 default_token = "t"
@@ -683,7 +737,7 @@ remote_bind_addr = "10.99.0.1:8443"
         // reader who wrote it is told what to do rather than that it is wrong.
         let with_carrier = config.replace(
             "[transparent.data]\ntunnels = 2",
-            "[transparent.data]\ndefault_carrier = \"kcp\"",
+            "[transparent.data]\ndefault_carrier = \"mhd\"",
         );
         let message = format!("{:#}", Config::from_str(&with_carrier).unwrap_err());
         assert!(
