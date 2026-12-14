@@ -133,7 +133,7 @@ cat >"$LOG/client.toml" <<TOML
 default_token = "profile-only" # security-scan:allow loopback profiling fixture
 
 [client.control]
-default_remote_addr = "127.0.0.1:$CONTROL_PORT"
+default_addr = "127.0.0.1:$CONTROL_PORT"
 
 [client.data]
 tunnels = $TUNNELS

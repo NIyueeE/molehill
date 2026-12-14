@@ -11,7 +11,7 @@
 default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
 
 [client.control]
-default_remote_addr = "127.0.0.1:2378"
+default_addr = "127.0.0.1:2378"
 default_heartbeat_timeout = 20
 
 [client.noise]

@@ -4,7 +4,7 @@
 default_token = "default_token_if_not_specify" # Necessary. Must match `[server].default_token`
 
 [client.control]
-default_remote_addr = "example.com:2333" # Necessary. The address of the server
+default_addr = "example.com:2333" # Necessary. The address of the server
 default_heartbeat_timeout = 40 # Optional. Must be greater than `server.control.heartbeat_interval`. Default: 40 seconds
 retry_backoff_max = 1 # Optional. Cap of the reconnect backoff; unset = adaptive
 

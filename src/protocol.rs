@@ -632,6 +632,20 @@ pub enum ControlChannelCmd {
     /// rather than `u32`s (postcard varints integers), so the tag alone decides
     /// that exactly 8 bytes follow.
     ReleaseStripedGroup(ServiceId, [u8; 4]),
+    /// The server is about to move this visitor's group to another carrier: the
+    /// service it belongs to and the group's id.
+    ///
+    /// **The move needs both ends.** Closing the server's channels is the only
+    /// other signal the client gets, and that is abrupt: its readers see EOF, its
+    /// group ends, and its *send* direction is aborted mid-frame after the
+    /// half-close grace — measured as a 8 192-byte tail missing from a 16 MB
+    /// transfer that was otherwise lossless. This command is the client's cue to
+    /// stop its own group at a frame boundary and drain, so both ends are empty
+    /// when the socket is handed over.
+    ///
+    /// Fixed width like every other session command: two raw four-byte fields, so
+    /// the tag alone decides that exactly 8 bytes follow.
+    PrepareMove(ServiceId, [u8; 4]),
 }
 
 /// [`ControlChannelCmd::LaneDrainAck`] states: the server is draining the lane
@@ -1407,7 +1421,8 @@ fn cmd_suffix(tag: u8) -> Result<usize> {
         // sequence.
         7 => 21,
         // The group release: service and group.
-        8 => 8,
+        // The group release and the prepare-to-move notice: service and group.
+        8 | 9 => 8,
         tag => bail!("Unknown control channel command tag {tag:#x}"),
     })
 }
@@ -1561,6 +1576,15 @@ pub async fn read_control_cmd<T: AsyncRead + Unpin>(
             service.copy_from_slice(&buf[1..5]);
             group.copy_from_slice(&buf[5..9]);
             ControlChannelCmd::ReleaseStripedGroup(ServiceId(service), group)
+        }
+        // The prepare-to-move notice, decoded like the release above so the frame's
+        // width never depends on the id's value.
+        9 => {
+            let mut service = [0u8; 4];
+            let mut group = [0u8; 4];
+            service.copy_from_slice(&buf[1..5]);
+            group.copy_from_slice(&buf[5..9]);
+            ControlChannelCmd::PrepareMove(ServiceId(service), group)
         }
         // The stripe request. Parsed with postcard as one tuple rather than
         // field by field, so the reader and the writer agree on the layout by

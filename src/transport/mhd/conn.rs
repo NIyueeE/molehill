@@ -265,6 +265,35 @@ const GAIN_DEN: u64 = 4;
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
 
+/// How long one full round of **repeat** reports takes.
+///
+/// A report can be lost to the path, and the stream it named then goes quiet, so
+/// the peer keeps counting bytes its own reader has already taken against its
+/// window — measured as 179 986 bytes "in flight" after five idle seconds on a
+/// 1 %-loss path, with both ends reporting nothing to send
+/// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`). So a
+/// stream whose frontier has been reported keeps being reported, once per round
+/// of this length, **while the lane has nothing fresher to say**.
+///
+/// That last clause is the whole cost control: a busy lane reports the stream
+/// whose bytes just arrived, exactly as it always did, and pays nothing; a lane
+/// that has gone quiet is the one whose last report may have been dropped, and
+/// there a repeat is the only thing that will ever free the peer's window.
+/// The first version took the *lowest-numbered* stream with news instead of the
+/// fresh one, and the healthy lane paid 11 % of its throughput and 0.85 ms of
+/// its p99 for it.
+const REPORT_CYCLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long a stream may hold bytes it cannot send before it is abandoned.
+///
+/// Five seconds is two hundred and fifty round trips at the model's 20 ms lossy
+/// path, which is far longer than a repair burst needs to drain and far shorter
+/// than a stage: the stream this catches has repaired past [`REPAIR_LIMIT`] with
+/// its base unmoved and no new bytes to send, and it is what the picker's
+/// `reason="range is empty"` counts thousands of times while the lane carries
+/// nothing (`HANDOFF.md` §C).
+const STUCK_STREAM_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How many bandwidth-delay products a lane may hold in its send buffer.
 ///
 /// The credit window bounds what the *peer* will take and `MAX_BUFFERED` bounds what
@@ -1186,6 +1215,35 @@ pub(crate) struct Conn {
     /// One stream's frontier, not every stream's: a packet acknowledges one
     /// block, and the most recent one is enough because the value is monotonic
     /// per stream and every packet carries a fresh copy (see `wire::ACK`).
+    /// Streams whose arrival frontier has moved since the last acknowledgement
+    /// named them, oldest report first.
+    ///
+    /// **One prefix per acknowledgement is not enough for a lane with more
+    /// streams than the window can carry.** The ack block names a `(stream,
+    /// prefix)` pair, and the end that sends it used to name whichever stream the
+    /// frame in hand belonged to — so a stream that went quiet kept its bytes
+    /// "unacknowledged" for ever, they counted against the *connection's*
+    /// congestion window, and once those phantom bytes filled it nothing could be
+    /// sent at all. Measured, twenty-four bulk streams on a 1 %-loss 20 ms path:
+    /// the sender reports 14 MB of credit, 49 KB of window and 33 MB of buffer
+    /// free while every one of its streams sits with 10-20 KB it believes is
+    /// still in flight, and the transfer stops after 2.53 MB
+    /// (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`).
+    /// Streams whose arrival frontier has been reported and may need saying
+    /// again, oldest first (see [`REPORT_CYCLE`]).
+    ///
+    /// **A report can be lost, and the stream it named then goes quiet.** The
+    /// acknowledgement names one `(stream, prefix)` pair, and this end names the
+    /// stream whose bytes just arrived — so a stream that stops receiving keeps
+    /// its bytes "unacknowledged" for ever once its last report is lost: they
+    /// count against the *connection's* window, and when those phantom bytes
+    /// fill it nothing can be sent and no further acknowledgement can be earned.
+    unconfirmed: std::collections::VecDeque<u32>,
+    /// When the next repeat may go out (see [`REPORT_CYCLE`]).
+    repeat_at: std::time::Instant,
+    /// The stream whose bytes arrived since the last packet was built, if any:
+    /// fresh news goes out first, exactly as it always did.
+    fresh_stream: Option<u32>,
     arrived_stream: u32,
     /// How many of that stream's bytes arrived with no hole.
     arrived_prefix: u64,
@@ -1420,6 +1478,9 @@ impl Conn {
             built: 0,
             advertised: 0,
             read: 0,
+            unconfirmed: std::collections::VecDeque::new(),
+            repeat_at: std::time::Instant::now(),
+            fresh_stream: None,
             arrived_stream: 0,
             arrived_prefix: 0,
             woke: Vec::new(),
@@ -2370,6 +2431,35 @@ impl Conn {
         std::mem::take(&mut self.in_datagrams)
     }
 
+    /// Say one waiting frontier again, and answer whether one went.
+    ///
+    /// Round-robin, so a lane whose streams are all quiet drains them in turn;
+    /// one round of [`REPORT_CYCLE`] is spread over however many are waiting, so
+    /// a lane with one stream repeats it once a cycle and a lane with twenty-four
+    /// still reaches every stream inside one.
+    fn repeat_report(&mut self, now: Instant) -> bool {
+        let waiting = self.unconfirmed.len();
+        for _ in 0..waiting {
+            let Some(stream) = self.unconfirmed.pop_front() else {
+                return false;
+            };
+            let arrived = self
+                .streams
+                .get(&stream)
+                .map_or(0, |state| state.recv.arrived());
+            if arrived == 0 {
+                continue;
+            }
+            self.unconfirmed.push_back(stream);
+            self.arrived_stream = stream;
+            self.arrived_prefix = arrived;
+            let count = u32::try_from(self.unconfirmed.len()).unwrap_or(u32::MAX);
+            self.repeat_at = now + (REPORT_CYCLE / count.max(1)).max(Duration::from_millis(1));
+            return true;
+        }
+        false
+    }
+
     /// One pass of the scheduler, without the post accounting.
     fn build_packet(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<usize> {
         self.none_reason = None;
@@ -2378,7 +2468,24 @@ impl Conn {
             self.snapshot_none("connection closed");
             return None;
         }
-        let ack = self.acks.packet().map(|block| {
+        // **Fresh news first, then one repeat.** The stream whose bytes just
+        // arrived is the one whose frontier the peer is waiting on, and that is
+        // what this end has always reported; a repeat goes out only when there is
+        // none, which is the case that needs it — a stream that went quiet after
+        // a report the path dropped (`unconfirmed`).
+        let fresh = self.fresh_stream.take().is_some();
+        if fresh {
+            // What was just said needs no saying again yet: the first repeat of a
+            // frontier waits a whole cycle, so a lane that keeps receiving never
+            // repeats at all and a report is never doubled within a round trip.
+            self.repeat_at = now + REPORT_CYCLE;
+        }
+        let block = self.acks.packet();
+        let mut repeated = false;
+        if block.is_some() && !fresh && now >= self.repeat_at {
+            repeated = self.repeat_report(now);
+        }
+        let ack = block.map(|block| {
             self.acks_attached = self.acks_attached.saturating_add(1);
             wire::Ack {
                 stream: self.arrived_stream,
@@ -2411,6 +2518,17 @@ impl Conn {
         }
         if let Some(len) = self.transmit_fin(now, out, ack) {
             return Some(len);
+        }
+        // **A repeat that was due owes a packet to carry it.** Without one the
+        // peer keeps counting bytes its reader has already taken: they stay in
+        // its send buffer, they count against its window, and once that window is
+        // full the application cannot write, no stream has anything to send, and
+        // no further acknowledgement can be earned either — a lane that stops
+        // dead with its buffer half full. Measured after the picker fix removed
+        // the `range is empty` refusal: 7 594 passes of `no eligible stream` and
+        // 354 `reader parked with bytes held` in one lossy stage.
+        if repeated {
+            self.ack_pending = true;
         }
         if self.ack_pending
             && let Some(packet_len) =
@@ -2971,6 +3089,60 @@ impl Conn {
         wire::encode_control(out, self.id, self.recovery.last_number(), ack, Frame::None)
     }
 
+    /// End the streams that cannot make progress and are holding the lane.
+    ///
+    /// A stream that has repaired [`REPAIR_LIMIT`] times without its acknowledged
+    /// base moving, and that has no **new** bytes left to send, is in a state the
+    /// picker can only fail on: the repair branch refuses it (`stuck`), and the
+    /// new-data branch computes `written - next_offset` = 0. So every pass picks
+    /// it and refuses it, which is what `reason="range is empty"` means — measured
+    /// on the model's `loss1@tunnel` cell as **5 864** such passes in one stage
+    /// while the lane carried **0.046 Gbit/s**, with **32 MiB** of the
+    /// connection's buffer held by bytes that were never going to leave.
+    ///
+    /// The peer this happens with is the one the repair comment describes: it
+    /// retired the stream and drops what arrives. Such a stream is already dead
+    /// for the application, so it is named a reset here — which stops its bytes
+    /// counting against the connection's buffer and lets the streams that *can*
+    /// move keep the lane.
+    fn abandon_stuck_streams(&mut self) {
+        let now = std::time::Instant::now();
+        let stuck: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, state)| {
+                state.reset.is_none_or(|code| code == ResetCode::Finished)
+                    && state.send.has_repair()
+                    && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT
+                    && state.send.next_offset() >= state.send.written()
+                    // **And nothing has moved for seconds.** A repair burst that
+                    // is still draining meets every condition above for a moment;
+                    // a stream that has had bytes it cannot send for
+                    // [`STUCK_STREAM_AGE`] is the one that is wedged. The clock is
+                    // the per-stream `unsent_at`, which the builder already keeps
+                    // for exactly this question.
+                    && state
+                        .unsent_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= STUCK_STREAM_AGE)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stuck {
+            if let Some(state) = self.streams.get_mut(&id) {
+                state.reset = Some(ResetCode::Aborted);
+                state.prefix_at = None;
+                state.prefix_retries = 0;
+            }
+            self.resets.push_back((id, ResetCode::Aborted));
+            tracing::debug!(
+                lane = self.id,
+                stream = id,
+                "mhd stream wedged: repaired past its limit with no new bytes and no \
+                 progress; resetting it so the lane's other streams can move"
+            );
+        }
+    }
+
     /// The next stream with bytes to send, walking from the cursor.
     ///
     /// The walk is two bounded ranges over the table rather than a collected
@@ -2981,6 +3153,15 @@ impl Conn {
         if self.streams.is_empty() {
             self.unsent_at = None;
             return None;
+        }
+        // Cheap enough to keep off the hot path: a lane whose bytes are moving
+        // clears `unsent_at` on every pass, so the scan only runs on a lane that
+        // has had something unsendable for seconds.
+        if self
+            .unsent_at
+            .is_some_and(|at| at.elapsed() >= STUCK_STREAM_AGE)
+        {
+            self.abandon_stuck_streams();
         }
         let cursor = self.cursor;
         let eligible = |(id, state): (&u32, &StreamState)| {
@@ -3007,7 +3188,16 @@ impl Conn {
                     repair: true,
                 });
             }
-            state.send.has_unsent().then(|| {
+            // **New data means new bytes**, not `has_unsent()`: that also counts a
+            // pending repair, so a stream whose repair was skipped as stuck fell
+            // through to here and produced a pick of `written - next_offset` = 0
+            // bytes. The picker then refused it as `range is empty` — and because
+            // the refusal aborts the whole pass, **one such stream stopped every
+            // other stream on the lane**: twenty-four bulk streams on a 1 %-loss
+            // 20 ms path delivered 2.53 MB and then nothing at all, for ten
+            // simulated seconds, with the sender reporting 14 MB of credit and
+            // 33 MB of buffer free (`HANDOFF.md` §C).
+            (state.send.next_offset() < state.send.written()).then(|| {
                 let offset = state.send.next_offset();
                 let unsent = state.send.unacked();
                 let want = usize::try_from(unsent).unwrap_or(0).min(MAX_STREAM_PAYLOAD);
@@ -3691,6 +3881,25 @@ impl Conn {
         out
     }
 
+    /// Why the last pass built no packet, for the stall line.
+    ///
+    /// `build_packet` already records this per attempt (`none_reason`) and folds
+    /// it into a process-wide distribution; a single string beside the stall is
+    /// what says whether "bytes waiting" was refused by credit, by the window, by
+    /// a frame that does not fit, or by having nothing to send at all.
+    pub(crate) fn none_reason(&self) -> &'static str {
+        self.none_reason.unwrap_or("-")
+    }
+
+    /// How much of the writer's buffer ceiling is left, for the stall line.
+    ///
+    /// Zero is what refuses a write once the peer's acknowledgement stops
+    /// advancing a stream's frontier: the ceiling exists so a hole cannot grow
+    /// the buffer without bound, and the line has to say when it is the reason.
+    pub(crate) fn buffer_left(&self) -> u64 {
+        MAX_BUFFERED.saturating_sub(self.buffered)
+    }
+
     /// Whether the last refusal was the peer's credit (see [`Conn::write`]).
     /// The streams a receive batch touched, and forget them.
     ///
@@ -4113,6 +4322,15 @@ impl Conn {
         // rather than on the packet records that carried them (see `wire::ACK`).
         self.arrived_stream = id;
         self.arrived_prefix = state.recv.arrived();
+        // And remember that *this* stream has something to report, so a quiet one
+        // is not forgotten once another stream's frame arrives.
+        // The frontier goes out on the next packet this end builds; remember that
+        // the stream has something to say, so a quiet lane can say it again
+        // (see [`REPORT_CYCLE`]).
+        self.fresh_stream = Some(id);
+        if !self.unconfirmed.contains(&id) {
+            self.unconfirmed.push_back(id);
+        }
         // The reader that owns this stream is the only one the pump has to wake: it
         // got bytes or an end, and the rest of the lane's readers did not.
         self.woke.push(id);
@@ -4337,10 +4555,12 @@ impl Conn {
         // range acknowledged behind that hole then waits on a key the frontier
         // walk never reaches. The prefix only ever grows, so it frees those
         // bytes without needing the hole to be filled.
+        let mut prefix_moved = false;
         if ack.prefix > 0
             && let Some(state) = self.streams.get_mut(&ack.stream)
         {
             let moved = state.send.advance_to(ack.prefix);
+            prefix_moved = moved > 0;
             state.acknowledged = true;
             // **The budget restarts on the stream's own progress**, not on the records
             // the same acknowledgement happened to retire: a prefix that frees bytes
@@ -4401,6 +4621,30 @@ impl Conn {
             // prefix advance.
             if acked.bytes == 0 && (freed > 0 || late > 0) {
                 self.grow_window(now, freed.saturating_add(late));
+            }
+        }
+        // **A live lane refreshes every stream's repair budget.** `REPAIR_LIMIT`
+        // exists for a peer that has *retired* a stream: it drops what arrives
+        // and acknowledges nothing, so its repairs would be re-queued for ever.
+        // But a stream whose acknowledged frontier is stuck behind a hole is a
+        // different case — the peer is alive and waiting for exactly that range,
+        // and its own reader is parked on it — and there the budget is a
+        // deadlock: the repair is refused as stuck, so the hole never fills, so
+        // the frontier never moves, so the budget never refreshes. Measured on
+        // the 1 %-loss cell: the sender reports `no eligible stream` while the
+        // receiver reports `reader parked with bytes held`, and the transfer
+        // stops with 0.05 Gbit/s on a path that carries 5.88 on the kernel
+        // carrier (`HANDOFF.md` §C).
+        //
+        // So progress *anywhere on the connection* — a retired record, or any
+        // stream's frontier moving — gives every waiting stream its budget back.
+        // A peer that has really gone away makes no progress at all, and its
+        // budget stays spent.
+        if acked.progress || prefix_moved {
+            for state in self.streams.values_mut() {
+                if state.send.has_repair() && state.reset.is_none() {
+                    state.repairs_at_base = state.repairs_sent;
+                }
             }
         }
         // A loss only rewinds the send point: the bytes are still in the
@@ -7072,7 +7316,127 @@ mod tests {
         );
     }
 
-    /// A range that arrives twice is counted as a duplicate, not as delivery.
+    /// A bulk stream on a lossy **long-haul** path: the round trip is what the
+    /// `l3` cell measured (1.35 s p99) rather than the 10 ms this harness
+    /// defaults to.
+    ///
+    /// The existing loss test runs at the default delay, where every packet is
+    /// younger than `MIN_RTO` for the whole of its life. On a long-haul path it
+    /// is not: `Conn::write` refuses once `oldest_data_age >= current_rto`, and
+    /// if the estimator sits near its floor while the path is a second and a
+    /// third, the writer is refused for most of every round trip. That is the
+    /// shape of the `l3` stall (0.0001 Gbit/s, `credit_blocked=false`, buffer
+    /// free, a record still covering the frontier), and this test is how it is
+    /// asked cheaply instead of six bench minutes at a time.
+    /// **The wedge mechanics, in a unit test.** Twenty-four streams, a saturated
+    /// writer, one datagram in a hundred dropped in each direction, twenty
+    /// simulated seconds, and the two halves compared: the failure this was
+    /// written for was not a slow path, it was a path that **stopped** — the
+    /// first half delivered 2.53 MB and the second nothing at all.
+    ///
+    /// It is a regression test for the *mechanics* (a zero-byte pick, a lost
+    /// frontier report, a spent repair budget), not a model of the bench cell:
+    /// `pump_lossy` delivers without propagation delay, so the round trip here is
+    /// two packet spacings (4 ms) rather than the 20 ms the `loss1@tunnel` leg
+    /// measures, and the cell's own throughput is two orders of magnitude below
+    /// this harness's. It exists because every hypothesis about the collapse had
+    /// to be paid for with a twelve-minute bench run, and three of them were
+    /// wrong; a wedge that reproduces here costs a second to check.
+    #[test]
+    fn many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        let streams: Vec<u32> = (0..24).map(|_| link.a.open().id).collect();
+        let chunk = payload(16 * 1024);
+        let (mut first, mut second) = (0usize, 0usize);
+        for step in 0..400u64 {
+            let now = start + Duration::from_millis(step * 50);
+            for stream in &streams {
+                // Until the buffer refuses: the bench's writer is saturated, and
+                // the buffer ceiling is what turns one wedged stream into a
+                // connection-wide stall.
+                while link.a.write(*stream, &chunk) > 0 {}
+            }
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 100);
+            let mut moved = 0usize;
+            for stream in &streams {
+                moved += take(&mut link.b, *stream).len();
+            }
+            if step < 200 {
+                first += moved;
+            } else {
+                second += moved;
+            }
+        }
+        // **And the quiet tail is acknowledged.** Every byte the reader took has
+        // to leave the sender's buffer, or the phantom in-flight bytes fill its
+        // window and the lane stops with half its buffer free.
+        for step in 400..500u64 {
+            let now = start + Duration::from_millis(step * 50);
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 100);
+            for stream in &streams {
+                let _ = take(&mut link.b, *stream);
+            }
+        }
+        let outstanding: u64 = link
+            .a
+            .streams
+            .values()
+            .map(|state| state.send.written().saturating_sub(state.send.base()))
+            .sum();
+        assert_eq!(
+            outstanding, 0,
+            "a quiet lane acknowledges everything its reader took: {outstanding} bytes \
+             still counted in flight after five idle seconds"
+        );
+        println!(
+            "many_bulk_streams: first ten seconds {first} bytes, second ten {second}, \
+             outstanding after the idle tail {outstanding}"
+        );
+        let ledger = link.a.take_ledger();
+        assert!(
+            second * 2 > first,
+            "twenty-four bulk streams keep moving on a 1 %-loss 20 ms path: the \
+             first ten seconds delivered {first} bytes and the second ten {second} \
+             — a path that stops is the defect this test exists to catch; {ledger}"
+        );
+    }
+
+    #[test]
+    fn a_bulk_stream_keeps_moving_across_a_lossy_long_haul_path() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        // 650 ms each way: the round trip the `l3` loss5 cell measured.
+        link.delay = Duration::from_millis(650);
+        let stream = link.a.open();
+        let bytes = payload(256 * 1024);
+        let mut written = 0;
+        let mut got = 0usize;
+        // Ten simulated seconds, stepped at a tenth of a second, one datagram in
+        // twenty dropped in each direction.
+        for step in 0..100u64 {
+            let now = start + Duration::from_millis(step * 100);
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 20);
+            got += take(&mut link.b, stream.id).len();
+        }
+        let ledger = link.a.take_ledger();
+        assert!(
+            got > bytes.len() / 2,
+            "a bulk stream keeps moving across a lossy long-haul path: {got} of {} delivered, {ledger}",
+            bytes.len()
+        );
+    }
+
+    /// A range that arrives twice is counted as a duplicate, not as delivery.    /// A range that arrives twice is counted as a duplicate, not as delivery.
     ///
     /// The counter exists for §4.183's question: whether the carrier's 70–90 %
     /// duplicate share on a lossy path is re-sending bytes the peer already holds.

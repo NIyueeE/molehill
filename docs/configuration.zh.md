@@ -45,7 +45,7 @@
 2. 编写 `server.toml`:`[server]` 只需 `default_token` 和 `allow_ports`
    白名单，监听地址是 `[server.control].bind_addr`。
 3. 编写 `client.toml`:`[client]` 配置相同的 `default_token`,服务端地址是
-   `[client.control].default_remote_addr`,每个服务一个
+   `[client.control].default_addr`,每个服务一个
    `[client.services.<name>]`
    块:`local_addr`(你的服务监听的地址)和 `remote_bind_addr`(公网端点)。
 4. 先启动服务端,再启动客户端。两端都会持续运行;服务端不可达时客户端
@@ -58,7 +58,7 @@
 
 > **从 0.7.x 迁移**:客户端侧的键挪进了专用块,数据面也有了显式
 > 端点。旧 → 新:
-> `[client].remote_addr` → `[client.control].default_remote_addr`;
+> `[client].remote_addr` → `[client.control].default_addr`;
 > `[client].heartbeat_timeout` / `retry_interval` →
 > `[client.control].default_*`;
 > `[client].mux = false` → `[client.data].default_mode = "direct"`;
@@ -79,8 +79,8 @@
 > 可选,用 `[server.data].bind_addr`,默认复用控制监听);
 > `[server].heartbeat_interval` → `[server.control].heartbeat_interval`。
 > 0.8 客户端侧的默认块统一用 `default_` 前缀命名——`[client.control]`
-> (`default_remote_addr`、`default_heartbeat_timeout`、
-> `default_retry_interval`)与 `[client.data]`(`default_data_addr`、
+> (`default_addr`、`default_heartbeat_timeout`、
+> `default_retry_interval`)与 `[client.data]`(`default_addr`、
 > `tunnels`)——以便与
 > `[client.services.<name>]` 上的按服务覆盖键(`protocol`、`remote_addr`、
 > `token`、`retry_interval`、`transport`、
@@ -193,9 +193,19 @@
 | `[server.data].max_tunnels_per_client` | `[server.data].max_tunnels`:阀门现在是全局的;不设置由打开文件上限推导,0 = 不限 |
 | `[server.data].stripe_count` | 无需填写:一个访问者的组从一条通道起步,而且没有配置键决定它会长多宽 |
 
-### 迁移到 1.0.0:线协议与 carrier 的名字
+### 迁移到 1.0.0:线协议、carrier 的名字,以及两个地址键
 
-**没有任何配置键改变。** 数据面的键本来就把 carrier 抽象掉了,所以一份 0.11.2 的
+**两个客户端级的地址键去掉了重复表名的那个词。**
+`[client.control].default_remote_addr` 现在是 `[client.control].default_addr`,
+`[client.data].default_data_addr` 现在是 `[client.data].default_addr`;旧名字会被拒绝,
+并给出该写什么。除此之外它们没有任何变化,按服务的 `remote_addr` 与 `remote_bind_addr` 也不变。
+
+| 你现在有的是 | 该写成 |
+|---|---|
+| `[client.control].default_remote_addr` | `[client.control].default_addr` |
+| `[client.data].default_data_addr` | `[client.data].default_addr` |
+
+数据面的其他键本来就把 carrier 抽象掉了,所以除这两个键之外,一份 0.11.2 的
 `server.toml` / `client.toml` 原样就是 1.0.0 的配置。变的是线协议,以及围绕 carrier 的名字:
 
 | 你现在有的是 | 怎么做 |
@@ -244,7 +254,7 @@ flowchart TD
 | `tunnels` | `1` | 所有流量共用一条隧道:没有跨流聚合,且所有流共享该隧道的丢包与背压 |
 | `tunnels` | `4`(默认) | 聚合越过单流,并在隧道之间隔离队头阻塞 |
 | `tunnels` | `8+` | 更多并行隧道(更多 NAT 映射)与按比例更高的连接上限 |
-| carrier | (没有对应的键) | 数据面先拨 mhd,会话建立不起来时回退 TCP,因为哪一种能用是网络的性质而不是部署的性质。`MOLEHILL_DATA_CARRIER` 可以强制其一用于测量。回退说的是**能否建立**,不是**谁更快**:在 carrier 自己穿过的那条腿上,mhd 在有损时降低交互尾部,而 TCP 在干净路径与 bulk 的对比中胜出。只服务 bulk 的会话会整池落到 TCP 上,同时留一条数据报隧道保温,给之后出现的流量用(见[基准测试](benchmarks.zh.md#mhd-在哪里赢在哪里输2026-11-19),它逐行标明条件加在哪条腿上) |
+| carrier | (没有对应的键) | 数据面先拨 mhd,会话建立不起来时回退 TCP,因为哪一种能用是网络的性质而不是部署的性质。`MOLEHILL_DATA_CARRIER` 可以强制其一用于测量。回退说的是**能否建立**,不是**谁更快**:在 carrier 自己穿过的那条腿上,mhd 在有损时降低交互尾部,而 TCP 在干净路径与 bulk 的对比中胜出。只服务 bulk 的会话会整池落到 TCP 上,同时留一条数据报隧道保温,给之后出现的流量用(见[基准测试](benchmarks.zh.md#mhd-在哪里赢在哪里输2026-11-19),它逐行标明条件加在哪条腿上) 。**选择是按会话做的，而且不会根据证据重新评估**——一条流一直待在它开通时的那条隧道上。所以在会吞掉大部分数据报的路径上(载体自己的腿上 5% 丢包只承载 0.0002 Gbit/s、SLO 破损,而内核载体是 0.401),已经建立在 mhd 上的会话会一直待在那里;这种部署的解法是钉住 `MOLEHILL_DATA_CARRIER=tcp`,而不是等一个自动迁移|
 | `data_enable` | `false` | 数据通道走明文;每字节开销最低。控制通道仍为 KK |
 | `data_enable` | `true`(转发客户端默认) | 每条数据与 lane 通道都受保护:TCP 隧道各做一次 KK 握手,mhd 流用其车道握手派生的密钥密封,所以只有车道的首条流付那次握手。CPU 成本是每字节的 AEAD;车道的首条流之后,新开流不增加往返 |
 | 池的建立 | (没有对应的键) | 池的 `tunnels` 条连接在服务启动时拨出,而不是在第一个访客到来时:请求时不需要付建池代价,成本是 `tunnels` 条空闲连接 |
@@ -265,13 +275,13 @@ flowchart TD
 default_token = "change-me" # 必填。必须与 `[server].default_token` 一致
 
 [client.control]
-default_remote_addr = "example.com:2333" # 必填。服务端地址
+default_addr = "example.com:2333" # 必填。服务端地址
 # default_heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,并作为该会话的致命错误结束(下限取决于服务端当时声明的节奏;否则会把健康的服务端判死);设为 0 禁用检测
 retry_backoff_max = 30 # 可选。重连退避的上限,而非固定间隔:延迟按 3 倍增长并带抖动,最高不超过该值(抖动会让单次睡眠最长达到该上限的两倍)。不设置 = 自适应:随着连续失败次数增长依次为 1、2、4、8、16、32、60 秒。设置该值会把每次故障的上限固定下来
 
 [client.data]
-# default_data_addr = "example.com:2343" # 可选。数据面端点;默认为服务的控制端点(设置了 `client.services.<name>.remote_addr` 时用该地址,否则用 `client.control.default_remote_addr`)。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
-# tunnels = 4 # 可选。会话唯一隧道池的宽度:客户端为它承载的所有服务持有多少条载体连接。默认:4。必须 `>= 1`;大于 64 的值会被收敛到 64
+# default_addr = "example.com:2343" # 可选。数据面端点;默认为服务的控制端点(设置了 `client.services.<name>.remote_addr` 时用该地址,否则用 `client.control.default_addr`)。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
+# tunnels = 4 # 可选。会话唯一隧道池的宽度:客户端为它承载的所有服务持有多少条载体连接。默认:4。必须 `>= 1`;大于 64 的值会被收敛到 64。两条及以上的池子还会在建池时在对侧载体上拨**一条常驻隧道**，所以实际连接数可能比这个数字多一条
 # 这里刻意**没有** carrier 键:数据面先试 mhd(特性 `mhd`),会话建立不起来时回退到 TCP,因为哪一种能用是网络的性质而不是部署的性质。透明声明还会在**运行中**搬动车道:每条车道都有独立度量(服务端向它投递了多少、该车道队列拒收了多少、客户端从它注入了多少),当所用 carrier 拒收的比例达到材料性门槛时,该车道会被换到另一条 carrier——对端停止往它放新流,两端都确认其中已无流后才退役,因此正在进行的流在原有车道上跑完、不会被重排。`MOLEHILL_DATA_CARRIER=tcp|mhd` 可以强制其一,用于需要把两条路径分开的测量或测试——它同时会关闭回退与自动搬移
 
 
@@ -287,7 +297,7 @@ local_addr = "127.0.0.1:1081" # 必填。需要被转发的本地服务地址;�
 remote_bind_addr = "0.0.0.0:8081" # 必填。该服务在服务端暴露的公网地址。必须被服务端的 `allow_ports` 覆盖
 retry_backoff_max = 30 # 可选。按服务的重连退避上限,语义与 `client.control.retry_backoff_max` 相同。默认:继承 `client.control.retry_backoff_max`,再回落到自适应默认值。上限属于会话唯一的重连循环,因此由发起该会话的服务决定(启动时是按名称排在最前且拨该端点的那个;热重载时是创建新会话的那个);之后加入的服务写的值不会改变已在运行的会话的上限
 token = "service-specific-token" # 可选。仅对本服务覆盖 `client.default_token`——例如对使用独立 token 的服务端做鉴权:该服务发起的控制会话就用它认证,因此写了不同 token 的服务会拥有自己的会话 # security-scan:allow documentation placeholder
-remote_addr = "server2.example.com:2333" # 可选。仅对本服务覆盖 `client.control.default_remote_addr`——它的控制通道(默认还包括数据面)拨向这个服务端。让同一个客户端可以把服务分散到多个 molehill 服务端
+remote_addr = "server2.example.com:2333" # 可选。仅对本服务覆盖 `client.control.default_addr`——它的控制通道(默认还包括数据面)拨向这个服务端。让同一个客户端可以把服务分散到多个 molehill 服务端
 
 [client.services.service2]
 protocol = "udp"
@@ -415,7 +425,7 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 default_token = "change-me"
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -423,7 +433,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.data]
-default_data_addr = "server.example.com:2343"
+default_addr = "server.example.com:2343"
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
@@ -433,17 +443,17 @@ remote_bind_addr = "0.0.0.0:5202"
 服务端会在 `[server.data].bind_addr` 上再绑一个 TCP 监听,并在第一条 mhd 注册
 到达时打开该地址的 mhd UDP socket;这个端口要同时放行 **TCP 与 UDP**。带自己
 `remote_addr` 的服务会同时跟随该服务端的两个平面,客户端级的
-`default_data_addr` 不作用于它。
+`[client.data].default_addr` 不作用于它。
 
 **按服务覆盖。** `[client.data]` 存放会话级默认值。服务可以覆盖 `token`、
 `remote_addr`、`retry_backoff_max` 与自己的 `noise` 块;不能覆盖 `tunnels`,
-因为会话中的所有服务共用同一个池。`default_data_addr` 也不能按服务设置——
+因为会话中的所有服务共用同一个池。`[client.data].default_addr` 也不能按服务设置——
 数据面端点会跟随该服务自己的服务端(见下)。心跳不是按服务的旋钮:一条
 会话只有一个计时器,由服务端声明的节奏推导(见
 `[client.control].default_heartbeat_timeout`)。
 
 **多服务端。** 服务也可以覆盖服务端本身:`[client.services.<name>].remote_addr`
-为该服务的控制通道替换 `[client.control].default_remote_addr`,数据面默认
+为该服务的控制通道替换 `[client.control].default_addr`,数据面默认
 跟随(隧道拨同一个端点,因为服务端的数据监听默认就在控制地址上)。于是
 同一个客户端可以把服务分散到多个 molehill 服务端——每个区域就近的副本、
 按租户分服务端,或者逐个迁移服务的窗口期。每个服务端都必须用 token 认证
@@ -451,10 +461,10 @@ remote_bind_addr = "0.0.0.0:5202"
 每个服务端的 `allow_ports` 必须覆盖注册在它上面的服务,而客户端会按各个
 服务端声明的节奏分别推导该会话的心跳超时,因此节奏不同的服务端可以共存。
 数据面端点解析链是:服务自己的 `remote_addr` →
-`[client.data].default_data_addr` → `[client.control].default_remote_addr`
-——因此全局 `default_data_addr` 只作用于没有自己 `remote_addr` 的服务;某个
+`[client.data].default_addr` → `[client.control].default_addr`
+——因此全局 `[client.data].default_addr` 只作用于没有自己 `remote_addr` 的服务;某个
 服务端把数据监听放在独立端口(不同的 `[server.data].bind_addr`)时,需要
-在 `[client.data].default_data_addr` 里全局设置该地址,它会作用于所有跟随
+在 `[client.data].default_addr` 里全局设置该地址,它会作用于所有跟随
 客户端级端点的服务。
 
 线级设计——隧道升级、每流分帧与窗口,以及池化流为何需要 SYN 启动——
@@ -540,7 +550,7 @@ L3 车道遵循 `[transparent.noise].data_enable`,默认值为 `false`;每条认
 与池中一条流的实测对比见
 [基准测试](./benchmarks.zh.md#透明-l3-的线上开销问题验收-harness)。
 
-`[transparent.data]` 接受与 `[client.data]` 相同的键(`default_data_addr` 与
+`[transparent.data]` 接受与 `[client.data]` 相同的键(`default_addr` 与
 `tunnels`),另外还多一个 `lend`(默认 `true`):某条认领的空闲车道是否可以借给「流比车道多」的同级认领。`lend = false` 即把平分
 结果固定下来;这个机制值不值取决于路径的瓶颈在哪(见[基准页](./benchmarks.zh.md))。条数
 在这里的含义也不同:转发服务的 `tunnels` 是池的宽度,而认领的是一份连接预算,因为这里
@@ -621,7 +631,7 @@ default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
-default_remote_addr = "203.0.113.5:2333"
+default_addr = "203.0.113.5:2333"
 
 # 控制通道的密钥对 —— 必需
 [transparent.noise]
@@ -693,6 +703,7 @@ carrier、`mhd` 车道是否密封);还有两个用于安排诊断性的 carrier
 |---|---|---|
 | `MOLEHILL_MUX_STATS=1` | 每个 tunnel 每秒一行 | yamux 组帧累计计数(`written`、`read`、`bytes`)——即每秒帧数,配上一次 CPU 采样就是每帧 CPU |
 | `MOLEHILL_MHD_STATS=1` | 每进程每秒一行;抵达与通道窗口在有流量时每个转发服务每秒一行 | 载体的累计计数与分相计时:两个方向的 run、数据报与负载字节数(`rx_runs`/`rx_datagrams`/`rx_bytes` 与 `tx_*`),以及花在各相上的微秒数——`tx_build`(状态机填充一个 run)、`tx_send`(把 run 交给内核的那次系统调用)、`rx_total`(收到的一个数据报,从入口到返回)及其三段:`decode`、`ack`、`append`(把负载拷进流的接收缓冲)。`tx_build`/`tx_send` 每轮都计时;接收侧的三相**每十六个数据报采样一个**,因此读数要除以各自的 `_n`。**`lane_seal` 是车道密码自己的密封**——每个数据报一次——它和记录层的 `seal`、`open` 印在同一行,因此可以分别读取车道密码的每数据报成本与记录层的每记录成本。实测载体对比归[基准测试](benchmarks.zh.md#mhd-在哪里赢在哪里输2026-11-19)负责。那条每秒一次的**访客抵达**行就是拆分——改成每秒一次,是因为五秒长的格子在十秒窗口下什么都不打印:`paired_*` 是从接受到配到通道,`first_*` 是从配对到访客第一个字节,各自给出该窗口的 p50、p99 与最大值——这两个数才能说明一次慢抵达是「池里没有通道」还是「转发循环没应答」。它在客户端一侧的对应行是 **`client data channel, open to prologue`**,从另一端报告同一个窗口:`open_*` 是池的放置加上车道自身开流,`ready_*` 一直算到隧道前导写完——因为只看一端读到的配对等待,说不清是哪一端花掉的。六条「慢等待」行会在旁边打印,在该开关打开时为 `info`:四条取同一个**五毫秒**刻度,这样一次等待可以被当作整体来读,并拆到两端:一次慢 mhd **开流**(自带 `sel_us` 选择字节、`hs_us` 握手、`hello_us` 问候与确认的拆分)、一次慢**配对**(`wait_us` 到通道出现、`write_us` 在其上写命令、`paired_us` 为两者之和)、一次慢的**客户端开流**(`us` 配 `hs_us` 与 `ack_us`),以及一次慢的**客户端数据通道**(`started_us` 从 spawn 到首次轮询、`open_us` 池的放置加上那次开流、`ready_us` 直到前导写完)——另两条取**一毫秒**刻度,位于密封开流自己的路径上:`mhd opening write waited for room`(`wait_us`:选择字节在等连接自己的准入)与 `mhd tunnel open_stream took a millisecond or more`(`open_us`:包含它的那次车道开流,在 `DERIVED_REGISTERED_SELECTOR` 之前它带着一整个往返)。两行都带着请求所要求的 group id,但那只是意图的标签、不是身份:通道是从队列里被谁取到就归谁配对的,所以两端的窗口只能按分布比较,不能按事件配对。同一个刻度正是重点——一个比它要找的等待粗四倍的仪器,会报告一个健康系统。这些**只在该开关打开时**采集,因此默认运行不会为它们读时钟 |
+| `MOLEHILL_STREAM_MIGRATION=0` | 无(它改变行为) | 关掉排空点搬移。一条已被证明是 bulk 的访客连接默认会被搬到另一条载体:在帧边界停下、精确排空、再重新配对,这样「类策略」才能安置一条在任何证据出现之前就已开通的连接。它在干净路径与两条**载体**丢包格上都赢;当丢包发生在**访客**一侧时它不赢(搬过去的连接卡在内核载体的速率上限上),这个开关就是为那种部署准备的。要在服务端**和**客户端同时设置:两端必须一致。 |
 | `MOLEHILL_TUNNEL_STATS=1` | 每进程每秒一行 | 每条多路复用隧道承载的字节数,格式 `序号:已交付/已写入`,按 pool 的 tunnel 顺序编号(旁边的 pool-stats 行才有 tunnel 名)——车道计数在 L4 的对应物,用来判断不同 carrier 上的隧道速率是否有材料性差异。计数本身是每条隧道上每轮 IO 两次 relaxed 原子加;该开关只启动报告线程 |
 | `MOLEHILL_MHD_SEAL=0` | 什么都不发(它改变行为) | 对单个进程**关掉车道根密封**。密封默认开启,`mhd` 车道的机密性就来自它:一条流的密钥由它所在车道的握手派生,所以后来的流不必自己再握手。这个暗门的存在只为把密封成本放进一个变量做 A/B,**不是部署开关**:一旦设上,每条 `mhd` 车道的负载都会明文过网,只有控制通道和任何 TCP 隧道仍是密封的。`MOLEHILL_MHD_SEAL=1`(或未设置)才是交付行为 |
 | `MOLEHILL_POOL_STATS=1` | 每个存活 pool 每秒一行 | pool 的 key、carrier、size、配置的 count、UDP floor、存活 stream 数、pinned peer 数、每个 tunnel 的 `streams/pending/pinned/carrier/phase`、进行中的切换(`id/target:phase`)、carrier 规则所判定的每条隧道累计 mhd `datagrams_out/retransmits`(非 mhd 隧道为 `-`),以及每次尺寸变化的理由时间线(`+repair:1->2`、`-dead:2->1`、`-handover:2->1`)——健康运行里一条都没有,而 `size` 低于 `count` 的 pool 就是修复正在被拒绝的 pool |
@@ -701,7 +712,9 @@ carrier、`mhd` 车道是否密封);还有两个用于安排诊断性的 carrier
 | `MOLEHILL_DATA_CARRIER=tcp\|mhd` | 不打印(它改变行为) | 强制数据面拨号使用的 carrier,供需要把两条路径分开的测试或测量使用:`mhd` 让 mhd 失败即终结而不再回退,`tcp` 直接跳过那次尝试。它不是部署选项——carrier 在运行时决定,因为哪一种能用是网络的性质——取值不是这两个时会报告并忽略。要**测量回退**而不是强制它,应该在路径上封掉 UDP:基准模型里的 `udp_blocked` 条件做的就是这件事,量的正是产品自己的决策 |
 | `MOLEHILL_CARRIER_SWITCH_AT=<秒>` | 触发时每个认领一行 | 在该客户端的数据池启动这么多秒之后,把每条透明认领切到另一条 carrier,并请求对端排空它最忙的一条车道,于是补位的那条车道会用新 carrier 拨号。排空与自动策略用的是同一个双端约定:两端的该车道都不再接受新流、保留已在它上面的流(所以不会重排序),并且只有两端都确认其中已无流时才退役——因此仍承载长流的车道不会被夺走,切换的效果体现在随后的新流上。它的用途是**测量**一次 carrier 切换能换来什么、代价是什么——生产行为是客户端内部的、由实测驱动的决策,不是旋钮——取值不是整数秒时会报告并忽略 |
 | `MOLEHILL_TUNNEL_SWITCH_AT=<秒>` | 触发时每个 pool 一行 | 上一个开关在 L4 的对应物:多路复用 pool 启动这么多秒之后,把该 pool 当前 carrier 的一条隧道移出新的放置,保留已在它上面的流(所以不会重排序),并只有当它既无 stream 也无 pinned UDP peer 时才退役——随后修复会按另一条 carrier 拨补位。一直不安静(承载长流)的隧道在排空预算到期后回到服务,补位无法建立时切换被放弃、交给普通修复——pool 永远不会一直缺一条隧道。它的用途是**测量**逐隧道切换的代价与其补位能接住什么,与 L3 的诊断开关对认领做的事一样;它不是部署旋钮,取值不是整数秒时会报告并忽略 |
-| `MOLEHILL_TUNNEL_CARRIER_RULE=1` | 每次探测事件或迁移每个 pool 一行 | 为本进程**开启**多路复用 pool 的载体规则(默认关闭,原因见下)。该规则读取每条 mhd 隧道在一秒窗口内的重传份额,凡在窗口内携带过真实流量、且份额越过 4% 的隧道即**怀疑**当前载体:它通过 hatch 驱动的同一种无扰动 handover 把一条隧道交给另一载体,在探测运行期间把新流路由到探测隧道,并在携带字节上比较两个载体——显著更多则切换端点的 carrier 决策(受同样的切换冷却约束),显著更少则归还隧道并退避十分钟,而窗口内没有携带任何流量的探测按"未测量"处理而不是下判。真正**停止交付**的隧道(交付率 < 对端移交量的 60%)无需探测,直接迁移。阈值与单侧形状(mhd → TCP;TCP 隧道的重传状态留在内核里)见 [internals.md](internals.md#the-tunnel-pool)。**为何默认关闭**:规则在它为之设计的路径上能够诚实地触发并比较,但其 Move 路径尚未在 bench 工作负载上端到端演示——UDP 工作负载的通道在服务激活时一次性打开,运行中启动的探测拿不到被路由的新流量,而现有场景没有一个既能武装怀疑、又会在探测启动之后重新拨号的(HANDOFF.md,"the sighting protocol")。在补上这一缺口的工作负载出现之前,是否启用由操作者自行决定,并了解探测能看见什么、看不见什么。
+| `MOLEHILL_TUNNEL_DEATH_RULE=0` | 每次载体变更一行 | **关闭** pool 的死亡规则,该规则**默认开启**:承载流量时死掉的隧道会被计数,30 秒内死两条——或者两分钟内死三条,对应那种"慢慢烂"而不是"一下子塌"的路径——就把端点的 carrier 决策移到 TCP——不探测、不 handover,因为它定罪的那些隧道已经没了。会弄死 mhd 隧道的路径,就是 mhd 干不了的路径;而丢包路径(mhd 该保留的那类)一条都不会死:在 `chatty` 时间线上实测,5% 丢包阶段和干净阶段都是 0 次,限速阶段 2-13 次。这个开关是给测量臂、以及给"原因无法被这条规则知道"的路径用的 |
+| `MOLEHILL_TUNNEL_RATE_RULE=1` | 每次载体变更一行 | 开启 pool 的**速率规则**,**默认关闭**:它按"一个窗口内完成了多少条流"对比这个 pool 自己的近期最好值——低过五分之一、连续三个窗口——就把端点的决策移到 TCP。在 `chatty-shaped` 上实测:它确实检测到了限速,但仍然切得太晚(限速阶段 170.2、188.1 连接/秒,而死亡规则是 215.0),因为速率需要一个窗口,而死亡是即时证据。这是测量臂,不是策略 |
+| `MOLEHILL_TUNNEL_CARRIER_RULE=1` | 每次探测事件或迁移每个 pool 一行 | 为本进程**开启**多路复用 pool 的载体规则(默认关闭,原因见下)。该规则每秒读取一次:对端交给每条 mhd 隧道多少字节,本端收到与重传了多少。**停止交付**的隧道(交付率 < 对端移交量的 60%),或**既在对抗又在丢东西**的隧道(重传 ≥ 4% **且**交付率 < 90%),连续三个窗口成立,就把端点的 carrier 决策移到 TCP 并把那条隧道 handover 过去:此后每次修复都拨 TCP——这是回退自己的机制,只是依据是测量到的证据,而不是某次拨号恰好失败。只是在重传(≥ 4%)而仍在交付的隧道,是一条需要**测量**的路径:规则通过 hatch 驱动的同一种无扰动 handover 把一条隧道交给另一载体,新流仍像平时一样在池的各隧道上放置(最初的写法把每条新流都优先路由给探测隧道,在短连接流量上比较的是放置而不是载体),然后按每秒携带字节比较两个载体——显著更多则切换端点的 carrier 决策(受同样的切换冷却约束),显著更少则归还隧道并退避十分钟,而窗口内没有携带任何流量的探测按"未测量"处理而不是下判。阈值与单侧形状(mhd → TCP;TCP 隧道的重传状态留在内核里)见 [internals.md](internals.md#the-tunnel-pool)。**为何默认关闭**:从未有测量表明它能改善任何一个格子。在 `chatty` 负载、1250 包/秒的限速下,回退在几秒内就把池子移到 TCP,判决还没确认;在 5% 丢包的腿上,短连接负载在规则拿到它所需的流量之前就已经在 mhd 上垮掉(HANDOFF.md,"the carrier-policy validation")。是否启用由操作者自行决定,并了解这一点。
 | `MOLEHILL_L3_WIRE=ip` | 在该端选择纯 IP 线格式(若协商结果尚未如此) | 混合格式路径的诊断开关:强制 `StartForwardTransparent` 为 `Ip`,让一对 Linux 端点走一遍 macOS/Windows 对端会走的转换。取值 `ip`/`vnet`/`auto`;其他值在 debug 级别提示后忽略。不要把它当部署调参——服务端会根据两端设备协商格式 |
 | `MOLEHILL_L3_STATS=1` | 每条透明数据路径每秒一行,外加该设备上每条认领每个车道槽位一行 | 透明数据面的累计计数:`forwarded`、`dropped(not_ip, malformed, unclaimed, no_channel)` 与 `channel_errors`;随后按认领给出每个槽位的 `live`、`flows`、`forwarded` 与 `no_channel`——即哪个车道承载了多少、有多少条流落在它上面,以及替换窗口让哪个车道丢了多少。这是区分「车道集合」与「全部堆在一个车道上」的依据(流量全在 `member=0` 就说明该认领没有在分散),而某个槽位上的 `no_channel` 就是该车道死亡期间被丢弃的流量 |
 
@@ -739,7 +752,7 @@ carrier、`mhd` 车道是否密封);还有两个用于安排诊断性的 carrier
 default_token = "服务端的-token" # security-scan:allow 文档占位
 
 [client.control]
-default_remote_addr = "server.example.com:2333"
+default_addr = "server.example.com:2333"
 
 
 [client.noise]
@@ -962,8 +975,8 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 | `Protocol version mismatched ... Please update` | 一端运行的是不说协议 v6.0 的 molehill(0.10 服务 v4,0.11.0 服务 v5.0,0.11.1 服务 v5.1、0.11.2 服务 v5.2),因此旧客户端或旧服务端都会得到它;请两端一起升级。 |
 | 客户端在服务端的 hello 始终不到达后以 `protocol v6.0` 停止 | 服务端早于本构建:它读到版本号、自己的版本检查失败并关闭该连接。请升级服务端。 |
 | 客户端出现 `Authentication failed` | 客户端与服务端的 `default_token` 不一致。 |
-| `Failed to connect to <addr>: Connection refused` | 服务端未运行、`client.control.default_remote_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
-| 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`client.control.default_remote_addr`、`client.services.<name>.remote_addr`、`client.data.default_data_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
+| `Failed to connect to <addr>: Connection refused` | 服务端未运行、`client.control.default_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
+| 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`client.control.default_addr`、`client.services.<name>.remote_addr`、`client.data.default_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
 | 反复出现 `Heartbeat timed out` | 网络路径丢弃了连接,或服务端卡住。配置值*低于*推导下限不会出现在这里——它在会话连接时就被拒绝。 |
 | Noise 握手失败 | 密钥对不匹配:每端都需要自己的私钥和对方的公钥。 |
 | 启动时拒绝 `[client.transport]` / `[server.transport]` | 线协议表已移动;改写 `[client.noise]` / `[server.noise]`(见上方迁移)。 |

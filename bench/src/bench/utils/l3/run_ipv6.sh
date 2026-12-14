@@ -131,7 +131,7 @@ default_token = "bench"
 tun = "$TUN_CLI"
 
 [transparent.control]
-default_remote_addr = "$SRV4:$CONTROL_PORT"
+default_addr = "$SRV4:$CONTROL_PORT"
 
 [transparent.noise]
 private_key = "$NOISE_CLIENT_PRIVATE"

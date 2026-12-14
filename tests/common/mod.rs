@@ -43,6 +43,97 @@ pub async fn run_molehill_client(
     molehill_rathole::run(cli, shutdown_rx).await
 }
 
+/// Ports the OS hands back having checked **both** protocols.
+///
+/// A port that is free for TCP is not necessarily free for UDP. Windows
+/// reserves whole ranges of UDP ports for Hyper-V/WinNAT, and a TCP `bind(0)`
+/// will hand back a number inside one of them: the TCP listener comes up, and
+/// the UDP bind mhd then does on the *same* number fails with `WSAEACCES`
+/// ("an attempt was made to access a socket in a way forbidden by its access
+/// permissions"). Measured on the `windows-latest` runner, 2026-12-05: a
+/// control port of 52 106 was accepted for TCP and refused for UDP, and the
+/// generated-keypair test then timed out waiting for a ping that could never be
+/// forwarded. Every helper that used to ask for a TCP port alone asks here now.
+pub mod ports {
+
+    /// How many candidates one slot may try before giving up.
+    ///
+    /// Two things spend attempts. An **excluded range** (Windows reserves whole
+    /// slices of the ephemeral space for Hyper-V/WinNAT) never yields a usable
+    /// number, and the UDP allocator skips it — that is what the UDP-first order
+    /// is for. A **live collision** does: a test's own connections take ports
+    /// from the same pool as their source, so the number we just reserved for
+    /// TCP can be gone by the time we bind it. Measured on the `windows-latest`
+    /// runner: 64 was enough for most tests and not for the busiest ones
+    /// (2 of 11 failed), which is a collision rate rather than an exclusion —
+    /// so the bound is high enough that a burst cannot starve it, and low
+    /// enough that a platform giving nothing usable still fails quickly.
+    const ATTEMPTS: usize = 2048;
+
+    /// One reserved port: its TCP listener and its UDP socket, both held, so
+    /// nothing else can take the number while the caller writes its config.
+    pub struct Held {
+        _tcp: std::net::TcpListener,
+        _udp: std::net::UdpSocket,
+    }
+
+    /// `N` free localhost ports, reserved for both protocols and held until the
+    /// caller drops them.
+    ///
+    /// # Panics
+    /// When the platform will not give out a loopback port that is free for
+    /// both protocols, which no test can do anything about.
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a test helper that cannot reserve a loopback port has nothing to report to and no way to recover"
+    )]
+    pub fn reserve<const N: usize>() -> ([u16; N], Vec<Held>) {
+        let mut ports = [0u16; N];
+        let mut held = Vec::with_capacity(N);
+        for slot in &mut ports {
+            let mut chosen = None;
+            for _ in 0..ATTEMPTS {
+                // **UDP first, and it is not a detail.** Windows excludes whole
+                // ranges of ports for UDP (Hyper-V/WinNAT), and its *UDP*
+                // allocator is the one that knows to skip them; asking TCP for
+                // an ephemeral port and then binding UDP on it lands inside an
+                // excluded range every time on such a host (measured: 64
+                // candidates in a row refused on the `windows-latest` runner,
+                // 2026-12-05). Taking the number from the UDP allocator and then
+                // asking TCP for the same one inverts that: the excluded range
+                // is never offered, and a TCP collision is the rare case the
+                // retry is for.
+                let Ok(udp) = std::net::UdpSocket::bind("127.0.0.1:0") else {
+                    continue;
+                };
+                let port = udp.local_addr().unwrap().port();
+                if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    chosen = Some((port, tcp, udp));
+                    break;
+                }
+            }
+            let (port, tcp, udp) = chosen.expect("a loopback port free for TCP and for UDP");
+            *slot = port;
+            held.push(Held {
+                _tcp: tcp,
+                _udp: udp,
+            });
+        }
+        (ports, held)
+    }
+
+    /// One free localhost port, checked for both protocols and **not** held:
+    /// the caller binds it itself, which is what a test that spawns the process
+    /// under test needs.
+    #[must_use]
+    pub fn free() -> u16 {
+        let (ports, held) = reserve::<1>();
+        drop(held);
+        ports[0]
+    }
+}
+
 pub mod tcp {
     use super::*;
 

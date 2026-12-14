@@ -1789,6 +1789,9 @@ def gate(results: dict, baseline: dict | None = None) -> tuple:
     only whether it passed:
 
     * **coverage** — every cell the scenario declared, for every arm;
+    * **the bulk spine** — a stage that declared bulk streams carries a
+      throughput sample (a stage whose `iperf3` produced nothing still measured
+      its arrivals, so coverage counts it and the run reads green);
     * **the endpoint invariant** — no sample dialed the backend it forwards to
       (the mistake that made an early model report the loopback ceiling for
       every tool);
@@ -1807,6 +1810,7 @@ def gate(results: dict, baseline: dict | None = None) -> tuple:
         f"revision {(meta.get('provenance') or {}).get('revision')}"
     )
     failures += _coverage(results, lines)
+    failures += _bulk(results, lines)
     failures += _endpoints(results, lines)
     failures += _slo(results, lines)
     failures += _drowned(results, lines)
@@ -1890,6 +1894,73 @@ def _coverage(results: dict, lines: list) -> list:
                     f"({expected_kinds.get(scenario_id, '?')})"
                 )
     lines.append(f"coverage: {len(measured)} measured arm/scenario/cell triples")
+    return failures
+
+
+def _staged_without_throughput(results: dict) -> tuple:
+    """`(checked, missing)`: the staged cells that declared bulk, and the holes.
+
+    A hole is `(arm kind, where, reason)`. A staged scenario's summary cell
+    (`run`) aggregates its stages and carries no bulk measurement of its own, so
+    it is neither checked nor a hole.
+    """
+    params_of = {
+        s["id"]: s["params"] for s in results.get("meta", {}).get("scenarios", [])
+    }
+    kinds = {a["id"]: a.get("kind") for a in results.get("meta", {}).get("arms", [])}
+    checked = 0
+    missing: list = []
+    for sample in results.get("samples", []):
+        if sample.get("warmup") or sample.get("kind") != "staged":
+            continue
+        if int(params_of.get(sample.get("scenario"), {}).get("streams", 4)) <= 0:
+            continue
+        cell = sample.get("cell") or ""
+        if cell in ("", "run"):
+            continue
+        checked += 1
+        if sample.get("metrics", {}).get("throughput_gbps") is not None:
+            continue
+        reason = (sample.get("evidence") or {}).get(
+            "iperf_failure"
+        ) or "no reason recorded"
+        where = f"{sample.get('arm')} / {sample.get('scenario')}[{cell}]"
+        missing.append((kinds.get(sample.get("arm")), where, reason))
+    return checked, missing
+
+
+def _bulk(results: dict, lines: list) -> list:
+    """A stage that declared a bulk spine must carry its throughput.
+
+    A stage whose `iperf3` run produced no result still *measured* its
+    interactive, datagram and churn arrivals, so `_coverage` counts the cell and
+    the run reads green — while the one number a stage exists to compare is
+    absent. The v1.0.0 release record has two such cells on `l3`
+    (`loss5@tunnel` and `udp_throttled@tunnel`): a typed absence no check
+    looked at, in an arm whose bulk never started.
+
+    A subject arm's absence is a failure, and so is the control arm's (a control
+    stage without bulk is the path or the harness, not a tool). A reference
+    peer's is a finding about the peer, reported with its reason and never a
+    block — the same rule the SLO check follows.
+    """
+    checked, missing = _staged_without_throughput(results)
+    judged = (*SUBJECT_KINDS, "control")
+    failures = [
+        f"bulk: {where} declared a bulk spine and carries no throughput_gbps ({reason})"
+        for kind, where, reason in missing
+        if kind in judged
+    ]
+    peers = [
+        f"bulk: peer finding — {where} ({reason})"
+        for kind, where, reason in missing
+        if kind not in judged
+    ]
+    lines.append(
+        f"bulk: {checked} staged cell(s) checked, {len(failures)} without a "
+        f"throughput sample"
+    )
+    lines.extend(peers)
     return failures
 
 

@@ -911,6 +911,30 @@ CONDITIONS: dict[str, Condition] = {
         # that does not is untouched.
         udp_limit=10_000,
     ),
+    "udp_starved": Condition(
+        "udp_starved",
+        "a path that polices UDP to 1 250 packets a second: under what the "
+        "`chatty` profile's load offers (measured at about 1 600 per direction "
+        "on the tunnel leg), so the datagram carrier loses a fifth of what it "
+        "sends and pays its ARQ for it while the kernel carrier is untouched. "
+        "The `udp_throttled` ceiling (10 000/s) is above what a conversational "
+        "load emits, which is why that condition never arms the pool's carrier "
+        "rule; 1 000/s kills the lanes within seconds (the fallback's subject) "
+        "and 1 500/s and 2 000/s do not bite at all. The rate is one the "
+        "`limit` match can express exactly: it counts in 100 Hz ticks, so a "
+        "written 1 500/s is 1 666/s on the wire and a written 1 400/s is 1 428/s",
+        udp_limit=1_250,
+    ),
+    "udp_shaped": Condition(
+        "udp_shaped",
+        "a path that polices UDP to 1 400 packets a second (1 428 on the wire): "
+        "between the rate that kills the datagram carrier's sessions (`udp_starved`, "
+        "1 250) and the one that does not bite (`udp_starved`'s own note, 1 500 = "
+        "1 666). The question it asks is the one the death rule cannot answer: a "
+        "carrier that keeps its tunnels *and* keeps delivering, but carries "
+        "materially less than the one the policer does not touch",
+        udp_limit=1_400,
+    ),
     "udp_blocked": Condition(
         "udp_blocked",
         "a path that drops UDP: the data plane's first carrier cannot be "
@@ -1020,6 +1044,36 @@ TIMELINES: dict[str, tuple] = {
         ("udp_throttled", 60.0, "tunnel"),
         ("clean", 60.0),
     ),
+    # A conversational load with volume, under a policer that bites at that
+    # volume: the one shape the pool's carrier rule can act on. Its suspicion
+    # floor is bytes handed per tunnel and its probe needs new streams to carry,
+    # so the `chatty` profile pairs this timeline with a churn series that has
+    # both. Bracketed by clean stages, so the state a move leaves is visible.
+    "chatty": (
+        ("clean", 60.0),
+        ("udp_starved", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load on a merely lossy path: the suspicion the pool's carrier
+    # rule acts on fires here too (5 % loss is a 5 % re-sent share), so this is
+    # where a rule that moved on the policed path would be caught moving when it
+    # should not — if the kernel carrier is the wrong one for short connections
+    # at this loss, the move is a regression the probe's own comparison must
+    # refuse.
+    "chatty-lossy": (
+        ("clean", 60.0),
+        ("loss5", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
+    # The same load under a policer light enough that it may not kill a tunnel:
+    # the regime where the carrier that matters is decided by *carried bytes*
+    # rather than by whether the carrier survives, which is what the quality
+    # rule's probe compares and what no other profile produces.
+    "chatty-shaped": (
+        ("clean", 60.0),
+        ("udp_shaped", 120.0, "tunnel"),
+        ("clean", 60.0),
+    ),
     "vislegs": (
         ("clean", 20.0),
         ("loss5", 20.0),
@@ -1047,6 +1101,27 @@ TIMELINES: dict[str, tuple] = {
         ("udp_throttled", 120.0, "tunnel"),
         ("udp_blocked", 120.0, "tunnel"),
         ("clean", 150.0),
+    ),
+    # **A diagnosis of the l3 arm under a policed tunnel leg.** The release
+    # sweep's `udp_throttled@tunnel` cell ended with the subject's claim channel
+    # dead mid-frame at +20 s and no line for the remaining four and a half
+    # minutes, and its bulk probe produced no throughput at all (HANDOFF.md,
+    # "the l3 stall"). Bracketed and short, so the stall can be reproduced in
+    # minutes instead of a four-hour sweep.
+    "l3-stall": (
+        ("clean", 30.0),
+        ("loss5", 120.0, "tunnel"),
+        ("udp_throttled", 120.0, "tunnel"),
+        ("clean", 30.0),
+    ),
+    # **The L3-versus-L4 pair, in one run.** The release record has L3 at 0.44 of
+    # L4 at `loss1@tunnel`, but that ratio is across two arms of one run; a
+    # diagnostic that puts both arms in one short run is what makes it
+    # reproducible without the four-hour schedule.
+    "l3-pair": (
+        ("clean", 30.0),
+        ("loss1", 120.0, "tunnel"),
+        ("clean", 30.0),
     ),
     # The drift axis: fewer conditions, longer holds.
     "soak": (
@@ -1366,6 +1441,15 @@ ARM_CATALOG: dict = {
     # measured with `l4-mux2` in a single-flow scenario — the same shape, one
     # stream on one session, over a two-tunnel pool.
     "l3": Arm("l3", "l3"),
+    # **The lane budget, as a priced setting.** `l3` leaves `tunnels` out, so the
+    # budget is the claim count (five) and every claim holds one lane; a claim
+    # carrying more flows than it has lanes can then neither grow (the budget is
+    # spent) nor lend (a donor needs more than one lane to give one up). This arm
+    # writes a budget with room, so the pair is a measurement of that number and
+    # not of the architecture. Ten, not eight: the allocator divides the budget
+    # across the topology's five claims and `bench-selfcheck` refuses a budget
+    # that does not divide evenly (a remainder leaves a lane unallocated).
+    "l3-lanes10": Arm("l3-lanes10", "l3", pool_cap=10),
     # The lane axis: the carrier's budget, so a claim's inner flows can be spread
     # over several connections instead of one. A claim never multiplexes, so the
     # budget *is* the number of connections the claims hold — and it is the
@@ -1780,6 +1864,12 @@ def scenario_catalog() -> list:
                 "ping_interval_ms": 50,
                 "udp_interval_ms": 20,
                 "churn_per_s": 16,
+                # Bytes one churn connection carries. 64 B is the ping's own
+                # size, and every profile that predates this key measures it. A
+                # profile that needs conversational *volume* raises it: the pool's
+                # carrier rule judges a tunnel on the bytes handed to it, and a
+                # 64-byte stream is three orders of magnitude under that floor.
+                "churn_size": 64,
                 "min_hold_s": 20.0,
                 "series": STAGED_SERIES,
             },
@@ -2136,6 +2226,72 @@ PROFILES |= {
         "aa": False,
         "params": {"timeline": {"timeline": "police"}},
     },
+    "chatty": {
+        "what": (
+            "a conversational load with volume under a policed carrier: does the "
+            "pool's carrier rule act, and what does it do?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty",
+                # No bulk spine: the churn series *is* the load, and a stage
+                # that also ran iperf3 would put a bulk service on the pool
+                # beside it (the class policy sends that to TCP, which is the
+                # subject of another profile).
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-shaped": {
+        "what": (
+            "the chatty load under a policer light enough to leave the datagram "
+            "carrier's tunnels alive: does a carrier that keeps delivering but "
+            "carries less lose the endpoint on measured evidence?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-shaped",
+                "streams": 0,
+                # Slightly hotter than `chatty` so the 1 428/s policer takes
+                # about a fifth of the datagrams instead of an eighth: the
+                # region between "mhd does not notice" and "mhd loses its
+                # tunnels", if that region is reachable at all.
+                "churn_per_s": 215,
+                "churn_size": 8192,
+            }
+        },
+    },
+    "chatty-lossy": {
+        "what": (
+            "the chatty load on a lossy tunnel leg: does the pool's carrier rule "
+            "move when it should not?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "params": {
+            "timeline": {
+                "timeline": "chatty-lossy",
+                "streams": 0,
+                "churn_per_s": 200,
+                "churn_size": 8192,
+            }
+        },
+    },
     "vislegs": {
         "what": "diagnostic: the visitor-leg half of the schedule, then the ramp",
         "rounds": 1,
@@ -2144,6 +2300,32 @@ PROFILES |= {
         "budget_s": 900.0,
         "aa": False,
         "params": {"timeline": {"timeline": "vislegs"}},
+    },
+    "l3-pair": {
+        "what": (
+            "the transparent client beside the forwarding one on the same lossy "
+            "tunnel leg: where the L3/L4 ratio comes from, in one short run"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 900.0,
+        "aa": False,
+        "arms": ("molehill", "l3"),
+        "params": {"timeline": {"timeline": "l3-pair"}},
+    },
+    "l3-stall": {
+        "what": (
+            "the transparent client under a policed tunnel leg, alone: does its "
+            "claim keep a data channel, or stall until the stage ends?"
+        ),
+        "rounds": 1,
+        "warmup_rounds": 0,
+        "scenarios": ("timeline",),
+        "budget_s": 600.0,
+        "aa": False,
+        "arms": ("l3",),
+        "params": {"timeline": {"timeline": "l3-stall"}},
     },
     "sweep": {
         # The product's own two architectures first, then the reference tools.

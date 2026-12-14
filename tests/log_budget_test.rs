@@ -204,7 +204,7 @@ impl Scenario {
                  default_token = \"{TOKEN}\"\n\
                  \n\
                  [client.control]\n\
-                 default_remote_addr = \"127.0.0.1:{control}\"\n\
+                 default_addr = \"127.0.0.1:{control}\"\n\
                  \n\
                  {data_block}\
                  [client.noise]\n\
@@ -530,7 +530,7 @@ fn every_removed_key_refuses_the_start_with_its_replacement() {
             "[client]\n\
              default_token = \"{TOKEN}\"\n\
              [client.control]\n\
-             default_remote_addr = \"127.0.0.1:{control}\"\n\
+             default_addr = \"127.0.0.1:{control}\"\n\
              [client.noise]\n\
              private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
              public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\

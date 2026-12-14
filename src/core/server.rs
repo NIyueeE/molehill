@@ -2054,6 +2054,13 @@ where
                 );
             }
             if delivered.is_err() {
+                // **This ends the tunnel.** A channel whose delivery failed takes the
+                // whole accept loop with it, so every later stream on this connection
+                // is never read — logged because that is otherwise invisible.
+                debug!(
+                    group,
+                    "a tunnel's accept loop ends: a channel could not be delivered"
+                );
                 break;
             }
         }
@@ -2124,6 +2131,81 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingTunnel<S> {
     }
 }
 
+/// Record the client's name for this lane, and start its health reporter once.
+///
+/// **The lane's half of the pool's carrier evidence.** A client's pool judges a
+/// tunnel on both ends' ARQ counters and on what the peer *handed* it, and
+/// until this ran no server ever reported either for an mhd lane: the reporter
+/// was only ever spawned for a TCP tunnel, whose health handle is `None` because
+/// the kernel holds its retransmit state. So `handed` read zero on every mhd
+/// tunnel, and the pool's carrier rule — which suspects a tunnel on the bytes
+/// handed to it — could not suspect one at all.
+///
+/// The name is the client's own, recorded once: a tunnel's first stream names
+/// it and every later one names the same pair. It is what a report is
+/// attributed by, and the reporter waits for it.
+#[cfg(feature = "mhd")]
+fn report_lane_health(
+    state: &MhdLaneState,
+    lane: &crate::transport::mhd::MhdLane,
+    registry: &Arc<Registry>,
+    nonce: Nonce,
+    service_id: ServiceId,
+    tunnel: crate::protocol::TunnelId,
+) {
+    let _ = state.tunnel.set((service_id, tunnel));
+    if state.reporting.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    spawn_tunnel_health_reporter(
+        Some(lane.health()),
+        Arc::clone(&state.written),
+        Arc::clone(&state.tunnel),
+        Arc::clone(&registry.sessions),
+        nonce,
+    );
+}
+
+/// One lane stream that counts what this end hands it, above the wire: what the
+/// server handed the lane is what the client's delivery ratio divides by, and a
+/// policer would make any count below the wire count what arrived instead.
+#[cfg(feature = "mhd")]
+fn counting_lane_stream(
+    state: &MhdLaneState,
+    io: crate::transport::multiplex::CarrierStream,
+) -> crate::transport::multiplex::CarrierStream {
+    Box::new(CountingTunnel {
+        inner: io,
+        written: Arc::clone(&state.written),
+        read: Arc::clone(&state.read),
+    })
+}
+
+/// What one health report carries: the change since the previous one.
+///
+/// **Deltas, not cumulative counts.** The frame's three fields are 32 bits
+/// wide, and a cumulative byte count saturates them within seconds on a busy
+/// lane (4 GiB at 1 Gbit/s is 34 s) — after which every window the client
+/// differences reads zero and the rule that divides by them goes blind. The
+/// client adds each report to its own 64-bit totals, so a report that arrives
+/// out of order still counts. The first report has no previous one and carries
+/// the totals as they stand.
+#[cfg(feature = "multiplex")]
+fn report_delta(
+    previous: Option<(u64, u64, u64)>,
+    counters: (u64, u64),
+    handed: u64,
+) -> (u64, u64, u64) {
+    match previous {
+        Some((prev_out, prev_resent, prev_handed)) => (
+            counters.0.saturating_sub(prev_out),
+            counters.1.saturating_sub(prev_resent),
+            handed.saturating_sub(prev_handed),
+        ),
+        None => (counters.0, counters.1, handed),
+    }
+}
+
 /// Report one tunnel's mhd health back to the end that dialed it.
 ///
 /// The deciding end chooses a tunnel's carrier, and on a path that polices UDP
@@ -2167,6 +2249,7 @@ fn spawn_tunnel_health_reporter(
             if sent == Some((counters.0, counters.1, handed)) {
                 continue;
             }
+            let (out, resent, handed_delta) = report_delta(sent, counters, handed);
             sent = Some((counters.0, counters.1, handed));
             let Some((service_id, tunnel)) = tunnel_id.get().copied() else {
                 // No stream has named this tunnel yet: there is no identity to
@@ -2177,9 +2260,11 @@ fn spawn_tunnel_health_reporter(
             let cmd = ControlChannelCmd::TunnelHealth(
                 service_id,
                 tunnel.0,
-                u32::try_from(counters.0).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(counters.1).unwrap_or(u32::MAX).to_be_bytes(),
-                u32::try_from(handed).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(out).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(resent).unwrap_or(u32::MAX).to_be_bytes(),
+                u32::try_from(handed_delta)
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
                 seq,
             );
             let Ok(frame) = postcard::to_stdvec(&cmd) else {
@@ -2244,7 +2329,18 @@ async fn route_tunnel_stream<S>(
 where
     S: AsyncRead + Unpin,
 {
-    let Ok((service_id, tunnel, group)) = read_tunnel_prologue(stream).await else {
+    // **A stream that never writes its prologue must not hold the tunnel.** This
+    // loop is per tunnel and reads each stream's prologue before the next one, so an
+    // open whose prologue never arrives stops every later stream on that connection
+    // — every visitor of the service that rides it. Bounded like every other
+    // prologue on this path (`PROLOGUE_BUDGET`); a stream that misses it is dropped.
+    let prologue = tokio::time::timeout(
+        crate::common::constants::PROLOGUE_BUDGET,
+        read_tunnel_prologue(stream),
+    )
+    .await;
+    debug!(ok = prologue.is_ok(), "a tunnel stream's prologue was read");
+    let Ok(Ok((service_id, tunnel, group))) = prologue else {
         // The stream ended before naming a service (a client that opened it
         // and hung up): nothing to route it to.
         debug!("Dropped a tunnel stream with no prologue");
@@ -2330,6 +2426,19 @@ struct MhdLaneState {
     /// assumes, so it is reported per lane and compared between the daemons'
     /// logs before anything stops paying for its own handshake.
     lane_hash: tokio::sync::Mutex<Option<[u8; 32]>>,
+    /// Bytes this server's forwarding code handed the lane's streams, counted
+    /// above the wire: the delivery ratio's denominator, which a policer would
+    /// otherwise make uncountable (see `CountingTunnel`).
+    written: Arc<AtomicU64>,
+    /// Bytes this server read off the lane's streams. Kept beside `written`
+    /// because the counting wrapper counts both directions; nothing reads it
+    /// yet.
+    read: Arc<AtomicU64>,
+    /// The client's own name for this lane, once its first stream's prologue
+    /// carried it: what a health report is attributed by.
+    tunnel: Arc<std::sync::OnceLock<(ServiceId, crate::protocol::TunnelId)>>,
+    /// Whether the lane's health reporter has been spawned — once per lane.
+    reporting: AtomicBool,
 }
 
 /// The session one lane belongs to, and the slot it holds in the valve.
@@ -2704,7 +2813,8 @@ async fn serve_mhd_stream(
             }
             let total_us = u64::try_from(opened.elapsed().as_micros()).unwrap_or(u64::MAX);
             note_slow_opening(total_us, sel_us, hs_us);
-            let (service_id, _tunnel, group) = read_tunnel_prologue(&mut io).await?;
+            let (service_id, tunnel, group) = read_tunnel_prologue(&mut io).await?;
+            report_lane_health(&state, &lane, &registry, nonce, service_id, tunnel);
             if crate::transport::stats::enabled() {
                 let deliver_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2718,11 +2828,10 @@ async fn serve_mhd_stream(
                 );
             }
             debug!(%service_id, "mhd tunnel stream routed");
-            {
-                let served = route_mhd_stream(io, &registry, &nonce, service_id, group).await;
-                crate::transport::stats::note_serve(true, opened_for_deliver.elapsed());
-                served
-            }
+            let io = counting_lane_stream(&state, io);
+            let served = route_mhd_stream(io, &registry, &nonce, service_id, group).await;
+            crate::transport::stats::note_serve(true, opened_for_deliver.elapsed());
+            served
         }
         other @ Hello::ControlChannelHello(..) => {
             bail!("Expected a data-plane hello on the mhd stream, got {other:?}")
@@ -2980,6 +3089,10 @@ enum DataChannelRequest {
         index: u8,
         count: u8,
     },
+    /// The server is about to move this visitor's group to another carrier: the
+    /// client must stop its own group at a frame boundary so both ends drain before
+    /// the socket is handed over.
+    PrepareMove { group: [u8; 4] },
     /// The server gave up on a stripe group before forwarding it: the stripes
     /// the client parked for it must be dropped, and a stripe that is still in
     /// flight must not park at all. Without this the client would hold those
@@ -3036,6 +3149,9 @@ fn data_channel_cmd(service_id: ServiceId, request: &DataChannelRequest) -> Cont
         } => ControlChannelCmd::CreateDataChannelForStripe(service_id, *group, *index, *count),
         DataChannelRequest::ReleaseGroup(group) => {
             ControlChannelCmd::ReleaseStripedGroup(service_id, *group)
+        }
+        DataChannelRequest::PrepareMove { group } => {
+            ControlChannelCmd::PrepareMove(service_id, *group)
         }
         DataChannelRequest::Plain => ControlChannelCmd::CreateDataChannelFor(service_id),
     }
@@ -3676,18 +3792,18 @@ impl ControlChannel {
                             // The arrival's first hop, stamped on the wall clock
                             // so it can be joined to the client's own line for
                             // the same group (see `stats::epoch_us`).
-                            if crate::transport::stats::enabled() {
+                            // Unconditional at DEBUG: a request that is sent and never
+                            // dispatched is invisible without this counter beside the
+                            // client's own, and that is exactly the gap a carrier move
+                            // has to close.
+                            {
                                 let group = match &request {
                                     DataChannelRequest::Stripe { group, .. } => {
                                         u32::from_be_bytes(*group)
                                     }
                                     _ => 0,
                                 };
-                                debug!(
-                                    group,
-                                    at_us = crate::transport::stats::epoch_us(),
-                                    "channel request sent to the client"
-                                );
+                                debug!(group, "channel request sent to the client");
                             }
                             if let Err(e) = self.sink.send(framed) {
                                 // The client is gone: one session's end. Its
@@ -3705,6 +3821,7 @@ impl ControlChannel {
                 // not be served any more — so the client is told the service is
                 // no longer exposed. The session stays up for its siblings.
                 Some(()) = recv_pool_death(&mut self.pool_died_rx) => {
+                    debug!("a service's control loop ends: its pool died");
                     match dropped_cmd.as_deref() {
                         Some(cmd) => {
                             if let Err(e) = self.sink.send(cmd) {
@@ -3723,6 +3840,7 @@ impl ControlChannel {
                 }
                 // Wait for the shutdown signal
                 _ = self.shutdown_rx.recv() => {
+                    debug!("a service's control loop ends: its shutdown signal fired");
                     break;
                 }
             }
@@ -3876,6 +3994,7 @@ impl<C> ChannelQueue<C> {
     /// `notify_waiters` rather than `notify_one`: each waiter re-reads the queue,
     /// so the wake-up is a hint that the state changed, not a hand-off of one item.
     async fn push(&self, group: u32, channel: C) -> Result<(), ()> {
+        debug!(group, "queueing a data channel");
         self.tx.send((group, channel)).await.map_err(|_| ())?;
         // Stamped here as well as in the claim path: on an `mhd` lane a visitor's
         // channel is a direct stream and arrives through this one, so a window
@@ -3896,6 +4015,7 @@ impl<C> ChannelQueue<C> {
     /// through to the shared queue instead of being dropped — a channel is a
     /// scarce resource and the next visitor can use it.
     async fn deliver(&self, group: u32, channel: C) -> Result<(), ()> {
+        debug!(group, "delivering a data channel");
         if group != 0 {
             let waiter = self
                 .groups
@@ -3996,6 +4116,20 @@ impl<C> ChannelQueue<C> {
     }
 
     async fn take_for(&self, group: u32) -> Option<C> {
+        let taken = self.take_for_inner(group).await;
+        // **Whether the wait produced a channel at all.** The caller reads `None`
+        // as "stop this pool", so the answer has to be visible on the end that gives
+        // it, not only on the end that receives it.
+        debug!(
+            group,
+            got = taken.is_some(),
+            "a pairing's channel wait returned"
+        );
+        taken
+    }
+
+    async fn take_for_inner(&self, group: u32) -> Option<C> {
+        debug!(group, "a pairing waits for its channel");
         // Registered before the first look, so a delivery landing between the
         // look and the wait is not lost.
         let mut claim = if group == 0 {
@@ -4025,6 +4159,10 @@ impl<C> ChannelQueue<C> {
                 Ok(None) => {}
                 Err(()) => {
                     self.unclaim(group);
+                    debug!(
+                        group,
+                        "the channel queue is closed: this pairing cannot be served"
+                    );
                     return None;
                 }
             }
@@ -4044,11 +4182,18 @@ impl<C> ChannelQueue<C> {
                             Self::note_taken(group);
                         }
                         self.unclaim(group);
-                        // `None` here means the claim was withdrawn by a
-                        // delivery that could not hand the channel over; the
-                        // shared queue is then the only source left, and losing
-                        // this pairing would drop a visitor for nothing.
-                        return item.or_else(|| None);
+                        // **A withdrawn claim is not a lost visitor.** `None` here
+                        // means the claim was taken off the map by a delivery that
+                        // could not hand the channel over — that channel is in the
+                        // shared queue, and this pairing can still take it. Returning
+                        // `None` dropped the pairing instead, and the caller reads
+                        // that answer as "stop this pool": measured, a carrier move
+                        // answered exactly that two milliseconds after a clean drain
+                        // and took the whole session down with it.
+                        if item.is_some() {
+                            return item;
+                        }
+                        claim = None;
                     }
                     () = notified => note_resume(),
                 }
@@ -4297,6 +4442,12 @@ struct FirstByte<R> {
 }
 
 impl<R> FirstByte<R> {
+    /// The visitor's read half again, for a caller that is going to pair this
+    /// connection once more (a carrier move hands it to a fresh group).
+    fn into_inner(self) -> R {
+        self.inner
+    }
+
     const fn new(inner: R, arrival: Arrival, paired_at: std::time::Instant) -> Self {
         Self {
             inner,
@@ -4379,6 +4530,12 @@ struct EchoStamp<W> {
 }
 
 impl<W> EchoStamp<W> {
+    /// The visitor's write half again, for the same reason as
+    /// [`FirstByte::into_inner`].
+    fn into_inner(self) -> W {
+        self.inner
+    }
+
     fn new(
         inner: W,
         first_byte_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
@@ -4665,6 +4822,71 @@ fn note_waits(
     crate::transport::stats::note_accept_wait(micros(pairing_started.duration_since(accepted_at)));
 }
 
+/// Whether the server may move a running visitor connection to another carrier.
+///
+/// **On by default**, with `MOLEHILL_STREAM_MIGRATION=0` as the kill switch: the
+/// bench model measured what it is worth on four of the five cells it was paired
+/// on (clean +38 % throughput and -38 % CPU over two independent 8-round runs;
+/// `loss1@tunnel` 0.639 -> 1.891 Gbit/s; `loss5@tunnel` 0.0007 -> 0.0594; the
+/// capacity ramp unchanged at 8 of 8 with the SLO intact at every level), and an
+/// operator whose path is the one cell it does not win — a lossy **visitor** leg,
+/// where the moved connection sat on the kernel carrier's ceiling — turns it off
+/// with one variable on both ends.
+fn stream_migration_enabled() -> bool {
+    crate::stripe::stream_migration_enabled()
+}
+
+/// How much a connection must have carried before moving it is considered.
+///
+/// Four megabytes is far above any request/response exchange (the conversational
+/// class's whole range is kilobytes) and far below a transfer worth a carrier
+/// move; a visitor that never reaches it pays nothing but a counter read.
+const MIGRATION_BULK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How often a move that is waiting for its peer says so.
+///
+/// A quarter of a second: the pool's own tick is of that order, so this is the scale
+/// on which a wait is worth a line rather than a flood.
+const MOVE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a **consented** drain may take before it says so.
+///
+/// Not a budget: the halves are awaited however long they take, because dropping the
+/// receiver after consent closes the visitor's connection while the group is still
+/// tearing down — the truncation the serial suite used to reproduce. This clock only
+/// decides when the drain is worth a line; the wait itself is bounded by the group's
+/// idle watchdog.
+const MOVE_DRAIN_COMPLAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a connection must have been carrying before a move is offered.
+///
+/// Two things decide this. The byte threshold alone offers a move on the first
+/// megabyte — a few microseconds into a gigabit transfer, and *before* the
+/// client's pool has grown the tunnel the move would use (the class flips on the
+/// first megabyte; the pool dials the carrier it asks for within one maintenance
+/// tick, fifty milliseconds). And the move itself costs a drain and a re-pair
+/// (tens of milliseconds, measured on the integration suite), so offering it on a
+/// connection that is nearly finished would spend more than it buys: a one-second
+/// floor means a transfer has to be a *long-lived* flow before it is a candidate,
+/// which is the only kind the win was ever measured on (the cells are 64-second
+/// stages).
+const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait until the connection has carried enough to be worth moving.
+///
+/// Returns when both the byte threshold and the minimum age are met; never returns
+/// if they are not, which is why the caller races it against the group ending.
+async fn wait_for_bulk(frames: std::sync::Arc<crate::stripe::Frames>, started: std::time::Instant) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if frames.moved() >= MIGRATION_BULK_BYTES && started.elapsed() >= MIGRATION_MIN_AGE {
+            return;
+        }
+    }
+}
+
 #[instrument(skip_all, fields(stripes = stripe_count))]
 #[expect(
     clippy::too_many_lines,
@@ -4686,192 +4908,343 @@ where
     // How long the visitor waited, whatever the outcome: the probe's p99 says a
     // visitor was slow, and this says whether the wait was here.
     let pairing_started = std::time::Instant::now();
-    // Each iteration is one gather attempt under a fresh group id.
-    // **One group per visitor, not per attempt.** The group is the name this end's
-    // channel registry knows the waiter by, and a retry that took a new name could
-    // never receive a channel the previous attempt had already asked the client for:
-    // it arrived at a slot this end had just released and fell through to the shared
-    // queue (`HANDOFF.md` §0).
+    // The visitor connection, which a **carrier move** hands back and pairs again.
+    let mut visitor = incoming;
+    let mut migrations = 0u32;
+    // **One group id per visitor, not per pairing.** The client keys the local
+    // connection a carrier move leaves behind by this id, so a re-pair has to ask
+    // again under the same name: a fresh id would open a second backend connection
+    // and strand the first. The gather's own retries already share this id for the
+    // same reason (`HANDOFF.md` §0).
     let group = GROUP_IDS.fetch_add(1, Ordering::Relaxed);
     let group_bytes = group.to_be_bytes();
     let cmds = stripe_cmds(group_bytes, stripes)?;
-    'gather: loop {
-        // One striped request per stripe, before the first wait: the
-        // unstriped path asks for its channel this way, and a striped gather
-        // that does not ask simply waits for channels nobody was told to
-        // open — the shape of the original defect (the client used to
-        // pre-open nothing, so the gather hung until the visitor's own
-        // read timed out). A request the client refuses is answered with
-        // nothing at all, which is why the wait below re-asks.
-        let asked = std::time::Instant::now();
-        debug!(group, stripes, "pairing asked for a data channel");
-        for index in 0..stripes {
-            if data_ch_req_tx
-                .send(stripe_request(group_bytes, index, stripes))
-                .is_err()
-            {
-                return Ok(true);
-            }
-        }
-        let enqueue_us = u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        note_pairing_request(group);
-        debug!(
-            group,
-            stripes,
-            send_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX),
-            "asking the client for data channels"
-        );
-        let mut gathered: Vec<C> = Vec::with_capacity(stripe_count);
-        let mut attempts = 0usize;
-        // When the first channel came out of the queue: the boundary between "no
-        // channel existed yet" (request, client open, this end's arrival path) and
-        // "the command had to go out on one that did". One `paired_us` blamed the
-        // handshake for both — see the log site below.
-        let mut first_take_us: Option<u64> = None;
-        // While this visitor waits, its socket is **not read**: the kernel's
-        // receive buffer fills and the sender's window shuts, which is exactly what
-        // a stage that carries nothing looks like from the other end. The budget's
-        // own expiry line carries the group and the wait, because a timer here
-        // would keep a paused-time test's clock from ever advancing.
-        loop {
-            let next = tokio::select! {
-                _ = stops.shutdown.recv() => None,
-                _ = stops.control.changed() => None,
-                // A refused channel costs **this attempt**, not the visitor: it is
-                // the one failure the gather can see without waiting, so the retry a
-                // budget expiry pays five seconds for can start after a short grace
-                // (§4.460, §4.469).
-                () = data_ch_rx.refused(group) => {
-                    attempts += 1;
+    'pair: loop {
+        // Each iteration is one gather attempt under a fresh group id.
+        // **One group per visitor, not per attempt.** The group is the name this end's
+        // channel registry knows the waiter by, and a retry that took a new name could
+        // never receive a channel the previous attempt had already asked the client for:
+        // it arrived at a slot this end had just released and fell through to the shared
+        // queue (`HANDOFF.md` §0).
+        'gather: loop {
+            // One striped request per stripe, before the first wait: the
+            // unstriped path asks for its channel this way, and a striped gather
+            // that does not ask simply waits for channels nobody was told to
+            // open — the shape of the original defect (the client used to
+            // pre-open nothing, so the gather hung until the visitor's own
+            // read timed out). A request the client refuses is answered with
+            // nothing at all, which is why the wait below re-asks.
+            let asked = std::time::Instant::now();
+            debug!(group, stripes, "pairing asked for a data channel");
+            for index in 0..stripes {
+                if data_ch_req_tx
+                    .send(stripe_request(group_bytes, index, stripes))
+                    .is_err()
+                {
                     debug!(
                         group,
-                        attempts,
-                        gathered = gathered.len(),
-                        stripe_count,
-                        "a channel of this group was refused; retrying"
+                        "the pairing's request sink is closed: stopping the pool"
                     );
-                    if attempts >= PAIR_ATTEMPTS {
-                        debug!("Refused {attempts} times; dropping the visitor");
-                        crate::transport::stats::note_pairing_unfed();
-                        data_ch_rx.unclaim(group);
-                        let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
-                        return Ok(false);
-                    }
-                    // The refusal says the pool had nothing **now**, not that it never
-                    // will: re-asking at once spins a saturated pool and leaves a
-                    // channel parked per attempt. Short next to the budget it replaces.
-                    time::sleep(PAIR_RETRY_GRACE).await;
-                    if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
-                        return Ok(true);
-                    }
-                    continue;
+                    return Ok(true);
                 }
-                ch = data_ch_rx.take_for(group) => ch,
-                () = time::sleep(PAIR_WAIT_BUDGET) => {
-                    // Nothing arrived inside the budget. Only the channels this
-                    // group still lacks are asked for again: the ones that
-                    // arrived are paired already, and re-asking for those would
-                    // open channels no visitor needs.
-                    attempts += 1;
-                    // One line per budget that expired. A visitor whose first
-                    // request is answered a budget late pays this whole wait and
-                    // then succeeds on the retry, so the only symptom is a
-                    // latency the operator sees and the log, until this, did not.
-                    note_expired(attempts, group, stripe_count, gathered.len(), pairing_started);
-                    if attempts >= PAIR_ATTEMPTS {
-                        debug!("No data channel after {attempts} requests; dropping the visitor");
-                        crate::transport::stats::note_pairing_unfed();
-                        // The group is abandoned: a channel that names it must
-                        // fall through to the shared queue rather than be
-                        // delivered to a pairing that no longer exists.
-                        data_ch_rx.unclaim(group);
-                        // The stripes that did arrive are parked on the client.
-                        // Release the group before the visitor goes: its
-                        // channels must come back to the pool now, not when the
-                        // registry's TTL reaps them.
-                        let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
-                        return Ok(false);
-                    }
-                    // The stripes still missing are the slots from the next
-                    // arrival on: the channels already gathered took the slots
-                    // before them.
-                    if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
-                        return Ok(true);
-                    }
-                    continue;
-                }
-            };
-            let Some(mut ch) = next else {
-                data_ch_rx.unclaim(group);
-                return Ok(true);
-            };
-            if first_take_us.is_none() {
-                first_take_us =
-                    Some(u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX));
             }
-            let wrote = write_and_flush(&mut ch, &cmds[gathered.len()]).await;
-            if let Err(error) = &wrote {
-                // **The one failure nothing logged.** A channel that is taken and then
-                // fails this five-byte write is released and the whole gather restarts
-                // under a new group id — which is why groups repeat, why `gathered=0`
-                // recurs and why a visitor waits two budgets (`HANDOFF.md` §0).
+            let enqueue_us =
+                u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            note_pairing_request(group);
+            debug!(
+                group,
+                stripes,
+                send_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "asking the client for data channels"
+            );
+            let mut gathered: Vec<C> = Vec::with_capacity(stripe_count);
+            let mut attempts = 0usize;
+            // When the first channel came out of the queue: the boundary between "no
+            // channel existed yet" (request, client open, this end's arrival path) and
+            // "the command had to go out on one that did". One `paired_us` blamed the
+            // handshake for both — see the log site below.
+            let mut first_take_us: Option<u64> = None;
+            // While this visitor waits, its socket is **not read**: the kernel's
+            // receive buffer fills and the sender's window shuts, which is exactly what
+            // a stage that carries nothing looks like from the other end. The budget's
+            // own expiry line carries the group and the wait, because a timer here
+            // would keep a paused-time test's clock from ever advancing.
+            loop {
+                let next = tokio::select! {
+                    _ = stops.shutdown.recv() => None,
+                    _ = stops.control.changed() => None,
+                    // A refused channel costs **this attempt**, not the visitor: it is
+                    // the one failure the gather can see without waiting, so the retry a
+                    // budget expiry pays five seconds for can start after a short grace
+                    // (§4.460, §4.469).
+                    () = data_ch_rx.refused(group) => {
+                        attempts += 1;
+                        debug!(
+                            group,
+                            attempts,
+                            gathered = gathered.len(),
+                            stripe_count,
+                            "a channel of this group was refused; retrying"
+                        );
+                        if attempts >= PAIR_ATTEMPTS {
+                            debug!("Refused {attempts} times; dropping the visitor");
+                            crate::transport::stats::note_pairing_unfed();
+                            data_ch_rx.unclaim(group);
+                            debug!(group = u32::from_be_bytes(group_bytes), "released a stripe group");
+                let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
+                            return Ok(false);
+                        }
+                        // The refusal says the pool had nothing **now**, not that it never
+                        // will: re-asking at once spins a saturated pool and leaves a
+                        // channel parked per attempt. Short next to the budget it replaces.
+                        time::sleep(PAIR_RETRY_GRACE).await;
+                        if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
+                            debug!(group, "the gather cannot ask for the stripes it lacks: stopping the pool");
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    ch = data_ch_rx.take_for(group) => ch,
+                    () = time::sleep(PAIR_WAIT_BUDGET) => {
+                        // Nothing arrived inside the budget. Only the channels this
+                        // group still lacks are asked for again: the ones that
+                        // arrived are paired already, and re-asking for those would
+                        // open channels no visitor needs.
+                        attempts += 1;
+                        // One line per budget that expired. A visitor whose first
+                        // request is answered a budget late pays this whole wait and
+                        // then succeeds on the retry, so the only symptom is a
+                        // latency the operator sees and the log, until this, did not.
+                        note_expired(attempts, group, stripe_count, gathered.len(), pairing_started);
+                        if attempts >= PAIR_ATTEMPTS {
+                            debug!("No data channel after {attempts} requests; dropping the visitor");
+                            crate::transport::stats::note_pairing_unfed();
+                            // The group is abandoned: a channel that names it must
+                            // fall through to the shared queue rather than be
+                            // delivered to a pairing that no longer exists.
+                            data_ch_rx.unclaim(group);
+                            // The stripes that did arrive are parked on the client.
+                            // Release the group before the visitor goes: its
+                            // channels must come back to the pool now, not when the
+                            // registry's TTL reaps them.
+                            let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
+                            return Ok(false);
+                        }
+                        // The stripes still missing are the slots from the next
+                        // arrival on: the channels already gathered took the slots
+                        // before them.
+                        if ask_missing(data_ch_req_tx, group_bytes, stripes, gathered.len())? {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                };
+                let Some(mut ch) = next else {
+                    data_ch_rx.unclaim(group);
+                    debug!(
+                        group,
+                        "the channel wait returned nothing: stopping the pool"
+                    );
+                    return Ok(true);
+                };
+                if first_take_us.is_none() {
+                    first_take_us = Some(
+                        u64::try_from(pairing_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                }
+                let wrote = write_and_flush(&mut ch, &cmds[gathered.len()]).await;
+                if let Err(error) = &wrote {
+                    // **The one failure nothing logged.** A channel that is taken and then
+                    // fails this five-byte write is released and the whole gather restarts
+                    // under a new group id — which is why groups repeat, why `gathered=0`
+                    // recurs and why a visitor waits two budgets (`HANDOFF.md` §0).
+                    debug!(
+                        group,
+                        stripe = gathered.len(),
+                        %error,
+                        "mhd data channel took a stripe command and broke on it"
+                    );
+                }
+                if wrote.is_ok() {
+                    gathered.push(ch);
+                    if gathered.len() == stripe_count {
+                        break;
+                    }
+                } else {
+                    // A broken pooled channel: drop the attempt, release the
+                    // stripes the client already parked for it, and gather a fresh
+                    // one. The next iteration's own requests replace the channels
+                    // that died with it, so nothing is re-asked here.
+                    // The slot is **not** released here: the next attempt asks under the
+                    // same group, and a channel already in flight must still land in it.
+                    let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
+                    drop(gathered);
+                    continue 'gather;
+                }
+            }
+            let paired = pairing_started.elapsed();
+            note_waits(first_take_us, paired, pairing_started, arrival.accepted_at);
+            report_pairing(&PairingFacts {
+                group,
+                stripes: usize::from(stripes),
+                attempts,
+                accept_us: micros(pairing_started.duration_since(arrival.accepted_at)),
+                enqueue_us,
+                first_take_us: first_take_us.unwrap_or_else(|| micros(paired)),
+                paired_us: micros(paired),
+            });
+            // Joined to the client's line for this group (see `stats::epoch_us`).
+            let at_us = crate::transport::stats::epoch_us();
+            debug!(
+                group,
+                stripe_count, at_us, "Visitor paired with a striped group"
+            );
+            let paired_at = std::time::Instant::now();
+            let (read, write) = visitor.into_split();
+            // The group reports its own stalls to the plan: a frame that sat
+            // parked on the path longer than `STRIPE_BACKPRESSURE` and then moved
+            // is this group telling the server that one more stripe would have
+            // helped.
+            // The layer's lines carry the pairing's group id: one story, not two.
+            let echo = EchoStamp::new(write, std::sync::Arc::clone(&arrival.first_byte_at));
+            let first = FirstByte::new(read, arrival.clone(), paired_at);
+            if !stream_migration_enabled() {
+                crate::stripe::spawn_group_tagged(
+                    first,
+                    echo,
+                    gathered,
+                    Some(Arc::clone(&plan)),
+                    u64::from(group),
+                );
+                return Ok(false);
+            }
+            // **A managed group, so the connection can change carrier.**
+            //
+            // The class policy places *new* streams, and a visitor's streams are
+            // opened in its first second — before any evidence exists. That is why
+            // every carrier rule measured on this tree came out level: by the time the
+            // pool knows a service is bulk, the streams that carry it are already on
+            // whichever carrier they landed on, and nothing moves them.
+            //
+            // This is the one thing that can: the group is stopped at a frame
+            // boundary, drained exactly (the receive direction delivers every frame up
+            // to the sender's last sequence number before it ends), and the **same
+            // visitor connection** is paired again. The new group's channels are placed
+            // by the client's class policy, so a connection that has proved itself bulk
+            // gets the carrier its class asked for — without a byte moving between
+            // channels and without the interactive connections ever leaving the
+            // datagram carrier.
+            let (mut task, mut control) = crate::stripe::spawn_managed(
+                first,
+                echo,
+                gathered,
+                Some(Arc::clone(&plan)),
+                Some(u64::from(group)),
+            );
+            let carried = std::sync::Arc::clone(&control.frames);
+            tokio::select! {
+                _ = &mut task => return Ok(false),
+                () = wait_for_bulk(carried, pairing_started) => {}
+            }
+            // One move per visitor: a second would only prove the fit is wrong, and a
+            // loop between two carriers is worse than either one.
+            if migrations >= 1 {
+                return Ok(false);
+            }
+            // **Ask before stopping anything.**
+            //
+            // The client is the end that knows whether a move buys anything: its pool
+            // holds the carriers, and its class policy is the one that will place the
+            // re-pair. This end can only see that the connection is bulk. So the move is
+            // offered — repeatedly, for as long as the budget lasts — and it happens only
+            // when the peer stops its own send direction at a frame boundary, which is
+            // what `peer_done` reports.
+            //
+            // A peer that declines leaves the visitor **running**: nothing here has been
+            // stopped, so the alternative to a move is not a stall but no move at all. The
+            // repeat exists because a decline has a reason with a clock on it — the pool
+            // grows the tunnel of the carrier the class asks for within a tick — and the
+            // second ask is what turns a declined move into a taken one.
+            // Set **before** the offer: the peer closes its channels the moment it
+            // consents, and this end's receive direction ends with them — so the
+            // decision not to half-close the visitor has to be taken before the answer
+            // can arrive.
+            control
+                .hand_back
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
+            // **A move that has been offered is never abandoned.** The peer stops its
+            // own send direction when it accepts, and a server that gave up waiting
+            // would leave a stopped peer, a live visitor and a cleared `hand_back`
+            // behind — which is a visitor connection closed mid-transfer. Measured: the
+            // full serial suite lost a transfer at 1.4 MB of 8 MB exactly this way, two
+            // offers 250 ms apart and a decline at 500 ms on a loaded machine.
+            //
+            // So this waits for one of two things and nothing else: the peer's consent
+            // (`peer_done`), or the group ending on its own — which is what a *declined*
+            // offer looks like, because a peer that declines never stops and the
+            // visitor's own connection then runs to its end while this waits.
+            let mut waited = std::time::Duration::ZERO;
+            loop {
+                tokio::select! {
+                    _ = &mut control.peer_done => break,
+                    _ = &mut task => {
+                        // The group ended with nothing to re-pair: the offer was
+                        // declined, or the visitor finished. Nothing was stopped here,
+                        // and the socket went with the group.
+                        debug!(group, waited_ms = waited.as_millis(), "carrier move: the group ended while the offer was outstanding");
+                        return Ok(false);
+                    }
+                    () = time::sleep(MOVE_ASK_PAUSE) => {
+                        waited += MOVE_ASK_PAUSE;
+                        debug!(group, waited_ms = waited.as_millis(), "carrier move: waiting for the peer to stop");
+                    }
+                }
+            }
+            // **Stop our own direction too.** Closing our channels is the only other
+            // signal the client gets, and that is abrupt: its send direction is cut
+            // mid-frame by the half-close grace and those frames are lost (measured:
+            // 8 192 bytes of a 16 MB transfer). With this, both ends stop at a frame
+            // boundary and drain.
+            // A group the peer already drained needs no stop: both directions have
+            // ended and its socket is waiting in `halves`. Only the halves matter.
+            let _ = control.stop.send(true);
+            // **The halves are awaited without a budget, and that is the point.** The
+            // peer has already consented and this end has stopped its send direction,
+            // so the socket is in the group's hands: dropping the receiver because a
+            // one-second budget expired *closes the visitor's connection* while the
+            // group is still tearing down. That is the truncation the full serial suite
+            // reproduces (a visitor closed after 1.5 MB of an 8 MB transfer, only when
+            // the machine is busy enough to stretch the drain), and a slow drain is not
+            // a reason to kill a transfer — it is a reason to wait. The wait is bounded
+            // by the group's own idle watchdog, which aborts both directions after
+            // `FORWARD_IDLE_TIMEOUT`, so `halves` cannot pend forever.
+            let draining = std::time::Instant::now();
+            let halves = control.halves.await;
+            if draining.elapsed() >= MOVE_DRAIN_COMPLAIN_AFTER {
                 debug!(
                     group,
-                    stripe = gathered.len(),
-                    %error,
-                    "mhd data channel took a stripe command and broke on it"
+                    drain_ms = u64::try_from(draining.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "carrier move: the drain outlasted its budget, and the visitor was kept"
                 );
             }
-            if wrote.is_ok() {
-                gathered.push(ch);
-                if gathered.len() == stripe_count {
-                    break;
-                }
-            } else {
-                // A broken pooled channel: drop the attempt, release the
-                // stripes the client already parked for it, and gather a fresh
-                // one. The next iteration's own requests replace the channels
-                // that died with it, so nothing is re-asked here.
-                // The slot is **not** released here: the next attempt asks under the
-                // same group, and a channel already in flight must still land in it.
-                let _ = data_ch_req_tx.send(DataChannelRequest::ReleaseGroup(group_bytes));
-                drop(gathered);
-                continue 'gather;
-            }
+            let Ok((read, write)) = halves else {
+                // The group ended without both directions clean: its frames are not all
+                // here and the socket is gone with it.
+                return Ok(false);
+            };
+            let Ok(reunited) = read.into_inner().reunite(write.into_inner()) else {
+                return Ok(false);
+            };
+            crate::transport::stats::note_stream_migration();
+            debug!(
+                group,
+                "carrier move: the visitor is paired again so its class can place it"
+            );
+            visitor = reunited;
+            migrations += 1;
+            continue 'pair;
         }
-        let paired = pairing_started.elapsed();
-        note_waits(first_take_us, paired, pairing_started, arrival.accepted_at);
-        report_pairing(&PairingFacts {
-            group,
-            stripes: usize::from(stripes),
-            attempts,
-            accept_us: micros(pairing_started.duration_since(arrival.accepted_at)),
-            enqueue_us,
-            first_take_us: first_take_us.unwrap_or_else(|| micros(paired)),
-            paired_us: micros(paired),
-        });
-        // Joined to the client's line for this group (see `stats::epoch_us`).
-        let at_us = crate::transport::stats::epoch_us();
-        debug!(
-            group,
-            stripe_count, at_us, "Visitor paired with a striped group"
-        );
-        let paired_at = std::time::Instant::now();
-        let (read, write) = incoming.into_split();
-        // The group reports its own stalls to the plan: a frame that sat
-        // parked on the path longer than `STRIPE_BACKPRESSURE` and then moved
-        // is this group telling the server that one more stripe would have
-        // helped.
-        // The layer's lines carry the pairing's group id: one story, not two.
-        let echo = EchoStamp::new(write, std::sync::Arc::clone(&arrival.first_byte_at));
-        crate::stripe::spawn_group_tagged(
-            FirstByte::new(read, arrival, paired_at),
-            echo,
-            gathered,
-            Some(Arc::clone(&plan)),
-            u64::from(group),
-        );
-        return Ok(false);
     }
 }
 
@@ -5718,6 +6091,24 @@ mod tests {
     /// A lane and a tunnel draw on the **same** session counter, which is what
     /// makes `[server.data].max_tunnels` a bound on the carrier
     /// connections one client holds rather than on one kind of them.
+    /// A health report carries the *change* since the previous one, in all
+    /// three counters. The first cut shadowed the previous `handed` with the
+    /// current one and reported zero bytes handed for ever — the pool's carrier
+    /// rule divides by that number, so the mistake read as "the rule never
+    /// fires" rather than as a bug in the reporter.
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn a_health_report_carries_the_change_since_the_last_one() {
+        assert_eq!(report_delta(None, (10, 2), 1_000), (10, 2, 1_000));
+        assert_eq!(
+            report_delta(Some((10, 2, 1_000)), (25, 7), 9_000),
+            (15, 5, 8_000)
+        );
+        // A counter that went backwards (a session replaced under the same
+        // handle) reports zero, never an underflow.
+        assert_eq!(report_delta(Some((25, 7, 9_000)), (3, 1), 4), (0, 0, 0));
+    }
+
     #[cfg(all(mh_l3_server, feature = "multiplex"))]
     // The module-level waiver cannot carry `expect_used`: this test is gated on
     // three cfgs, so most builds would leave the module's expectation

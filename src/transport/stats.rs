@@ -901,6 +901,23 @@ pub(crate) fn note_visitor_fed() {
 /// complete) nor `unfed` (which only fires once its attempts are exhausted). While
 /// it waits, the visitor's socket is not read, so its sender sees a shut window
 /// for the whole stage.
+static STREAM_MIGRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one visitor connection that was paired again over another carrier.
+///
+/// The counter exists for the measurement that decides whether the capability
+/// ships: a run whose transfers all completed but whose migrations never happened
+/// measured nothing.
+pub(crate) fn note_stream_migration() {
+    STREAM_MIGRATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many visitor connections have been moved since the process started.
+#[must_use]
+pub fn stream_migrations() -> u64 {
+    STREAM_MIGRATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static VISITORS_ACCEPTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PAIRINGS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

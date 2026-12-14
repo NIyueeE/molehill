@@ -1928,6 +1928,222 @@ def _check_qdisc_parse(c: Checker) -> None:
     )
 
 
+def _check_series_argv(c: Checker) -> None:
+    """A profile's churn payload reaches the probe; the SLO's series keep theirs."""
+    chatty = {"churn_per_s": 200, "churn_size": 8192}
+    churn = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, chatty)
+    c.equal("the churn series carries the profile's payload", churn[-1], "8192")
+    c.equal("the churn series carries the profile's rate", churn[-3], "200")
+    interactive = workloads._series_argv(
+        "interactive", "10.10.0.254:2334", 60.0, chatty
+    )
+    c.equal(
+        "the interactive series keeps the ping's size whatever the churn does",
+        interactive[-1],
+        "64",
+    )
+    default = workloads._series_argv("churn", "10.10.0.254:2334", 60.0, {})
+    c.equal("a profile that says nothing measures 64 B", default[-1], "64")
+
+
+def _check_carrier_evidence(c: Checker) -> None:
+    """The carrier instrument reads a decision the way the daemon wrote it.
+
+    The lines are the real ones from a release run's `client.log`: a pool
+    established on mhd, a fallback at a stage's first second, the reap and the
+    repair that followed, and the reachability line that put the endpoint back.
+    The window covers the last three, so the instrument has to replay the
+    establishment (outside it) to answer the window's starting state.
+    """
+
+    def stamp_line(*parts: str) -> str:
+        return "".join(parts)
+
+    log = Path(tempfile.mkdtemp(prefix="bench-carrier-")) / "client.log"
+    lines = [
+        stamp_line(
+            "2026-12-03T09:00:00.000000Z  INFO  pool-stats: tunnel pool established ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" tunnels=4 established=4',
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295161Z  INFO  mhd could not be established to ",
+            "10.10.0.254:2400 (the lane is gone); using TCP for it and retrying ",
+            "mhd in 60s.",
+        ),
+        stamp_line(
+            "2026-12-03T09:28:51.295195Z  INFO  pool-stats: tunnel pool reaped ",
+            'dead tunnels pool=session:10.10.0.254:2400 carrier="mhd" ',
+            'reason="dead" from=4 to=3',
+        ),
+        stamp_line(
+            "2026-12-03T09:30:57.546271Z  INFO  pool-stats: tunnel pool repaired ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" reason="repair" ',
+            "from=3 to=4",
+        ),
+        stamp_line(
+            "2026-12-03T09:31:00.000000Z  INFO  mhd is reachable again at ",
+            "10.10.0.254:2400; using it",
+        ),
+        stamp_line(
+            "2026-12-03T09:29:00.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=10 held_mean_ms="2.5" ',
+            'held_max_ms="12.0"',
+        ),
+        stamp_line(
+            "2026-12-03T09:29:01.000000Z  INFO  pool-stats: tunnel pool timeline ",
+            'pool=session:10.10.0.254:2400 carrier="mhd" size=4 count=4 ',
+            "streams=2 pinned=0 tunnels=2/0/0/mhd/serving timeline=- grows=1 ",
+            'shrinks=0 handover=- mhd_health=1/0 returned=30 held_mean_ms="4.5" ',
+            'held_max_ms="20.0"',
+        ),
+        stamp_line(
+            "2026-12-03T09:40:00.000000Z  INFO  mhd lane handshake completed lane=9"
+        ),
+    ]
+    log.write_text("\n".join(lines) + "\n")
+
+    def epoch(stamp: str) -> float:
+        value = inst._epoch(stamp)
+        if value is None:
+            raise ValueError(f"unparsable stamp {stamp!r}")
+        return value
+
+    since = epoch("2026-12-03T09:28:50.000000")
+    until = epoch("2026-12-03T09:31:30.000000")
+    evidence = inst.carrier_events([log], since, until)
+    c.equal(
+        "carrier: the endpoint's state before the window is replayed",
+        evidence["endpoint_carrier"]["start"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: a reachability event puts the endpoint back",
+        evidence["endpoint_carrier"]["end"],
+        "mhd",
+    )
+    c.equal(
+        "carrier: the window's own events are counted by kind",
+        evidence["events"],
+        {"fallback": 1, "reachable": 1},
+    )
+    c.equal(
+        "carrier: a line after the window is not counted",
+        evidence["lines"],
+        6,
+    )
+    # The end-to-end outcome per carrier: the window's streams and how long they
+    # were held, weighted by their count rather than by the per-second means.
+    c.equal(
+        "carrier: streams that ended are summed per carrier",
+        evidence["stream_ms"]["mhd"]["done"],
+        40,
+    )
+    c.equal(
+        "carrier: the mean hold is weighted over the window",
+        evidence["stream_ms"]["mhd"]["mean_ms"],
+        round((10 * 2.5 + 30 * 4.5) / 40, 3),
+    )
+    c.equal(
+        "carrier: the longest hold is the window's own",
+        evidence["stream_ms"]["mhd"]["max_ms"],
+        20.0,
+    )
+    # 160 s of window, 40 streams: the rate is the measurement (see `carrier_events`).
+    c.equal(
+        "carrier: the completion rate is per second of the window",
+        evidence["stream_ms"]["mhd"]["rate_s"],
+        round(40 / 160.0, 1),
+    )
+    c.equal(
+        "carrier: the pool's size is replayed to both window edges",
+        evidence["pools"]["session:10.10.0.254:2400"]["mhd"],
+        {"start": 4, "end": 4},
+    )
+    c.equal(
+        "carrier: a log without a decision is an empty count, not a zero carrier",
+        inst.carrier_events([log], epoch("2026-12-04T00:00:00.000000"), until)[
+            "events"
+        ],
+        {},
+    )
+
+
+def _check_bulk_gate(c: Checker) -> None:
+    """A stage that declared bulk and carried none fails the gate.
+
+    The shape is the one the v1.0.0 release record had: a subject arm's stage
+    whose `iperf3` produced nothing (a typed absence the stage keeps so its
+    arrivals survive), a peer's, and the scenario's own summary cell, which
+    carries no bulk measurement and must not be judged for one.
+    """
+
+    def results(throughput: float | None) -> dict:
+        metrics: dict = {"rtt_p99_ms": 1.0}
+        if throughput is not None:
+            metrics["throughput_gbps"] = throughput
+        return {
+            "meta": {
+                "arms": [{"id": "l3", "kind": "l3"}, {"id": "nps", "kind": "peer"}],
+                "scenarios": [{"id": "timeline", "params": {"streams": 4}}],
+            },
+            "samples": [
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "loss5@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": metrics,
+                    "evidence": {
+                        "iperf_failure": "iperf3 error: unable to receive results"
+                    },
+                },
+                {
+                    "arm": "nps",
+                    "scenario": "timeline",
+                    "cell": "rate100_shallow@tunnel",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+                {
+                    "arm": "l3",
+                    "scenario": "timeline",
+                    "cell": "run",
+                    "kind": "staged",
+                    "ok": True,
+                    "metrics": {},
+                    "evidence": {},
+                },
+            ],
+        }
+
+    lines: list = []
+    failures = analysis._bulk(results(None), lines)
+    c.equal(
+        "bulk gate: a subject stage without throughput is one failure", len(failures), 1
+    )
+    c.check(
+        "bulk gate: the failure names the arm, the cell and the reason",
+        "l3 / timeline[loss5@tunnel]" in failures[0] and "iperf3 error" in failures[0],
+        failures[0],
+    )
+    c.check(
+        "bulk gate: a peer's absence is a finding, not a failure",
+        any("peer finding" in line and "nps" in line for line in lines),
+        str(lines),
+    )
+    lines = []
+    c.equal(
+        "bulk gate: a stage with throughput passes",
+        analysis._bulk(results(1.0), lines),
+        [],
+    )
+
+
 def cmd_selfcheck(args) -> int:
     del args
     c = Checker()
@@ -1949,6 +2165,9 @@ def cmd_selfcheck(args) -> int:
     _check_provenance(c)
     _check_socket_query(c)
     _check_topology(c)
+    _check_carrier_evidence(c)
+    _check_bulk_gate(c)
+    _check_series_argv(c)
     return c.report()
 
 

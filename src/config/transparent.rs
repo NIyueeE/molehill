@@ -85,7 +85,7 @@ pub struct TransparentClaimConfig {
     /// Override `[transparent].default_token` for this claim only — e.g. to
     /// authenticate against a server that has its own token.
     pub token: Option<MaskedString>,
-    /// Override `[transparent.control].default_remote_addr` for this claim
+    /// Override `[transparent.control].default_addr` for this claim
     /// only: the claim's control channel (and, by default, its data plane)
     /// dials this server instead of the client-wide one.
     pub remote_addr: Option<String>,
@@ -116,7 +116,7 @@ pub struct TransparentClaimConfig {
 pub struct TransparentDataConfig {
     /// Data-plane endpoint; defaults to the claim's control endpoint. Applies
     /// to every claim that does not name its own `remote_addr`.
-    pub default_data_addr: Option<String>,
+    pub default_addr: Option<String>,
     /// The **lane budget**: how many carrier connections this client's claims
     /// hold together, divided equally among them. Unset means
     /// [`DEFAULT_CLAIM_LANES`] per claim (two, the measured knee of the
@@ -153,7 +153,7 @@ const fn lend_by_default() -> bool {
 impl Default for TransparentDataConfig {
     fn default() -> Self {
         Self {
-            default_data_addr: None,
+            default_addr: None,
             tunnels: None,
             lend: lend_by_default(),
         }
@@ -254,7 +254,7 @@ impl TransparentClientConfig {
             control: self.control.clone(),
             #[cfg(feature = "multiplex")]
             data: ClientDataConfig {
-                default_data_addr: self.data.default_data_addr.clone(),
+                default_addr: self.data.default_addr.clone(),
                 // A claim never draws from a pool, so pool width has nothing
                 // to select here, and the lane budget travels per claim
                 // (`transparent_lanes`): this block carries only the data
@@ -313,7 +313,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -378,7 +378,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 data_enable = true
@@ -414,7 +414,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -489,7 +489,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -537,7 +537,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -564,6 +564,46 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
         );
     }
 
+    /// The L3 model's client-wide address keys were renamed with the forwarding
+    /// client's: the old names are refused with the new one.
+    #[test]
+    fn a_renamed_transparent_address_key_is_refused() {
+        let base = r#"
+[transparent]
+default_token = "t"
+tun = "l3test0"
+
+[transparent.control]
+default_addr = "example.com:2333"
+
+[transparent.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[transparent.claims.web]
+remote_bind_addr = "10.99.0.1:8443"
+"#;
+        let control = base.replace(
+            "default_addr = \"example.com:2333\"",
+            "default_remote_addr = \"example.com:2333\"",
+        );
+        let err = format!("{:#}", Config::from_str(&control).unwrap_err());
+        assert!(
+            err.contains("`transparent.control.default_remote_addr`")
+                && err.contains("[transparent.control].default_addr"),
+            "the refusal must name the old key and the new one: {err}"
+        );
+
+        let data =
+            format!("{base}\n[transparent.data]\ndefault_data_addr = \"example.com:2343\"\n");
+        let err = format!("{:#}", Config::from_str(&data).unwrap_err());
+        assert!(
+            err.contains("`transparent.data.default_data_addr`")
+                && err.contains("[transparent.data].default_addr"),
+            "the refusal must name the old key and the new one: {err}"
+        );
+    }
+
     /// A budget below the claim count is refused with the number to write: a
     /// claim's lane is a connection of its own, so some claim would otherwise
     /// have no carrier at all.
@@ -578,7 +618,7 @@ default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -626,7 +666,7 @@ remote_bind_addr = "10.99.0.1:8443"
 
         let message = format!("{err:#}");
         assert!(
-            message.contains("[transparent.control].default_remote_addr"),
+            message.contains("[transparent.control].default_addr"),
             "the refusal must name the block the reader wrote, got: {message}"
         );
     }
@@ -641,7 +681,7 @@ remote_bind_addr = "10.99.0.1:8443"
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -682,7 +722,7 @@ local_addr = "127.0.0.1:8080"
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -708,7 +748,7 @@ remote_bind_addr = "10.99.0.1:8443"
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -759,7 +799,7 @@ remote_bind_addr = "10.99.0.1:8443"
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -792,7 +832,7 @@ tunnels = 2
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 default_retry_interval = 3
 
 [transparent.noise]
@@ -824,7 +864,7 @@ retry_interval = 2
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -854,7 +894,7 @@ remote_bind_addr = "10.99.0.1:8443"
 default_token = "t"
 
 [transparent.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

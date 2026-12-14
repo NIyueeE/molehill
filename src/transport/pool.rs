@@ -324,6 +324,29 @@ impl TrafficProfile {
         self.class
     }
 
+    /// Record `units` megabytes of bulk traffic as **proof**, and change the
+    /// class at once.
+    ///
+    /// The window rule below exists so that one large transfer through an
+    /// otherwise conversational service cannot move it: a window in disagreement
+    /// is not a class change, and the actuator it drives is a tunnel handover.
+    /// This is the caller saying the evidence is not ambiguous — a *single*
+    /// connection carried megabytes, which no request/response protocol does —
+    /// so the class changes now rather than after two windows of the same fact.
+    ///
+    /// The weights stay the honest byte counts: `units` is what the connection
+    /// carried, not what the window would have been made of. They are what the
+    /// pool's carrier split is computed from, so inflating them would move half
+    /// the pool for one visitor.
+    pub(crate) fn record_proof(&mut self, units: u64) {
+        self.total = self.total.saturating_add(units);
+        self.bulk_units = self.bulk_units.saturating_add(units);
+        self.class = ServiceClass::Bulk;
+        self.seen = 0;
+        self.bulk = 0;
+        self.disagree = 0;
+    }
+
     /// How much traffic of each kind this service has shown, in observation
     /// units: `(bulk, small)`.
     pub(crate) const fn weights(&self) -> (u64, u64) {
@@ -545,6 +568,39 @@ mod tests {
         // reports the refusal it has rather than reserving a dead tunnel.
         assert_eq!(pick(&[0, 1, 2], &[]), Vec::<usize>::new());
         assert_eq!(pick(&[0, 1, 2], &[0]), Vec::<usize>::new());
+    }
+
+    /// A proven bulk connection changes the class now, and its weights stay the
+    /// bytes it actually carried.
+    ///
+    /// The proof exists because a carrier move is offered within one connection's
+    /// first megabytes, and the window rule needs two windows of the same fact:
+    /// without this the pool has not grown the carrier the move would use, and
+    /// every offer in that window is declined. The weights are the other half of
+    /// it — they are what the pool's carrier *split* is computed from, so a proof
+    /// that inflated them would move half the pool for one visitor.
+    #[test]
+    fn a_proven_bulk_connection_reads_bulk_and_counts_only_its_own_bytes() {
+        use crate::transport::pool::{Observation, TrafficProfile};
+        let mut profile = TrafficProfile::default();
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        for _ in 0..CLASS_WINDOW {
+            profile.observe(Observation::Small);
+        }
+        assert_eq!(profile.class(), ServiceClass::Conversational);
+        assert_eq!(profile.weights(), (0, CLASS_WINDOW as u64));
+
+        profile.record_proof(4);
+        assert_eq!(profile.class(), ServiceClass::Bulk);
+        assert_eq!(
+            profile.weights(),
+            (4, CLASS_WINDOW as u64),
+            "the proof was counted as four megabytes, which is what it was"
+        );
+        // The class is already bulk: nothing about the weights moves again.
+        profile.record_proof(4);
+        assert_eq!(profile.weights(), (8, CLASS_WINDOW as u64));
+        assert_eq!(profile.class(), ServiceClass::Bulk);
     }
 
     /// A service nobody has watched is conversational, and stays that way on a

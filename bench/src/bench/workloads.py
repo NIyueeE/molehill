@@ -1297,6 +1297,47 @@ def staged_series(params: dict) -> tuple:
     return names
 
 
+#: The probe's own default payload (`probes/series.py`'s `PING_BYTES`): 64 B,
+#: one cache line, the SLO's own size.
+SERIES_PING_BYTES = 64
+
+
+def _series_argv(mode: str, target: str, seconds: float, params: dict) -> list:
+    """One series probe's command line: its cadence and size, from the method.
+
+    The interactive and datagram series keep the ping's 64 B — they are the
+    SLO's instruments and their size is part of what the SLO means. The churn
+    series takes `churn_size`, because a profile that needs conversational
+    *volume* has to say so (the pool's carrier rule judges a tunnel on the bytes
+    handed to it), and a default that quietly measured 64 B would describe a run
+    that never happened.
+    """
+    return [
+        sys.executable,
+        str(SERIES_PROBE),
+        "--mode",
+        mode,
+        "--target",
+        target,
+        "--duration-s",
+        str(round(seconds, 2)),
+        "--interval-ms",
+        str(
+            params.get("ping_interval_ms", 50)
+            if mode != "udp"
+            else params.get("udp_interval_ms", 20)
+        ),
+        "--rate",
+        str(params.get("churn_per_s", 16)),
+        "--size",
+        str(
+            params.get("churn_size", SERIES_PING_BYTES)
+            if mode == "churn"
+            else SERIES_PING_BYTES
+        ),
+    ]
+
+
 def _series_probe(ctx: Ctx, spec: SeriesSpec, params: dict):
     """Start one series probe; return `(process, log path)`.
 
@@ -1306,25 +1347,7 @@ def _series_probe(ctx: Ctx, spec: SeriesSpec, params: dict):
     mode = spec.mode
     log = spec.log or ctx.work / f"series-{ctx.arm.id}-{mode}.ndjson"
     argv = ctx.topo.ns_argv(
-        topology.VIS_NS,
-        [
-            sys.executable,
-            str(SERIES_PROBE),
-            "--mode",
-            mode,
-            "--target",
-            spec.target,
-            "--duration-s",
-            str(round(spec.seconds, 2)),
-            "--interval-ms",
-            str(
-                params.get("ping_interval_ms", 50)
-                if mode != "udp"
-                else params.get("udp_interval_ms", 20)
-            ),
-            "--rate",
-            str(params.get("churn_per_s", 16)),
-        ],
+        topology.VIS_NS, _series_argv(mode, spec.target, spec.seconds, params)
     )
     fh = log.open("wb")
     proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT)
@@ -1527,6 +1550,13 @@ def _stage_metrics(
         list(span.lane_logs), span.since, span.since + span.seconds
     )
     evidence["lane_duplicates"] = lane
+    # Which carrier carried the stage, and what the client decided about it
+    # inside the window: the arm's mode says `auto`, and the fallback, the
+    # re-probe and the lane policy are the difference between two cells that
+    # otherwise read the same.
+    evidence["carrier"] = inst.carrier_events(
+        list(span.lane_logs), span.since, span.since + span.seconds
+    )
     absent = _stage_absences(metrics, interaction, datagrams, churn, series)
     if share is None:
         absent["mhd_lane_dup_pct"] = inst.unavailable(
@@ -1784,6 +1814,20 @@ INSTRUMENT_FAILURES = (
     "control socket has closed unexpectedly",
     "the server is busy running",
     "exit -9: no output",
+    # **The client's own result channel dying.** iperf3 exits 1 with
+    # `"error": "unable to receive results: "` when the connection carrying its
+    # *results* is gone, whatever the data path did; the v1.0.0 record's
+    # `l3 / loss5@tunnel` cell is exactly that, and its raw stdout shows the
+    # transfer's own intervals ending at `bytes: 0` (`HANDOFF.md`, "the l3
+    # stall").
+    "unable to receive results",
+    # **The harness clock, not the path.** The bound is twice the hold plus a
+    # margin, so a run that reaches it was still transferring when the client was
+    # killed — the v1.0.0 record's other `l3` cell
+    # (`client timed out after 286s (harness bound, …)`). A genuine stall fails
+    # both attempts and still stands as a failure: `retried_after` keeps the
+    # first reason on the cell.
+    "harness bound",
 )
 
 
@@ -2326,6 +2370,9 @@ def _capacity_level(ctx: Ctx, level: int, settle: float, params: dict) -> Cell:
     built = _iperf_cell(Spot(ctx, window, f"L{level}"), result, metrics)
     built.evidence["series_log"] = str(log)
     built.evidence["streams"] = level
+    built.evidence["carrier"] = inst.carrier_events(
+        [ctx.work / "server.log", ctx.work / "client.log"], t0, t1
+    )
     return built
 
 

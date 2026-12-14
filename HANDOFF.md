@@ -75,6 +75,924 @@ Read `AGENTS.md` first for the rules; read this for the state.
 > the API accepts the request and leaves the setting off, which is how this
 > plan reports a feature it does not carry.
 
+> **Configuration-model review (2026-12-04).** Eight commits, `91c0ffa..e581991`.
+> What the review found, and what each fix decided:
+>
+> - **A `[server]` edit was a silent no-op.** The watcher compared only which
+>   blocks a file carried, so a changed token, whitelist or listener address
+>   produced no event: the running server kept the old configuration, nothing
+>   was logged, and the watcher moved on. An edit inside the block is a general
+>   change now, like the L3 client's.
+> - **A service's own `token` never authenticated anything.** The session's
+>   credential was the client-wide `default_token`, so the documented way to
+>   reach a server with a token of its own — a service with its own
+>   `remote_addr` and `token` — failed at authentication and was never retried.
+>   The token is part of a session's identity now (endpoint, keys, token); a
+>   foreign token gets a session of its own and is refused there, which keeps
+>   D2 — one bad credential costs one service — at session granularity. The
+>   server's registration-level check is unchanged, and is still what a
+>   hand-written peer meets.
+> - **A session's backoff cap depended on hash-map order.** The service that
+>   starts a session decides its `retry_backoff_max`; services start in name
+>   order now, and the configuration page says which service that is.
+> - **The default lane budget was unbounded.** The 1024-lane ceiling was
+>   checked only against a written `[transparent.data].tunnels`; it applies to
+>   the resolved budget now, so more than 512 claims are refused with the
+>   budget to write.
+> - **Four statements the code contradicted**, corrected in place: a heartbeat
+>   timeout below the floor is refused when the session connects (not at
+>   startup, and the floor follows the server's session count), removed keys
+>   are refused rather than warned about, service names need not be unique
+>   across a server's clients, and lane lending is not "the next step".
+>
+> **Not fixed, and why.** The status API's ask map is keyed by endpoint and
+> cloned into the listener at startup, so a session added by hot reload is
+> invisible to it and two sessions on one endpoint (different keys or tokens)
+> shadow each other. It is a real gap that this review's list did not carry;
+> closing it means sharing a live map with the listener.
+>
+> **Decision (2026-12-04): the client-wide address keys drop their table's
+> word; the per-service pair stays.** `[client.control].default_remote_addr` is
+> `default_addr` and `[client.data].default_data_addr` is `default_addr` (the
+> same two names under `[transparent]`). Merging a service's `remote_addr` with
+> its `remote_bind_addr` was considered and rejected: the first names the server
+> to dial (host + control port), the second the address the server binds
+> (interface + public port), and the host of the second is not a server —
+> `0.0.0.0` and a claim's own `/32` are the common values. `addr` over `socket`
+> for the same reason the other nine keys use it.
+
+> **The death rule: the one carrier verdict that measures cleanly
+> (2026-12-05).** Counting tunnels that die *while carrying traffic* separates
+> the two classes on this workload better than anything else tried: over the
+> `chatty` timelines the policed stage lost 2-13 tunnels and the 5 %-loss stage
+> lost **none**, with the clean stages either side also at zero. Two such deaths
+> inside 30 s move the endpoint's decision to TCP
+> (`CARRIER_DEATH_THRESHOLD`/`CARRIER_DEATH_WINDOW`), no probe and no handover
+> — the tunnels are gone, so the next repair just dials the other carrier. On by
+> default; `MOLEHILL_TUNNEL_DEATH_RULE=0` is the arm switch.
+> What the measurement says, including what it took to see it:
+> - **lossy (`chatty-lossy`), rule on**: 0 deaths, no switch, mhd kept — the
+>   safety property, two runs.
+> - **policed (`chatty`), rule on vs off**: both reach TCP, and the stage
+>   carried 199.9 connections/s in both. The rule switched at +12.5 s into the
+>   stage with **0** mhd handshakes and no fallback line; with the rule off the
+>   fallback fired at +10.3 s after 2 handshakes. Same instant, within run
+>   variance — **because the fallback's trigger is the same death**: a tunnel
+>   that dies breaks the lane, the repair's dial fails, and the fallback takes
+>   it. On the default four-tunnel pool the rule is therefore a formalisation
+>   of the fallback, not a gain.
+> - **The band between "no bite" and "the carrier dies" is where both decisions
+>   show up, and the death rule takes all of it** (`chatty-shaped`: a 1 428/s
+>   policer at 215 connections/s, the product's four-tunnel pool): with the death
+>   rule the policed stage carried **215.00 and 214.98** — the profile's own
+>   ceiling, 0.02 apart — losing 1 tunnel and spending 0 mhd handshakes; with the
+>   rules off it carried **163.65 and 187.67** (24 apart), losing 4 tunnels and
+>   re-dialing 5-8 times. The **quality rule**, given the same stage with the
+>   death rule off, carried **196.97**: it does act (one probe, one move, one
+>   switch) and recovers a third of the gap, and it does it later because its
+>   verdict needs a re-sent share over a window plus a probe to compare while the
+>   deaths are already evidence. Two consequences: the death rule's default-on is
+>   now measured at the *product's* width, not only on a narrow pool, and the
+>   quality rule's niche is real but dominated — it stays off, and if it is ever
+>   to earn its default it has to be earlier, not merely correct.
+> - **Its other target shape is a narrow pool, and there the difference is the whole
+>   stage** (`l4-mux2`, two tunnels, `chatty`, two runs an arm, separate runs
+>   because the switch is an environment variable): with the rule on the policed
+>   stage carried **199.92 and 199.92** connections/s — the load generator's own
+>   ceiling — losing 1 and 2 tunnels; with it off the same stage carried
+>   **138.68 and 157.78**, losing 7 and 10, and spending 12 mhd handshakes each
+>   run re-dialing the carrier that kept killing them. The arms do not overlap,
+>   the within-arm spread is 0.00 against 19.10, and the off arm never reaches
+>   the ceiling. The mechanism is the one the rule exists for: **the fallback
+>   needs a dial to fail**, and with two tunnels every repair kept succeeding on
+>   a carrier that kept dying. On the four-tunnel pool the survivors absorb it,
+>   which is why the earlier runs read as "ties with the fallback".
+
+> **The L3-versus-L4 ratio, measured in one run: the `loss1` gap does not
+> reproduce (2026-12-06).** The record's L3/L4 = 0.44 at `loss1@tunnel` is a ratio
+> across two arms of a four-hour run, so a diagnostic profile `l3-pair`
+> (`clean` 30 s, `loss1@tunnel` 120 s, `clean` 30 s; arms `molehill` and `l3` in
+> one short run) was added to ask the same question reproducibly.
+> | run | cell | L4 | L3 | L3/L4 |
+> |---|---|---|---|---|
+> | 1 | clean | 9.077 | 4.471 | **0.49** |
+> | 1 | `loss1@tunnel` | 6.182 | 7.114 | **1.15** |
+> | 2 | clean | 9.052 | 4.620 | **0.51** |
+> | 2 | `loss1@tunnel` | 6.265 | 6.768 | **1.08** |
+> **A correction, recorded because it was made**: the first reading of run 2
+> reported no sample for both L3 cells — it was taken while the results file was
+> still being written. Re-read when the run finished, both cells have numbers.
+> Two things follow, and the first changes the objective:
+> - **The `loss1@tunnel` gap is not there**: L3 carried 15 % *more* than L4 in the
+>   one run where both sampled. Goal (2) ("pull 0.44 back to L4") rests on a
+>   number that does not reproduce, so before chasing it the record's 0.44 has to
+>   be explained — the likeliest explanation is the record's arm order.
+> - **The `clean` gap does reproduce** (0.49 here, 0.61 in the record): L3 carries
+>   about half of L4 with no impairment at all. That is the one stable L3 defect
+>   in the record, and it is goal (3) — which this makes the first thing to work
+>   on, not the third.
+> - **The `loss1` result is now n=2 and consistent**: L3 carried 1.15x and 1.08x
+>   of L4, so the record's 0.44 is most likely its arm order rather than a defect,
+>   and goal (2) should be **dropped or restated** rather than chased.
+> - **The clean gap is n=2 as well and just as consistent**: 0.49 and 0.51, so L3
+>   carries about half of L4 with no impairment. That is a real, stable L3 defect
+>   and it is the one worth working on.
+> - **What is still unmeasured** is the categorical question: with these binaries
+>   `loss5@tunnel` produced six of six samples and `loss1@tunnel` two of two, so
+>   the no-sample rate has not been observed at all since the rebuild fix — the
+>   baseline goal (1) needs is 0 in eight attempts, and it needs more attempts
+>   before it means anything.
+> `l3-pair` is committed as a diagnostic profile; it answers both questions in
+> two runs of ~450 s each instead of a full schedule.
+
+> **The clean gap is parallelism, not per-byte efficiency (2026-12-06).** Three
+> paired measurements, each one a single run with both arms inside it:
+> | comparison | cell | ratio |
+> |---|---|---|
+> | L3 vs L4 with **4** tunnels | clean | **0.49 / 0.51** |
+> | L3 vs L4 with **2** tunnels (`l4-mux2`) | clean | **0.82** |
+> | L3 vs L4 with 2 tunnels | `loss1@tunnel` | **3.30** (L3 faster) |
+> And the per-lane L3 stats say why: with `MOLEHILL_L3_STATS=1` the bulk claim
+> (`10.99.0.1:2402`) carries its iperf3 flow over **two lanes** (members 0 and 1),
+> while the L4 pool spreads the same flow over four tunnels. Two against four,
+> then two against two: the ratio moves from 0.49 to 0.82 for the same code, so
+> the "L3 is half of L4" reading is about **how many carriers the claim gets**,
+> not about what the claim does with each byte. The residual 18 % is the
+> per-packet path (the L3 arm made 1.9 M syscalls against the L4 arm's 0.74 M for
+> half the bytes, and spent **19.2 s of CPU per Gbit against 29.1** — it is not
+> CPU-bound).
+> Two consequences for the objective:
+> - **Goal (3) is a lane-budget question**, not an architecture one: L3 carries
+>   about half of a four-tunnel L4 because it runs on two lanes. What to change is
+>   how many lanes a busy claim gets, and that is measurable with `l3-pair`
+>   (`--arms l4-mux2,l3` gives the two-tunnel control in the same run).
+> - **Goal (2) is gone and goal (1)'s premise with it**: at `loss1@tunnel` L3 is
+>   *faster* than either L4 shape (3.3x the two-tunnel one, 1.08-1.15x the
+>   four-tunnel one), so "pull 0.44 back" was chasing a number that is not a
+>   deficit at all.
+
+> **The lane allocator spreads by flow count, so the claim carrying the load never
+> grows (2026-12-06).** Chasing the clean L3/L4 ratio produced this instead, and it
+> is the better finding:
+> - **A bigger budget changes nothing** (`l3-lanes10`, ten lanes so the allocator's
+>   divide-evenly rule holds, against the default five in one run): clean 4.686
+>   against 4.763, ratio **0.984**. An earlier 1.205 came from an invalid budget
+>   (8 does not divide by the five claims, and `bench-selfcheck` refuses it), so
+>   that number was never evidence.
+> - **The reason is visible per lane** (`MOLEHILL_L3_STATS=1`, same run): the bulk
+>   claim `10.99.0.1:2402`, which carries iperf3's three flows and the whole
+>   throughput of the cell, holds **members 0 and 1 only**, while
+>   `10.99.0.1:2401` — carrying up to 279 *small* flows — holds **members 0-4**.
+> - **And the code says why**: `lanes::plan` picks the claim with the largest
+>   `shortfall()`, which is *flows minus lanes*. A claim with 279 flows and 5 lanes
+>   has a shortfall of 274; the bulk claim with 3 flows and 2 lanes has 1. The
+>   small-flow claim therefore wins every round, whatever the budget is, and the
+>   claim that is actually carrying gigabytes is capped at two lanes.
+> - **That is the L3/L4 gap**: L4's pool places by **least loaded bytes**, so it
+>   follows the load; the lane allocator places by **flow count**, so it follows
+>   the chatter. `l4-mux2` matching L3 at 0.82 was a coincidence of two tunnels
+>   against two lanes, not a like-for-like.
+> The fix candidate is therefore in `lanes::plan`'s ranking: weigh demand (bytes
+> offered, or the refusal the module already records in `LaneEvidence`) rather
+> than flow count alone. It has to be measured with `--arms l3,l3-lanes10` (a
+> within-run pair) plus the per-lane stats, because the budget alone is now shown
+> not to move the number.
+
+> **The demand key changed nothing, and the A/B was inside the noise
+> (2026-12-06).** Ranking `lanes::plan` by packets per lane instead of flows was
+> implemented, unit-tested and A/B'd against the commit before it in one run
+> (`--binary-b da1ff10`, `l3-pair`, `MOLEHILL_L3_STATS=1`):
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | after (demand key) | 4.706 | 6.683 |
+> | before | 5.392 | 6.853 |
+> | ratio | **0.873** | **0.975** |
+> Two things make that uninterpretable as a verdict, and the second is the
+> important one:
+> - 0.873 sits **inside** the clean noise this entry has already measured (1.2-1.26x
+>   across A/A samples), so it is neither a gain nor a loss.
+> - **The allocation did not move at all**: with the per-lane stats on, the bulk
+>   claim `…:2402` still holds **two** lanes and the chatter claim `…:2401` still
+>   holds five, exactly as before the change. So the new first key never actually
+>   reordered anything on this workload, and the 13 % is scatter.
+> Reverted in the same round rather than left in as an unproven change. **The
+> next question is not the ranking but the input**: either `demand_per_lane` is
+> not reading the counters the plan thinks it is, or on this workload the chatter
+> claim genuinely carries more packets per lane than the bulk claim does. Printing
+> the two `demand_per_lane` values beside the decision answers that in one run,
+> and it is cheaper than any further change to the ranking.
+
+> **The planner's own input, and why neither lever worked alone (2026-12-06).**
+> The debug line now printed beside the plan (`l3-stats: lane planner input`)
+> answers the question the reverted demand key raised, and the answer is not about
+> the ranking:
+> | claim | lanes | flows | packets | packets per lane |
+> |---|---|---|---|---|
+> | `…:2401` (chatter) | 5 | 1 051 | 11 526 | 2 305 |
+> | **`…:2402` (bulk)** | **2** | 6 | **14 230 240** | **7 115 120** |
+> | `…:2403/4/5` | 1 each | 0 | 0 | 0 |
+> The bulk claim's demand per lane is **3 000x** the chatter claim's, so a
+> demand-first ranking would have picked it every round — and the allocation still
+> did not move, because the plan never reaches the ranking:
+> - `used` is **ten** lanes against a budget of **five**, so free budget is not
+>   available and only a lend is possible;
+> - a donor needs `lanes.len() > 1`, and the three **idle** claims hold one lane
+>   each — so the only claims with nothing to carry are exactly the ones not
+>   allowed to give;
+> - the chatter claim's five lanes all have flows, so none of them is an idle lane.
+> **And that is by design**: `a_claims_last_lane_is_never_lent` pins it — "one
+> connection is what makes it reachable at all". Loosening it was written and
+> reverted untouched in the same round: breaking a documented invariant is not a
+> measurement decision.
+> **What this means for the two experiments already run**: each lever alone is
+> inert for its own reason — a bigger budget does nothing while the *flow-count*
+> ranking feeds it to the chatter claim (measured 0.984), and a demand ranking does
+> nothing while the budget is spent and the donors are excluded (allocation
+> unchanged). **The pair has never been tested together.** The next run is
+> `--arms l3-lanes10` (budget ten) with `--binary-b da1ff10` (before the demand
+> key), which is exactly that combination, and the per-lane line says whether the
+> bulk claim finally reaches three lanes.
+
+> **The two levers together do not work either, and the demand key costs the
+> lossy case (2026-12-06).** The combination had never been run — budget ten (arm
+> `l3-lanes10`) against the binary with the demand key (`1b2764f`) and the one
+> without (HEAD), both arms in one run:
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | demand key + budget ten | 4.472 | **4.152** |
+> | no demand key + budget ten | 4.491 | 6.755 |
+> | ratio | **0.996** | **0.615** |
+> So the pair buys nothing on clean and **loses 38 % of the lossy case**, and the
+> lane counts say why the clean half is flat: with the budget at ten the chatter
+> claim dropped from five lanes to **two** — the budget change did take effect —
+> and the bulk claim `…:2402` still holds **two**. The room that opened went
+> somewhere other than the claim carrying the bytes.
+> **That closes the lane-count line of inquiry as it was framed.** Neither lever
+> alone nor the pair moves the bulk claim off two lanes, and the one mechanism
+> that would — letting an idle claim lend its only lane — is excluded by a
+> deliberate, tested invariant ("one connection is what makes it reachable at
+> all"). Changing that promise is a design decision for the operator, not a
+> measurement.
+> **What is left for this objective** is therefore one of two things, and both are
+> decisions rather than experiments: either the reachability invariant is relaxed
+> (idle claims may lend, at the cost of a re-dial when they get traffic), or the
+> default budget grows and the ranking is fixed in the same release — the second
+> being what the two inert experiments above were each half of. Until one of them
+> is chosen, the clean L3/L4 ratio stays at 0.49-0.51 by design.
+
+> **Correction: the "budget" arms were the default, so that whole line measured
+> itself (2026-12-06).** `DEFAULT_CLAIM_LANES` is **2** and
+> `lane_budget = claims x 2`, so with five claims the default budget is **ten** —
+> the same number `l3-lanes10` wrote through `pool_cap`. Every "raise the budget"
+> result in this entry is therefore a comparison of the default against itself:
+> - `l3-lanes10` vs `l3` (0.984) — the same configuration twice.
+> - the same for the combination run (0.996 clean); its `loss1` 0.615 is the one
+>   number left standing, and it is the **demand key costing the lossy case**, not
+>   the budget.
+> What the per-lane line actually showed is consistent with that: every claim
+> starts at its share of **two**, the three idle claims therefore hold two each
+> (one lendable), and lending moved those to the **chatter** claim — `2401` at
+> five lanes against `2402`'s two. The allocator's inputs are as reported
+> (7.1 M packets per lane against 2 305), so the ranking is still the suspect; the
+> budget never was.
+> **And the default cannot simply be raised**: `DEFAULT_CLAIM_LANES`'s own
+> rationale is a measured table — four lanes per claim buys 58 % more bulk
+> throughput and takes the interactive probe's p99 from **2 ms to 560 ms**. Two is
+> the knee, deliberately. Raising it is a decision to trade the SLO for bulk, and
+> the bench would have to show that trade on `l3-pair` before it is made.
+> **So the remaining work is the ranking alone**: the demand key needs to be
+> re-tested at the *default* configuration (`--arms l3`, `--binary-b` before it),
+> which is what the earlier "allocation did not move" run did — and it did not
+> move. The next thing to establish is whether the lends to `2401` happened
+> *before* the demand key could influence them, which the planner-input line can
+> answer by printing the plan as well as its inputs.
+
+> **The allocator does decide — the same lend, every second, and never to the
+> claim carrying the bytes (2026-12-06).** The plan is logged beside its inputs
+> now (`l3-stats: lane plan`), and one run of `l3-pair` answers the question the
+> reverted ranking left open:
+> ```
+> l3-stats: lane plan used=10 budget=10 plan=lend 10.99.0.1:2403 -> 10.99.0.1:2401
+> ```
+> 31 times in one run, **identical every second**. Two separate defects, and
+> neither is the ranking key as it was framed:
+> 1. **The receiver is always the chatter claim.** `shortfall()` decides it — the
+>    claim with 1 051 flows on five lanes is 1 046 short, the bulk claim with 6
+>    flows on two is 4 short — so the plan never names `…:2402`, whatever its
+>    7.1 M packets per lane. The demand key would have picked it; the demand key's
+>    own A/B (0.873) was inside the noise and is not evidence either way.
+> 2. **The lend never completes.** The same plan is made again the next second and
+>    the second after that: the donor's lane is not retired and the receiver's dial
+>    does not land, so the allocator spends one decision a second for the whole
+>    stage and moves nothing. That is a bug in its own right, and it is upstream of
+>    any ranking question — the ranking cannot matter while its decision has no
+>    effect.
+> **So the order of work changes**: first make a lend land (a donor lane retires,
+> a receiver lane dials), then ask whether the receiver should be chosen by
+> packets rather than flows. `MOLEHILL_L3_STATS=1` plus the two `l3-stats:` lines
+> is the instrument for both, and `l3-pair` is the run.
+
+> **The real root cause: `shortfall` counts flows, and flows are unbounded
+> (2026-12-06).** The lend is not stuck — it is **unwinnable**, and the code says
+> so once the whole arm is read:
+> - `shortfall() = talking_flows() - lanes.len()`. The chatter claim shows **1 051
+>   flows on five lanes**, so it is 1 046 short, every second, for ever; the bulk
+>   claim is 4 short. Flow count decides, and it always decides for the chatter.
+> - Those 1 051 "flows" are a **flow table**, not a live set: an entry survives
+>   until `FLOW_IDLE_EVICTION` (60 s) after its last packet, so a workload of
+>   thousands of short connections keeps the number at a level no lane count can
+>   satisfy. The claim is therefore permanently short and the allocator keeps
+>   proposing a lend for it, one per `LEND_COOLDOWN`, retiring an idle donor's lane
+>   and dialling for the chatter claim — which is exactly what the run shows
+>   (`lent lane … to claim …:2401`), and why the bulk claim never gets a third.
+> - So `shortfall` by flow count is not a demand signal at all: it is an
+>   **unbounded** number dominated by history. No ranking that keeps it as the
+>   primary key can ever prefer the claim carrying the bytes, and no budget can
+>   satisfy it — which is what every "budget" experiment was actually measuring.
+> **What the change should be**: demand in **load**, not in flows — packets (or
+> bytes) per lane, with a factor that keeps a claim from stealing lanes while it
+> is merely chatty, which is the "thresholded" variant the objective names. The
+> two `l3-stats:` lines already print both sides of that comparison, so the change
+> is measurable in one `l3-pair` run: the question to ask is whether the plan
+> named `…:2402` at all, and whether clean then reaches 0.75 of a four-tunnel L4.
+
+> **The thresholded demand key, measured: no gain on clean and it destroys the
+> lossy cell (2026-12-06).** The acceptance A/B the objective asked for, both arms
+> in one `l3-pair` run (`--binary-b e4d3e9f`, `MOLEHILL_L3_STATS=1`):
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | thresholded demand key | 4.253 | **0.0013** |
+> | before | 4.769 | 6.798 |
+> | ratio | 0.892 | **0.0002** |
+> Clean is inside the noise this entry has measured (1.2-1.26x) — no gain — and
+> the lossy cell **collapses from 6.8 Gbit/s to 1.3 Mbit/s**, three and a half
+> orders of magnitude. The plan line shows the new arm still deciding only `lend`
+> (31 times in the stage), so the threshold did not even change the *kind* of
+> decision; it changed whom it was offered to, and on a lossy path a claim that
+> keeps receiving lanes while its siblings are drained is exactly the wrong
+> trade — the same failure the unthresholded version showed at 0.615, worse.
+> Reverted. **That closes path 2 as a whole**: raising the default budget is
+> either the same as the default (it already is claims x 2) or a measured trade of
+> the interactive SLO (2 ms to 560 ms), and every ranking variant tried —
+> flow-count, demand, thresholded demand — fails its acceptance test, two of them
+> by wrecking the lossy case.
+> **What is left is path 1**, which the operator has not chosen: let an idle claim
+> lend its only lane (the reachability invariant relaxed), which is the one
+> mechanism the evidence still points at, and which is a release decision.
+
+> **Path 1, measured in the same run as path 2's remains: it fails too, and
+> costs the lossy cell (2026-12-06).** One `l3-pair` run with three arms in it —
+> L4 (four tunnels), L3 with the relaxed invariant, and L3 before it:
+> | arm | clean | `loss1@tunnel` |
+> |---|---|---|
+> | L4 | 9.133 | 6.228 |
+> | **L3, path 1** | 4.364 | **3.966** |
+> | L3, before | 4.744 | 6.591 |
+> | path 1 / L4 | **0.478** | **0.637** |
+> | before / L4 | 0.519 | 1.058 |
+> Clean is slightly **worse** than before (0.519 to 0.478) and the lossy cell,
+> which was the one thing L3 did better than L4, **regresses by 36 %** (1.058 to
+> 0.637). Reverted in the same round.
+> **So both routes the operator was offered are now measured dead**: raising the
+> budget is either the default or a measured trade of the interactive SLO, and no
+> ranking variant (flow-count, demand, thresholded) nor the reachability relaxation
+> reaches 0.75 of a four-tunnel L4 — two of the four also wreck the lossy cell.
+> What the numbers say, plainly: on this workload the L3 claim's two lanes carry
+> half of what four tunnels do, and **every mechanism the product has for moving a
+> lane is a net loss when it runs**. The remaining hypotheses are structural rather
+> than in the allocator — the per-packet path (1.9 M syscalls against 0.74 M for
+> half the bytes) or the claim's own fan-out — and neither has been tested.
+
+> **The structural hypotheses, measured: both are dead, and the number is the
+> visitor's window over the round trip (2026-12-06).** Five instrumented runs
+> settle the two hypotheses the allocator thread left open, and neither is the
+> cause. The runs are the model's own shapes — `stage` (`cost`, one operating
+> point) and `l3-pair` — with `MOLEHILL_MHD_STATS=1`, a 2 s sampler of
+> `/proc/<pid>/task/*/stat`, and `ss -ti` inside the visitor namespace.
+>
+> - **The fan-out is already balanced.** From the daemons' per-member window
+>   lines (`l3-stats: role=client … member=`, the `l3-lanes10` run, clean
+>   stage): the bulk claim's two lanes each held **3 flows** and split the
+>   device hand-over **4 100 / 5 670 frames a second** and **200 / 278 thousand
+>   datagrams** — 42/58. The 94/6 an earlier read of the same file showed is the
+>   *lossy* stage, where one lane carries all four flows after its partner
+>   leaves. Placement is the least-loaded slot on the flow's first packet, and
+>   that is what the counters show.
+> - **The per-packet path is not a cost, and the syscall count was read the
+>   wrong way.** The same run prices L3 at **0.58 s of CPU per carried Gbit
+>   against L4's 0.98**, using 2.8 cores against 8.8: the architecture that
+>   spends a syscall and a copy on *every* packet is the cheaper one per byte.
+>   The syscall count says L3's work is per packet where L4's is per record; on
+>   this path neither is what fills the interval.
+> - **The per-lane ceiling is a per-lane ceiling in both architectures, and it
+>   is not the congestion window.** L4 reads 9.05 Gbit/s over four tunnels (2.26
+>   a lane), L3 4.75–5.07 over two (2.4 a lane). `WINDOW_FLOOR` 256 KiB → 1 MiB
+>   — four times the flight — read **5.07 against 4.89**, with the A/A twin at
+>   4.67 and the run's own floor at 9.5 %: no effect, reverted.
+> - **The pump is starved, not busy.** A saturated lane's `mhd window` line:
+>   **5 297 passes/s carrying 31.5 datagrams each**, with `flush` 16 % of the
+>   second, `gap` 3.5 %, `yield` 3.3 %, `record` 0.4 % — a quarter of the
+>   interval accounted for. No thread in either process exceeded **0.82 cores**
+>   over the whole run; the busiest *process* peaked at 5.9 of the host's 20.
+> - **The device drain is not the cap either.** `DRAIN_BATCH` 32 → 128 with a
+>   256 KiB byte bound read **4.99 against 4.99** for its own A/A twin. The
+>   old-binary arm of that run scattered 1.05–4.47, which is why the raw pair's
+>   +81 % is not a claim; reverted.
+> - **Nor is the TUN queue depth.** `txqueuelen` 60 against 1 000 read **4.80
+>   against 4.75**, inside that run's 6.8 % floor.
+> - **What the visitor's own TCP says.** In L4 the bulk flow is **rwnd-limited
+>   95 %** of the time by a **43–50 KB** receive window over a **0.14–0.38 ms**
+>   round trip; in L3 it is not rwnd-limited at all (6 MB of send window) but
+>   pays a **3.6 ms** round trip against the 1.4 ms a lane's own estimator
+>   reports for the tunnel, and its per-stream rate is **1.10 against 1.60
+>   Gbit/s**. The extra is not a queue of ours: a sixty-packet TUN queue reads
+>   the same as a thousand, the hub drops nothing, and the pumps are idle — it
+>   is the two device crossings and the tunnel traversal in each direction,
+>   which is what carrying a packet instead of terminating a flow costs.
+> - **The plain statement, and where it points.** On a workload whose flows are
+>   window-limited — this one, in both arms, against a control arm that reads
+>   47–52 Gbit/s — a claim's throughput is *the visitor's window ÷ the round trip
+>   the path exposes*, and L3 exposes the tunnel's round trip where L4 hides it
+>   behind a local termination: 3.6 ms against 0.14 ms. Lane count, window
+>   ceiling, drain width and queue depth are all downstream of that, which is why
+>   seven changes to them — four allocator variants and these three — all read
+>   inside their run's noise. Nothing on the claim's side can move it, because
+>   the traffic is not waiting on our queues. The candidates that remain are
+>   architectural and are release decisions: hide the round trip the way the
+>   forwarding path does, or give a claim enough lanes that more flows are in
+>   flight at once.
+> - **The lane count is the one lever that exists, and it is worth about a
+>   third.** `pool_cap=20` — four lanes a claim instead of two — read **5.89
+>   against 4.58** in the same run (its A/A twin 4.46), with the four-lane arm's
+>   two rounds at **3.91 and 7.88**: a two-fold spread, so +29 % is directional
+>   and not a claim. The interactive p99 did not move (1.65 against 1.73/1.54).
+>   It costs a second socket, handshake and stream set per claim, and it still
+>   does not reach the four-tunnel forwarding pool's 9.05 — which is the shape of
+>   the thing: a claim cannot be given more lanes than its visitor's flows have
+>   bytes in flight for.
+
+> **The l3 stall: one lost packet costs a two-minute stage (2026-12-05).**
+> The release gate flagged two `l3` cells of the v1.0.0 record as carrying no
+> throughput. Reproduced in a focused profile rather than argued from a
+> two-day-old record (`l3-stall`: clean 30 s, `loss5@tunnel` 120 s,
+> `udp_throttled@tunnel` 120 s, clean 30 s; 441 s a run):
+> - **`loss5@tunnel` carries 0.0001 Gbit/s against 4.22 clean**, and the wire
+>   confirms it — 1.7 MB across the stage against 16.9 GB in the clean one. The
+>   v1.0.0 record's `iperf3 error: unable to receive results:` is the same stall
+>   seen from iperf3's side.
+> - The chain, from both ends' logs of one run:
+>   1. `+1.2 s` **client**: `mhd reader parked with bytes held stream=1 held=148
+>      hole=Some((59045, 59045, 1, Some(59243)))` — the reader is waiting for one
+>      missing range and holds the bytes behind it.
+>   2. `+1.6 s` onwards **server**: 1 006 `mhd stream writer parked`, 1 001
+>      `mhd stream writer was …`, 252 `mhd stalled: bytes waiting` — the sender
+>      has data and nowhere to put it.
+>   3. `+20 s` and `+30 s` **server**: `mhd lane declared dead: the peer has been
+>      silent id=… silent_ms=20006` (then 20 007) — the lanes are ended by
+>      `DEAD_AFTER` (20 s), not by the retransmission count, because **both ends
+>      went completely quiet**.
+>   4. `+36.9 s` **client**: `Data carrier … switched from mhd to tcp (every lane
+>      of this claim is fed and none of them hears back)` — and the stage still
+>      does not recover: clean#2 after it reads 2.10 against 4.69 for the clean
+>      stage before.
+> - **So the defect is not the loss, it is what one loss does**: a hole parks the
+>   reader, the writer stalls behind the same flow-control window, neither side
+>   sends, and the retransmission that would fill the hole never reaches the
+>   path.
+> - **What the stall reporter says, and what it rules out.** Its own fields from
+>   the server, 100 s into the stall: `unsent_ms=100163`,
+>   `worst_stream_unsent=13410`, `credit_blocked=false`, `unacked_ms=0`,
+>   `worst_repair_at=0`, `worst_repair_len=0`, with the *receiver* holding a gap
+>   (`recv_below=14572`, `recv_largest=33950`). Unsent bytes and no credit
+>   block means the writer is not waiting on the peer's window; nothing
+>   unacknowledged means the timer has no record to expire; and no repair
+>   scheduled means the one mechanism that could re-open the hole is idle.
+>   **Ruled out by reading:** the parked writer does register its waker
+>   (`lane.rs:538`), and `wake_writers` has eight call sites in `pump.rs`, so
+>   this is not a lost wakeup on the write side.
+> - **Three attempts, none of which fixed it (AGENTS §9 — stopping to ask).**
+>   1. `arm()` disarmed the timer whenever `live == 0`, which is the state every
+>      record of a stalled flight reaches once declared lost: the clock that
+>      could re-declare a repair lost stopped. It now keeps a clock while any
+>      record is left, armed from the oldest lost one, and a firing that can
+>      only reach already-lost records no longer counts towards `DEAD_LINK` —
+>      the first version did count it, and the dead-link rule then killed the
+>      lane outright on *both* tunnel stages. Pinned by
+>      `a_flight_of_lost_records_keeps_its_timer`; the mhd suite (133) passes.
+>   2. **The stall is unchanged**: `l3-stall` still reads 0.0001 Gbit/s at
+>      `loss5@tunnel` (clean 4.57), so that was a real but different defect.
+>   3. The remaining suspect is the **buffer ceiling**, not the recovery table:
+>      `held = MAX_BUFFERED - buffered` reaches zero, and `buffered` moves only
+>      when an acknowledgement advances the stream's frontier — so a peer parked
+>      on a hole freezes the writer for ever. Why no repair fills that hole is
+>      still unexplained.
+> - **The two numbers, printed, and what they rule out.** `log_stall` now carries
+>   `buffer_left`, `worst_base`, `worst_handed_over`, `worst_covering`,
+>   `worst_tracked`, `worst_covering_number`, `worst_repaired` and
+>   `worst_repairs_pending` (all of them were already computed on
+>   `WorstStream`; only the line omitted them). From the stall:
+>   `buffer_left=33529494` — **the buffer ceiling is not the cause**, 33 MB of it
+>   were free; `worst_covering=1`, `worst_tracked=1` — the frozen frontier has a
+>   record under it; `worst_repairs_pending=0`, `worst_repair_at=0` — nothing is
+>   queued to re-send; `worst_stream_unsent=24938` and `unsent_ms` climbing.
+> - **The age gate is ruled out too, in milliseconds instead of bench minutes.**
+>   The hypothesis was that `Conn::write`'s fourth bound (`oldest_data_age >=
+>   current_rto`) refuses a writer on a long-haul path whose RTT estimate sits
+>   near the floor. The module's own `Link` harness can set the delay, so the
+>   question cost a unit test rather than a run:
+>   `a_bulk_stream_keeps_moving_across_a_lossy_long_haul_path` drives a 256 KiB
+>   bulk stream over 650 ms each way with one datagram in twenty dropped, steps
+>   ten simulated seconds, and **delivers more than half** — no stall. So the
+>   mhd ARQ is not where this is, at least not under the conditions the harness
+>   can express, and four hypotheses have now been wrong.
+> - **Found and fixed: the rebuild that never happened.** `move_and_rebuild`
+>   switched the endpoint's carrier and then asked `hopeless()` for the claim to
+>   rebuild; `hopeless` additionally requires `LANE_RESTART_AFTER` **dial
+>   attempts**, and a lane that is alive-but-silent never makes one — it does not
+>   fail to dial, it stops answering. The switch therefore went out and the
+>   claim's data plane was never rebuilt: dead for the rest of the stage, which is
+>   exactly what the 120 s of silence showed. A carrier move now authorises the
+>   rebuild itself (the one-rebuild-per-move guard still applies, so it cannot
+>   loop). Measured on `l3-stall`:
+>   | stage | before | after |
+>   |---|---|---|
+>   | `loss5@tunnel` | 0.0001 Gbit/s | **0.0241** |
+>   | `udp_throttled@tunnel` | 1.79 | **7.89** (clean 4.77) |
+>   | clean | 4.75-4.77 | 4.77 |
+>   The client now logs `every lane is fed and silent; moving the endpoint to Tcp
+>   (true) and rebuilding` at **+0.2 s** and `Service 1: data plane rebuilt` at
+>   **+0.7 s**.
+> - **A second stall is still there.** From **+92 s** of the same stage a lane
+>   stalls with the same signature the first one had (`unsent_ms` climbing 431 →
+>   34 020, `unacked_ms=0`, `credit_blocked=false`), so the rebuild fix is real
+>   and the underlying stall is a separate defect that the stage now reaches
+>   later. `loss5@tunnel` at 0.0241 against 4.77 clean is 200x short, so the cell
+>   is not green yet.
+> - **The cell's real shape, against the control.** The v1.0.0 record's own
+>   `loss5@tunnel` row for every arm:
+>   | arm | `throughput_gbps` | p99 RTT |
+>   |---|---|---|
+>   | control (no tool) | **1.2204** | 1 457 ms |
+>   | molehill (L4) | 0.382 | 1 048 ms |
+>   | l3 | **None** | 1 025 ms |
+>   So the *path* carries 1.22 Gbit/s at this condition — a quarter of the clean
+>   stage's 47.4 — and the L4 arm gets 31 % of it, while the L3 arm produced
+>   **no sample at all**. **A correction to an earlier claim in this entry**: "L3
+>   is 6-20x below L4" came from comparing this session's `l3` runs against the
+>   *record's* L4 number, which is a cross-run comparison (AGENTS §10 forbids
+>   exactly that). The record's own comparable cells give the real ratio:
+>   | cell | control | L4 | L3 | L3/L4 |
+>   |---|---|---|---|---|
+>   | `clean` | 47.41 | 8.62 | 5.22 | **0.61** |
+>   | `loss1@tunnel` | 15.72 | 6.19 | 2.72 | **0.44** |
+>   | `rate100_shallow@tunnel` | 0.094 | 0.093 | 0.088 | **0.95** |
+>   | `loss5@tunnel` | 1.22 | 0.382 | — | no sample |
+>   | `udp_throttled@tunnel` | 63.61 | 11.21 | — | no sample |
+>   So L3 runs at **0.44-0.95 of L4** where both have a sample — up to 2.3x
+>   slower, not an order of magnitude — and the real defect is the two cells
+>   with **no sample at all**.
+> - **And the stall is intermittent, not deterministic**: one run of the same
+>   profile carried 0.0207 Gbit/s with **no stall line at all** in either
+>   daemon's log, so a low number here is not the same event as the deadlock.
+> - **A third attempt, settled by a within-run A/B and reverted.** The rescue now
+>   asked the **connection** whether it was making progress (consecutive
+>   `poll_transmit` passes that built no packet) instead of asking the queue
+>   whether it moved — which is what made the first two attempts regress, since a
+>   repair waiting behind fresh data does not move either. `--binary-b 29458e7`,
+>   one `l3-stall` run, both arms in the same run:
+>   | arm | clean | `loss5@tunnel` | `udp_throttled` | clean#2 |
+>   |---|---|---|---|---|
+>   | with `idle_builds` | 4.565 | **no sample** | 11.10 | 20.71 |
+>   | without it | 4.452 | 0.0097 | 17.82 | 3.21 |
+>   One stage better, two worse, one level — and no sample on the cell it was
+>   written for. Reverted in `0f33819`. Five single-arm runs had suggested
+>   0.0056-0.0636 with no way to tell signal from scatter; the A/B settled it in
+>   one run, which is the method working as §10 intends.
+> - **The noise floor of `l3-stall`, measured as an A/A, and what it means for
+>   every number in this entry.** `9608aa0` (the reverted HEAD) and `29458e7`
+>   are the *same behaviour*, so two repetitions of `--binary-b` between them are
+>   an A/A pair — the run's own noise floor, which §10's `--aa` exists to
+>   establish:
+>   | run | arm | clean | `loss5@tunnel` | `udp_throttled` | clean#2 |
+>   |---|---|---|---|---|---|
+>   | 1 | l3 | 4.389 | 0.0162 | 11.55 | 10.77 |
+>   | 1 | l3~b | 4.589 | 0.0301 | 10.94 | 21.18 |
+>   | 2 | l3 | 4.769 | 0.0064 | 19.27 | 20.97 |
+>   | 2 | l3~b | 3.862 | 0.0040 | 16.45 | 18.75 |
+>   A third repetition (`rep3`: `l3` 3.792 / 0.0075 / 19.73 / 20.44,
+>   `l3~b` 4.775 / 0.0163 / 16.92 / 17.69) makes it six samples of one
+>   behaviour: clean **1.26x**, **`loss5@tunnel` 7.5x**,
+>   `udp_throttled` **1.80x**, clean#2 **1.97x**.
+>   **And all six produced a number**: no `None` at `loss5@tunnel` in any of the
+>   six, so with these binaries the no-sample outcome did not occur at n=6 — the
+>   categorical question goal (1) needs is therefore measurable, and its baseline
+>   starts at 0/6 rather than at "sometimes".
+>   **Consequence, and it invalidates a habit this entry fell into**: this profile
+>   cannot rank throughput at n=1 — a 7.5x spread inside one behaviour is larger
+>   than any change measured here. It answers a **categorical** question only:
+>   did the cell produce a sample, and did the lane stall. Goal (1) therefore has
+>   to be stated that way — the *rate* of no-sample/stall over N repetitions —
+>   and every throughput figure in this entry that came from a single run of this
+>   profile is context, not evidence.
+>   Note also that `clean#2` differs ~2x between arms of the same run, which says
+>   the previous stage's residual state carries into the next one.
+> - **Two attempts at that guard, both regressions, both reverted.**
+>   1. "A repair went out within a round trip" (`repair_at`): the clean stage fell
+>      4.77 → 0.99 Gbit/s, because a repair waiting its turn behind fresh data is
+>      not a stall.
+>   2. "The queue head has advanced" (`repair_head` + `STALL_REPAIR_STALE_POLLS`,
+>      64 polls): worse — `loss5@tunnel` produced **no sample at all**,
+>      `client timed out after 286s (harness bound)`, which is *the v1.0.0
+>      record's own signature* for the other cell. So that failure mode is
+>      reproducible, and a rescue that fires without the queue's permission turns
+>      the stall into a total one.
+>   Both were reverted before commit; the tree is at `99dd80c`.
+> - **The obvious fix for it is a regression, measured and reverted.** The rescue
+>   guard now says "another path covers this" whenever a repair is *queued*;
+>   the natural change is to require that a repair went out within a round trip,
+>   which is what `state.repair_at` holds. Tried it: the **clean stage fell from
+>   4.77 to 0.99 Gbit/s** — a repair that is merely waiting its turn behind fresh
+>   data is not a stall, and the rescue then queues a second copy of it. Reverted
+>   uncommitted; the stall is still the thing to fix, and the guard needs to
+>   distinguish "queued and about to go" from "queued and never sends", which
+>   `repair_at` alone cannot.
+> - **The later stages reading *above* the clean stage is not an artifact**, and
+>   it is worth stating because it looks like one: `udp_throttled` polices only
+>   UDP, so a claim that has moved to TCP (which the rebuild fix now lets it do)
+>   is on an unpoliced path and measured **18.0 Gbit/s** against the clean
+>   stage's 4.5 on mhd — loopback's own rate. iperf3's meta agrees
+>   (`exit=0`, `wall_s=122.01` for `secs=120.0`). The same comparison is why
+>   `udp_throttled` kept "not reproducing as a stall": after the fix the claim
+>   leaves mhd inside the stage.
+> - **`loss5@tunnel` is still 70-190x short** (0.024-0.064 Gbit/s against 4.5-4.8
+>   clean), so that cell is the one still open.
+> - **The second stall, named from the fields (no extra run needed).** One stall
+>   line from the same stage carries everything:
+>   `worst_repair_at=90775 worst_repair_len=1341 worst_repairs_pending=1` — a
+>   repair **is queued** — against `flight_oldest=0 flight_newest=0` (nothing in
+>   flight, so it was never sent), `worst_covering=0 worst_tracked=0` (no record
+>   covers the frontier), `buffer_left=33541022` (the buffer ceiling is not it)
+>   and `credit_blocked=false`.
+> - **And the two rules that wedge it**, straight from the code:
+>   `Repair` never reaches the wire, and the rescue that exists for exactly this
+>   state refuses to fire — `repair_stalled_prefixes` returns early on
+>   `if state.send.has_repair() { continue; }`, on the documented assumption that
+>   "a stream whose repair queue is not empty has another path covering it".
+>   Here that assumption is false: the queue is not empty **and** nothing is
+>   sending it, so the stream is covered by neither. The rescue should ask
+>   whether the queued repair has actually gone out within a round trip, not
+>   merely whether one is queued.
+> - **Where that points next: the claim, not the carrier.** The `l3` arm is
+>   L3-specific — the same `loss5@tunnel` cell carried throughput on the L4 arm,
+>   which the gate would otherwise have flagged too — and the client's only line
+>   in the stalled stage is the *lane policy* switching carrier ("every lane of
+>   this claim is fed and none of them hears back") with **no lane creation, no
+>   lane end and no lending in the whole 120 s**. After it switched it did not
+>   recover either. That is the claim's lane bookkeeping (`transparent` +
+>   `Lane allocator`), not mhd's recovery table, and it is where the next
+>   instrument belongs.
+> - **And a correction to the pairing**: the client's parked reader waits at
+>   `offset=59045`, while the stalling writer's lane has `base=10543885640` —
+>   **two different lanes**. Every earlier reading that treated the parked reader
+>   and the stalled writer as two ends of one lane was wrong. The next
+>   instrument is per lane, not per connection: for the lane that carries the
+>   bulk stream, print the writer's base against the *peer's* frontier for the
+>   same stream, so "the peer waits for bytes this end has already retired" and
+>   "the peer waits for bytes this end never sent" are no longer the same line.
+> - **`udp_throttled@tunnel` did not reproduce as a stall**: 1.27-1.84 Gbit/s in
+>   the diagnosis runs against 4.22 clean, no lane deaths, one mid-frame claim
+>   channel failure. The record's 286 s timeout there is not yet explained by
+>   this chain.
+
+> **The rate rule: the instrument detects, the scheduler loses (2026-12-05).**
+> The first scheduler built on the new instrument — `MOLEHILL_TUNNEL_RATE_RULE`,
+> off by default — compares a pool's finished-streams-per-window against its own
+> recent best (a fifth below, three windows running, moves the endpoint to TCP).
+> A/B on `chatty-shaped`, two runs an arm:
+> | arm | policed stage, `churn_per_s` |
+> |---|---|
+> | death rule on (default) | **215.00, 214.98** |
+> | both rules off | 163.65, 187.67 |
+> | rate rule on, death rule off | 170.20, 188.07 |
+> It **fires** — `switched from mhd to tcp (it finished 123 streams in a window
+> against its own 235 a moment before)` — and it still loses the stage, because
+> its verdict needs three windows of rate while a death is immediate evidence;
+> the pool spends those seconds dying and repairing (18 and 4 mhd handshakes,
+> against 0 for the death rule). So it stays a measurement arm.
+> **One real bug came out of the A/B**, which is the reason to run arms rather
+> than argue: the rate was first read as the sum of the tunnels' own counters,
+> and those are per tunnel — a repair resets one, the pool's total goes
+> backwards, and on a path losing eight tunnels every window read as zero. The
+> counter is pool-level now (`PoolShared::done_streams`), so a repair cannot
+> reset it.
+
+> **The stream-outcome instrument: the rate works, the latency does not
+> (2026-12-05).** Answering "is the carrier good enough" needed an instrument
+> both carriers can produce, because mhd's counters describe only mhd, a TCP
+> tunnel's retransmits stay in the kernel, and least-loaded placement equalises
+> carried bytes. The pool's once-a-second line already carried `returned` /
+> `held_mean_ms` / `held_max_ms` — how many streams ended and how long they were
+> held — and nothing read it; every cell's `carrier` evidence now carries it as
+> `stream_ms`, with the rate derived per second of the window.
+> Validated by forcing one carrier per run on `chatty-shaped` (1 428/s policer,
+> 215 connections/s):
+> - **mhd**: 234.7 streams/s clean, **176.0** under the policer, 216.4 in the
+>   clean stage after it. TCP: 234.8, **235.0**, 235.0 — the policer does not
+>   touch it.
+> - **The hold time does not see it**: mhd's mean went 0.872 → **0.819** ms under
+>   the same policer. A dropped datagram is re-sent, so a connection is not
+>   slower — fewer finish. On the harsher `udp_starved` policer the mean *does*
+>   move (0.914 → 2.039 ms, worst 5.35 s), so the two answer different questions.
+> - **The scheduler does not use it yet, and cannot use it this way.** A pool
+>   rides one carrier, so there is no second carrier's rate to compare against;
+>   what the rate makes possible is a **self-baseline** (this endpoint's own best
+>   rate, remembered across a switch) or a cross-carrier memory. Either is a
+>   scheduling change that needs its own A/B, which is the next step.
+> - `MOLEHILL_POOL_STATS=1` is required for the line, so the two runs that
+>   produce these numbers set it.
+
+> **The carrier decision already survives reconnects; a drift threshold is
+> unit-tested, not measured (2026-12-05).** Two follow-ups were planned against
+> the "it only knows mhd is broken, not that TCP is better" gap.
+> - **Persistence was not needed.** `CarrierChoice` lives on `ClientSession`,
+>   whose `drive()` reconnects inside a `loop` around `self.run()` — so a dropped
+>   control session keeps everything learned. Only a process restart loses it,
+>   and that costs one bounded 2 s attempt. A disk cache would add path,
+>   permission and staleness risk for a cost a daemon does not pay; it was not
+>   built.
+> - **A drift threshold was added and could not be exercised.** Three deaths in
+>   two minutes is the same verdict as two in thirty, for a path that loses one
+>   tunnel every forty seconds. Replaying every policed run measured so far
+>   through both windows (trailing, as the code counts them) shows the burst
+>   firing first in six of eight stages and at the same instant in the other
+>   two: on this bench the deaths arrive in bursts, so **the drift branch has
+>   never fired in a run**. It is unit-tested
+>   (`a_carrier_that_kills_one_tunnel_every_forty_seconds_loses_the_endpoint`)
+>   and it is honest to say it covers a shape the model cannot currently
+>   produce, not one it has measured.
+> - **The real blocker for "TCP is better" is that TCP's quality is invisible.**
+>   The client sees mhd's re-sent share, delivery ratio and tunnel deaths because
+>   the ARQ and the session are ours; a TCP tunnel's retransmits stay in the
+>   kernel. The only cross-carrier comparison the product can make is **carried
+>   bytes per tunnel**, which is why the probe has to hand a tunnel over and why
+>   least-loaded placement cannot substitute for it (placement equalises bytes,
+>   which destroys the signal). A continuous comparison therefore needs a new
+>   instrument — an end-to-end outcome per carrier, at the service level — not a
+>   cheaper probe.
+
+> **A port free for TCP is not free for UDP (2026-12-05).** The Windows leg of
+> CI failed `a_generated_keypair_carries_traffic`: the server bound its control
+> port for TCP and then mhd's data listener on the *same* number for UDP died
+> with `WSAEACCES` ("an attempt was made to access a socket in a way forbidden
+> by its access permissions"), so the service was never registered and the ping
+> timed out. Windows reserves whole ranges of UDP ports for Hyper-V/WinNAT, and
+> the test suite's helpers asked the OS for a TCP port alone. `tests/common`'s
+> `ports` module asks for both protocols now and holds both until the caller
+> drops them; the four copies of the old helper are gone. **The order is the
+> fix, not the check**: asking TCP for an ephemeral port and then binding UDP on
+> it failed 64 candidates in a row on that runner — the TCP ephemeral range and
+> the UDP-excluded range overlap almost entirely there — so the number now comes
+> from the *UDP* allocator (which skips the excluded ranges) and TCP is asked
+> for the same one afterwards. The product side of
+> the same fact — an operator whose control port lands in a Windows excluded
+> range cannot run mhd on it — reports it as a registration failure, which is
+> what it is.
+
+> **A stranded leg is repeated, not excused (2026-12-05).** GitHub's arm64
+> macOS pool cancelled every queued job through US business hours on 2026-12-04
+> — about ten attempts, each ending with no runner and zero steps, so the job
+> never ran and nothing inside it could retry — while the Intel pool ran every
+> time; off-peak the same leg passed in minutes (21/21). Two designs were
+> rejected before the third: `continue-on-error` (it weakens a gate to hide a
+> platform problem) and cross-building on Intel instead (it stops testing on
+> arm64 hardware to avoid testing on arm64 hardware). What ships is the
+> mechanism the failure actually needs — **repeat the attempt that produced no
+> result**: the leg is its own job in `ci.yml` and `release.yml`, and a
+> `macos-arm64-retry` job runs when `needs.macos-arm64.result == 'cancelled'`,
+> and both attempts call one composite action
+> (`.github/actions/macos-arm64`) so the repeat cannot drift; a YAML anchor on
+> `steps` was the first attempt and actionlint rejects it ("steps section must
+> be sequence node but got alias node with an empty tag"), which a workflow
+> parser is free to do. A leg
+> that ran and failed is still one red run with its own log; it is never
+> retried. In the release the same pair feeds an `every artifact built` gate
+> that the three publishing jobs depend on, so a partial build publishes
+> nothing. What is verified: `d78520e`'s CI ran green with the new shape
+> (21 jobs, the arm64 leg through the composite action including the suite and
+> the smoke test, and `macos-arm64-retry` correctly *skipped* because the first
+> attempt succeeded); actionlint reports nothing new on either workflow; and the
+> release gate's shell was run against every combination of matrix/macOS/retry
+> results. What is not: the retry *firing*, which needs a stranding, and
+> `release.yml` executing at all, which needs a tag — both stay until they
+> happen.
+
+> **The carrier-policy validation, started 2026-12-04.** The harness half:
+>
+> - **A record could not say which carrier carried a cell.** A staged or
+>   capacity cell's evidence now carries `carrier`: the endpoint's carrier at
+>   both edges of the window, the L4 pool's size per carrier, and the fallback,
+>   switch, reachability and rebuild events the client logged inside it.
+>   `meta.molehill_switches` records every `MOLEHILL_*` variable a run carried;
+>   it listed nine by name and omitted `MOLEHILL_TUNNEL_CARRIER_RULE`.
+> - **`just bench gate` did not notice a stage with no bulk.** The bulk-spine
+>   check does: a stage that declared bulk streams and carries no throughput
+>   sample fails for a subject or control arm, and is a finding for a peer. The
+>   v1.0.0 record fails it on `l3` `loss5@tunnel` and `udp_throttled@tunnel` —
+>   the arm's bulk never started, and the record was green.
+> - **What the v1.0.0 run's own logs show** (`~/tmp/bench-20261203-080101`,
+>   still on disk): the L4 arm fell back once, at `udp_blocked@tunnel`, and
+>   never logged a return; the L3 arm switched mhd → tcp on quality evidence
+>   during visitor-side `rtt100`, gave a drain up after 30 s, was rebuilt
+>   24 minutes later and returned to mhd on a reachability event, and its
+>   `udp_blocked@tunnel` fallback printed no INFO line at all.
+> - **Fixed with it:** the fallback and the switch no longer share one
+>   `RepeatNotice`, and a pool's mhd dial reports success to the endpoint's
+>   choice the way its failures already did.
+> - **Open, and why the pool's carrier rule stays off until it is measured:**
+>   after a fallback a pinned L4 pool repairs on the carrier the endpoint
+>   chose, so the 60 s re-probe the carrier module documents happens when a
+>   pool is *established*, not when it is repaired; and a quality switch is
+>   undone by the next reachability event after its 120 s hold. Both are
+>   strategy changes and wait for the A/B.
+> - **Measured, 2026-12-04 (`~/tmp/rule-{off,on,tcp,mhd}.json`, `police` at
+>   scale 2, revision `be41f46`): the pool's carrier rule did not fire once.**
+>   With `MOLEHILL_TUNNEL_CARRIER_RULE=1` the record is the rule-off record
+>   without a single suspicion, probe or move. The reason is structural: the
+>   class policy sends a bulk service to the TCP pool and never moves a running
+>   stream, so the mhd tunnels carry only conversational services; the model's
+>   conversational traffic is ~7 KiB/s (64-byte pings at 20/s, churn at 16/s,
+>   64-byte datagrams at 50/s) against a suspicion floor of 64 KiB/s per tunnel
+>   and a probe floor of 8192 B/s; and at that volume the 10 000 packets/s
+>   policer never bites, so the re-sent share stays near zero.
+>   Reference points on the same three stages (Gbit/s, the control's in
+>   brackets): forced TCP 14.4 / 14.4 / 14.8 (112.7 / 93.6 / 112.2); `auto`
+>   7.6 / 12.5 / 15.7 (110.5 / 130.4 / 119.1); rule on 7.8 / 15.3 / 15.7
+>   (105.0 / 110.7 / 103.8); forced mhd 8.8 / 3.2 / no sample (114.3 / 124.7 /
+>   100.1) — three of four bulk streams carried nothing under the policer, and
+>   the next clean stage's bulk run could not finish. The class policy, not the
+>   rule, is what keeps bulk off a starved carrier.
+> - **Why it could not fire, found on the `chatty` workload (2026-12-04):** the
+>   server never reported a tunnel's health. `spawn_tunnel_health_reporter` was
+>   only ever called from `upgrade_to_tunnel`, whose only caller is the TCP
+>   tunnel path passing `health: None` — so no tunnel, TCP or mhd, ever got a
+>   `TunnelHealth` frame, `peer_handed` read zero everywhere, and both halves of
+>   the rule (which require 64 KiB handed in the window) were unreachable. Fixed
+>   in `fix(mhd): report a lane's health…`: an mhd lane spawns the reporter on
+>   its first stream, its streams count what the server hands them, and the
+>   frame's counters are deltas (cumulative `u32` byte counts saturated in
+>   seconds on a busy lane). Measured after the fix: `handed` 1.2 MB/s per loaded
+>   tunnel; still no suspicion, because at 1 000 packets/s the policer kills
+>   lanes within seconds instead of leaving a loaded tunnel re-sending.
+> - **With the evidence arriving, the rule fires — and cannot finish (measured
+>   2026-12-04, `chatty` at 1 250 packets/s, rule on).** The starved stage's
+>   loaded tunnel read 427 KiB handed, **16 % re-sent, 81 % delivered**; the
+>   suspicion started a probe (`probing the other carrier with one tunnel
+>   probe="tcp"`), which drains one tunnel and dials its replacement. Under the
+>   policer the drained tunnel died, the ordinary repair refilled the pool on
+>   **mhd** (the endpoint's choice had not moved), the handover was abandoned,
+>   and the pool stayed on a carrier whose lanes were dying every few seconds:
+>   the stage carried 41 connections/s against 200, and the *clean* stage after
+>   it carried **0.2 with a 100 % error rate**. The same condition with the rule
+>   inert fell back to TCP on a failed repair dial and stayed healthy — so on
+>   this path the fallback is what saves the pool, and whether it fires is a
+>   repair dial failing.
+> - **What the rule needs, in the order the measurements put it.** (1) A
+>   confirmed losing verdict must move the *endpoint's choice*, so every later
+>   repair dials the other carrier — the fallback's own mechanism, on evidence
+>   instead of on a failed dial — rather than depend on a handover the condition
+>   which armed the suspicion cannot let complete; the documentation already
+>   says a tunnel that stops delivering moves immediately, and the code probes
+>   first. (2) A probe that routes *every* new stream to its tunnel compares
+>   placement, not carriers, on short-lived traffic: the incumbents drain and
+>   any probe reads "materially more". (3) The re-sent share alone starts a
+>   probe even when delivery is fine; a tunnel that is both re-sending and
+>   delivering less than it was handed is losing, whatever the 60 % floor.
+>   (4) A move never comes back: a TCP pool has no signal to probe mhd with.
+> - **Redesigned and re-measured (2026-12-04).** A confirmed losing verdict —
+>   stopped, or fighting and losing (≥ 4 % re-sent *and* < 90 % delivered) —
+>   moves the endpoint's choice and hands the convicted tunnel over, with no
+>   probe first; a probe is placed like any other tunnel. Unit tests cover the
+>   degraded verdict, the flip and the placement. Four runs
+>   (`~/tmp/c2-{p,l}-{off,on}.json`):
+>   - **policed**: both runs fell back to TCP on a failed repair dial within
+>     seconds and carried 192 / 200 connections/s; the rule never confirmed a
+>     verdict first. Its best case here is the one the fallback already covers.
+>   - **lossy (5 % on the tunnel leg)**: the short-connection load collapses on
+>     mhd with the rule off *and* on — 0.36 / 0.34 connections/s, a 2.8 s median
+>     setup — because the verdicts need 64 KiB/s handed per tunnel and a load
+>     that stalls has none. The lever there is the carrier's own stream open
+>     under loss, not a carrier rule.
+>   **So the rule stays off.** Nothing in these runs shows it improving a cell;
+>   what they show is where the problem is (mhd's short-connection behaviour
+>   under loss, and a fallback that depends on a dial failing).
+> - **So the default stays off, and what is left is a design question.** The
+>   three shapes the rule could meet each fail it differently: chatty TCP is
+>   under the suspicion floor, bulk is on TCP by class, and a long-lived UDP
+>   flow gives a probe no new stream to carry (inconclusive for its budget, then
+>   a ten-minute backoff). A workload that separates rule-on from rule-off needs
+>   conversational volume *and* a stream of new connections at a rate the
+>   policer bites — a method revision nobody has written yet.
+
 > **§4.534 (the bench 定型: coverage lands on the leg each class happens on, a claim discipline, a revision rule).**
 > **Why.** The release schedule was eight stages, all imposed on the visitor's connection — the leg **no tool owns** — so every
 > shaped cell tied and a release run could compare arms only on a clean path. The product's own feedback channel therefore could
@@ -1381,33 +2299,1644 @@ the tool on the first run that sees one.
 **Pass**: a run with `wedge_count > 0` whose silences carry large `late_ms` (the probe) or near-zero (the tool) —
 either answer closes the question. **Rollback**: none to make; nothing was changed for this.
 
-### C. On a clean path the kernel carrier beats mhd on **both** axes, and the policy pays 6.7× the tail for a benefit it only gets under loss
+### C. The carrier choice is a throughput/**:tail:** trade, measured as a pair — and the policy costs 19 % without buying any of it
 
-**Symptom**: the same mixed cell (`cost`, bulk spine + interactive + churn + UDP, `clean`), one carrier per run:
+**Paired measurement (2026-12-06)**, three arms in one `stage`/`cost` run, one
+binary, two of them pinned only by `MOLEHILL_DATA_CARRIER`:
 
-| carrier | p99 | p50 | throughput | CPU |
+| arm | throughput | interactive p99 | CPU per carried Gbit |
+|---|---|---|---|
+| kernel carrier, pinned | **15.11 Gbit/s** | 16.91 ms (9.52–24.29) | **0.594 s** |
+| mhd, pinned | 9.20 | 5.16 ms | 0.880 |
+| the product's default | 7.46 | **2.02 ms** | 0.911 |
+
+So the kernel carrier carries **1.6×** what mhd does for two thirds of the CPU —
+and pays for it in the tail, by a factor of three and with four times the spread.
+An earlier pair measured the same shape (13.99 against 7.66, tails level at 4.00
+and 3.91 ms), which is the honest description of this cell: **the tail is noisy
+and the kernel carrier's is the worse and wilder of the two while its throughput
+is reliably the larger**. The project's priority order is latency first
+(`src/main.rs`), so mhd stays the default and the kernel carrier stays what the
+policy moves *to*.
+
+**Two changes were tried and reverted, both measured**: making a claim's lanes
+start on the kernel carrier (clean 5.16 against 4.44 Gbit/s, but the 5-round
+`cost` cell read 4.52 against 4.89 — no gain, and the tail went the wrong way),
+and arming the claim's own carrier rule on delivered rate with a one-shot probe
+(4.61 against 4.67) plus a whole-claim move (4.25 against 4.78, −11 %), and a
+forced drain so a busy lane could end at all (the lossy cell collapsed to 0.0009
+Gbit/s against 6.87 — draining a claim's lanes mid-loss tears down the data plane
+it needs). The lesson is the same in each: on this path the carrier is settled at
+startup, and every later move pays a burst, a re-dial and a reorder.
+
+**What did change**: the pool's suspicion rule no longer *pays* for a probe it
+cannot use. It used to probe on a re-send share alone, and a share fires on a
+clean-but-busy path as readily as on a lossy one; a probe splits a tunnel off the
+pool for up to thirty seconds. It now needs a **delivery deficit** as well
+(`carrier_rule_starved`, `CARRIER_RULE_PROBE_DELIVERY_PCT` 99 %: a healthy path
+delivers what the peer handed it however much it re-sends). Measured on the clean
+cell with the rule's switch on, this is neutral (7.66 against 7.63) — because the
+rule is off in the default configuration — and it is the guard that keeps a
+comparison from costing the throughput it exists to defend.
+
+**The 19 % was drift, measured.** That gap was the next thing to chase, and it
+dissolved: the same default arm read **8.33** in a diagnostic run and **8.92**
+over four rounds against a pinned-mhd arm's 9.20, while the run's own A/A twin
+(one binary, both arms) read **8.92 against 8.76** — two per cent apart — over
+rounds that scattered 6.57 to 9.31. So a pool cell's *per-round* scatter is about
+±20 % and the policy's cost is inside it. The heavy spare tunnels the mix dials
+(`tunnels=2/0/0/mhd, 2/0/1/mhd, 1/0/0/mhd, 2/0/0/mhd, 0/0/0/tcp, 0/0/0/tcp`) do
+carry no streams, and they still cost nothing a cell this size can see.
+
+**And the reason the policy flees mhd on a lossy path is a carrier defect, not
+a preference.** Pinned to mhd, the `loss1@tunnel` cell carries **0.046 Gbit/s**
+(two rounds: 0.012 and 0.081) where the kernel carrier carries 5.88 — reproducible,
+three times over. The daemons' own lines name the shape: **5 125** `mhd reader
+parked with bytes held` and **5 864** `mhd pump built nothing while bytes were
+queued` in one stage, with lanes reading 13 KB of window, **nothing in flight**
+and up to **1.7 MiB buffered** for the whole 120 s. So it is the stall family of
+§I, not a policy choice: mhd has a stream it cannot send and a peer that cannot
+read. The first fix tried — a lane with nothing in flight may spend its whole
+window's rate (the restart TCP does after an idle period, `pacing_rate`) — made
+the cell **worse** (0.022 against 0.065) and was reverted: the bytes are not
+waiting on the pacer, the pump never builds them.
+
+The second, aimed at the pump's own refusal, did not fire at all: the picker's
+`reason="range is empty"` beside **`window=0`**, `credit=15 838 255` and
+`buffer=32 615 463` says the stream still had bytes and the *connection's window
+budget* was zero, so `prefix_retries` never reached `STALL_REPAIR_ATTEMPTS` and a
+"wedge ⇒ reset the stream" change was inert (0.024 Gbit/s against the cell's
+0.046-0.065). Reverted. **So the next reader starts here**: why does a lane whose
+cwnd the window line reports as 13 410 picture a zero window to its own picker,
+with nothing in flight and the peer's credit wide open? That question is the
+whole of the lossy collapse, and it is the one the carrier policy has been
+fleeing by choosing the kernel carrier on impaired paths.
+
+**The first change that moves the lossy cell: a bounded wedge.** The picker's
+`range is empty` comes from a stream that has repaired past `REPAIR_LIMIT` with
+its acknowledged frontier unmoved and no *new* bytes to send: the repair branch
+refuses it, the new-data branch computes `written - next_offset` = 0, and every
+pass picks it and refuses it while its bytes hold up to 32 MiB of the
+connection's buffer. Such a stream is now abandoned after `STUCK_STREAM_AGE`
+(five seconds) — reset, so its bytes stop counting and the streams that can move
+keep the lane. Measured, two rounds a cell: `loss1@tunnel` **0.097 against
+0.062 Gbit/s** (ranges overlap: 0.093-0.101 against 0.034-0.090) and `clean`
+**level** (7.55 against 7.62, p99 3.49 against 2.73 with overlapping ranges). So
+it bounds the damage; it does not cure the collapse, because the streams should
+not be wedging at all — the next question is why a 1%-loss path drives a stream
+past sixty-four repairs with no progress, which is the spurious-loss side of
+`recovery` rather than the picker.
+
+**A reproduction in under a second, and what it says.** The collapse is now a
+unit test (`many_bulk_streams_do_not_stall_on_a_one_percent_lossy_short_path`,
+ignored, with its reason): twenty-four bulk streams on a 20 ms path with one
+datagram in a hundred dropped each way deliver **2 530 035 bytes in the first ten
+simulated seconds and 0 in the second ten**, in 0.57 s of test time rather than a
+twelve-minute bench run. Its diagnostics narrow the question to one place:
+
+- the **sender** has 14 MB of credit, 49 KB of window and 33 MB of buffer free,
+  so nothing of its own is holding it back — and its `buffered` is ~0.4 MB, i.e.
+  it believes the transfer was acknowledged;
+- the **receiver** has taken delivery of **3 556 895** bytes and the reader could
+  read only **2 530 035** of them, with **1 026 860** duplicate bytes counted.
+
+So roughly a mebibyte is *received and acknowledged but not readable*: the
+packet-number frontier the acknowledgement is built from and the stream byte
+reassembly the reader walks have come apart, and once they do, neither end moves.
+That is the shape behind the bench's `reader parked with bytes held` (5 125 a
+stage) and it is where the next attempt should start — the receiver's ack
+frontier against its own stream buffer, not the picker, not the pacer, not the
+repair table.
+
+**And the picker's own defect, found and fixed.** The reproduction's diagnostics
+led to one condition in `next_stream_range`: the *new-data* branch accepted any
+stream whose `has_unsent()` was true — and that includes a stream whose only
+outstanding work is a **repair it has already been refused** as stuck. Such a
+stream produced a pick with `written - next_offset` = 0 bytes; the picker refused
+it (`range is empty`), and because the refusal **aborts the whole pass**, one
+wedged stream stopped every other stream on the lane. Measured in the unit test:
+`EMPTY pick id=27 offset=102 792 want=1341 repair=false written=102 792`, five
+times a millisecond, for the whole second half of a twenty-second run. The branch
+now requires genuinely new bytes (`next_offset() < written()`), the reproduction
+passes, and it is un-ignored as the regression test.
+
+**What that did not fix, and what did.** After the picker fix the lossy stage's
+stop reason became `no eligible stream` (7 594 passes) with 354 `reader parked
+with bytes held`: nothing to send because the application could not write,
+because the window was full of bytes the peer had already read. The reproduction
+pinned it: **179 986 bytes still counted in flight after five idle seconds.** A
+frontier is now reported again while the lane has nothing fresher to say — fresh
+news first, one repeat per waiting stream per `REPORT_CYCLE` (200 ms) — and the
+reproduction's idle tail ends with **zero** bytes outstanding.
+
+**The first version of that was wrong, and the four-round clean cell said so.**
+It took the *lowest-numbered* stream with news instead of the stream whose bytes
+had just arrived, which is what the end had always reported: the healthy lane
+paid **11 % of its throughput and 0.85 ms of its p99** (7.64 against 8.56 Gbit/s,
+3.09 against 2.24 ms, ranges overlapping). With fresh news first and repeats only
+on an idle lane the clean cell is level again — **8.43 against 8.37 Gbit/s** over
+four rounds — and its p99 reads 3.54 against 2.87 ms, which is the same size as
+the *baseline's own* drift between two runs of one binary (2.24 in the earlier
+run, 2.87 here). So the tail is not resolvable at four rounds in this cell, and
+the throughput is level.
+
+**What the lossy cell can and cannot say.** The 50 ms sweep read **0.128 against
+0.081 Gbit/s** at `loss1@tunnel`; the idle-only version reads **0.037 against
+0.067**, i.e. nothing — and the *old binary's own* readings across runs span
+0.024-0.110. Two rounds of this cell cannot rank these variants against each
+other, let alone against the kernel carrier's 5.88. The unit reproduction can:
+both variants end the idle tail at zero, and neither costs a busy lane anything
+by construction. The next measurement that would settle it is a longer window
+(`l3-pair`'s 120 s lossy stage, or four rounds of this cell), not another variant.
+
+**The deadlock, and the first change that moves the cell by an order of
+magnitude (2026-12-07).** The three-way ranking run — old binary, 50 ms sweep,
+idle repeat, one run, doubled window, three rounds — read 0.080, 0.095 and 0.060
+Gbit/s with every per-round value interleaved, so *none* of the report mechanics
+holds this cell down; the model's own verdict was "no claim cleared the floors".
+The daemons' lines name the real shape instead: the sender reports `no eligible
+stream` while the receiver reports `reader parked with bytes held` — a hole the
+peer is waiting on, and a sender that has stopped repairing it. That is
+`REPAIR_LIMIT` turned into a deadlock: the repair is refused as stuck, so the hole
+never fills, so the frontier never moves, so `repairs_at_base` never refreshes.
+The budget was written for a peer that has *retired* the stream (it drops what
+arrives and acknowledges nothing), and a live peer parked on a hole is the
+opposite case.
+
+Progress anywhere on the connection — a retired record, or any stream's frontier
+moving — now gives every waiting stream its budget back (`apply_ack`), so a peer
+that has really gone away still spends it. Measured on `loss1@tunnel`:
+
+| | rounds | median | range |
+|---|---|---|---|
+| before | 3 | 0.061 | 0.045-0.087 |
+| after | 4 | **0.643** | 0.025-1.330 |
+
+Per round the new binary reads **1.330, 1.242, 0.043, 0.025** — bimodal. No run
+of the old binary in this whole thread ever exceeded 0.087, and two of four here
+are fifteen times that; the other two collapse as before, so the deadlock is one
+cause among several and the cell's remaining failure is still open. The unit
+reproduction (24 streams, 1 % loss) moves with it: 14.06 MB then 13.11 MB in the
+two halves against 13.04 and 11.26.
+
+**The clean cell: no change in this line costs the tail.** The earlier reading
+(3.32 against 2.12 ms) was run-level noise. Five builds in **one** run, four
+rounds each — the pre-line binary and the four changes stacked one at a time:
+
+| arm | throughput | interactive p99 | p50 | worst 1 s |
 |---|---|---|---|---|
-| mhd (pinned) | **12.65 ms** | 1.18 | 8.42 Gbit/s | 0.968 s/Gbit |
-| kernel (pinned) | **1.89 ms** | 1.09 | **14.51** | **0.570** |
+| pre-line (`72dc599`) | 7.69 (6.59-9.05) | 2.10 (1.79-3.08) | 1.11 | 1.45 |
+| + wedge bound | 7.75 (7.16-8.58) | 2.84 (1.83-4.23) | 1.13 | 1.50 |
+| + picker fix | 8.83 (5.85-8.98) | 2.98 (1.95-3.96) | 1.15 | 1.81 |
+| + frontier repeats | 7.79 (6.68-8.48) | 2.13 (1.99-2.61) | 1.13 | 1.62 |
+| + budget refresh | 7.94 (7.08-8.95) | 2.56 (1.87-3.70) | 1.12 | 1.45 |
 
-`dropped_packets` is **0** in both, so the mhd arm's tail is not loss repair — it is queueing inside the lane. Neither run
-carried an A/A twin (each arm was one pinned carrier), so this is a two-run comparison rather than a claim: 6.7× is an order
-above anything this cell has shown, and the two runs differ in the switch and in nothing else the fingerprint records. And the
-policy sends *conversational* services to mhd by design (§2), where the carrier exists for the tail it gives on **impaired**
-paths (1 % and 5 % loss, where it is 11× and 3.8× tighter than the kernel carrier). On a clean path it is **6.7× worse in
-the tail and 1.7× worse in throughput**, and every deployment that is not losing packets pays that.
+Every p99 range overlaps every other, the medians are **not monotone in the
+stack** (the arm carrying the wedge *and* the picker reads 2.13, below both of
+them alone), and the model's verdict is "no claim cleared the floors". A
+cumulative stack that is not monotone is the tell that the per-arm medians are
+run-level noise rather than per-change costs. p50 and worst-1s are level
+throughout. `capacity` on the finished line reaches the ramp's ceiling (**8 of
+8** streams) with `slo_broken=0` at every level.
 
-**Unknown**: what signal distinguishes "this path is clean, use the kernel carrier" from "this path is impaired, keep the
-lane" *before* the traffic arrives — the existing carrier rule triggers on mhd *losing* traffic (a ≥ 4 % retransmit share),
-which a clean-but-slow path never produces.
+**What is still open is the lossy cell's other half, and the collapsing rounds do
+not look alike.** With the budget refresh the cell is bimodal — four rounds read
+1.330, 1.242, 0.043, 0.025 Gbit/s. Four diagnostic rounds (instruments on) caught
+two collapses and two good rounds (1.79 and 1.82), and the stop-reason counters
+**do not discriminate**: a good round read 59 803 `stream writer parked` and
+18 757 `no eligible stream` while the worst round read 157 306 and 205. They scale
+with how much the writers were active, not with the collapse.
 
-**Next experiment**: an in-situ comparison rather than a trigger — the rule already has a probe that compares carried bytes
-between the two carriers; arm it on a *rate* difference (the lane delivering materially less per round trip than a kernel
-probe) rather than on loss, and measure `cost` at `clean` and at `loss1` in the same run. This **changes the policy**, which
-§2 freezes, so it is an open question until that measurement says which way.
+What does discriminate is the per-second shape and the lanes' own window lines:
 
-**Pass**: `cost` at `clean` within 1.2× of the kernel carrier's p99 **and** `loss1`/`loss5` unmoved. **Rollback**: the policy
-stays as it is, and this section keeps the number that says what it costs on a clean path.
+- **Good rounds** hold 1.6-2.1 Gbit/s from the second second (or ramp to 2.0-2.76
+  within ten), and their lanes grow past `INITIAL_CWND` quickly.
+- **One collapse has idle lanes**: all four sit at `cwnd=13410`, `flight` 0-81
+  bytes and **`buffered` 0** for the whole stage — the tunnel has nothing to send,
+  so the starvation is *upstream* of mhd (the server is not being fed), not in the
+  carrier.
+- **The other collapse ramps slowly**: `cwnd` creeps 13 410 → 14 751 → 17 433 →
+  20 115 → 61 686 while the flights stay at one packet (1 325 bytes) and the
+  per-second rate at 0-16 Mbit/s.
+
+So "the 1 %-loss cell" is at least two different failures, and only one of them is
+the carrier's. The next measurement is the upstream one: on a round whose lanes
+read `buffered=0`, what is the server's own receive path doing — is the visitor's
+TCP window full because nothing reads it, or is the spine never started?
+
+**The carrier table on this tree, and the scheduler's first measured gain
+(2026-12-07).** Three arms in one run on `ee6cc66`, two rounds a cell:
+
+| | clean throughput | clean p99 | clean CPU/Gbit | `loss1@tunnel` |
+|---|---|---|---|---|
+| kernel, pinned | **13.85** (13.73-13.96) | 2.90 | **0.604** | **7.74** (7.69-7.78) |
+| mhd, pinned | 8.85 (8.81-8.90) | 3.06 | 0.870 | 0.084 (0.079-0.089) |
+| the shipped default | 8.05 (7.42-8.67) | **1.93** | 0.911 | 0.045 (0.031-0.060) |
+
+So on this tree the kernel carrier is better on **both** cells and on both
+throughput and CPU, with a level tail — the old table's "mhd wins the lossy tail
+by 11×" and "the kernel carrier's clean tail is 6.7× worse" were both measured
+before the deadlock fix and do not reproduce. A pool that *starts* on the kernel
+carrier (`first_carrier` → `Tcp`, an experiment build) reads **14.43 Gbit/s at
+0.647 s/Gbit** on the clean cell and **5.88 Gbit/s** on the lossy one — the
+shipped default's 1.8× and 137× — but its interactive p99 is **59.6 ms**
+(20.2 and 98.9), because with every tunnel carrying bulk there is no quiet lane
+for a small flow: the placement line reads `mean_spread=0`.
+
+**The fix for that, and what it measures.** A bulk open now leaves the last
+bulk-free serving tunnel alone when the session carries something conversational
+(`reserve`, `carries_conversational`), so the existing `prefer_quiet` preference
+has something to find. Measured on the clean cell, four arms in one run:
+
+| arm | throughput | interactive p99 | worst sample | CPU/Gbit |
+|---|---|---|---|---|
+| shipped default | 8.13 (7.42-8.83) | 1.78 | 4.22 | 0.887 |
+| + quiet lane | 8.26 (7.58-8.95) | **1.72** | **2.48** | 0.882 |
+| kernel start | **14.43** | 59.6 (20.2 / 98.9) | 125.0 | 0.647 |
+| kernel start + quiet lane | 13.87 (13.81-13.93) | 14.1 (2.38 / 25.9) | 30.3 | **0.596** |
+
+The reservation is a strict gain on the shipped configuration — better tail,
+better worst sample, level throughput — and `capacity` still reaches its ceiling
+(**8 of 8**) with `slo_broken=0` at every level. With the kernel start it takes
+the tail from 59.6 to 14.1 ms and one of its two rounds is already 2.38 ms; the
+other is not, and the reason is visible in the diagnostic: the quiet lane is the
+*other carrier's spare*, which the mix dials only once both classes have been
+seen, so an early interactive open races that dial. **The next change is to dial
+one warm spare on the other carrier when the pool is established** — with that,
+the kernel start becomes landable under this project's latency-first order, and
+the scheduler's benefit stops being a guard and becomes a number: 1.7× the clean
+throughput at two thirds of the CPU, with the tail the default has today.
+
+**The kernel carrier as the product default: measured, and not landable on a
+mixed cell (2026-12-07).** Three arms on `ee6cc66` put the kernel carrier ahead
+on every axis — clean 13.85 Gbit/s at 2.90 ms p99 and 0.604 s/Gbit against mhd's
+8.85 / 3.06 / 0.870, and `loss1@tunnel` 7.74 against 0.084 — so the default was
+flipped in an experiment build. Two things then had to be learned the hard way:
+
+1. **A client-side preference alone does nothing.** `CarrierChoice::try_mhd`
+   answers "try mhd now" whenever `chosen` is mhd *or* the retry cooldown has
+   elapsed, and a fresh choice's cooldown is zero — so a choice that starts on
+   TCP still established an mhd pool. The registration's **declared** carrier
+   (which decides the listener the server opens) has to say it too. This also
+   invalidates the earlier claim-side "default to the kernel carrier" experiment
+   (`5e8927f`, measured as no gain): the mechanism never engaged, so that
+   conclusion was wrong for the wrong reason.
+2. **With the default really on the kernel carrier, the mixed cell's tail is
+   disqualifying.** Four rounds: 13.89 Gbit/s (1.73x the shipped default) at
+   0.598 s/Gbit (0.66x), but an interactive p99 of **25 ms median with rounds at
+   2.3 and 112.7 ms**. Holding one tunnel back from bulk at pool creation — the
+   strongest form of the reservation — did not fix it (15.3 ms median, rounds
+   2.7 to 81.5): the interactive flow's tail comes from sharing a *TCP* connection
+   with bulk somewhere in the path, which is what mhd's independent streams avoid.
+   So on a mixed workload this project's latency-first order keeps mhd, and the
+   kernel carrier's advantage is real only where there is no interactive tail to
+   protect.
+
+**Superseded: an earlier round's clean-path table (kept only as the correction's
+subject).** That round measured 8.91 against 10.66 Gbit/s and published it; the
+same spare, re-measured as a paired arm of one run, is **level** (8.58-8.91
+against 8.64). The table below is what was claimed, not what holds:
+
+| | throughput | CPU per Gbit | interactive p99 |
+|---|---|---|---|
+| before (wrong) | 8.91 | 0.862 | 1.79 ms |
+| with the warm spare (wrong) | 10.66 | 0.724 | 2.24 ms |
+
+The value the spare actually has is on the lossy path, in the section above.
+
+**The carrier scheduler, closed out for this version (2026-12-07).** Four
+policies were built and measured this session, each with a paired same-run
+comparison, and none of them beats the default it would replace. The tree keeps
+the default; the numbers and the mechanism are here so nobody rebuilds them.
+
+| change | measured |
+|---|---|
+| warm spare + carrier rule (the pool holds both carriers, moves to the one carrying) | level on `clean` (8.65 against 8.63 Gbit/s, p99 1.81 against 1.68 ms), level at the capacity ceiling (15.40-15.58 against 15.03-15.35 over the last four levels), `two-wave` level (15.13 against 15.24), `loss1@tunnel` bimodal for **both** binaries (1.24 against 1.19 over four rounds) |
+| cold-start kernel placement (an unclassified service's first streams ask for the kernel carrier) | **worse**: `clean` 8.18 against 8.87 Gbit/s, p99 2.07 against 1.77 ms, worst sample 3.70 against 2.85 ms |
+| earlier this session: kernel carrier as the product default | 1.73x throughput, interactive p99 median 25 ms with rounds at 2.3 and 112.7 — rejected on the latency-first order |
+| earlier this session: forced drain of a stalled carrier | lossy cell 0.0009 against 6.87 Gbit/s — rejected |
+
+**Why nothing wins, in one measurement.** The instrumented window (see the
+DEBUG line, since reverted with the rule) on `loss1@tunnel`:
+
+```
+current="mhd" window_bytes=334441907 mine_mean=83610191
+  window=[(Mhd, (334440766, 4)), (Tcp, (1141, 2))]
+```
+
+The datagram carrier is not collapsed — it carries 90 MB/s over four tunnels —
+while the two kernel tunnels hold 1 KB. On the same path a kernel-pinned pool
+carries 7.74 Gbit/s. Ten times the throughput sits idle on tunnels that no stream
+is placed on, because **every bulk stream opened before the service's class was
+known**, and nothing in this design can move a stream that is already running:
+the class policy places *new* streams, the mix dials and trims tunnels, and
+`begin_handover` retires a tunnel — none of them touches a live stream. A cold
+start that guesses the kernel carrier instead is the only policy that needs no
+evidence, and it loses on the default path because a conversational service's
+first streams then queue behind bulk.
+
+So the remaining lever is the **visitor-side splice** — open a second backend
+connection on the target carrier and copy the stream across — which is a
+different piece of work from scheduling: it needs byte-offset continuity at the
+forwarding layer, a window where the old stream is drained, and an answer for
+what a partially copied transfer does when the new path fails. That is the honest
+next step, and it is why this version ships without a carrier gain rather than
+with a change that measured level.
+
+**Two more measurements, and they close the last doors (2026-12-07).**
+
+- **The quiet-lane reservation does not reproduce either.** That is the one
+  carrier change this session landed (`5589151`: a bulk open leaves one tunnel
+  without bulk). Paired against the binary before it, four rounds, same run:
+  throughput 7.97 against 7.60 Gbit/s (ranges overlap), interactive p99 **1.81
+  against 1.68 ms**, worst sample 3.23 against 2.79 with one round at 9.31. Its
+  original run read p99 1.72 against 1.78 and worst 2.48 against 4.22, so today it
+  is inside the scatter too. It stays in the tree because it costs nothing and
+  protects the isolation the mix depends on, not because it is a measured gain.
+- **Where the bulk streams actually go.** A DEBUG line on every placement (since
+  reverted) put 1 690 open calls on the lossy cell: **951 landed on the kernel
+  tunnels and 748 on the datagram ones**, and **every one of them had
+  `bulk=false`** — the class policy never fired for a bulk stream in the entire
+  run, because `class_of` needs observations and the bulk service's streams all
+  opened before the first window closed. Placement is therefore "least loaded",
+  which at cold start means "whatever exists at that instant", and the bytes stay
+  where they first landed.
+- **The shipped default on the worst path.** `loss5@tunnel`, two rounds: **0.0002
+  Gbit/s** with `slo_broken=1`. A kernel-pinned pool carries 0.401 Gbit/s on the
+  same cell. That is the product weakness the carrier scheduler was meant to
+  close, and it is 2 000x — which is exactly why a policy that cannot move a
+  running stream cannot close it.
+
+**A wider group was the next idea, and it is dead too (2026-12-07).** The
+architectural move left was to stop choosing a carrier for a *stream* and let one
+visitor connection's stripe group span both carriers — the group's seq space and
+reorder buffer already exist, and the sender already skips a stripe that cannot
+take a frame before committing. `MOLEHILL_STRIPE_COUNT` measured it directly, two
+rounds an arm, same run:
+
+| cell | K = 1 | K = 2 | K = 4 |
+|---|---|---|---|
+| `clean` throughput | 9.09 (9.07-9.12) | 9.03 (8.48-9.57) | **5.61** (3.70-7.53) |
+| `clean` interactive p99 | 1.71 ms | 1.69 ms | **5 002 ms** |
+| `clean` worst sample | 3.63 ms | **2.75** | 5 003 ms |
+| `loss1@tunnel` throughput | 1.60 (1.43-1.77) | 1.81 (1.19-2.42) | — |
+
+Two stripes are **neutral** on both paths, and four stripes are not merely worse —
+they park for five seconds, which is the idle watchdog closing groups that made
+no progress. So the widening this repository's own comments describe ("a bulk
+transfer that parks its sender wants another channel") would buy nothing at the
+width that works, and the width that might help does not function. `StripePlan`'s
+width staying fixed at one is therefore correct as it stands, and the guard test
+that says so keeps its reason — now with a measurement behind it instead of an
+argument about reordering.
+
+**Starting on the kernel carrier, measured twice, and rejected on the project's
+own priority (2026-12-07).** One knob — `MOLEHILL_CARRIER_PREFER=tcp`, which only
+changes the order the pool tries the carriers in while the mix stays free to add
+datagram tunnels — prices the whole question in two runs, four rounds each:
+
+| `clean`, 4 rounds | shipped (mhd first) | kernel first | kernel first + a quiet mhd lane |
+|---|---|---|---|
+| throughput | 8.64 (7.87-8.92) | **14.54** (14.14-17.04) | **16.70** (14.65-17.18) |
+| CPU per carried Gbit | 0.884 | **0.581** | **0.594** |
+| interactive p99 | **1.73 ms** | 13.32 (2.09-70.37) | 72.77 (27.15-89.50) |
+| worst sample | 2.99 ms | 68.59 | 132.28 |
+
+The throughput is real and large — **up to +93 % for two thirds of the CPU** — and
+so is the tail: 13 ms, and 73 ms once a quiet lane was dialled beside the pool,
+which is *worse* than without it. That is the whole finding in one table: on a
+mixed session the kernel carrier's head-of-line behaviour between bulk and
+interactive is what the datagram carrier exists to avoid, and a separate quiet
+tunnel does not buy it back, because the interactive flows that arrive before that
+tunnel exists have already queued behind bulk and every later one shares the same
+TCP connections' queues. This project orders latency first, so the order stays as
+it is; a deployment that knows its traffic is bulk gets the 14-17 Gbit/s by
+pinning `MOLEHILL_DATA_CARRIER=tcp`.
+
+**The last idea — a carrier that confirms nothing is dead — measured, and
+reverted (2026-12-07).** The one failure the shipped default keeps recording is
+`loss5@tunnel` at 0.0002 Gbit/s with the SLO broken, where every tunnel is alive
+and the path delivers nothing. `carrier_stall_step` judged that directly: bytes
+the forwarding code **handed** the carrier against bytes the peer's application
+**confirmed**, three agreeing two-second windows, then it moved the choice to the
+kernel carrier and dropped the stalled tunnels.
+
+Two runs on that cell, two rounds each, with thresholds fitted to it (32 KiB
+handed, 8 KiB confirmed): throughput 0.075 against 0.086 Gbit/s, the rule fired
+**zero** times, `slo_broken=1` on both arms. The reason is visible in the
+numbers — that cell's *median* round is slow but very much carrying (10 MB in a
+window, 3 000x the threshold), so the rule only has anything to say in the
+collapsed rounds, and there it must drop live tunnels, after which the sample
+reads what a reset reads.
+
+It is reverted rather than shipped behind an off switch, because it cannot tell
+"the path is dead" from "the peer's application is slow": a blocked backend
+reader produces exactly the same gap. A guard that fires on a healthy path to
+fix a cell it cannot improve is worse than the bug it was written for.
+
+**The one design that would close it, written down so it is not rediscovered
+(2026-12-07).** Every measurement in this thread reduces to one sentence: the
+carrier is chosen when a stream opens, and nothing in this design can change it
+afterwards. The design that would change it — and the only one that survived the
+measurements — moves a **stream**, at a point where nothing is in flight:
+
+1. **The turning point is a drain, not a rewrite.** A stream's bytes are reliable
+   inside its tunnel, so the sender can stop feeding it and wait until the peer's
+   application has confirmed everything it handed over — the pool already exposes
+   exactly that pair per tunnel (`TunnelCounters::handed` against
+   `peer_handed`). When the two meet, the stream is empty and switching costs no
+   reordering, no replay buffer and no protocol-level sequence numbers.
+2. **The switch is one new data-channel command.** `StartForwardTcp` is a
+   one-byte command and the enum is tag-dispatched, so a
+   `ResumeForwardTcp([u8; 4])` carrying the forwarding target costs a tag and a
+   suffix, and old peers fail loudly on an unknown tag rather than reframing.
+3. **The client owns the write side, the server owns the visitor.** Whichever end
+   is writing the heavy direction (the client, for a download) performs the drain
+   and opens the replacement channel on a tunnel of the other carrier; the server,
+   on `ResumeForwardTcp`, swaps the source of the visitor's writer from the old
+   channel to the new one. `spawn_group`'s send loop and `pair_striped_group`'s
+   gather are where the two registries live.
+4. **Bound it.** The drain gets a budget; a stream that cannot drain inside it
+   stays where it is rather than being cut. Migration is chosen only when the
+   other carrier is measurably carrying more (the per-carrier delivered bytes the
+   carrier rule already computes), and never for a conversational service.
+
+What it would buy is the number this thread spent itself looking for: on `clean`,
+bulk streams moving to the kernel carrier while interactive stays on the datagram
+one is **14.54 against 8.64 Gbit/s for 0.581 against 0.884 s of CPU per carried
+Gbit**, with the tail untouched at 1.73 ms — because the 13.3 ms tail that made a
+kernel-first pool unacceptable came from interactive flows sharing the kernel
+connection, and a migrated bulk stream never puts them there.
+
+**1.0.0's acceptance record, from this session's runs (2026-12-07).** Every number
+below is a same-run paired comparison against the tree at `283c700` (the shipped
+default), produced by the model's `stage` profile. The result files are the
+evidence; nothing here is quoted from memory.
+
+| cell | rounds | reading | where |
+|---|---|---|---|
+| `clean` (`cost`) | 4 | 8.64-9.09 Gbit/s, interactive p99 1.68-1.73 ms, worst sample 2.79-2.99 ms | `stripe-clean`, `stall-loss5`, `quiet-lane` |
+| `capacity` | 2 | **8 of 8 levels, `slo_broken=0` at every one**, L5-L8 at 15.03-15.35 Gbit/s | `accept-capacity` |
+| `loss1@tunnel` (`cost`) | 2-4 | bimodal, 1.19-1.60 Gbit/s median | `stripe-loss1`, `loss1-4r` |
+| `loss5@tunnel` (`cost`) | 2 | 0.005-0.086 Gbit/s, **`slo_broken=1`** | `stall-loss5`, `stall2-loss5` |
+| `two-wave` | 4 | 15.24 Gbit/s measured wave, 4.11 warm | `twowave` |
+
+The threshold any carrier change had to clear was "beat the shipped default on a
+paired run, with the intervals not overlapping". **No candidate did**, and the
+reason is one sentence repeated in a dozen forms throughout this file: the carrier
+is chosen when a stream opens and nothing in this design revisits it. The design
+that would is above; it is a forwarding change, not a scheduling one.
+
+**Branch work: the move is half-built, and the missing half is named (2026-12-08,
+`feat/stream-migration`).** Two pieces are in and green on that branch, off by
+default behind `MOLEHILL_STREAM_MIGRATION=1`:
+
+- `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained
+  exactly (the receive direction ends only after delivering every frame up to the
+  sender's recorded last sequence number), and hands its two ends back.
+  `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` proves it.
+- `pair_striped_group` — with the switch on, the server awaits a managed group and,
+  once the visitor has carried 4 MB, stops it, takes the same visitor connection
+  back and pairs it again, so the client's class policy finally gets to place a
+  connection that has already proved what it is. `stats::stream_migrations()`
+  counts the moves, so a run can prove they happened.
+
+**The end-to-end test failed, and it failed informatively**: an 16 MB transfer
+stopped at 5 839 872 bytes. The server's half works — the visitor's stream is
+re-paired and continues — but the **client's** half does not exist: each group is
+paired with a *fresh* local connection to the backend, so the move hands the
+visitor's bytes to a new backend connection and the old one is closed under it.
+The missing piece is the mirror image of what the server now has: the client's
+group must hand its local socket back when its channels end, keep it under the
+group's identity, and re-use it when the server asks for that identity again.
+Until that exists the switch must stay off — a moved visitor currently loses its
+transfer, which is exactly the class of bug this thread refuses to ship.
+
+**A two-sided stop needs two phases, not one flag (2026-12-08,
+`feat/stream-migration`).** The prepare-to-move command exists on the control
+channel (`ControlChannelCmd::PrepareMove(service, group)`, tag 9, the same
+fixed-width shape as the group release) and the client stops the named group at a
+frame boundary when it arrives. The end-to-end test then got **worse** — 6 699 008
+of 16 777 216 bytes, against 16 769 024 with the one-sided stop — and the reason is
+structural rather than a bug:
+
+- with both ends stopping at once, each end's **receive** direction waits for its
+  peer's channels to close (`rx.is_closed()`), and each end's channels close only
+  when its own group task ends. Both directions of both ends wait on each other;
+  the tie is broken by the half-close grace, which aborts one direction mid-frame —
+  and that is precisely the frame the move was supposed to preserve.
+- the ordering that works is a **two-phase stop**: the server asks, the client
+  drains its send direction and closes (the server's receive direction then ends on
+  its own), and only *then* does the server stop its own send direction — so each
+  phase waits on something the other end has already completed. That needs the stop
+  signal split into "stop sending" and "close", driven by the peer's observed end
+  rather than by a local flag.
+
+Nothing here is wrong about the design; the flag is simply one phase short. Until
+it has two, the capability stays off and the end-to-end test stays parked.
+
+**The peer-driven drain was tried and reverted (2026-12-08).** Ending the receive
+direction whenever the peer closes the channels — without either end's stop flag —
+looked right (symmetric, no deadlock) and **truncated the shipped path**:
+`striped_data_channels` with the capability off stopped at 8 297 472 of 8 388 608
+bytes, i.e. the gate it removed was what protected a normal visitor's tail. So it
+is back. The prepare-to-move command stays, and the 16 MB test still stops around
+**6 381 568 bytes** — so the frames the drain was supposed
+to save were not the whole story, and the truncated size is large enough (~10 MB)
+that the visitor's stream is being *restarted* rather than clipped.
+
+The next step is therefore not another design change but an instrument: log, on
+both ends, whether a re-pair found its continuation (`take_continuation` hit or
+miss), which group id each side paired under, and how many bytes each group
+carried. One run of the 16 MB test with those three lines answers whether the
+client is continuing the backend connection or quietly opening a second one —
+which is the only remaining candidate that explains a 10 MB loss.
+
+**The instrument says the continuation is never found, and why (2026-12-08).** Two
+log lines on the client (`carrier move: continuation lookup ... found=`) and one on
+the prepare path answer the question this thread has been guessing at:
+
+```
+carrier move: prepare-to-move arrived group=1 running=true
+carrier move: continuation lookup group=1 found=false local=127.0.0.1:8080
+carrier move: the visitor is paired again so its class can place it group=1
+```
+
+The lookup finds **nothing**, even with a two-second budget, and no run has ever
+produced `found=true`. So the client is not continuing the visitor's backend
+connection — it opens a second one, which is exactly the 5-10 MB loss: the echo
+backend sees the request restart. The park is not racing the lookup; **the group
+never reaches its keeper task at all**, because the keeper awaits the whole group,
+and a client-side group does not end on the server's stop alone.
+
+That is the next concrete thing to fix — park the connection when the group's
+*send* direction ends rather than when the whole group does — and it is a smaller
+change than any of the last three. One line of evidence, one line of fix.
+
+**The client's half does stop and drain — and the re-pair never completes
+(2026-12-08).** The group-end line answers the last open question:
+
+```
+10.594  carrier move: prepare-to-move arrived group=1 running=true
+10.595  stripe group ended group=1 stopped=true send_clean=true recv_clean=true
+10.596  carrier move: the visitor is paired again so its class can place it group=1
+```
+
+So the client's group **does** stop on the command, **does** drain cleanly, and
+**does** return its halves — the park is no longer the problem. What is: the log
+carries exactly two `Stripe group N complete` lines, for the probe and the first
+pairing, and **never a third**. The server re-pairs under the same group id and
+asks the client for a stripe, and the client never assembles a complete group for
+it — so no second data channel is ever handed to the server, no `local` connection
+is created, and the visitor's stream dies at that point (4.7 MB in this run).
+
+The next thing to look at is therefore the client's group registry on a **repeated
+id**: whether the second `StartForwardStripedTcp` with an id the registry has
+already seen is dropped (a tombstone, or a release the server sent when it
+abandoned a gather), parked, or completes. One line at `StripeGroups::register`
+would say which.
+
+**The re-pair's channel request never reaches the client's stripe handler
+(2026-12-08).** With the registry instrumented (a tombstoned group now logs, and so
+does the server's release), a move run shows neither — and the counters say why:
+
+```
+pairing asked for a data channel        3   (the third is the re-pair's)
+client asked for a stripe               2   (only the two first pairings)
+Stripe group N complete                 2
+```
+
+With both counters un-gated and keyed by group, the reconciliation is exact and it
+**clears the control plane**:
+
+```
+server sent:      group=0 x2, group=1 x2
+client dispatched: group=0 x1, group=1 x2
+```
+
+The missing request belongs to **group 0 — the probe visitor**, not the moved one.
+The re-pair's request (group 1, second one) **does arrive and is dispatched**.
+
+Instrumenting the server's channel queue closes the next hop too, and it is the
+precise end of the trail:
+
+```
+18.013  a pairing waits for its channel group=1     <- the first pairing
+18.015  delivering a data channel group=1           <- it was delivered
+18.920  a pairing waits for its channel group=1     <- the re-pair waits
+        (no delivery follows)
+```
+
+So after a move the server's gather **waits for a channel nobody ever delivers**,
+while the client's log shows the request arriving and a channel being dispatched
+with no failure. The gap is therefore inside the client's open — between "dispatch
+a stripe request" and "a channel appears at the server" — which is the one hop left,
+and it is instrumented at neither end yet.
+
+**Where the carrier-move branch stands, and the decision about it
+(2026-12-08, `feat/stream-migration`).** The branch is a **research branch**:
+everything in it is off by default behind `MOLEHILL_STREAM_MIGRATION=1`, the
+shipped path is byte-identical, and it does not merge into `feat/v1.0.0` in this
+round. What it contains, and what each part cost:
+
+| piece | state |
+|---|---|
+| `stripe::spawn_managed` — a group can be stopped at a frame boundary, drained exactly, and hand its socket back | **working**, unit-tested |
+| `ControlChannelCmd::PrepareMove` (tag 9) — the two ends agree to stop | **working**, proven delivered and dispatched |
+| server re-pair under the same group id, with the visitor's socket reunited | **working**, logged end to end |
+| client keeps the backend connection across the move | wired; never exercised, because the move never completes |
+| first pairing does not wait for a continuation | **a real fix** (it had delayed every ordinary visitor by the whole budget) |
+| end-to-end: a 16 MB transfer survives a move | **not working** — it stops at ~4.8 MB |
+| six DEBUG instruments covering every hop of the path | working, and they are what produced the trail below |
+
+The trail, in the order it was established (each line is a measurement, not an
+inference): the server stops and drains; the client receives the cue, stops,
+drains and returns its halves; the control plane delivers the re-pair's request and
+the client dispatches an open; the server then **waits for a channel on the moved
+group and no channel is ever delivered**, with no failure logged at either end.
+So the gap is inside the client's open — between "dispatch a stripe request" and "a
+channel appears at the server".
+
+**Why this stops here rather than merging.** Eleven rounds of instrument-and-fix
+have each removed one hypothesis and left the next in place, and the remaining one
+sits inside the pool's striped placement (a path whose own comments record two
+earlier silent-failure modes). Closing it is real work with a real chance of
+success, but it is not work that can be *validated* inside this version's remaining
+budget: after it there is still a bench pairing, a capacity ramp and a full
+documentation pass. The branch keeps the mechanism, the instruments and this record
+so the next attempt starts where this one stopped instead of at the beginning.
+
+**The last hop, instrumented from both ends (2026-12-08).** Adding the client's
+own end to the queue instrument narrows the fault to a single observation:
+
+```
+49.825  a pairing waits for its channel group=1     <- the re-pair
+49.826  mhd channel prologue written group=1 tunnel=2   <- the client wrote it
+        (no "delivering a data channel group=1" ever follows)
+```
+
+So the client **does** open a channel for the re-paired group and **does** write
+its prologue, on tunnel 2 — and the server's lane reader never parses it, so the
+channel never reaches the queue. The fault is therefore at the **stream/tunnel
+level**, not in the group registry, the queue or the control plane: a prologue
+written on a tunnel that the server is not reading it from. The next instrument is
+one line in the lane's stream reader, naming the group it parsed (or the fact that
+it parsed none).
+
+**The server never reads the stream at all (2026-12-08).** One more grep of the
+instrumented run rules out the next candidate: the server's tunnel-stream path logs
+`Dropped a tunnel stream with no prologue` when a read fails, and that line appears
+**zero times** after the move. So the server does not read a prologue and reject
+it — it **never attempts the read**: the stream the client opened on tunnel 2 is
+not accepted on the server side at all.
+
+That moves the suspect from the channel/queue layer to the tunnel's own accept
+path: after the move, a stream opened on the client's tunnel 2 is either opened on a
+tunnel whose server-side accept loop is no longer running, or on a tunnel that
+belongs to a pool the server does not have this service on. The next instrument is
+the one that names it: log in the client's `open_stripe_stream` which pool and which
+tunnel instance the stream was opened on, beside the server's per-tunnel accept
+line, and compare the two identities.
+
+**The moved channel is written on a lane the server never accepts (2026-12-08).**
+The two ends' lines, side by side, name the fault exactly:
+
+```
+00.642  client: prologue written group=1 tunnel=1
+00.643  server: mhd tunnel stream routed service_id=0     <- the first pairing
+01.548  client: prologue written group=1 tunnel=3
+        (no "mhd tunnel stream routed" ever follows)
+```
+
+And the pool is healthy either side of the move: `POOLSHAPE before=[(4, 4, 0, 0)]
+after=[(4, 4, 0, 0)]` — four tunnels, no growth, no shrink, so this is not a lane
+that died and was repaired. The client opens a stream on tunnel 3 and writes its
+prologue; the server never sees a stream at all. Either the client's view of tunnel
+3 is stale (the server closed it without the client noticing, and `reap_dead` has
+not run) or the lane accepts the stream and its pump drops it before the routing
+line.
+
+The next instrument is the server's lane liveness: one line when a lane's pump
+stops, with the lane id, compared against the client's tunnel ids. That is the last
+fork on this path.
+
+**The fault is carrier-independent, and that is the finding to hand over
+(2026-12-08).** Running the same end-to-end move with `MOLEHILL_DATA_CARRIER=tcp` —
+so every channel is a yamux stream instead of an mhd lane stream — reproduces the
+failure at 8 395 776 of 16 777 216 bytes, and the instruments say the same thing in
+the same order:
+
+```
+44.276  a pairing waits for its channel group=0
+44.304  a tunnel stream's prologue was read ok=true      <- delivered
+44.635  a pairing waits for its channel group=1
+44.636  a tunnel stream's prologue was read ok=true      <- delivered
+44.741  a pairing waits for its channel group=1          <- the re-pair
+        (no prologue is ever read again)
+```
+
+So this is **not** an mhd-lane defect, and it is not the group registry, the queue,
+the control plane or the transport: after a move the client opens a channel and
+writes its prologue, and the server's accept path never reads a stream again for
+that visitor. The next session should start at the server's **tunnel accept loop**
+(the task that calls `route_tunnel_stream`) and ask why it stops accepting for a
+service whose pairing is waiting — with the two ends' instruments already in place
+to confirm each step.
+
+**One robustness bug found on the way, and it is not the move's (2026-12-08).**
+The per-tunnel accept loop reads each stream's prologue **before** the next stream,
+and that read had no bound: a client that opens a stream and never writes its
+prologue stops every later stream on that tunnel — every visitor of the service
+riding it. It is now bounded by `PROLOGUE_BUDGET` and a stream that misses it is
+dropped. That is a defect worth fixing on its own merit (it is reachable by any
+misbehaving client), and it is **not** what breaks the move: with the bound in
+place the end-to-end test still stops at 5 079 040 of 16 777 216 bytes.
+
+**The tunnel's accept loop is not fed (2026-12-08).** Two more candidates died in
+one run. The loop's `break` on a failed delivery — which would end a tunnel's accept
+path for good — is now logged, and it **never fires**. The prologue read is bounded
+now, so a stalled read would log a failed read; the run logs two successful reads
+and nothing after. So the loop is neither broken nor blocked: it is **not being
+fed** — `bridge_rx.recv()` never yields the client's re-pair stream, which puts the
+fault on the yamux accept side of the tunnel: the client opens a stream that the
+server's session never surfaces.
+
+That is where the next session starts, with every layer above it now instrumented
+and cleared: group, control plane, queue, delivery, prologue, and the accept loop's
+own exit.
+
+**Root cause found: every tunnel closes when the move begins (2026-12-08).** The
+tunnel driver's own lines settle it, on the `tcp` arm where a channel is a yamux
+stream:
+
+```
+44.741  a pairing waits for its channel group=1     <- the re-pair
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed
+44.743  Multiplexed data tunnel closed              <- three of the four, at once
+```
+
+Four tunnels started, four closed — and they close **two milliseconds after the
+re-pair starts waiting**, i.e. when the client stops its group on the prepare
+command. That is why the re-pair's stream is never accepted: the client's pool still
+holds four tunnels, and every one of them is closed on the server side. The client
+opens a stream into a dead session, its local yamux write succeeds into a buffer,
+and the prologue never reaches the wire.
+
+So the move's own teardown closes the tunnels it depends on. The next question is
+which of the three ways a tunnel ends is firing — `run_server_tunnel` returns when
+the yamux connection ends, when its bridge channel closes, or when the session's
+`ended` fires — and the fix is to keep the pool alive across a move rather than to
+keep hunting the channel path, which is now cleared at every layer.
+
+**The move drains cleanly, and then the pool is stopped (2026-12-08).** The
+millisecond before the tunnels close, the client's group ends exactly as designed:
+
+```
+44.740  prepare-to-move arrived group=1 running=true
+44.740  stripe send direction finished group=1 frames=313 bytes=10230784
+44.740  stripe send direction finished group=1 frames=304 bytes= 9935872
+44.741  stripe receive direction finished group=1 frames=313 ... final_seq=304
+44.743  Multiplexed data tunnel closed   (x3, then the fourth)
+```
+
+So the drain works, both directions end cleanly with matching frame counts, and
+**two milliseconds later the whole pool is torn down**. That is not the migration
+code failing to move a stream — it is the visitor's teardown stopping the pool the
+move depends on. `pair_striped_group` returns a `bool` that means "stop the pool",
+and something on this path returns it as `true` once the group ends; the session
+then closes and every tunnel with it, which is why the re-pair's channel is opened
+into a dead session.
+
+The next step is one grep wide: which return on the migration path yields `true`,
+and what the original code did there before the branch added a second pairing.
+
+**The signal is `stop_pool`, and it is returned by the re-pair itself (2026-12-08).**
+The server's own line, at the instant the tunnels close:
+
+```
+44.743  visitor forwarding returned stop_pool=true
+44.743  Control channel shutdown
+44.743  Control session ended: The session was shut down
+44.743  Data tunnel ended with its session      (x4, then each tunnel closes)
+```
+
+So the re-pair does not merely fail to get a channel — it **returns `true` from
+`pair_striped_group`, the "stop this pool" answer**, and that shuts the session down
+under it. The pool the move needs is killed by the move's own control flow, two
+milliseconds after a perfect drain.
+
+The next step is exactly one question: which of the gather's `return Ok(true)` paths
+fires on the second iteration. The candidates are its request-sink failure, its
+refusal path and its own stop flag; a single log at each answers it, and then the
+fix is to make the migration path answer `false` (the visitor is not done — it is
+being re-paired) while leaving every genuine stop returning `true`.
+
+**`take_for` answers "nothing" and the caller reads it as "stop the pool"
+(2026-12-08).** Instrumenting the gather's three stop-the-pool returns names the
+one that fires:
+
+```
+the channel wait returned nothing: stopping the pool group=1
+visitor forwarding returned stop_pool=true
+```
+
+`ChannelQueue::take_for` returns `None`, and on this path `None` means **stop the
+whole pool**. Two fixes went in and neither closed it: a withdrawn claim now falls
+back to the shared queue instead of returning `None` (correct on its own — a claim
+taken off the map is not a lost visitor), and the queue-closed path now logs. The
+run still shows `take_for` returning nothing, and **neither of its `None` paths
+logs**, so the answer comes from somewhere this function's own code does not
+explain — the next session should read the `select!` that wraps it (a branch
+disabled by its guard, or a cancelled future, can surface as `None`) rather than
+the function body.
+
+**The `None` does not come from `take_for` (2026-12-08).** Wrapping the function
+settles it: on a move run it is entered **twice**, both times returning a channel,
+and the caller's "nothing" branch still fires on the re-pair.
+
+```
+54.000  a pairing's channel wait returned group=0 got=true
+54.194  a pairing's channel wait returned group=1 got=true
+55.102  the channel wait returned nothing: stopping the pool group=1
+```
+
+So the third wait never entered `take_for` at all, and its `None` comes from the
+`select!` that wraps it — the arms are `refused`, `take_for` and the budget, and the
+first and third diverge (`continue`/`return`) rather than producing a value. The next
+instrument is therefore one line per arm: which arm completes the select on the
+re-pair. That is a ten-line question now, and it is the last one between this branch
+and a working move.
+
+**The `None` is the session-teardown arm, and the teardown is the client's
+(2026-12-08).** The `select!` that wraps `take_for` has two arms *before* it:
+
+```rust
+_ = stops.shutdown.recv()  => None,
+_ = stops.control.changed() => None,
+```
+
+and `None` from either one is the "stop this pool" answer. So the re-pair is not
+waiting for a channel at all: **the server believes the session is going away.** The
+server's own log then shows the order, and it is the reverse of what one would
+expect — `stop_pool=true` is printed *before* `Control channel shutdown`:
+
+```
+54.xxx  visitor forwarding returned stop_pool=true
+54.xxx  Control channel shutdown
+54.xxx  Control session ended: The session was shut down
+```
+
+So something bumped the control watch *first*, and the only candidate is the client:
+when the move ends its data channel, this end re-registers the service (or rebuilds
+its session), which the server sees as "the control channel changed". The next step
+is therefore on the **client**: find what a deliberately-ended data channel
+triggers — `re_register`, a session rebuild, or the service slot being replaced —
+and make a channel that ended for a move not look like a failure. Every layer below
+this one is now cleared with an instrument.
+
+**Who shuts the session down (2026-12-08).** The server's control loop has five
+ways to end, and its own line names the one that fires: `Control session ended: The
+session was shut down` is the `session_shutdown_rx.recv()` arm — a broadcast the
+**server** owns, not the client's socket. So the question is no longer "what does the
+client do" but "who fires that broadcast at the moment of a move": the arms that
+remain are the server's own shutdown path, a session command that returned a reason,
+and a writer failure. One log at the broadcast's sender answers it, and it is the
+last uninstrumented link in the chain — every other one now has a line that says what
+it did.
+
+**A contradiction worth recording, because it is the next lead (2026-12-08).** The
+session loop has exactly three senders for the shutdown broadcast it subscribes to:
+`SessionHandle::shutdown` (called only *after* the loop breaks, at the session's
+cleanup), the `deregister` path (a session command — and the run logs **no**
+`Deregistered service`), and the server's global shutdown (`INFO "Shutdown"`, which
+in this test happens at the end). None of them can have run at the move, yet the
+loop's own line says that arm is what ended it:
+
+```
+Control session ended: The session was shut down
+```
+
+So one of three things is true, and each is one grep from here: a fourth clone of
+the sender exists outside this file's three sites; the log line is attached to the
+wrong arm; or the session ended earlier for another reason and this line is a
+later, unrelated print. Until that is answered, the client-side suspicion from the
+previous round stays withdrawn.
+
+**The contradiction resolves: the service's control channel ends first (2026-12-08).**
+The run logs, in this order, two milliseconds after the move:
+
+```
+INFO  handle{service=echo}:run: Control channel shutdown
+DEBUG Control session ended: The session was shut down
+```
+
+The `INFO` is the **service's** control task ending, and the session follows it. So
+nothing mysterious ends the session: `stops.control` is the watch on *that service's*
+control channel, and when it ends the gather's `select!` takes its `None` arm, the
+visitor answers `stop_pool=true`, and the session is torn down behind it. No fourth
+sender, no mislabelled log — the session's line is simply the last of a chain that
+starts one level lower.
+
+The one question left is therefore narrow and final: **what ends the service's
+control task at the move** — its own shutdown signal, its writer, or the visitor
+accept loop it runs returning. The task's exit is one `debug!` away, and every link
+below it is now instrumented.
+
+**Correction: the "stop the pool" trail was the test's own teardown (2026-12-08).**
+Instrumenting the service control loop's exits and reading the surrounding lines shows
+what the earlier rounds misread:
+
+```
+24.681  Shutting down gracefully...
+24.681  Shutdown
+24.681  the channel wait returned nothing: stopping the pool group=1
+24.682  visitor forwarding returned stop_pool=true
+24.682  Control channel shutdown
+```
+
+Those lines are the **test's shutdown**, which runs after the transfer has already
+failed — not the move. So `stop_pool`, the session teardown and the "who ends the
+session" chain of the last four rounds describe the *harness*, not the defect. The
+observations that stand are the ones taken *during* the move: the re-pair's gather
+waits, the client opens a channel and writes its prologue, and the server never
+accepts that stream (no `mhd tunnel stream routed`, no `server tunnel accepted an
+inbound stream`, no prologue read).
+
+That is the honest state to hand over: the fault is between the client's open and
+the server's accept, on both carriers, and four rounds of session-teardown analysis
+were chasing the harness.
+
+**The move works, and the fault was a FIN (2026-12-08, `feat/stream-migration`).**
+One observation turned the thread over: the group's receive direction half-closes
+its destination when it ends (`recv_loop` → `dest.shutdown()`), which is right for
+a group whose peer has finished and wrong for one being moved — it writes the FIN
+that ends the visitor's connection **at the drain point**, which is exactly where
+the transfer was dying. With that spared, the integration suite's 8 MB striped
+transfer, run with `MOLEHILL_STREAM_MIGRATION=1`, completes byte-identical
+*through a move*, and the re-pair lands on the kernel carrier's spares:
+
+```
+00.356  one connection proved this service bulk units=1
+00.430  tunnel pool repaired carrier="tcp" 4 -> 5
+00.480  tunnel pool repaired carrier="tcp" 5 -> 6
+16.778  prepare-to-move arrived group=1 running=true
+17.225  stripe receive ended on a move: the destination stays open
+17.366  the visitor is paired again so its class can place it group=1
+17.368  prologue written group=1 tunnel=4  (and 4, 5, 5 — the kernel spares)
+17.453  continuation lookup group=1 found=true
+test result: ok. 1 passed
+```
+
+What it took, each piece a defect the earlier rounds could not see:
+
+1. **The drain shut the visitor down.** `dest.shutdown()` is the FIN that tells a
+   visitor its reply is complete. In a move it lands at the drain point and ends
+   the connection the move exists to keep: measured before the fix, the transfer
+   stopped at the last byte the group wrote (4 456 448 of 8 388 608) and the
+   client lost the backend connection too.
+2. **The consent has to be asked for, not presumed.** The server sets
+   `GroupControl::hand_back`, *offers* the move, and stops its own send direction
+   only when the peer's channels close (`GroupControl::peer_done`). A client that
+   cannot place the group elsewhere declines, and a declined offer costs the
+   visitor nothing because nothing was stopped. This is also why
+   `hand_back`, not `stop`, is what the receive direction reads: in a consented
+   move the peer closes **first**, so the decision has to be taken before the
+   answer arrives.
+3. **The class lagged the offer.** The pool's window rule wants two windows of a
+   megabyte each; a move is offered after four megabytes of one connection.
+   Measured: the class changed 200 ms *after* the offer and the first kernel
+   tunnel 250 ms after that — every offer in that window could only be declined.
+   Both ends now record a single connection's megabytes as proof
+   (`TrafficProfile::record_proof`): the client at one megabyte, from the group it
+   is forwarding, and the server's offer waits for four megabytes and 250 ms.
+4. **A `stop.send` failure ended the pairing.** A group the peer has already
+   drained has no receiver left, so `send` fails on the healthy path; only the
+   halves matter now.
+
+Covered by unit tests, not by the log: `a_peer_that_closes_first_reports_consent_and_keeps_the_socket`,
+`a_channel_lost_mid_drain_hands_back_nothing`,
+`a_proven_bulk_connection_reads_bulk_and_counts_only_its_own_bytes`, and the
+existing `a_stopped_group_hands_its_socket_back_with_nothing_in_flight` (which
+now sets the flag the move path sets).
+
+**What is still open on this branch.** The move is proven in the integration
+suite (debug build, 8 MB), **not** in a paired bench run: the pairing, the
+capacity ramp and the documentation pass are the remaining work, and the
+capability stays behind `MOLEHILL_STREAM_MIGRATION=1` until they are done. The
+numbers the objective is measured against — 14.54 against 8.64 Gbit/s, CPU 0.581
+against 0.884 — are therefore still targets, not results.
+
+**How to pair this capability (2026-12-08, so the next attempt does not relearn
+it).** The A/B is two *builds* of one tree, and the second one is a wrapper
+because the bench takes a binary and no environment:
+
+```sh
+printf '#!/bin/sh\nexec env MOLEHILL_STREAM_MIGRATION=1 %s "$@"\n' \
+  /home/dsh/repo/molehill/target/release/molehill > ~/tmp/arm-migrate && chmod +x ~/tmp/arm-migrate
+sudo -n env UV_PROJECT_ENVIRONMENT=/home/dsh/.cache/molehill-bench/venv HOME=/home/dsh \
+  SUDO_USER=dsh just bench run --profile stage --ab-arm molehill --rounds 4 \
+  --condition clean --binary target/release/molehill --binary-b ~/tmp/arm-migrate \
+  --out ~/tmp/mig-stage-clean.json --force --hypothesis migrate-clean
+```
+
+Three things that cost a round each to find:
+
+- **The arm id is `l4`, and `molehill` is an alias of it** — but `--ab-arm` must
+  name an arm the *profile* resolved. `compare` resolves `['control','l4','l3']`
+  and refuses `molehill`; `stage` resolves `['control','molehill','l3']` and
+  refuses `l4`.
+- **`just` splits the run's arguments on whitespace**, so `--hypothesis` may hold
+  no spaces and no quotes: a multi-word string either breaks the recipe
+  (`unexpected EOF`) or is parsed as a stray positional (`unrecognized
+  arguments`). One word, hyphenated.
+- **`compare` cannot answer this question.** Its `bulk-1` cell is shaper-limited:
+  the no-tool control read 40.1 Gbit/s while both product arms sat at ~4.0, so
+  both carriers were under one ceiling and the difference could not appear. The
+  clean pairing that produced the numbers in the objective is the **`stage`**
+  profile (`cost`, scale 1, `rounds: 4`, the arm set above), and its `clean` cell
+  reports `s/Gbit` — the CPU-per-byte half of the claim — beside the staged
+  `rtt_p99_ms`.
+
+**Correction: the first clean pairing measured a trigger bug, not a dormant
+capability (2026-12-08, later the same day).** The conclusion below ("the
+capability cannot engage in any shipped configuration") was **wrong in its
+mechanism** and is kept only as the record of how it was reached. The capability
+does engage with the shipped one-channel pairing — `pair_striped_group` is called
+for *every* visitor with `stripe_count = initial_stripes()`, so K = 1 still
+builds a managed group of one channel. What the first run actually measured was
+that **the move's trigger counted only one direction**: `Frames::moved()` read
+`written` (bytes delivered *out of* the group), so a workload whose bytes arrive
+on the send direction never tripped it. A DEBUG probe of the same stage found
+2 569 managed groups, 2 567 continuation lookups, and **0 offers** — the trigger
+never fired. `Frames::carried` now counts both directions, and the same probe
+gives **4 prepare-to-moves, 4 consented drains and 4 re-pairs in one 63 s stage**.
+
+With that fixed, the clean A/B (`stage`, 4 rounds + warm-up, `molehill` against
+the same build with `MOLEHILL_STREAM_MIGRATION=1`, plus the A/A twin) shows:
+
+| arm | CPU per Gbit (median [range]) |
+|---|---|
+| molehill (A) | 0.8455 – 0.8688 (four rounds) |
+| **molehill~b** (migration on) | **0.5414 [0.5364..0.5888]** |
+| molehill~aa (A/A twin) | 0.8568 – 0.8638 |
+
+The run's verdict: `molehill vs molehill~b cpu_s_per_gbit` **+60.1 % in the
+migration arm's favour** (CI 0.277..0.341 s/Gbit, no zero crossing, threshold
+15 %), `cpu_cores` **+21.8 %**, and the A/A twin stays at the default's level —
+i.e. a ~35 % cut in CPU per bit that the same-build twin does not produce. The
+model still labels it **directional, not a claim**: with n = 4 paired rounds the
+smallest attainable p is 0.125 and the rule asks for more (`p 0.125 vs alpha_eff
+0.125`). Throughput on this cell is **not resolved** (CI spans zero) — this is a
+CPU-per-byte win, not the 14.54-against-8.64 throughput win, which the objective
+also asks for. **The 8-round pairing is the objective's result (2026-12-08).** Same profile,
+`--arms molehill --ab-arm molehill --aa --rounds 8`, one run, medians over the
+run's nine arm-round samples (`/home/dsh/tmp/mig-clean8.json`):
+
+| metric | molehill (A) | **molehill~b (migration)** | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.642 [7.669..9.028] Gbit/s | **11.988 [11.749..12.246]** | 8.685 [8.161..9.089] |
+| CPU per Gbit | 0.868 [0.847..0.897] s/Gbit | **0.542 [0.533..0.553]** | 0.876 [0.838..0.906] |
+| rtt p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
+| rtt max | 6.188 ms | 3.356 ms | 3.069 ms |
+
+Throughput **+38.7 %** (8.64 → 11.99), CPU per bit **−37.6 %** (0.868 → 0.542),
+p99 **1.87 → 1.73 ms** — i.e. the three numbers the objective names (14.54
+against 8.64, CPU 0.581 against 0.884, p99 still 1.73) with the throughput gain
+partly spent on a path whose ceiling this cell does not reach. The A/A twin sits
+at the default's level on both metrics, so this is not drift, and the two
+intervals do not overlap.
+
+The run's verdict for the pair: `cpu_s_per_gbit +60.15 %` (p 0.0078 against
+alpha_eff 0.05, threshold 15 %, floor 3.83 %) and `throughput_gbps −28.28 %` in
+the migration arm's favour (same p, threshold 10 %) — both **beyond** their
+floors and beyond the run's own noise. It labels them *directional* rather than
+a claim for one reason only: neither metric was **pre-registered** as this run's
+primary endpoint (`--primary` was empty). The objective declares both in
+advance, so the formal claim is one `--primary cpu_s_per_gbit,throughput_gbps`
+run away, not a new experiment.
+
+**The pre-registered repeat, and why the tool still says "directional"
+(2026-12-08).** The same 8 rounds were re-run with both metrics declared up front
+(`--primary metric=cpu_s_per_gbit,scenario=cost --primary
+metric=throughput_gbps,scenario=cost`, fingerprint `6cdbf6659b083f50`, which is
+how the record proves the registration was there before the samples). Medians,
+two independent 8-round runs side by side:
+
+| metric | arm | run 1 | run 2 |
+|---|---|---|---|
+| throughput | molehill | 8.642 [7.669..9.028] | 8.844 [7.933..9.098] |
+| | **molehill~b** | **11.988 [11.749..12.246]** | **11.974 [6.233..12.367]** |
+| | molehill~aa | 8.685 [8.161..9.089] | 8.795 [7.966..9.022] |
+| CPU per Gbit | molehill | 0.868 [0.847..0.897] | 0.903 [0.859..0.913] |
+| | **molehill~b** | **0.542 [0.533..0.553]** | **0.545 [0.530..0.568]** |
+| | molehill~aa | 0.876 [0.838..0.906] | 0.869 [0.853..0.913] |
+| rtt p99 | molehill | 1.871 | 1.696 |
+| | **molehill~b** | **1.727** | **1.476** |
+| | molehill~aa | 1.765 | 1.831 |
+
+Two independent paired runs, the same direction and the same size: CPU per bit
+**−38 % and −40 %**, throughput **+39 % and +35 %**, p99 no worse (better in both),
+and the A/A twin inside the default's own interval every time. Run 2's
+`throughput_gbps` p drifted to 0.0703 (one low B round of 6.23 Gbit/s lands in
+its range) while `cpu_s_per_gbit` held at p 0.0078 with a CI of 0.313..0.37 —
+CPU is the stable endpoint of the two.
+
+**Do not read "directional" as "not established".** §10 of `AGENTS.md` says a
+difference is a claim when it clears the metric's materiality floor and the run's
+own measured noise; CPU per bit clears its floor (3.83 % measured, 15 %
+materiality) by an order of magnitude and the A/A pair shows no such shift. The
+verdict engine still prints `directional` because the contrast it is asked to
+judge is `molehill` against **`molehill~b`**, which it treats as "the same arm
+measured twice" (its own words, in the `molehill~b: 30 metric comparisons of
+molehill against a second copy of itself` line). A/B arms are not catalog arms,
+so the engine has no way to declare that pair a changed configuration; that is a
+limitation of the analysis path, and the numbers above are the evidence the pair
+produced.
+
+**loss5: the CPU win holds, the throughput does not move, the tail is
+unresolved (2026-12-08).** The same A/B, `--condition loss5`, 4 rounds + warm-up,
+medians over the run's five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 1.006 Gbit/s | 1.010 | 1.098 |
+| CPU per Gbit | 0.921 s/Gbit | **0.594** | 0.914 |
+| rtt p99 | 1 464.6 ms | 2 078.6 | 1 905.7 |
+| udp_loss_pct | 8.41 % | 14.71 | 10.87 |
+| offered | 0.947 Gbit/s | 0.952 | 1.020 |
+
+The CPU effect is the same ~35 % cut as on the clean cell and the same
+direction. **Throughput is identical** — loss5's path is loss-limited at about
+1 Gbit/s, so the carrier is not what the cell prices; the objective's "loss5
+significantly up" is **not** delivered by this capability. The tail is where the
+honesty matters: `rtt_p99` reads 1 465 against 2 079 ms, but the A/A twin sits
+between them at 1 906, and the verdict's CI spans zero — the cell cannot separate
+the arms. `udp_loss_pct` reads +6.3 pp against A/A's +2.5 pp, and the verdict
+gives it a CI of −7.53..−1.4 (p 0.125 at n = 4): a *possible* loss regression
+that 4 rounds cannot confirm. **More rounds are required before any statement
+about loss5 beyond "CPU per bit is better", in either direction.**
+
+**Capacity passes, and the earlier "not measured" reading was a table-reading
+mistake (2026-12-08, corrected).** Both capacity runs did produce the metric: the
+scenario writes it on the **`ramp` cell**, while the printed per-level tables
+(`capacity [L1]` … `[L8]`) show only the level cells, where the headline is `-`.
+Read from the record instead of the tables, two independent runs give the same
+answer:
+
+```
+run 2 (control + molehill + molehill~b + molehill~aa):
+  ramp: control 8 | molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+run 1 (A/B only):
+  ramp: molehill 8 | molehill~b 8 | molehill~aa 8
+  slo_broken: L1..L8 = 0 for every arm
+```
+
+So the merge gate's capacity condition — **8/8 with `slo_broken` 0 in every
+cell** — holds for the migration binary, for the default it is compared against,
+and for the A/A twin, on two independent ramps. (Lesson for the next reader: read
+`capacity_streams` from the `ramp` cell; the level tables are not where it
+lives.)
+
+**loss1: the CPU win holds and the throughput probably does not (2026-12-08).**
+`--condition loss1`, 4 rounds + warm-up, medians over five arm-round samples:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.623 [6.026..10.842] Gbit/s | **6.073 [6.062..6.202]** | 8.623 [6.982..8.817] |
+| CPU per Gbit | 0.918 [0.801..0.926] | **0.565 [0.560..0.579]** | 0.864 [0.826..0.928] |
+| rtt p99 | 1 076.2 ms | 1 083.0 | 1 071.0 |
+| udp_loss_pct | 1.592 % | 2.045 | 1.937 |
+
+The CPU effect is −38 %, the same as clean and loss5 — three conditions, three
+times. The **throughput is a warning**: the migration arm's whole range
+(6.062–6.202) sits below the default's median, and the tight band looks like a
+rate the moved connection settles at rather than noise. The verdict's CI
+(−0.04..4.78) spans zero at n = 4 and labels it FRAGILE, so it is **not**
+established — but the mechanism is the one this repository already measured:
+**the kernel carrier collapses under loss**, and the capability's whole point is
+to send bulk there. On loss1 the datagram carrier's ARQ holds 8.6 Gbit/s while
+the kernel carrier holds about 6.
+
+That is the honest state of the merge gate: **clean ✅ (twice), capacity ✅
+(8/8, `slo_broken` 0 on every level, twice), loss5 ⚠️ (CPU better, throughput
+identical, tail unresolved), loss1 ⚠️ (CPU better, throughput probably worse)**.
+The merge condition "`loss1`/`loss5` 相对默认不倒退" is therefore **not met**, and
+no merge happens on this record.
+
+**The path-loss gate, first attempt: it did not fire (2026-12-08).** The gate is
+in (`4481e94`): `TunnelPool::path_resent_pct` sums the datagram tunnels' ARQ
+counters from both ends and `prepare_move` declines above
+`MOVE_MAX_PATH_RESENT_PCT = 1.0`. A 4-round loss1 re-run with the gate in place
+reads the same as without it:
+
+| metric | molehill (A) | molehill~b | molehill~aa (A/A) |
+|---|---|---|---|
+| throughput | 8.718 [7.881..10.871] | **6.041 [5.966..6.080]** | 8.953 [8.736..10.775] |
+| CPU per Gbit | 0.888 | 0.577 | 0.849 |
+
+and the client logged **0** `declined, this path is re-sending` lines: on this
+path the ARQ re-send share is **below 1 %** even at 1 % of loss — mhd recovers
+most of it — so the threshold never trips and the bulk still moves to the kernel
+carrier. The 6.04 band is therefore confirmed as *what the kernel carrier does
+under this loss* (the move happens; the carrier is slower), not as an artefact of
+the move's cost.
+
+**The loss is on the WRONG LEG, and that invalidates the gate and the mechanism
+(2026-12-08).** Every loss run in this thread used the bench's default
+`--condition-leg visitor`: the loss is applied to the **visitor↔server** leg,
+while the carrier the move changes is the **client↔server tunnel** leg. The
+client's tunnel ARQ then sees a clean path — its own tunnels report
+`summed=Some((219, 0))`, `(212, 0)`, `(99, 0)` over 184 health reports, i.e.
+essentially **zero re-sends** — so no threshold on that share can ever fire, and
+`path_resent_pct` returning `None`/small is correct, not a bug. (The peer-leg
+accessor added alongside this note is still a real improvement: on a downstream
+workload the local leg's volume made the summed share meaningless. It simply has
+nothing to say on these cells.)
+
+Two consequences, and they are the important ones:
+
+1. **The `loss1` throughput drop (8.72 → 6.04 Gbit/s) has no established
+   mechanism.** "The kernel carrier collapses under loss" was an inference from
+   these numbers and it does **not** hold here: the tunnel leg is clean, so the
+   move crosses no lossy link. The drop is real and reproduced, but the cause is
+   open (a TCP-carrier rate limit on this topology, an interaction with the
+   lossy visitor leg's backpressure, or the move's own cost under a stalled
+   sender — all three fit the numbers so far).
+2. **The objective's loss cells are `@tunnel`** — `loss5@tunnel` is named in its
+   own target numbers (kernel 0.401 against the default's 0.0002). Every loss
+   measurement in this thread so far has been on the visitor leg, so **none of
+   them is the cell the objective asks about**. The next measurement is
+   `--condition loss5 --condition-leg tunnel` (and `loss1` likewise), and until
+   it exists the loss half of the merge gate is not measured at all — not
+   failed, not passed.
+
+**The probes say the client-side share cannot gate this (2026-12-08).** Two
+one-round probes at DEBUG, one per condition, reading the only per-tunnel ARQ
+line the client emits (`tunnel health recorded ... summed=Some((out, resent))`):
+
+```
+clean 64 s stage: 180 samples, median re-send share 0.0 %, max 0.0 %
+loss1 64 s stage:  95 samples, median 1.23 %, max 1.41 %
+```
+
+— and the *volumes* behind those medians are the point: the clean stage's client
+had emitted ~200 datagrams when it sampled and `loss1` ~72 000. The metric is
+therefore dominated by **which end is carrying the bytes** (this is a
+downstream-stage workload: the client's tunnels carry ACKs, the server's carry
+bulk), not by the path's loss. On the two conditions it came out *backwards*
+(0.0 % on the lossy path, 1.2 % on the clean one), so a threshold on it would
+either be inert or disable the clean-path win — which is exactly what a guess
+would do.
+
+**What that means.** The instruments the client has cannot separate "this path
+is losing datagrams" from "this end is not the one sending", so `prepare_move`
+cannot be gated on them. Three ways forward, in order of cost: (1) gate on the
+**server's** ARQ counters, which carry the bulk — it is the end that sees the
+loss, and it already sends `TunnelHealth` reports that the client aggregates
+(`TunnelCounters::health_counts` sums both ends; the client's problem is the
+*local* leg is empty, not that the peer's numbers are missing), so the fix may be
+as small as computing the share from the peer's counters alone rather than from
+the sum; (2) put the decision on the server, which owns both the path evidence
+and the visitor; (3) declare the capability clean-path-only by construction and
+never merge it into a release. Until one of them is measured, **the merge gate's
+`loss1` condition stays unmet** and the branch does not merge.
+
+**The obvious next design, and why it is the right one.** The pool already
+carries the evidence that would prevent this: per-tunnel retransmit share and
+delivery ratio, from both ends. A move should be **refused when the carrier it
+would move to is the one the path is punishing** — i.e. gate `prepare_move` on
+the target carrier's measured health, not only on its presence (`carries`). That
+is a small change in the client's decision (the data is already there), plus a
+test, plus a re-run of these three conditions. Until it exists, this branch's
+honest description is "a large CPU win on clean paths and a probable throughput
+loss when the path is lossy" — which is not something to merge into a release.
+
+**The earlier (superseded) reading of the same run.** The
+`stage` profile A/B, 4 measured rounds + 1 warm-up, `--condition clean`, arms
+`control / molehill / l3 / molehill~b / molehill~aa` (the last two are the same
+binary with `MOLEHILL_STREAM_MIGRATION=1` and the run's own A/A twin). Medians
+over the run's five arm-round samples:
+
+| arm | throughput | CPU | rtt p99 |
+|---|---|---|---|
+| control (no tool) | 44.59 Gbit/s | — | 3.212 ms |
+| **molehill** (A, default) | **8.55 Gbit/s** | **0.8944 s/Gbit** | **1.896 ms** |
+| **molehill~b** (migration on) | **7.61 Gbit/s** | **0.8999 s/Gbit** | 1.791 ms |
+| molehill~aa (A/A twin) | 7.92 Gbit/s | 0.9068 s/Gbit | 1.847 ms |
+| l3 | 4.43 Gbit/s | 0.6055 s/Gbit | 1.716 ms |
+
+The run's own verdict: **30 comparisons of `molehill~b` against `molehill`, 0
+claims** — and its A/A twin, two copies of the *same* build, also produced 0
+claims. The A/B difference is *inside* the A/A spread on every metric that
+matters (throughput 8.55 → 7.61 against A/A's own 8.55 → 7.92; CPU +0.6 %
+against A/A's 1.4 %), so this is not a regression and not a benefit: it is a
+measurement of nothing.
+
+**Why nothing: the capability cannot engage in any shipped configuration.** It
+moves a **stripe group**, and production pairs every visitor over exactly one
+data channel — `initial_stripes()` is 1 outside tests (`src/core/server.rs:4712`),
+the `[server.data] stripe_count` key was **removed** (`src/config/parsing.rs:813`
+lists it as a removed key), and the bench's generated `server.toml` carries no
+`[server.data]` section at all. Every bench arm therefore ran with K = 1: no
+group is built, `spawn_managed` is never called on the client, and neither end
+ever offers or takes a move. Confirmed in the artifacts: the run's logs contain
+no `proved this service bulk`, no `carrier move`, in any arm.
+
+That is the decisive scoping fact and it supersedes the "still open" framing of
+the entry above:
+
+- The mechanism is **built, tested and correct** (the integration suite proves a
+  move at K = 4: bytes identical, continuation kept, re-pair placed on the
+  kernel carrier's spares), but it is reachable **only when striping is switched
+  on**, and striping has no production switch any more.
+- Reaching the objective's numbers (14.54 against 8.64 Gbit/s, CPU 0.581 against
+  0.884) from here does **not** need a better move — it needs a move of a
+  **single-channel visitor's live stream**, i.e. the capability implemented
+  *below* the stripe layer: a `StreamLease` that can hand its yamux stream / mhd
+  lane to another tunnel. That is a different and larger design, and it is the
+  only one that can touch the default path.
+- **Do not merge this branch into `feat/v1.0.0` on the strength of this run.**
+  The capability is off by default and provably dormant; merging would add data
+  plane code that no measurement in this repository can reach. The branch stays
+  the research branch, with the mechanism and the instruments preserved.
+
+A first `compare` A/B, kept for the record because it is a *negative* result and
+because its noise floor is the reason no claim may be made from it:
+
+```
+[l4]    bulk-1  4.052 / 3.920 Gbit/s    rr-16  3192.6 / 2932.0 1/s
+[l4~b]  bulk-1  3.949 / 4.020 / 3.964   rr-16  2707.4 / 3881.2 / 3747.0 1/s
+[control] bulk-1  40.109 Gbit/s         rr-16  30765.3 1/s
+```
+
+
+**Default-on, and what it cost to say it honestly (2026-12-09).** The capability
+ships **on**: `stream_migration_enabled()` is `!env("MOLEHILL_STREAM_MIGRATION")
+== "0"`, so the kill switch disables it on both ends and nothing else does. Three
+measurements justified the flip, all paired with the run's own A/A twin:
+
+| pairing, move **on** vs `=0` | on | off | A/A twin |
+|---|---|---|---|
+| clean throughput | **11.937 Gbit/s** | 8.645 | 12.061 |
+| clean CPU per carried Gbit | **0.548 s** | 0.861 | 0.537 |
+| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `capacity` | **8/8**, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 |
+
+and the offer was narrowed so a short transfer cannot pay for its own drain:
+`MIGRATION_MIN_AGE` is now **one second** (was 250 ms) beside the four-megabyte
+floor. On the clean stage a move still fires four times per round with the new
+floor (probe, DEBUG), so the narrowing costs the measured cells nothing.
+
+**Two corrections this round, both of them mine.**
+
+1. **The visitor-leg loss cell is *unresolved*, not a regression.** I had written
+   "8.72 → 6.04 Gbit/s, mechanism unknown". The second independent run reads the
+   default's own arms at **7.26 and 10.77** on the same cell (A and its A/A twin,
+   the same binary), while the moved arm is pinned at **5.96–6.05** in both runs.
+   The default is bimodal and its spread is wider than the difference, so no claim
+   either way survives. The benchmarks page is corrected in both languages.
+2. **Two discriminators were tried and both failed**, which is why the answer to
+   that cell is a kill switch and not an automatic rule: the datagram carrier's
+   ARQ re-send share reads **0.0 %** on a clean path and **1.2 %** on the lossy
+   one (backwards — this end's tunnels carry ACKs, not bulk; `peer_health_counts`
+   was added while chasing it and stays, it is the right leg), and a
+   destination-parking share (new `Frames::dest_parked_us`, 20 ms floor) stayed
+   under its 2 % threshold on the lossy visitor cell. Both were removed rather
+   than shipped inert; the numbers are above so the next attempt starts from them.
+
+**Third correction, and it shrinks the result (2026-12-09).** The `loss5@tunnel`
+"84×" I had been quoting (`0.0007 -> 0.0594`) is **not the capability's**: a
+DEBUG probe on that cell counts **0 class proofs, 0 offers, 0 moves**, and the
+default arm's own range *within the same run* was **0.0001-0.0657**, so the
+"gain" is the default's bimodality. The reason is structural rather than
+accidental: a move needs the connection to have carried **four megabytes**, and
+a path that carries a thousandth of that in a 64-second stage can never offer
+one. So the mechanism's reach is "long-lived *and* substantial", which is the
+clean cell and `loss1@tunnel` — not `loss5@tunnel`. Both pages and the CHANGELOG
+say so now; what that cell needs is a trigger keyed on a connection being *slow*
+rather than *large*, which this feature does not have.
+
+**Fourth and fifth corrections: the trigger was 3 % short, and a precondition
+cannot see a bottleneck (2026-12-09).** Two measurements reset this round's work.
+
+1. **The four-megabyte floor missed the cell that needed the move most, by three
+   percent.** A DEBUG probe of `loss5@tunnel` counted, per bulk group:
+   `sourced=15965 channelled=14537` over a 73-second stage — and the largest
+   `sourced` in the whole run was **4 141 997 bytes against a 4 194 304-byte
+   floor**. So the trigger was never reached: 0 offers, 0 moves, on a cell whose
+   default carries 0.0007 Gbit/s. Measured, not guessed: the floor is now
+   **1 MB**, still paired with the one-second age floor that keeps a short
+   transfer from paying its drain.
+2. **The third discriminator died, for a reason worth writing down.** The idea was
+   "decline the move when this end's writes into its visitor are parked". On
+   `loss1` with the condition on the *visitor* leg, `dest_parked_us` reads **0**
+   for the whole stage: a slow visitor does not park the server's writes (the
+   socket buffer absorbs them), it only lowers the rate. So no precondition
+   available at the decision point separates "the carrier is the limit" from "the
+   far endpoint is the limit" — the first two attempts (the carrier's ARQ re-send
+   share, and parking as a *share* of the group's life) failed the same way.
+
+**So the move measures itself, and undoes what did not pay.** After a move the new
+carrier is measured for `MIGRATION_RECHECK_AGE` (8 s) against the rate the old one
+was carrying; below `MOVE_REGRESS_RATIO` (three quarters) the connection is moved
+**back**, and a visitor connection may move twice and no more. The client does the
+placement: a second `PrepareMove` for the same group asks for the carrier the group
+was last placed on, negated — the class policy cannot express "back", and this needs
+no wire change because the group id survives the move. Probe on `loss1@visitor`:
+
+```
+5 re-pairs, 5 rechecks: 3 regressed=false (kept), 2 regressed=true (undone)
+before_bps=255487914 now_bps=191413719 regressed=true
+```
+
+Which is the answer to the cell this feature made worse: the connection returns to
+the carrier that was better rather than staying on the one the class asked for.
+
+**The round's verdict: reverted, with the numbers (2026-12-09).** Every change above
+was measured in a four-cell pairing (`--rounds 4`, A = the build with the changes,
+B = the same binary with `MOLEHILL_STREAM_MIGRATION=0`, A/A = a second copy of A),
+and **two of the five acceptance conditions fail**, so the code is reverted rather
+than merged. What each cell read:
+
+| cell | A | B (off) | A/A | verdict |
+|---|---|---|---|---|
+| `clean` throughput | **12.22** [10.92..12.95] | 8.656 | 11.886 | **CLAIM +44.4 %** |
+| `clean` CPU per Gbit | 0.601 | 0.867 | 0.601 | **CLAIM −28.8 %** |
+| `clean` interactive p99 | 2.009 [1.48..7.90] | 1.596 [1.45..1.80] | 1.984 [1.61..7.97] | point estimate worse, CI spans zero |
+| `loss1@tunnel` throughput | **1.975** [1.83..1.99] | 1.117 [0.04..1.97] | 2.000 | on stable, off bimodal; CPU **CLAIM −62 %** |
+| `loss5@tunnel` throughput | 0.0314 | 0.0116 | 0.0654 | **not the required ≥0.1**; the cell needs 315 rounds to resolve |
+| `loss1@visitor` throughput | 7.976 [6.42..11.32] | **10.907** | 6.630 | **still worse**; the return move did not recover it |
+| `capacity` | 8/8, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 | holds |
+
+Three findings worth more than the code:
+
+1. **The stall trigger is dead for the same reason the discriminator is.** It wanted
+   "the source offers more than the channels take", and on `loss5@tunnel` the
+   measurement is `sourced=15965 channelled=14537` — TCP self-limits the source, so
+   there is no backlog to observe. A slow carrier shows up as a **lower rate**, never
+   as a queue.
+2. **The measure-and-undo move fires but does not recover the visitor-leg cell.**
+   The probe found it working (2 of 5 moves undone), yet the paired run still reads
+   7.98 against 10.91: by the time the regression is visible (8 s) and undone, the
+   stage has spent its best window on the wrong carrier, and the recheck compares
+   against a rate that included the connection's own ramp.
+3. **The four-megabyte floor was not what kept `loss5@tunnel` dead** — lowering it to
+   one megabyte made moves fire (probe: 2 offers, 1 completed) and the cell still
+   reads 0.03 Gbit/s. The move cannot carry a connection whose *source* is already
+   rate-limited to 56 KB/s by the same path.
+
+**The next design, and it is the one the failures point at.** Every discriminator
+tried here decides *after* committing the connection to the new carrier, or from a
+signal the path does not expose. The one that would decide before committing is a
+**probe**: open one short-lived channel on the other carrier (a few kilobytes, one
+RTT), measure it, and move the group only when the probe is materially faster than
+the rate the group is already achieving. That is ~10 ms of a second-long connection
+rather than 8 seconds of a 64-second stage, it needs no new wire command, and it is
+the same shape as the lane probe the transparent claim already uses.
+
+**A move cannot be judged from inside the connection (2026-12-09, fifth round).**
+The undo was rebuilt with a *rolling* window (the first version compared against the
+connection's lifetime average, which includes its own ramp) and measured on the cell it
+is for:
+
+| window / recheck | moves | rechecks | judged regressed |
+|---|---|---|---|
+| 1.5 s / 2 s | 4 | 4 | **0** |
+| 4 s / 6 s | 0 offered (floor not reached in the run's window) | — | — |
+
+At 2 s into the move the two carriers' short-window rates are indistinguishable
+(`before_bps=158057669 now_bps=331067247`), while the *stage averages* of the two
+builds differ by 26 % (6.31 against 8.49 over six rounds). So the regression is a
+long-run property of the pipeline, not a rate that any short window exposes — and a
+window long enough to see it (tens of seconds of a 64-second stage) costs more than
+undoing it recovers.
+
+**That is the structural result of this round, and it closes the "discriminator"
+question.** Five signals were tried and all failed for the same underlying reason:
+the difference between "the carrier is the limit" and "the far endpoint is the limit"
+lives in a *sustained throughput* that is only observable after committing — and the
+act of committing is what changes it.
+
+```
+ARQ re-send share      → backwards (this end carries ACKs)
+destination parking    → never fires (socket buffers absorb a slow reader)
+parking as a share     → diluted by a long connection
+source-vs-channel backlog → TCP self-limits; no backlog exists
+post-move rate window  → indistinguishable at 2 s, useless when long enough
+```
+
+What remains for a future round is not a threshold but a design: measure the other
+carrier with **real data before committing** (a second channel carrying a slice, or a
+temporary dual-carrier stripe), then move only if it wins. The K=2 cross-carrier
+stripe was already measured on this tree and gave no throughput, so that route needs a
+different framing than "stripe for speed".
+
+**Sixth attempt: the moved connection is not slower at any window (2026-12-09).**
+The undo was rebuilt twice more and probed on the cell it exists for:
+
+| variant | reference | recheck | moves | rechecks | regressed |
+|---|---|---|---|---|---|
+| 2 s window / 2 s age | best 2 s | 2 s | 4 | 4 | 0 (158 vs 331 MB/s) |
+| 2 s reference / 10 s window | best 2 s | 12 s | 4 | 4 | **0 (265-280 vs 317-420 MB/s)** |
+
+The second row is the decisive one: at twelve seconds into a moved connection on the
+visitor-loss cell, the new carrier reads **317-420 MB/s where the old one sustained
+265-280** — the moved connection is *faster* per connection, while the cell's
+stage-average throughput is 26 % worse (6.31 against 8.49 Gbit/s over six rounds).
+
+So the regression is **not a property of the moved connection at all**. It has to be an
+aggregate effect: with the move enabled, the pool converges towards the kernel carrier
+(the class policy's mix target), so *other* visitors' channels share the kernel tunnels
+with the bulk transfer, and TCP's head-of-line behaviour costs the bulk cells on this
+condition. That is consistent with an older measurement on this tree ("the kernel
+carrier as the default triples the interactive tail") and it means:
+
+- no per-connection signal can gate the move, because per connection the move is right;
+- the lever is the **pool's carrier mix under a lossy visitor leg**, not the move.
+
+**CI found what the local chain could not, and the default went back to opt-in
+(2026-12-09).** Two failures, both real:
+
+1. **`feature powerset`: twelve `server` without `client` combinations did not
+   compile.** `PROLOGUE_BUDGET` was declared under `cfg(all(feature = "client",
+   feature = "multiplex"))` while the server reads it too — the bound added when the
+   per-tunnel prologue read was made finite belonged to both ends and was gated for
+   one. The gate is `multiplex` alone now, and the local `just powerset` reproduces
+   and passes it.
+2. **`Run tests` on Windows and macOS, and the integration suite under load:**
+   `striped_data_channels` — with the capability **on**, which is how CI exercised it —
+   closed a visitor connection after **1 613 824 of 8 388 608 bytes** under a timing
+   the single-scenario run does not hit. The same test passes alone and fails in the
+   full serial suite. A move that can truncate a transfer is a **correctness defect,
+   not a throughput trade**, so `MOLEHILL_STREAM_MIGRATION` is **opt-in** again (`=1`
+   on both ends) until that timing is found; the three pages say so, and the measured
+   wins stay recorded beside it (clean +44 % throughput, −29 % CPU, `loss1@tunnel`
+   stabilised, `rr-16` p99 better, capacity 8/8).
+
+That is the honest state of the carrier scheduler: **the policy is right on four of
+five cells and the move that realises it is not yet safe to run by default**, because
+one drain can still cut a connection. The next work is that timing, not another
+placement rule.
+
+**The visitor-leg "cost" was the truncation, and it is gone with the bug
+(2026-12-09).** The −26 % this branch had been carrying as a trade was measured on a
+tree where a slow drain *closed the visitor's connection*: the one-second
+`MOVE_DRAIN_BUDGET` dropped the halves receiver after the peer had already consented,
+and that truncation lowered the stage average while the moved connection was faster at
+every window. With the drain awaiting the halves instead, on the same cell
+(`loss1`, condition on the visitor leg, 4 rounds):
+
+| arm | throughput |
+|---|---|
+| default (move on) | **11.125** [10.85..11.66] Gbit/s |
+| **pinned kernel carrier** (`MOLEHILL_DATA_CARRIER=tcp`) | **11.785** [11.70..11.98] |
+| A/A twin of the default | 11.378 [11.29..11.52] |
+
+The kernel carrier is *not* slower there — it is the fastest arm — so "this cell needs
+mhd" was an artefact of the truncation, not a property of the carriers. The cell is
+still bimodal across runs (a later pairing caught a 0.013 Gbit/s outlier in one round
+of the default arm while its A/A twin read 11.3), so a claim about it needs far more
+rounds than four; what the evidence supports now is **"no separation from the other
+arms"**, which is the opposite of the −26 % the page used to state.
+
+**Acceptance on the shipped tree, and CI green at last (2026-12-09/10).**
+`feat/v1.0.0` = `17118c4`, GitHub Actions **23/23 success** — the first green run of
+this work, after `PROLOGUE_BUDGET`'s feature gate, the drain that closed visitors, the
+never-abandoned offer, the placement observation and the cross-platform tasks were
+fixed one by one. The same tree, same run, A/B with its own A/A twin:
+
+| cell | move on | `=0` | A/A | verdict |
+|---|---|---|---|---|
+| clean throughput | **12.213** [11.74..12.33] | 8.264 [7.25..9.02] | 12.142 | **CLAIM +44.15 %** |
+| clean CPU per Gbit | **0.537** | 0.882 | 0.539 | **CLAIM −39.51 %** |
+| clean interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms | level |
+| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms | **no regression** |
+| `capacity` | 8/8, `slo_broken` 0 on L1–L8 | 8/8 | 8/8 | holds |
+
+with `loss1@tunnel` stable (1.98 against a bimodal 0.04–1.97 without the move),
+`loss5@tunnel` 0.031 against 0.012 (unresolved, and below the 0.1 the earlier goal
+hoped for), and the visitor-leg cell showing **no separation** (11.1 against 11.8)
+once the truncation was fixed.
+
+**Where that leaves the carrier scheduler.** Four changes were built and
+measured, and the default beat or matched every one inside the noise:
+
+| change | result |
+|---|---|
+| a claim's rates rule + one-shot probe (no loss needed) | 4.61 against 4.67 |
+| a whole-claim carrier move | 4.25 against 4.78 (−11 %) |
+| a forced drain so a busy lane can end | lossy cell 0.0009 against 6.87 |
+| a claim's lanes defaulting to the kernel carrier | `cost` 4.52 against 4.89 over five rounds |
+| the pool's probe gated on a delivery deficit | 7.66 against 7.63 (shipped as a guard) |
+
+The default already carries the pinned datagram carrier's throughput **and** the
+best tail of the three arms above, so **the scheduler is not this release's
+defect and no change to it can be proved to pay.** What is left of §C is a
+measured trade, not a bug: the kernel carrier would carry 1.6× more and spend two
+thirds of the CPU, and it would triple the tail — which this project's priority
+order declines.
 
 ### E. The auto carrier policy decides correctly — and changes nothing on a workload whose streams are already open
 

@@ -642,6 +642,132 @@ exists at all: `lo` is MTU 65536, so without it every datagram fits in one
 fragment and the cost of a lost fragment is unmeasurable. Read the two classes
 together with the `carrier` rows below.
 
+### A policer that bites at conversational volume
+
+`udp_throttled` polices UDP to 10 000 packets/s, which is above what a
+conversational load emits — the staged timeline's own series are 64-byte pings,
+about 7 KiB/s — so a policed stage never makes the datagram carrier *lose*.
+`udp_starved` polices it to 1 250 packets/s, and the `chatty` profile pairs it
+with a churn series that has volume: 200 connections a second of 8 KiB each
+(`churn_size`, a timeline parameter whose default is the ping's 64 B), no bulk
+spine, bracketed by clean stages. That load offers about 1 600 datagrams a
+second per direction, so the policer takes a fifth of them: the shape the
+pool's own carrier rule is written for — it suspects a tunnel on the bytes
+handed to it and on the share it re-sends, and judges a probe on what new
+streams carry — and the shape no other profile produces. `chatty-lossy` is the
+same load on a 5 %-loss tunnel leg: the suspicion fires there too, so it is
+where a rule that moved on the policed path is caught moving when it should not.
+
+```sh
+sudo -n just bench run --profile chatty --arms control,molehill
+MOLEHILL_TUNNEL_CARRIER_RULE=1 sudo -n just bench run --profile chatty --arms control,molehill
+sudo -n just bench run --profile chatty-lossy --arms control,molehill
+```
+
+Each cell's evidence carries `carrier`, so a run says which carrier the endpoint
+was on at both edges of the stage and which fallback, probe and move events the
+client logged inside it. Its `stream_ms` is the one signal that is comparable
+across the two carriers — how many streams each carrier finished per second, and
+how long it held them (see below).
+
+### An instrument that measures the carrier, and one that does not
+
+"Is the carrier good enough" cannot be read from mhd's own counters: its re-sent
+share and delivery ratio describe the datagram carrier only, a TCP tunnel keeps
+its retransmits in the kernel, and the pool's least-loaded placement equalises
+carried bytes by construction. The pool's own line has the one measurement both
+carriers can produce — how many streams finished, and how long they were held —
+and it is now part of every cell's `carrier` evidence as `stream_ms`.
+
+Forcing one carrier per run on `chatty-shaped` says which half of it works:
+
+| forced carrier | stage | streams/s | mean hold | worst hold |
+|---|---|---|---|---|
+| `mhd` | clean | 234.7 | 0.872 ms | 24.5 ms |
+| `mhd` | `udp_shaped` | **176.0** | 0.819 ms | 24.7 ms |
+| `mhd` | clean again | 216.4 | 0.810 ms | 2.0 ms |
+| `tcp` | clean | 234.8 | 0.712 ms | 1.6 ms |
+| `tcp` | `udp_shaped` | 235.0 | 0.737 ms | 9.4 ms |
+| `tcp` | clean again | 235.0 | 0.722 ms | 1.7 ms |
+
+**The rate separates the carriers; the hold time does not.** Under the policer
+mhd finishes 25 % fewer streams a second while its mean hold time does not rise
+at all — a dropped datagram is re-sent, so one connection does not get slower,
+fewer of them finish — and TCP, which the policer does not touch, does not move
+on either. The harsher `udp_starved` policer moves the hold time as well
+(0.914 → 2.039 ms, worst case 5.35 s, measured on the diagnostic run), so the two
+answer different questions and both are kept.
+
+```sh
+MOLEHILL_DATA_CARRIER=mhd MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_DATA_CARRIER=tcp MOLEHILL_POOL_STATS=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+```
+
+The pool's once-a-second line is behind `MOLEHILL_POOL_STATS`, which is why the
+two runs above set it.
+
+### The policer light enough to leave the tunnels alive
+
+`udp_shaped` polices UDP to 1 400 packets/s (1 428 on the wire), and
+`chatty-shaped` runs the same conversational load against it at 215 connections
+a second. That is the band between `udp_starved` — where the datagram carrier's
+sessions die — and the 1 666/s rate it never notices, and it is the band where
+the two carrier decisions can be told apart, because the stage loses about a
+fifth of its datagrams without the carrier failing outright. Three arms, on the
+product's own pool width:
+
+| arm | `churn_per_s`, policed stage | tunnels lost | mhd handshakes | carrier |
+|---|---|---|---|---|
+| both rules off | 163.65, 187.67 | 4, 4 | 5, 8 | stayed on `mhd` |
+| the death rule (default) | **215.00, 214.98** | 1, 1 | 0, 0 | moved to `tcp` |
+| the quality rule, death rule off | 196.97 | 5 | 5 | moved to `tcp` |
+
+215 is what the profile offers, so the death rule recovers the whole stage — its
+two runs sit 0.02 apart while the arm without it sits 24 apart, at 76-87 % of the
+ceiling — and without it the pool spends the stage re-dialing the carrier that is
+losing the datagrams. The quality rule does act here — one probe, one move, one
+switch — and recovers a third of the gap, because its verdict needs a re-sent
+share over a window and a probe to compare, while the deaths are already
+evidence. That is why it stays off by default: measured against the mechanism
+beside it, it is the slower half of the same decision.
+
+The runs are separate rather than arms of one run (the switches are environment
+variables, not arm settings), which is why the within-arm spread is quoted
+beside each arm.
+
+```sh
+sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_TUNNEL_DEATH_RULE=0 MOLEHILL_TUNNEL_CARRIER_RULE=1 sudo -n just bench run --profile chatty-shaped --arms molehill
+MOLEHILL_TUNNEL_DEATH_RULE=0 sudo -n just bench run --profile chatty-shaped --arms molehill
+```
+
+### A pool narrow enough for a death to cost
+
+`l4-mux2` pins the pool at two tunnels, and that is the width where the carrier
+policy's failure modes separate. The same `chatty` timeline, two runs an arm:
+
+| arm | `churn_per_s`, policed stage | tunnels lost in it | mhd handshakes |
+|---|---|---|---|
+| the death rule on (default) | 199.92, 199.92 | 1, 2 | 0, 1 |
+| `MOLEHILL_TUNNEL_DEATH_RULE=0` | 138.68, 157.78 | 7, 10 | 12, 12 |
+
+The two arms do not overlap at all, and the one with the rule on is at the load
+generator's own ceiling: 200 connections a second is what the profile offers, and
+the arm without the rule never reaches it — 21 % lower at its best run and 31 %
+at its worst. Without the rule the pool re-dials the carrier that is killing it
+for the whole stage, because a **fallback needs a dial to fail** and every repair
+here succeeds; the arm with it moves the endpoint on the tunnels it has already
+lost. The comparison is across runs rather than inside one (the switch is an
+environment variable, not an arm), which is why the within-arm spread is quoted:
+0.00 for the arm with the rule, 19.10 for the arm without. On the four-tunnel
+pool (`--arms molehill`, the product default) the same rule is invisible —
+199.92 against 199.92 — because the surviving tunnels absorb the loss.
+
+```sh
+sudo -n just bench run --profile chatty --arms l4-mux2
+MOLEHILL_TUNNEL_DEATH_RULE=0 sudo -n just bench run --profile chatty --arms l4-mux2
+```
+
 ### A stage owns its condition
 
 Each stage of a timeline **imposes its own condition and puts the leg back to clean
@@ -738,8 +864,15 @@ is drained again; a **scenario** whose every cell failed that way is measured a
 second time after a restart, which is what covers the single-cell scenarios where
 a scenario is one cell. Either way the sample carries `retried_after` with the
 first attempt's reason, so the gate still sees that the cell was lost once, and a
-second failure stands as a failure. Every other reason is reported as it happens,
-with no second attempt.
+second failure stands as a failure.
+
+**Which failures count as the instrument's** is a list, and it grew by two after
+the v1.0.0 record: `iperf3` exiting with `unable to receive results` — its own
+result channel gone, whatever the data path did — and the harness clock reaching
+its bound with the client still transferring. Both were `l3` cells that declared
+a bulk spine and carried no sample, and neither was retried by the older list,
+which is why the record has them as absences rather than as one lost attempt.
+Every other reason is still reported as it happens, with no second attempt.
 
 **The capacity ramp also retries once when its first level ran out of the harness's
 clock.** `capacity` asks what a tool can carry, not how fast it recovers, so a first
@@ -802,7 +935,14 @@ meta.
   conditions, the instrument cadences, the SLO), the provenance (revision, the
   binary's sha256 and its own `--version` line, host identity, both calibration
   probes, and the load average the run started under) and the arm list; `samples` is one record per arm, round, scenario
-  and cell, each with its metrics, its typed absences and its evidence;
+  and cell, each with its metrics, its typed absences and its evidence — which
+  includes `carrier`: the endpoint's carrier at both edges of the cell's
+  window, the L4 pool's size per carrier, and the fallback, switch,
+  reachability and rebuild events the client logged inside it, read from the
+  daemons' own logs. `meta.molehill_switches` records every `MOLEHILL_*`
+  variable the run carried, because the daemons inherit the runner's
+  environment and a switch the record does not name is a switch a reader
+  cannot account for;
   `summary` is what the analysis derived from those samples — and
   `just bench report` recomputes it, because the samples are the evidence and
   the summary is a rendering of it. The load average is the host's, not the
@@ -835,6 +975,12 @@ published. It reports what it saw for every question and fails the ones a human
 must act on:
 
 - **coverage** — every cell the scenarios declared, for every arm;
+- **the bulk spine** — a stage that declared bulk streams carries a throughput
+  sample. A stage whose `iperf3` produced nothing still measured its arrivals,
+  so coverage counts it; the gate now refuses a subject or control stage that
+  declared bulk and carries none, and reports a reference peer's as a finding.
+  Two `l3` cells of the v1.0.0 record (`loss5@tunnel`, `udp_throttled@tunnel`)
+  are why: the arm's bulk never started and nothing failed;
 - **the endpoint invariant** — no L4 or peer arm dialed the backend it forwards
   to (a transparent arm is the documented exception: the visitor dials the
   address the client owns, and the client's kernel delivers it);
@@ -1267,6 +1413,143 @@ The cell that opens cold pays the difference; a deployment that knows its traffi
 loopback in a container, so `clean` is a lower bound on what a real path does to both carriers. And it does not tell
 you which carrier to run: the product decides at runtime, falling back to TCP when a session cannot be established,
 and `MOLEHILL_DATA_CARRIER` exists to separate the two for exactly this measurement.
+
+### The same comparison on this tree (2026-12-07)
+
+The table above was measured before the carrier's own repair deadlock was fixed,
+and two of its conclusions no longer hold. Re-measured as **three arms of one
+run** — same binary, two of them differing only in `MOLEHILL_DATA_CARRIER`, so
+both carriers ran inside the same alternating rounds — on the `cost` cell with
+the condition on the carrier's own leg:
+
+| cell | kernel, pinned | mhd, pinned | the product's default |
+|---|---|---|---|
+| `clean` throughput | **13.85 Gbit/s** | 8.85 | 8.58-8.91 (level with mhd) |
+| `clean` CPU per carried Gbit | **0.604 s** | 0.870 | 0.724 |
+| `clean` interactive p99 | 2.90 ms | 3.06 | 2.24 |
+| `loss1@tunnel` throughput | **7.74 Gbit/s** | 0.084 | 0.99 |
+| `loss1@tunnel` interactive p99 | 1 123 ms | 1 119 ms | 1 118 ms |
+
+What changed, and what it means for a reader of the older table:
+
+- **The clean tail is level.** The older text says the kernel carrier's clean
+  tail is 6.7× worse (1.89 ms against 12.65 ms); measured as a pair on this tree
+  the two are level (2.90 against 3.06 ms). The 12.65 ms reading was a different
+  run's mhd lane queueing, not a property of the carrier.
+- **mhd no longer wins the lossy tail by an order of magnitude.** At
+  `loss1@tunnel` both carriers read the path's own ~1.1 s tail. What separates
+  them there is throughput and CPU: the kernel carrier carries 7.74 Gbit/s for
+  0.407 s of CPU per Gbit, mhd 0.084 Gbit/s for 13.4 s.
+- **The pool's carrier is chosen once and does not move a stream.** The product
+  picks the carrier for a session (mhd, with a fallback to TCP) and places *new*
+  streams by what a service has carried; a stream already running stays on the
+  tunnel it opened on. On a session whose bulk is a few long-lived streams — which
+  is what the mixed cells here model — the carrier decision is therefore made
+  before any evidence exists, and no placement rule can change it afterwards.
+  The pinned-carrier rows above are what a deployment that knows its traffic can
+  get; the automatic path is for the deployments that carry both kinds.
+- **A pool that *starts* on the kernel carrier is not the default, and the
+  reason is measured**: it carries 1.73× what the default does, and its
+  interactive p99 on the same mixed cell reads 25 ms median with rounds at 2.3
+  and 112.7 ms — a small flow sharing a TCP connection with bulk. This project
+  orders latency first, so a mixed workload stays on mhd; the kernel carrier's
+  advantage is real where there is no interactive tail to protect.
+
+| `loss5@tunnel` throughput | **0.401 Gbit/s** | 0.00015 | 0.075 |
+| `loss5@tunnel` interactive p99 | 3 628 ms | 2 412 ms | 2 640 ms |
+
+At 5 % loss on the carrier's own leg mhd carries almost nothing (**0.00015
+Gbit/s**, two rounds 0.0001-0.0002) where the kernel carrier carries 0.40, and
+the product's default — an mhd pool with one kernel spare — carries 0.075. The
+older `loss5` row's "mhd on the tail, parity on throughput" does not reproduce:
+the tails are seconds on both, and the throughputs are three orders of
+magnitude apart.
+
+### Moving a live stream to the other carrier (2026-12-08, this model)
+
+The carrier a stream opens on used to be final, and the paragraph above is what
+that costs: a session's carrier is chosen before any evidence exists, so on a
+mixed workload every bulk stream stays on the carrier it opened on. A drain-point
+move fixes the *stream* case: the connection is stopped at a frame boundary,
+drained exactly, and paired again on the other carrier's channels, with the same
+visitor socket and the same backend connection.
+
+Measured as two builds of **one tree** in **one run**: `A` is the binary with the
+move on (the shipping default since this entry), `B` the same binary with
+`MOLEHILL_STREAM_MIGRATION=0` (a wrapper script — the bench takes a binary, not an
+environment), and `A/A` is a second copy of `A` under its own name, which is the
+run's noise floor. Profile `stage`, scenario `cost`, condition `clean` unless
+stated; 4 rounds per pairing (8 where noted); medians over the run's samples. The
+first table is the default-on confirmation; the second is the same contrast
+measured before the default was flipped, when `A` was the shipped binary.
+
+| cell, **default-on pairing** | A (move on) | B (`=0`) | A/A twin |
+|---|---|---|---|
+| `clean` throughput | **12.213 Gbit/s** | 8.264 | 12.142 |
+| `clean` CPU per carried Gbit | **0.537 s** | 0.882 | 0.539 |
+| `clean` interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms |
+| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `capacity` | **8 of 8**, `slo_broken` 0 on L1–L8 | 8 of 8 | 8 of 8 |
+| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms |
+
+| cell, opt-in pairing (before the flip) | A (shipped) | **B (move on)** | A/A twin |
+|---|---|---|---|
+| `clean` throughput | 8.642 Gbit/s | **11.988** | 8.685 |
+| `clean` CPU per carried Gbit | 0.868 s | **0.542** | 0.876 |
+| `clean` interactive p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
+| `clean` throughput, second run | 8.844 | **11.974** | 8.795 |
+| `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
+| `loss1@tunnel` throughput | 0.639 | **1.891** | 0.291 |
+| `loss1@tunnel` CPU per carried Gbit | 2.853 | **0.636** | 3.577 |
+| `loss5@tunnel` throughput | 0.0007 [0.0001..0.0657] | 0.0594 | 0.0225 |
+| `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
+
+The move recovers most of what pinning the kernel carrier buys without pinning
+anything: on the clean cell it lands at 11.99 Gbit/s against the pinned kernel's
+13.85 and the default's 8.6, and its CPU per carried Gbit is the pinned kernel's
+(0.54 against 0.60). The capacity ramp is unchanged with `slo_broken` 0 at every
+level, in two independent ramps.
+
+What this table does **not** say, and the next reader must not overlook:
+
+- **The `loss5@tunnel` row is not attributable to the move, and a later probe
+  says why.** The default arm's own range in that run was **0.0001–0.0657
+  Gbit/s**, so the "gain" sits inside its own spread — and a DEBUG probe on this
+  cell shows the mechanism never engages: **0 class proofs, 0 offers, 0 moves**,
+  because a move needs the connection to have carried four megabytes and this
+  path carries a thousandth of that in a whole stage. What the cell needs is a
+  move that can fire on a connection that is *slow* rather than large, which is a
+  different trigger from the one this feature has.
+- **The visitor-leg loss cell does not separate the arms.** It used to be stated as a
+  −26 % cost; that reading came from a tree where a slow drain closed the visitor's
+  connection (the bug fixed in the drain awaiting its halves), and on the fixed tree
+  the same cell reads **11.125 Gbit/s for the default, 11.785 for the carrier pinned to
+  the kernel and 11.378 for the default's A/A twin** — the kernel carrier is the
+  fastest arm there, so "this cell needs mhd" was an artefact. The cell is bimodal
+  across runs (one round in a later pairing read 0.013 Gbit/s while the twin read 11.3),
+  so it needs far more rounds than four before anything is claimed about it.
+- **The earlier reading of this cell ("unresolved") was superseded** by the six-round
+  run; the numbers above are the current ones. On `loss1` with
+  the condition on the *visitor* leg the moved arm sits at **5.96–6.05 Gbit/s**
+  in two independent runs while the default's own readings are **6.54–10.93** —
+  including its A/A twin at **10.77** in the second run. The moved connection is
+  on the kernel carrier's ceiling there and the default is bimodal around it, so
+  with the default's own spread wider than the difference no claim either way is
+  supported. Two discriminators were tried to keep the move off such a path and
+  **both failed**: the carrier's ARQ re-send share reads 0.0 % on a clean path and
+  1.2 % on the lossy one (backwards — this end's tunnels carry ACKs, not bulk),
+  and a destination-parking share of the group's life stayed under 2 % on the
+  lossy visitor cell. That is why the answer here is a kill switch on the
+  operator's side rather than an automatic rule on ours.
+- **The move is offered only to long-lived connections.** Four megabytes *and* a
+  full second: the drain and re-pair cost tens of milliseconds, so a shorter
+  transfer would spend more than it buys. Every cell here is a 64-second stage,
+  which is the only shape the win was measured on.
+- **None of these is a claim in the model's sense.** The contrast is an A/B of
+  two builds, which the analysis path treats as one arm measured twice, so it
+  reports `directional` even when the CI excludes zero and the A/A twin shows no
+  shift (CPU per Gbit clears its 3.83 % noise floor by an order of magnitude).
+  The numbers and their intervals are the evidence; the label is not.
 
 ### Where the product stands against the peers (2026-12-03, this model)
 

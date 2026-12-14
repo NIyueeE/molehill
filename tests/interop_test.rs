@@ -159,12 +159,13 @@ fn skip(test: &str) -> Option<PathBuf> {
     }
 }
 
+// The shared helpers: the port below is one of them.
+mod common;
+
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Both protocols: the config that names this port binds UDP on the same
+    // number for the carrier (`tests/common/mod.rs`, `ports`).
+    common::ports::free()
 }
 
 /// A TCP echo backend: the far end of the forwarded path, in-process.
@@ -222,7 +223,7 @@ fn client_config(control: u16, exposed: u16, backend: u16) -> String {
          default_token = \"{TOKEN}\"\n\
          \n\
          [client.control]\n\
-         default_remote_addr = \"127.0.0.1:{control}\"\n\
+         default_addr = \"127.0.0.1:{control}\"\n\
          \n\
          [client.noise]\n\
          public_key = \"{NOISE_SERVER_PUBLIC}\"\n\

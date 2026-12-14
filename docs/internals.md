@@ -14,7 +14,7 @@
 
 ## Startup and registration
 
-In client mode, molehill groups its configured services by endpoint: a service's own `remote_addr` (`[client.services.<name>]`) when it declares one, else the client-wide `[client.control].default_remote_addr`. Every group dials **one control session**, authenticates once with the token of the service that starts it (its own `token`, else `[client].default_token`), and registers its services on it. The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against its policy before exposing anything — `allow_ports` whitelist, the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
+In client mode, molehill groups its configured services by endpoint: a service's own `remote_addr` (`[client.services.<name>]`) when it declares one, else the client-wide `[client.control].default_addr`. Every group dials **one control session**, authenticates once with the token of the service that starts it (its own `token`, else `[client].default_token`), and registers its services on it. The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against its policy before exposing anything — `allow_ports` whitelist, the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
 
 On success the server binds the endpoint and starts serving visitors. On failure it answers `RegisterRejected` for **that registration alone**: the client reports the exact reason once and stops that service, while the session and the services beside it keep running. A registration carries no pool size — the channel pool is the client's own concern (see "Forwarding").
 
@@ -159,9 +159,13 @@ The count is the operator's: `[client.data].tunnels`, default 4. A UDP service's
 
 A per-tunnel carrier handover retires one tunnel at a time, without touching its streams — the pool-level analogue of the lane drain above. The pool's replacement already rides whatever carrier the endpoint prefers (that is what repair dials), but a pool whose tunnels all still ride the *old* carrier keeps them for their whole lives: repair replaces only what dies. The handover makes the move possible while everything lives. Excluding a tunnel from new placements marks it draining — its established streams keep running to the end, a stream cannot move without reordering it — and only when it holds no stream and no pinned UDP peer is it removed, its slot refilled by the repair dial on the new carrier. At most one tunnel is in a handover at a time, and both of its waits are bounded, for the same reason the lane drain has a budget: a drain that waits for a long-lived flow past its budget is called off and the tunnel returns to service; a replacement that cannot be established (UDP blocked, server down) releases the handover so ordinary repair dials the live preference instead. A pool is never left one tunnel short for ever. Placement refusal during the window is short-lived pressure, not saturation, so it does not report the "raise `tunnels`" line. The mechanism has no trigger of its own: it exists for the diagnostic hatch (`MOLEHILL_TUNNEL_SWITCH_AT`, [configuration.md](configuration.md#diagnostics-switches-opt-in)) and for a quality rule to call, exactly as the lane machinery did before its policy landed.
 
-The quality rule uses the same evidence-first shape as the lane policy. Each mhd tunnel carries its own ARQ counters — what its session emitted and what it re-sent (an RTO or a fast re-send), counted per session, not per process. The rule differences two samples taken 50 ms apart per maintenance tick, and a tunnel whose retransmit share clears the measured floor for three consecutive windows is a carrier losing its traffic: the pool hands **that** tunnel over to TCP through the handover above — a tunnel pinned to a UDP peer cannot drain, so the move falls back to the least-loaded member rather than stalling — and moves the endpoint's carrier decision with it, under the same switch cooldown every other switch respects. The rule is one-sided by construction — a TCP tunnel's retransmit state stays in the kernel, so only mhd's degradation is visible in userspace, and only mhd → TCP moves come from this rule (a move back is the lane policy's business, on the L3 evidence chain).
+The quality rule uses the same evidence-first shape as the lane policy, on the **peer's** numbers. Each mhd tunnel carries its own ARQ counters — what its session emitted and what it re-sent (an RTO or a fast re-send), counted per session, not per process — and the accepting end reports its half on the control channel every 50 ms, with the bytes it handed that tunnel: the deciding end cannot see a loss that happened at the *other* end's sender, and a policed path destroys exactly those datagrams. The reports are deltas (the frame's fields are 32 bits wide and a cumulative byte count saturates them in seconds on a busy lane); the client adds them to 64-bit totals.
 
-The rule is one-sided and blind by direction, as measured: it reads the *dialing* end's sessions, so it sees the health of what that end sends. A workload carried *downstream* through the pool (visitor → server → tunnel → client) has its loss on the **server's** sending side, which no client-side counter can see: on the UDP-policed condition (`udp_throttled`) the client's sessions sent thousands of datagrams and re-sent six or seven while the delivered inner payload fell to 78–101 Mbit/s with 44–93 % loss, and the rule never fired. Nothing died either — the run logs zero repairs — because an mhd session's dead-link rule needs unacknowledged data of its own, and the client had almost none in flight. What the deciding end needs is the peer's own numbers: a per-tunnel report on the control channel, the lane `CarrierReport`'s L4 analogue, which is the recorded next instrument (HANDOFF.md). The floors come from the measurement that preceded the rule: a healthy session re-sends ~nothing of what it emits, a carrier losing its traffic re-sends thousands per cell — a separation orders of magnitude wide (HANDOFF.md round 37's S1). `MOLEHILL_TUNNEL_CARRIER_RULE=0` switches the rule off ([configuration.md](configuration.md#diagnostics-switches-opt-in)); the hatch is independent of it.
+The rule differences two samples a second apart. A tunnel that **stops delivering** (under 60 % of what the peer handed it) or that is **fighting and losing** (at least 4 % re-sent *and* under 90 % delivered), for three consecutive windows, is a carrier to leave: it moves the endpoint's carrier decision to TCP — so every later repair dials TCP, the fallback's own mechanism on measured evidence instead of on a dial that happened to fail — and hands **that** tunnel over through the handover above (a tunnel pinned to a UDP peer cannot drain, so the move falls back to the least-loaded member rather than stalling). The handover is best effort by design: on the path that armed the verdict a tunnel can die while it drains, and the repair then refills the pool on the carrier the decision now names. A tunnel that is only re-sending while still delivering is a path to *measure*: the rule hands one tunnel to the other carrier and **places new streams over the pool's tunnels as it always does** — routing every new stream to the probe first, as the first cut did, compares placement rather than carriers on short-lived traffic — then judges the two by carried bytes per second: materially more moves the endpoint's decision under the same switch cooldown, materially less gives the tunnel back and backs off ten minutes, and a probe that carried nothing in its window is held rather than judged. The rule is one-sided by construction — a TCP tunnel's retransmit state stays in the kernel, so only mhd's degradation is visible in userspace, and only mhd → TCP moves come from this rule (a move back is the lane policy's business, on the L3 evidence chain).
+
+Beside it, and **on by default** because it needs neither volume nor a window of traffic, is the **death rule**: tunnels that die while carrying traffic are counted, and two inside 30 s — or three inside two minutes, the same verdict for a path that degrades at one tunnel every forty seconds rather than collapsing — move the endpoint's decision to TCP. It costs no handover — the tunnels it convicts are already gone, so the repair that follows simply dials the other carrier — and it is the one carrier decision whose evidence separates the two classes cleanly on this workload: over the `chatty` timelines the policed stage lost 2-13 tunnels, while the 5 %-loss stage and the clean stages either side lost none. `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the policed timeline it fires within a second of the point the fallback would, because the fallback's own trigger is the same death arriving as a failed dial; what it is for is the shape where repairs keep **succeeding** on a path that keeps killing tunnels, which is a pool that would otherwise re-dial a losing carrier indefinitely.
+
+`MOLEHILL_TUNNEL_CARRIER_RULE=1` switches the rule on; it is **off by default** because no measurement has shown it improving a cell. On the `chatty` workload under a 1 250 packets/s policer the fallback moves the pool to TCP within seconds, before a verdict confirms; on a 5 %-loss leg a short-connection load collapses on mhd before the rule has the volume it requires (HANDOFF.md, "the carrier-policy validation"). `MOLEHILL_TUNNEL_CARRIER_RULE=0` switches it off ([configuration.md](configuration.md#diagnostics-switches-opt-in)); the hatch is independent of it.
 
 The pool answers oversubscription by sharing tunnels. Placement refuses a tunnel at `TUNNEL_STREAM_CEILING` (56 of the engine's 64, counting reserved-but-unfinished opens as well as established ones), so the pool's ceiling is `count × 56` streams. An open that finds every tunnel at the ceiling waits briefly (`CAPACITY_WAIT`, 250 ms) for a stream to retire and is then refused with a typed error — a failure the operator can act on by raising `tunnels`, rather than a silently degraded pool. The sizing guidance and the measurements behind it are in [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 
@@ -197,7 +201,7 @@ take the least-loaded lane, and a dead lane is skipped transparently. The
 pool's width is `[client.data].tunnels` and it belongs to the session; both are
 described in "The tunnel pool" below. The
 tunnels dial the service's data endpoint (`[client.services.<name>].remote_addr`
-when set, else `[client.data].default_data_addr`, else the control endpoint) and
+when set, else `[client.data].default_addr`, else the control endpoint) and
 are accepted by the server's data listener — the control listener itself when
 the addresses match, otherwise `[server.data].bind_addr`. From then on:
 
@@ -391,12 +395,43 @@ How a claim's lane set is opened, held and repaired:
   split static; everything else about the claim — its lanes, its placement, its
   replacement bookkeeping — is the same, which is what makes the key a usable
   control in a measurement rather than a second code path.
+
+  **The allocator is a starting policy, not a performance lever, and that is
+  measured rather than assumed.** Four rules were tried against a paired
+  `l3-pair` run and none reached 0.75 of a four-tunnel forwarding pool (the
+  default is 0.519 of it): ranking by flows, ranking by packets per lane, a
+  thresholded form of the latter, and letting a claim lend its *only* lane when
+  it carries nothing. Two of them cost the lossy cell outright (0.615 and 0.0002
+  of the four-tunnel arm) and the reachability relaxation cost it 36 %. The
+  reason is the shape of the demand: `shortfall` counts **flows**, and a flow
+  table holding a thousand short connections is short of a thousand lanes for
+  ever — an entry survives `FLOW_IDLE_EVICTION` past its last packet — so the
+  claim that is merely talkative outranks the one carrying the bytes (7.1 M
+  packets per lane against 2 305) and wins every plan. What moves throughput is
+  the **budget**, set in configuration: a claim at one lane carries 2.35 Gbit/s,
+  at two 3.28, at four 5.19, with the interactive SLO paying for the last step
+  (benchmarks.md, "the L3 data path"). Re-litigating the allocator has been
+  measured to be a dead end; the record is in HANDOFF.md, "shortfall counts
+  flows" and its neighbours.
   Two consequences: **a single flow cannot be sped up by more
   lanes** — its packets have to stay in order, which is why placement pins it to
   one lane — so the parallelism a claim gains is per *flow*, and the target is
   one lane per talking flow; and a claim is never reduced below one lane, which
   is what keeps it reachable. The signal is the placement table's own per-slot
   `flows` count, so what the allocator sees is what the router does.
+  **What caps a claim is neither the allocator nor the per-packet path.**
+  Measured on the same shape: L3 spends 0.58 s of CPU per carried Gbit against
+  the forwarding path's 0.98, its lane pumps are idle three quarters of the time,
+  and four times the flight (`WINDOW_FLOOR`), four times the device drain width
+  and a sixty-packet TUN queue each leave throughput inside the run's own noise.
+  The term that moves is the one the *visitor's* TCP pays: through a claim it
+  pays the **tunnel's** round trip (3.6 ms measured, against a 1.4 ms carrier
+  estimate and 0.14 ms on the forwarding path, which terminates the flow
+  locally), and a window-limited flow gets `window ÷ that round trip`. A claim
+  therefore carries what its visitor's flows keep in flight over the path, and
+  its two lanes are a starting share of a budget rather than the thing to
+  optimise. The measurement record is HANDOFF.md, "The structural hypotheses,
+  measured".
 
 Both ends run the same hub
 (`src/transparent/hub.rs`): one reader per TUN device, a **lane set** per

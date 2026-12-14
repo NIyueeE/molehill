@@ -8,7 +8,7 @@
 default_token = "t"
 
 [client.control]
-default_remote_addr = "example.com:2333"
+default_addr = "example.com:2333"
 
 [client.services.web]
 protocol = "transparent"
