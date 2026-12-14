@@ -1243,7 +1243,7 @@ carrier：产品在运行时决定，建不起会话时回退 TCP，而 `MOLEHIL
 产品的两种架构并列 frp 0.72.1、rathole 0.5.0 与 nps 0.26.10;**一轮、无 A/A 孪生**,
 所以每一行都是逐格读数,不是速度差。`molehill` 是出厂形态(`l4`,自动 carrier);
 `l3` 是透明臂,在参照工具里没有同形态对端,所以下面的 peer 对比只属于 `molehill`。
-数据来自 `benches/records/results-bench-v1.0.0.json`:修订 `v0.11.2-17-g85a83c8`,
+数据来自 `benches/records/results-bench-v1.0.0.json`:修订 `v0.11.2-11-g93bb859`,
 工作树干净,指纹 `9e0c642f6b29cf1e`,172 个已测三元组。`just bench gate` 报 **PASS**,
 未使用基线;这份记录成为下一份基线。`just bench plot <record> --markdown` 会按腿打印完整表格。
 

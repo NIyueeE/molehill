@@ -69,7 +69,7 @@ molehill 通过一台有公网 IP 的服务器，把 NAT 后设备上的服务�
 并列 frp 0.72.1、rathole 0.5.0 与 nps 0.26.10。一轮、没有 A/A 孪生臂,所以每一行都是逐格
 读数,不是臂之间的速度差;可比性规则见[基准测试](docs/benchmarks.zh.md#可比性)。
 
-记录是 `benches/records/results-bench-v1.0.0.json`:修订 `v0.11.2-17-g85a83c8`,工作树干净,
+记录是 `benches/records/results-bench-v1.0.0.json`:修订 `v0.11.2-11-g93bb859`,工作树干净,
 指纹 `9e0c642f6b29cf1e`,172 个已测三元组。`just bench gate` 报 **PASS**,未使用基线;
 这份记录成为下一份基线。
 
