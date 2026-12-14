@@ -171,7 +171,8 @@ pub const MAX_TRANSPARENT_LANES: u16 = 1024;
 /// The cost is linear in the claim count, and the configuration page prices it:
 /// `lanes x claims` connections, each a socket, ~2.6 file descriptors and
 /// 0.5-0.8 MiB RSS on **both** ends, and a slot in the server's
-/// `[server.data].max_tunnels` valve (unlimited by default).
+/// `[server.data].max_tunnels` valve (unset derives the cap from the open-file
+/// limit; `0` is unlimited).
 pub const DEFAULT_CLAIM_LANES: u16 = 2;
 
 // The pool no longer reaps idle tunnels (`[client.data].idle_timeout` and this

@@ -1665,16 +1665,26 @@ impl TunnelPool {
         preferred: PreferredCarrier,
         pins: std::sync::Arc<PinRegistry>,
     ) -> TunnelPool {
-        Self::with_choice(carrier, key, initial, tunnels, dial, preferred, pins, None)
+        Self::with_choice(
+            carrier,
+            key,
+            initial,
+            tunnels,
+            dial,
+            preferred,
+            pins,
+            PoolOptions::from_env(),
+        )
     }
 
-    /// The same, and the data endpoint's carrier decision beside it: the
-    /// carrier rule's moves go through the choice's `prefer`, so a handover
-    /// respects the switch cooldown the endpoint's other switches do. `None`
-    /// (tests, tooling) leaves the rule answering only to its own floors.
+    /// The same, and everything else a pool reads once at creation:
+    /// [`PoolOptions`] carries the endpoint's carrier decision beside the
+    /// operator switches.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the pool constructor is the one seam every caller builds a                   pool through; a params struct would fork the existing call                   sites for one optional the tests pass as None"
+        reason = "the pool constructor is the one seam every caller builds a pool \
+                  through; its eight arguments are the pool's own parts, and the policy \
+                  that varies is grouped into `PoolOptions` rather than added as a ninth"
     )]
     pub(crate) fn with_choice(
         carrier: Carrier,
@@ -1687,16 +1697,16 @@ impl TunnelPool {
         dial: Option<Dialer>,
         preferred: PreferredCarrier,
         pins: std::sync::Arc<PinRegistry>,
-        carrier_choice: Option<std::sync::Arc<crate::transport::carrier::CarrierChoice>>,
+        options: PoolOptions,
     ) -> TunnelPool {
-        let rule_enabled = carrier_rule_enabled();
+        let rule_enabled = options.carrier_rule;
         let now = std::time::Instant::now();
         let shared = std::sync::Arc::new(PoolShared {
             carrier,
             started: now,
             mix_sample: std::sync::Mutex::new(MixSample::new(now)),
             diagnostic_handover_fired: std::sync::atomic::AtomicBool::new(false),
-            hatch_at: diagnostic_handover_at(),
+            hatch_at: options.hatch_at,
             key,
             stream_cap: stream_cap(),
             grow_failed_at: std::sync::Mutex::new(None),
@@ -1719,9 +1729,9 @@ impl TunnelPool {
             #[cfg(feature = "client")]
             deaths: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "client")]
-            death_rule_enabled: carrier_death_rule_enabled(),
+            death_rule_enabled: options.death_rule,
             #[cfg(feature = "client")]
-            rate_rule_enabled: carrier_rate_rule_enabled(),
+            rate_rule_enabled: options.rate_rule,
             #[cfg(feature = "client")]
             rate: std::sync::Mutex::new(RateState::default()),
             #[cfg(feature = "client")]
@@ -1731,7 +1741,7 @@ impl TunnelPool {
             #[cfg(feature = "client")]
             rule_enabled,
             #[cfg(feature = "client")]
-            carrier_choice,
+            carrier_choice: options.carrier_choice,
         });
         let mut state = PoolState {
             entries: Vec::new(),
@@ -4375,16 +4385,6 @@ const CARRIER_DEATH_DRIFT_WINDOW: std::time::Duration = std::time::Duration::fro
 /// operator whose path has a cause this rule cannot know.
 const CARRIER_DEATH_RULE_ENV: &str = "MOLEHILL_TUNNEL_DEATH_RULE";
 
-/// Whether the death rule runs for this pool, read **at pool creation** (the
-/// rule beside it reads its own switch the same way).
-#[cfg(feature = "client")]
-fn carrier_death_rule_enabled() -> bool {
-    !matches!(
-        std::env::var(CARRIER_DEATH_RULE_ENV).as_deref(),
-        Ok("0" | "false" | "off" | "no")
-    )
-}
-
 /// The rate rule's switch: `MOLEHILL_TUNNEL_RATE_RULE=1` turns it on.
 ///
 /// **Off by default.** It is the first candidate built on the one signal that is
@@ -4419,33 +4419,88 @@ const CARRIER_RATE_CONFIRM: u32 = 3;
 /// ending moves it by more than the floor does.
 const CARRIER_RATE_MIN_PER_WINDOW: u64 = 20;
 
-/// Whether the rate rule runs for this pool, read **at pool creation**.
-#[cfg(feature = "client")]
-fn carrier_rate_rule_enabled() -> bool {
-    std::env::var(CARRIER_RATE_RULE_ENV).is_ok_and(|v| v.trim() == "1")
+/// The carrier rule's switch: `MOLEHILL_TUNNEL_CARRIER_RULE=1` turns it on.
+const CARRIER_RULE_ENV: &str = "MOLEHILL_TUNNEL_CARRIER_RULE";
+
+/// What a pool reads once, at creation, about the policy it runs and the
+/// switches an operator has set — the whole of it, so a test can state the
+/// rule it exercises instead of mutating process-wide state.
+///
+/// Production reads the switches from the environment once per pool
+/// ([`Self::from_env`]) rather than caching them: a long-lived process builds
+/// pools over time, and the documented contract is "the value when *this* pool
+/// begins". The unit tests beside this file build the same value by hand, which
+/// is why this crate's only `unsafe` is in two integration-test calls that
+/// name the environment they mutate.
+pub(crate) struct PoolOptions {
+    /// Whether the death rule runs. `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it
+    /// **off**; on by default, unlike the quality rule beside it, because it
+    /// needs no volume and no window of traffic to be right about what it sees:
+    /// a tunnel that dies while it carries traffic is dead, and a path that
+    /// does that twice in thirty seconds is a path to leave.
+    #[cfg(feature = "client")]
+    death_rule: bool,
+    /// Whether the rate rule runs: `MOLEHILL_TUNNEL_RATE_RULE=1`, **off by
+    /// default**. It is the first candidate built on the one signal comparable
+    /// across both carriers — how many streams each finished per second — and
+    /// until it has an A/B that shows it beating the death rule beside it, it
+    /// is a measurement arm rather than a policy.
+    #[cfg(feature = "client")]
+    rate_rule: bool,
+    /// Whether the carrier rule runs: `MOLEHILL_TUNNEL_CARRIER_RULE=1`.
+    /// **Off by default**, deliberately, and the first wiring run is the
+    /// measurement that decided it: the only signal the rule can read — the
+    /// sender's own retransmit share — is *rate-dependent*. On the S1 cells that
+    /// saturated into the lossy path the share was 5.7 %; on the paced cell
+    /// where traffic actually flowed at that same 1 % loss, the probed reading
+    /// was **0.6 %** — under the floor, so the rule sat silent while the
+    /// carriers still diverged in delivered loss. The reason is the same
+    /// asymmetry the L3 evidence chain was built around: the loss that matters
+    /// happens at the *peer's* queue, and a sender's ARQ counters only see the
+    /// part the path itself dropped. A floor calibrated on the saturated cells
+    /// cannot fire on the others, and lowering it without a measurement behind
+    /// the new number would be guessing. The rule, its floors and its plumbing
+    /// stay; turning it on is an operator's (or a measurement's) decision, and
+    /// the peer-side report that would make the sender's signal honest — the L4
+    /// analogue of the lane `CarrierReport` — is the recorded next instrument.
+    carrier_rule: bool,
+    /// The diagnostic hatch's offset, from `MOLEHILL_TUNNEL_SWITCH_AT=<secs>`.
+    hatch_at: Option<std::time::Duration>,
+    /// The endpoint's carrier decision, when the caller has one: the carrier
+    /// rule's moves go through its `prefer`, so a handover respects the switch
+    /// cooldown the endpoint's other switches do. `None` (tests, tooling)
+    /// leaves the rule answering only to its own floors.
+    carrier_choice: Option<std::sync::Arc<crate::transport::carrier::CarrierChoice>>,
 }
 
-/// The rule's switch: `MOLEHILL_TUNNEL_CARRIER_RULE=1` turns it on for the
-/// process. **Off by default**, deliberately, and the first wiring run is
-/// the measurement that decided it: the only signal the rule can read — the
-/// sender's own retransmit share — is *rate-dependent*. On the S1 cells that
-/// saturated into the lossy path the share was 5.7 %; on the paced cell
-/// where traffic actually flowed at that same 1 % loss, the probed reading
-/// was **0.6 %** — under the floor, so the rule sat silent while the
-/// carriers still diverged in delivered loss. The reason is the same
-/// asymmetry the L3 evidence chain was built around: the loss that matters
-/// happens at the *peer's* queue, and a sender's ARQ counters only see the
-/// part the path itself dropped. A floor calibrated on the saturated cells
-/// cannot fire on the others, and lowering it without a measurement behind
-/// the new number would be guessing. The rule, its floors and its plumbing
-/// stay; turning it on is an operator's (or a measurement's) decision, and
-/// the peer-side report that would make the sender's signal honest — the L4
-/// analogue of the lane `CarrierReport` — is the recorded next instrument.
-fn carrier_rule_enabled() -> bool {
-    // Read at pool creation, uncached: the hatch's round-36 lesson applies
-    // verbatim (a process-wide cache would let whichever pool was created
-    // first pin the answer onto every pool after it).
-    std::env::var("MOLEHILL_TUNNEL_CARRIER_RULE").is_ok_and(|v| v.trim() == "1")
+impl PoolOptions {
+    /// Read the switches from the environment, once per pool.
+    pub(crate) fn from_env() -> Self {
+        Self {
+            #[cfg(feature = "client")]
+            death_rule: !matches!(
+                std::env::var(CARRIER_DEATH_RULE_ENV).as_deref(),
+                Ok("0" | "false" | "off" | "no")
+            ),
+            #[cfg(feature = "client")]
+            rate_rule: std::env::var(CARRIER_RATE_RULE_ENV).is_ok_and(|v| v.trim() == "1"),
+            // Read at pool creation, uncached: the hatch's round-36 lesson
+            // applies verbatim (a process-wide cache would let whichever pool
+            // was created first pin the answer onto every pool after it).
+            carrier_rule: std::env::var(CARRIER_RULE_ENV).is_ok_and(|v| v.trim() == "1"),
+            hatch_at: diagnostic_handover_at(),
+            carrier_choice: None,
+        }
+    }
+
+    /// The same switches, with the endpoint's carrier decision beside them.
+    pub(crate) fn with_carrier_choice(
+        mut self,
+        choice: Option<std::sync::Arc<crate::transport::carrier::CarrierChoice>>,
+    ) -> Self {
+        self.carrier_choice = choice;
+        self
+    }
 }
 
 /// One window's verdict: the tunnel id to hand over and the retransmit share
@@ -5256,18 +5311,9 @@ mod tests {
     /// tunnel's retransmits stay in the kernel.
     #[cfg(all(feature = "mhd", feature = "client"))]
     #[tokio::test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
-    )]
     async fn a_carrier_that_finishes_fewer_streams_loses_the_endpoint() {
-        // SAFETY: single-threaded test process; read at this pool's creation
-        // (below), before any other pool in the suite is built.
-        unsafe {
-            std::env::set_var("MOLEHILL_TUNNEL_RATE_RULE", "1");
-        }
         let choice = crate::transport::carrier::CarrierChoice::new("rate-test:1");
-        let (pool, _servers, _rxs) = killable_pool(2, 2, &choice);
+        let (pool, _servers, _rxs) = killable_pool_rules(2, 2, &choice, rules(false, true));
         // One window of completions, recorded the way `StreamLease::drop` does:
         // the pool's own counter, which a repair cannot reset.
         let finish = |count: u64| {
@@ -5366,17 +5412,9 @@ mod tests {
     /// first, and the probe could not finish on the path that armed it.
     #[cfg(feature = "mhd")]
     #[tokio::test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
-    )]
     async fn a_confirmed_losing_verdict_moves_the_endpoints_choice() {
-        // SAFETY: single-threaded test process; read at this pool's creation
-        // (below), before any other pool in the suite is built.
-        unsafe {
-            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
-        }
-        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
+        let (pool, _rxs, choice) =
+            duplex_pool_with_choice_rules(Carrier::Mhd, 2, 2, rules(true, false));
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
@@ -5493,19 +5531,11 @@ mod tests {
     /// backoff. The verdicts are driven by the same per-tunnel byte counters
     /// the pool snapshot exposes, exactly as production feeds them.
     #[tokio::test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
-    )]
     async fn the_probe_moves_the_pool_when_the_probed_carrier_carries_more() {
-        // SAFETY: single-threaded test process; read at this pool's creation
-        // (below), before any other pool in the suite is built.
-        unsafe {
-            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
-        }
         // A Mhd-carrier pool with a live choice: the probe hands a tunnel to
         // tcp, and a Move verdict goes through the choice's `prefer`.
-        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
+        let (pool, _rxs, choice) =
+            duplex_pool_with_choice_rules(Carrier::Mhd, 2, 2, rules(true, false));
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
@@ -5631,17 +5661,9 @@ mod tests {
     /// not riding, and a build without `mhd` has only one to ride.
     #[cfg(feature = "mhd")]
     #[tokio::test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch is read per pool at creation and this suite is serial, so the value is set before the pool exists"
-    )]
     async fn the_probe_gives_the_tunnel_back_when_the_probed_carrier_carries_less() {
-        // SAFETY: single-threaded test process; read at this pool's creation
-        // (below), before any other pool in the suite is built.
-        unsafe {
-            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
-        }
-        let (pool, _rxs, choice) = duplex_pool_with_choice(Carrier::Mhd, 2, 2);
+        let (pool, _rxs, choice) =
+            duplex_pool_with_choice_rules(Carrier::Mhd, 2, 2, rules(true, false));
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
@@ -5749,21 +5771,10 @@ mod tests {
     /// counters, confirms over windows, and hands a tunnel over to TCP — with
     /// the replacement dialed by the repair path exactly as in production.
     #[tokio::test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; the switch's one reader caches in a \
-                  OnceLock, this suite is serial, and the value is set before any pool in \
-                  the test exists"
-    )]
     async fn the_carrier_rule_hands_a_tunnel_over_after_its_ticks() {
-        // SAFETY: single-threaded test process; the variable is read once per
-        // process by `carrier_rule_enabled`, before this test touches it.
-        unsafe {
-            std::env::set_var("MOLEHILL_TUNNEL_CARRIER_RULE", "1");
-        }
         // A Mhd-carrier pool: the rule's move is Mhd → Tcp, and a handover
         // looks for Mhd entries in the pool it runs on.
-        let (pool, _rxs) = duplex_pool_on(Carrier::Mhd, 2, 2);
+        let (pool, _rxs) = duplex_pool_on_rules(Carrier::Mhd, 2, 2, rules(true, false));
         let counters: Vec<std::sync::Arc<TunnelCounters>> = {
             let state = pool.inner.state.lock();
             state
@@ -6260,6 +6271,18 @@ mod tests {
         n: usize,
         count: usize,
     ) -> (TunnelPool, Vec<mpsc::Receiver<MuxStream>>) {
+        duplex_pool_on_rules(carrier, n, count, PoolOptions::from_env())
+    }
+
+    /// The same, with the pool's switches stated by the fixture instead of
+    /// read from the environment: the rule tests set one rule and leave the
+    /// rest at their production defaults.
+    fn duplex_pool_on_rules(
+        carrier: Carrier,
+        n: usize,
+        count: usize,
+        options: PoolOptions,
+    ) -> (TunnelPool, Vec<mpsc::Receiver<MuxStream>>) {
         let mut tunnels = Vec::new();
         let mut rxs = Vec::new();
         for _ in 0..n {
@@ -6280,8 +6303,31 @@ mod tests {
             ));
             rxs.push(rx);
         }
-        let pool = TunnelPool::new(carrier, "test".to_owned(), tunnels, count);
+        let pool = TunnelPool::with_choice(
+            carrier,
+            "test".to_owned(),
+            tunnels,
+            count,
+            None,
+            std::sync::Arc::new(move || carrier),
+            std::sync::Arc::new(PinRegistry::new()),
+            options,
+        );
         (pool, rxs)
+    }
+
+    /// The switches a fixture turns on, everything else at its production
+    /// default: a test states the rule it exercises instead of mutating
+    /// process-wide state, so one test's switch cannot leak into the next test
+    /// in the same binary.
+    fn rules(carrier_rule: bool, rate_rule: bool) -> PoolOptions {
+        PoolOptions {
+            carrier_rule,
+            rate_rule,
+            death_rule: true,
+            hatch_at: None,
+            carrier_choice: None,
+        }
     }
 
     /// The mhd pool whose tunnels the test can take down: each one's server
@@ -6292,6 +6338,21 @@ mod tests {
         n: usize,
         count: usize,
         choice: &std::sync::Arc<crate::transport::carrier::CarrierChoice>,
+    ) -> (
+        TunnelPool,
+        Vec<tokio::task::JoinHandle<()>>,
+        Vec<mpsc::Receiver<MuxStream>>,
+    ) {
+        killable_pool_rules(n, count, choice, PoolOptions::from_env())
+    }
+
+    /// The same, with the pool's switches stated by the fixture.
+    #[cfg(all(feature = "mhd", feature = "client"))]
+    fn killable_pool_rules(
+        n: usize,
+        count: usize,
+        choice: &std::sync::Arc<crate::transport::carrier::CarrierChoice>,
+        options: PoolOptions,
     ) -> (
         TunnelPool,
         Vec<tokio::task::JoinHandle<()>>,
@@ -6325,7 +6386,7 @@ mod tests {
             None,
             std::sync::Arc::new(|| Carrier::Mhd),
             std::sync::Arc::new(PinRegistry::new()),
-            Some(std::sync::Arc::clone(choice)),
+            options.with_carrier_choice(Some(std::sync::Arc::clone(choice))),
         );
         (pool, servers, rxs)
     }
@@ -6334,10 +6395,11 @@ mod tests {
     /// `Move` verdict has the authority to act on: the rule's moves go through
     /// `prefer`, and a pool without a choice can still hand a tunnel over but
     /// cannot move the endpoint.
-    fn duplex_pool_with_choice(
+    fn duplex_pool_with_choice_rules(
         carrier: Carrier,
         n: usize,
         count: usize,
+        options: PoolOptions,
     ) -> (
         TunnelPool,
         Vec<mpsc::Receiver<MuxStream>>,
@@ -6386,7 +6448,7 @@ mod tests {
                     Some(dial),
                     std::sync::Arc::new(move || carrier),
                     pins,
-                    Some(std::sync::Arc::clone(&choice)),
+                    options.with_carrier_choice(Some(std::sync::Arc::clone(&choice))),
                 ),
                 rxs,
             )

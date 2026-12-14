@@ -65,7 +65,7 @@ follow the same discipline.
 `cargo build` and not only the `-D warnings` gate. The modules that need it ask
 per item, with `#[expect(unsafe_code, reason = "...")]` plus a
 `// SAFETY:` comment directly above the item — **none in production** and
-7 test-only:
+2 test-only:
 
 - production: none. The TUN device layer is `tun-rs`; its platform syscalls
   live in the dependency, outside this crate's `unsafe_code` lint. That is a
@@ -73,11 +73,21 @@ per item, with `#[expect(unsafe_code, reason = "...")]` plus a
   advisory audit and the dependency review cover the crate, and
   `src/transparent/tun.rs` contains no `unsafe`.
 - test-only: 7 expectations for edition-2024 environment mutation (5 in
-  `src/transport/multiplex.rs`'s tests, 2 in `tests/pool_test.rs`). These are
-  serial-suite tests; `std::env::set_var`/`remove_var` are `unsafe` since
-  edition 2024 and have no safe replacement. A `temp-env` wrapper works, but
-  it adds a dev-dependency and re-resolves the lockfile for five sanctioned
-  test-only calls; the trade was tried and declined.
+- test-only: 2 expectations, both in `tests/pool_test.rs`'s carrier-handover
+  scenario, for edition-2024 environment mutation (`std::env::set_var` and
+  `remove_var` are `unsafe` since edition 2024 and have no safe replacement).
+  The scenario runs the configured client in-process to move a tunnel between
+  carriers, and it arms the operator hatch `MOLEHILL_TUNNEL_SWITCH_AT`, which
+  the pool reads at creation. The configuration model is final for this
+  release, so the environment is the only channel into the pool that process
+  builds; the suite is serial and the value is read once per pool.
+- The five rule tests in `src/transport/multiplex.rs` mutated the environment
+  the same way until the 1.0.0 review. They now build `PoolOptions` by hand:
+  the same switches, read at the same moment (pool creation), with no
+  process-wide state — so a test states the rule it exercises, and one test's
+  switch can no longer leak into the next test in the same binary. The
+  constructor seam was cheaper than `temp-env`: no dev-dependency, no lockfile
+  churn, and the pool already reads each switch once.
 - `src/mux.rs` carries `#![forbid(unsafe_code)]` outright — `forbid` cannot be
   relaxed by an expectation, which is the point.
 

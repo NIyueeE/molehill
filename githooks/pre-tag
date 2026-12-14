@@ -140,17 +140,23 @@ else
   fail "Containerfile missing"
 fi
 wf="$(at .github/workflows/release.yml)"
-if printf '%s\n' "$wf" | grep -q 'Publish to GHCR'; then
+# Pattern matches, not `printf | grep -q`: this script runs under `pipefail`,
+# and `grep -q` exits at the first match, so the writer takes SIGPIPE and the
+# pipeline reports 141 — a passing check that fails. It was seen on
+# 2026-12-14 (the `--help` line matches early in release.yml, so that check
+# fired it); the failure needs no bug in the workflow to appear, only a slow
+# enough read.
+if [[ $wf == *'Publish to GHCR'* ]]; then
   echo "  ok    release.yml has the GHCR publish job"
 else
   fail "release.yml has no 'Publish to GHCR' job"
 fi
-if printf '%s\n' "$wf" | grep -q 'ghcr.io/niyueee/molehill'; then
+if [[ $wf == *'ghcr.io/niyueee/molehill'* ]]; then
   echo "  ok    image tags target ghcr.io/niyueee/molehill"
 else
   fail "no ghcr.io/niyueee/molehill tags in release.yml"
 fi
-if printf '%s\n' "$wf" | grep -q -- '--help'; then
+if [[ $wf == *'--help'* ]]; then
   echo "  ok    release.yml smoke-tests the image (--help)"
 else
   fail "no container smoke test ('--help') in release.yml"

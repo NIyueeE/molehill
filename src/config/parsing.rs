@@ -776,8 +776,8 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.services.*.carrier",
         "the next release",
-        "the carrier is chosen at runtime (mhd, falling back to TCP); a service's own \
-         `tunnels` is the data-plane key it may still write",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a service has no width of \
+         its own — the session's is `[client.data].tunnels`",
     ),
     (
         "client.data.idle_timeout",
@@ -1052,8 +1052,8 @@ const UNRELEASED_KEYS: &[(&str, &str)] = &[
     ),
     (
         "transparent.claims.*.carrier",
-        "the carrier is chosen at runtime (mhd, falling back to TCP); a claim's own `tunnels` is \
-         the key it may still write",
+        "the carrier is chosen at runtime (mhd, falling back to TCP); a claim has no width of its \
+         own — the client's lane budget is `[transparent.data].tunnels`",
     ),
     (
         "transparent.data.shared_pool",

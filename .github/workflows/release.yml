@@ -82,7 +82,7 @@ jobs:
           [ "$missing" -eq 0 ]
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit
 
@@ -202,7 +202,7 @@ jobs:
       # Cross build
       - name: Install cross
         if: matrix.cross
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cross
       # The 32-bit `embedded` artifacts have no native runner; CI cross-checks

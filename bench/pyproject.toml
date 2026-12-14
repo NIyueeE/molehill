@@ -12,7 +12,7 @@ plot = [
 
 [dependency-groups]
 lint = [
-    "ruff==0.17.1",
+    "ruff==0.17.7",
 ]
 typecheck = [
     "pyright==1.1.414",

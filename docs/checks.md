@@ -6,7 +6,7 @@ Three layered gates guard the repository, split by moment and weight:
 |--------|------|--------|----------------|
 | every commit | `githooks/pre-commit` | fast (~1 min) | code quality: fmt, secrets, machete, docs sync, ruff lint + format, bench-model self-check, clippy ×3 |
 | every branch push | `githooks/pre-push` | heavy (minutes) | security & dependency policy & freshness & tests (audit, deny, outdated, test) |
-| every release tag | `githooks/pre-tag` | light (seconds) | release state: tag↔version, changelog section, bench assets, container-job greps + advisory checklist |
+| every release tag | `githooks/pre-tag` | light (seconds) | release state: tag↔version, changelog section, bench assets, the container job's own strings + advisory checklist |
 
 Pre-commit provides the fast per-commit quality loop, pre-push the heavyweight
 loop every branch push pays, and pre-tag a light release-readiness review. A
@@ -166,8 +166,8 @@ ran when its branch was pushed.
 A light release review for the next `v*` tag (AGENTS.md §5). Fires at tag
 creation (`just tag`) and again on tag push (inside pre-push, evaluated
 against the tag's commit — so re-pushing an old tag reviews that tag's state,
-not the working tree). All checks are seconds-fast greps against the reviewed
-commit; nothing here is a heavy gate. A tag-only push stops after this review;
+not the working tree). All checks are seconds-fast string matches against the
+reviewed commit; nothing here is a heavy gate. A tag-only push stops after this review;
 the heavy gates are not re-run on the tag.
 
 | # | Check | Purpose |

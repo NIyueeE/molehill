@@ -143,7 +143,7 @@ these replacements:
 | Removed key | Write instead |
 |---|---|
 | `[client.data].default_count` | Nothing: the pool's width is `[client.data].tunnels`, default 4 |
-| `[client.services.<name>].count` | Nothing: the pool belongs to the session rather than to one service. `[client.data].tunnels` (or the service's own) is its width |
+| `[client.services.<name>].count` | Nothing: the pool belongs to the session rather than to one service. `[client.data].tunnels` is its width |
 | `[client.services.<name>].pool_size` | `[client.services.<name>].max_udp_workers` for a UDP service (default 2). A TCP service opens one data channel per visitor, on demand |
 | `[client.services.<name>].heartbeat_timeout` | Nothing: the server declares its cadence in the session ack and the client derives the timeout from it. `[client.control].default_heartbeat_timeout` remains as an optional floor |
 | `[server].max_pool_size` | `[server.data].max_tunnels` (the server-wide cap on live tunnels and lanes; unset = open-file-derived, 0 = unlimited) |
@@ -180,7 +180,7 @@ there is no shrink clock to configure:
 | Removed key | Write instead |
 |---|---|
 | `[client.data].default_carrier` | Nothing: the data plane dials mhd and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
-| `[client.services.<name>].carrier` | Nothing — the same reason. A service's own `tunnels` is the data-plane key it may still write |
+| `[client.services.<name>].carrier` | Nothing — the same reason: the carrier is chosen at runtime, and a service has no width of its own. The width is `[client.data].tunnels` |
 | `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width, whichever carrier it rides |
 | `[client.data.kcp]` | `[client.data].tunnels` — the same |
 | `[client.data].idle_timeout` | Nothing: a pinned pool is never reaped for idleness, so there is no timeout to set |
@@ -548,9 +548,10 @@ forwarding service would use have no home in the schema at all: `local_addr`,
 `nodelay` and the UDP-only keys cannot be written, rather than being written and
 refused. A `[client.services.<name>]` entry with `protocol = "transparent"` is
 refused with a message pointing here, and a file carrying both a `[client]` and
-a `[transparent]` block is refused too — a host that both forwards and claims
-runs **two processes**, which is also what keeps `CAP_NET_ADMIN` off the one
-that does not need it.
+a `[transparent]` block names no single mode, so it is refused unless `--client`
+or `--transparent` chooses one — a host that both forwards and claims runs **two
+processes**, which is also what keeps `CAP_NET_ADMIN` off the one that does not
+need it.
 
 It runs on **Linux and macOS**, and a **Linux, macOS or Windows server** can
 serve it. Windows **cannot be a client**: its stack has no source-address
@@ -626,7 +627,8 @@ bulk ceiling but can consume the interactive stream's SLO headroom; the dated
 measurements and their pre-v0.11.0 caveat are in
 [Benchmarks](./benchmarks.md#the-l3-data-path-what-limits-it-2026-10-10-this-model).
 The cost is paid in connections: `lanes × claims` sockets, plus a slot per lane
-in the server's `[server.data].max_tunnels` global valve (unset = unlimited).
+in the server's `[server.data].max_tunnels` global valve (unset derives the cap
+from the process's open-file limit; `0` = unlimited).
 A claim carrying a *single* flow gains nothing from additional lanes, so a
 client that serves many claims — or whose claims each carry one connection —
 should write `tunnels` and pay for fewer. **Upgrading:** this default was one
@@ -794,12 +796,12 @@ These rules keep a busy log readable:
 
 ### Diagnostics switches (opt-in)
 
-Six environment variables turn on aggregated diagnostics, one `INFO` line per
-second per subject; two change behaviour instead (which carrier the data plane
-dials, and whether an `mhd` lane seals); and two schedule diagnostic carrier
-switches (one per claim, one per tunnel). The six are off by default and do not
-change the forwarding path. Enabling one opts into lines that would otherwise
-require raising `RUST_LOG`:
+The switches below come in two kinds: the reporting ones turn on aggregated
+diagnostics — one `INFO` line per second per subject, off unless set — and the
+rest change behaviour or schedule a diagnostic move, each stating its own
+shipping default in its row (most are off; the tunnel death rule is on).
+Enabling a reporting switch opts into lines that would otherwise require raising
+`RUST_LOG`:
 
 | Switch | Emitted | Carries |
 |---|---|---|
