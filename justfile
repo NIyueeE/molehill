@@ -56,6 +56,23 @@ check:
     githooks/pre-commit
     githooks/pre-push
 
+# Regenerate the archive's index from its parts. The records live verbatim in
+# HANDOFF-archive/; HANDOFF-archive.md is the generated way in (one row per
+# `§4.N`). `just check` runs the same script with --check.
+archive-index:
+    githooks/archive-index --write
+# Local retrieval over the decision record. The index is derived and uncommitted
+# (~/tmp/molehill-mem/<commit>/); the record itself is the text it ranks.
+mem-index:
+    python3 tools/mem_index.py build
+
+mem-query *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "$(git rev-parse --show-toplevel)"
+    set -- {{ARGS}}
+    exec python3 tools/mem_index.py query "$@"
+
 # Run only the release review (githooks/pre-tag) without creating a tag.
 tag-check:
     githooks/pre-tag
@@ -163,12 +180,13 @@ test-fast:
 # Lint and format-check the bench project (ruff from its lint group; also in
 # the pre-commit gate).
 py-lint:
-    uv run --project bench --locked --group lint ruff check bench
-    uv run --project bench --locked --group lint ruff format --check bench
+    uv run --project bench --locked --group lint ruff check bench tools
+    uv run --project bench --locked --group lint ruff format --check bench tools
 
 # Typecheck the bench project (pyright standard; the adapter layer is strict).
 py-typecheck:
     cd bench && uv run --locked --extra plot --group typecheck pyright
+    uv run --project bench --locked --group typecheck pyright tools
 
 # Auto-fix the bench project's formatting (ruff format).
 py-fmt:
@@ -179,7 +197,14 @@ container:
     #!/usr/bin/env bash
     set -euo pipefail
     cd "$(git rev-parse --show-toplevel)"
+    if command -v rustup >/dev/null 2>&1; then
+        installed=" $(rustup target list --installed | tr '\n' ' ') "
+        case "$installed" in
+            *" x86_64-unknown-linux-musl "*) ;;
+            *) echo "container: install the musl target first: rustup target add x86_64-unknown-linux-musl" >&2; exit 1 ;;
+        esac
+    fi
     cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features server,client,noise,hot-reload,multiplex,mhd,transparent
     mkdir -p img/bin/amd64
     cp target/x86_64-unknown-linux-musl/release/molehill img/bin/amd64/
-    docker build -f Containerfile -t molehill img/
+    "${DOCKER:-docker}" build -f Containerfile -t molehill img/

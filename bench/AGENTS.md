@@ -1,0 +1,29 @@
+# bench/AGENTS.md — local rules for the performance model
+
+Adds to [../AGENTS.md](../AGENTS.md); where they disagree, the root file wins.
+The binding rules are AGENTS.md §10 and [docs/benchmarks.md](../docs/benchmarks.md).
+
+What is here: the uv project (`src/bench/`: model, runner, probes, adapters,
+instruments), `transport_harness/` (a workspace member that links this crate
+to price the engine), `benches/records/` (the published evidence — never a
+scratch area), and `uv.lock`.
+
+The rules that bite:
+
+- **`just bench doctor` first**, after any container restart: the release
+  binary survives in `target/` while source mtimes do not, so a stale build
+  silently measures the previous tree.
+- **Measure the endpoint under test**, never the backend it forwards to; the
+  gate re-checks that invariant on every throughput sample.
+- **A record needs provenance**: a committed revision and a freshly built
+  binary, with the run's method fingerprint written before its first sample.
+- **A peer is an adapter plus a `PEERS` row** in `src/bench/targets/`, never
+  a runner branch.
+- **The engine hash** covers the method modules, the adapters and the probes;
+  changing one invalidates comparability, which is the point.
+- The python gates (`just py-lint`, `just py-typecheck`; config in
+  `pyproject.toml`) run in the commit chain, and they cover `tools/` too.
+
+Commands: `just bench list`, `just bench doctor`, `just bench peers fetch`,
+`just bench run --profile sweep --out ~/tmp/<name>.json`, `just bench gate FILE`,
+`just bench plot FILE`, `just bench-selfcheck`.

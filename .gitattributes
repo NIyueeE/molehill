@@ -1,0 +1,6 @@
+# Line endings and binary files, stated once instead of trusting each clone's
+# core.autocrlf. The gates are bash scripts with no extension (githooks/*): a
+# CRLF checkout turns their shebang into a syntax error, and every contributor
+# would see a hook that cannot run.
+* text=auto eol=lf
+*.png binary

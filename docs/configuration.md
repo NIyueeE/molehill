@@ -283,7 +283,7 @@ flowchart TD
 The measured cost of each option — including the figures these trade-offs come
 from, and their provenance — is in [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
 The v1.0.0 release sweep and its per-leg tables are in
-[Benchmarks](benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
+[Benchmarks](benchmarks.md#where-the-product-stands-against-the-peers-2026-12-11-this-model).
 
 Validate the choice with the exposure you care about: `ping` / in-game
 feel for latency, `iperf3` on the exposed port for raw throughput, and the

@@ -33,7 +33,26 @@
 > refusal messages that repeated the old advice; and two tool pins (ruff 0.17.7,
 > `taiki-e/install-action` v2.91.1) after the freshness audit found every product
 > dependency already at its latest release. The sweep's peer binaries are
-> fetched: frp 0.72.1, rathole 0.5.0, nps 0.26.10.
+> fetched: frp 0.72.1, rathole 0.5.0, nps 0.26.10. The agent entry point is an orientation now — §0 of
+> `AGENTS.md` gives the reading order, the tools that answer questions about the
+> tree, and the tree in one screen — with local rules in `tests/`, `bench/` and
+> `githooks/` (the root links all three, and `check-docs` fails an unlinked one). The same pass repaired what the archive's move broke:
+> 33 relative links and three stale anchors in `docs/`, now caught by
+> `githooks/check-links` — which also refuses an anchor on the archive index, so
+> a record is cited by number or by part. `.gitattributes` states LF once (a CRLF
+> checkout would break the extension-less hooks), the two local build outputs
+> (`/img`, `/bench-charts`) are ignored, and `Cargo.toml` deliberately declares
+> no `rust-version`: the toolchain follows stable, and an MSRV would be a
+> second answer to the same question — the one that goes stale. The release's compressor moved to UPX
+> 5.3.1 with a stronger packed-binary check (`--version` plus `--genkey`, which
+> initialises ring/snow, instead of `--help`); the three cross-built arm legs
+> still cannot execute their artifacts on an x86 runner, so they remain
+> compression-verified only. Every action was already at its newest release —
+> `actions/checkout` v7.0.1, `upload-artifact` v7.0.2, `download-artifact`
+> v8.0.2, `rust-cache` v2.9.3, `setup-uv` v10.4.2, `install-action` v2.91.1,
+> `ghaction-upx` v4.1.0, the docker actions v7.4.0 / v4.8.0 / v4.4.1, and
+> `dtolnay/rust-toolchain` still on the same `stable` head — and `check-docs` now
+> refuses an action pinned to anything but a commit.
 >
 > The tag needs one ritual first. The release notes are already folded:
 > `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is empty, and
@@ -64,6 +83,7 @@
 | release record | `benches/records/results-bench-v1.0.0.json`, measured at `5e0f3d8`; `just bench gate` **PASS** without a baseline. **Stale relative to this tree** (`src`, `tests`, `Cargo.*` moved since), so the human's re-run replaces it before the tag |
 | release notes | **`## [1.0.0] - 2026-12-13` is the one dated section and `[Unreleased]` is empty** — the three §4.562 fixes and the bench-review corrections are folded in, and the section's date is provisional: it must be the day the tag is cut, so it moves with the human's re-tag (AGENTS.md §5). `pre-tag` does not check the day, so that is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
+| dependencies | **every direct dependency is at its latest stable release** — 35 manifest entries across 32 crates, re-audited 2026-12-14 on this tree: `cargo update` locks nothing, `cargo outdated --root-deps-only` reports no outdated root dependency (its one row, `embedded-io` 0.4.0, is `postcard`'s own optional dependency), `cargo audit` finds no advisory and no unmaintained crate, and `deny` and `machete` are green. The one patch the graph was missing, `autocfg` 1.5.1 -> 1.5.2 (build-time, under `memoffset` <- `nix`), is in this commit; nothing else moved. `postcard` **2.0.0-rc** is the control channel's codec, so crossing 1 -> 2 is a new dialect (AGENTS.md §5) — a release decision, never a dependency bump — and `libc` 1.0.0-alpha is not a candidate either. |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
 | open, blocking the tag | **nothing in the code; two acts of the release ritual, both the human's.** The sweep has to be re-run on the release commit (the record describes a tree that no longer exists; it is the one line `just tag-check` fails, §7), then the merge and the tag. What is open *in the product* is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, GHCR `:latest`, three bench leftovers, and the scheduler gaps behind §4 B/C/F |
 
@@ -393,6 +413,11 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   `RUST_LOG=molehill=debug` — knowing that it writes ~500 MB a stage and that a
   daemon starved by its own logging is not the same experiment.
 - `just interop`, `just l3-accept` — dialect refusal and the L3 acceptance run.
+- **`just mem-index` / `just mem-query <words>`** — the local ranker over
+  the decision record (HANDOFF, the archive parts, the docs and the source
+  comments). The index is derived and uncommitted, one directory per commit
+  under `~/tmp/molehill-mem/`; build it after a checkout and then ask it the
+  questions that have no §4.N yet.
 - **Peer binaries live in `~/tmp/bench-peers`.** `just bench peers fetch`
   resolves each tool's *latest* GitHub release and records what it loaded in
   `meta.method.peer_versions`, so the version line in a result is evidence rather
@@ -463,6 +488,10 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 | The 1.0.0 cycle's working record | §0's dated status log (2026-12-03 to 2026-12-06), the numbered rounds §4.510-§4.534 in §0's form, and §4.535-§4.545: the open problems A, D, E, G, H, I and I.1-I.3 plus the cost gate block §1 carried, moved on 2026-12-10 with their content unchanged |
 | The account this file used to open with | the two `0b` sections that used to sit between §0 and §1: this file's own opening history, and the account that preceded the consolidation |
 
-Entry point for a specific question: `grep '^## ' HANDOFF-archive.md`, then read
-that section's first paragraphs — each opens with what was asked and what the
-measurement answered.
+Entry point for a specific question: the generated index in `HANDOFF-archive.md`
+gives one row per `§4.N` — date, state, what it settles, and the `part:line` to
+read — beside the eleven verbatim parts and what each holds. A citation is
+looked up by number, never by reading a part whole; `just archive-index` regenerates
+the index from the parts, and `just check` fails a hand-edited record or a
+citation that resolves to nothing. When a question has no number yet,
+`just mem-query <words>` ranks the same corpus on this machine..

@@ -1,11 +1,57 @@
 # AGENTS.md — Repository Rules
 
 This file governs AI coding agents (and, equally, human contributors) working
-in this repository. Read it fully before making any change; when resuming an
-interrupted session, treat it as a fresh entry and redo the §1 self-check.
-HANDOFF.md records the current working state (decisions, open threads) — read
-it right after this file. If this file contradicts the actual code, the code
-wins — and §3 requires fixing the docs in the same change.
+in this repository. §0 is the orientation — what this is, what to read, the
+tools that answer questions about the tree, and where the local rules live;
+read it first, then this file fully before making any change. HANDOFF.md
+records the current working state (decisions, open threads) — read it right
+after this one. If this file contradicts the actual code, the code wins — and
+§3 requires fixing the docs in the same change.
+
+## 0. Start here: what this is, what to read, what to run
+
+A secure, stable, high-performance reverse proxy for NAT traversal: a server on
+a public host, a client behind NAT, one control channel for commands, and a
+data plane that carries the forwarded traffic. Crate `molehill-rathole`, binary
+`molehill`, wire dialect 6.0 (§11 has the feature set).
+
+**Read in this order.** This file, then [HANDOFF.md](HANDOFF.md) (what is true
+now and what is open), then the page that owns your topic — the routing table
+is [docs/structure.md](docs/structure.md), "Documentation responsibilities".
+§0–§3 is what you need before your first command; §4–§12 is reference you
+consult as the work touches them.
+
+**The tools that answer questions about this repository.** They exist so
+nobody has to read 40 000 lines to find one fact:
+
+| Question | Answer |
+|---|---|
+| What is where? | [docs/structure.md](docs/structure.md) — the file map and the topic-ownership contract |
+| What is true now, what is open? | [HANDOFF.md](HANDOFF.md) §1 and §4 |
+| Why was this decided, and what did it cost? | `grep '§4.N' HANDOFF-archive.md` — the generated index gives the date, the state, and the `part:line` to read |
+| Have we tried this before? | `just mem-index` once per checkout, then `just mem-query <words>` ranks the record |
+| What does a gate run, and what do I do when it blocks? | [docs/checks.md](docs/checks.md) |
+| May I waive this lint? | [docs/lint-policy.md](docs/lint-policy.md) — fix first, waive in code, narrowest scope, with a reason |
+| Is my tree healthy? | `just check` runs the whole chain; `just test-fast` is the short loop |
+| Is the release binary stale? | `just bench doctor` — after any container restart, before any measurement |
+| What does a release require? | [docs/release.md](docs/release.md); `just tag-check` rehearses the review without tagging |
+| What shipped, and when? | [CHANGELOG.md](CHANGELOG.md) |
+
+**The tree, in one screen** (the full map is docs/structure.md):
+
+| Path | What lives there |
+|---|---|
+| `src/` | the product: `config/`, `core/` (client, server), `transport/` (noise, multiplex, mhd), `transparent/` (L3), `mux/` (vendored yamux), `stripe.rs` |
+| `tests/` | integration binaries that spawn real pairs; serial, fixed ports |
+| `bench/` | the performance model (a uv project) and its protocol-level harness; `benches/records/` is the published evidence |
+| `docs/` | the user pages and the contributor pages; the routing table is `docs/structure.md` |
+| `githooks/`, `.github/` | the gates: fast on commit, heavy on push, review on a tag; CI runs the same chain |
+| `HANDOFF.md`, `HANDOFF-archive.md` + `HANDOFF-archive/` | the live state, and the closed records with their generated index |
+
+**Local rules live next to the code.** Three directories carry an `AGENTS.md` of
+their own for the constraints that bite only there: [tests/AGENTS.md](tests/AGENTS.md),
+[bench/AGENTS.md](bench/AGENTS.md), [githooks/AGENTS.md](githooks/AGENTS.md). They
+add to this file; where they disagree, this file wins.
 
 ## 1. Entering the repository: routine self-check (every time)
 
@@ -43,7 +89,9 @@ Before touching anything, verify three things:
 
 3. **toolchain** — `rust-toolchain.toml` declares `channel = "stable"`; rustup
    resolves the latest stable automatically. Never hardcode a version number
-   and never bypass this file.
+   and never bypass this file. `Cargo.toml` declares no `rust-version` on
+   purpose: the line follows stable, so an MSRV would be a second answer to the
+   same question — and the one that goes stale.
 
 When in doubt about environment health, run `just check` end to end as a
 smoke test (its first `cargo audit` run fetches the RustSec database;
@@ -498,6 +546,11 @@ pointers, not copies:
   (pyright)").
 - **Where everything lives**: [docs/structure.md](docs/structure.md) — the
   file map and the topic-ownership contract (§3).
+- **The archive**: a closed record is cited by its `§4.N`; `HANDOFF-archive.md`
+  is the generated index onto the verbatim parts in `HANDOFF-archive/`
+  (`just archive-index` regenerates it, and `just check` fails a hand-edited
+  record or a citation that resolves to nothing). A new record is appended to
+  the newest part, never rewritten in place.
 
 ## 12. One-line summary
 

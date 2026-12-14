@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Check that every relative markdown link in a tracked .md resolves.
+
+The archive's split moved 40 000 lines one directory deeper and left 33 links
+pointing at paths that no longer resolve from their new home. Prose that links
+to its neighbours rots the same way after any rename, so this check is
+mechanical: paths must exist, and an anchor must match a heading in its target.
+
+Two shapes are deliberate and therefore checked:
+
+- a link is a relative path (no http/mailto/tel), optionally with an anchor;
+  bare anchors and fenced code are ignored;
+- the archive is addressed by section number, not by anchor on the index:
+  the index has no per-record headings any more, so a link of the form
+  index-plus-anchor is an error -- cite the section (the index resolves it), or
+  link the part file.
+
+Usage: githooks/check-links
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TICK = chr(96)
+LINK = re.compile(r"\]\(([^)\s]+)\)")
+FENCE = re.compile("^" + TICK * 3)
+INLINE = re.compile(TICK + "[^" + TICK + "]*" + TICK)
+SKIP_DIRS = {"target", "img", "bench-charts", "__pycache__", ".venv", ".git"}
+INDEX_NAME = "HANDOFF-archive.md"
+
+
+def heading_slugs(path: pathlib.Path) -> set[str]:
+    slugs: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
+        if not line.startswith("#"):
+            continue
+        text = line.lstrip("#").strip().lower()
+        text = text.replace(TICK, "")
+        text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
+        slugs.add(text.replace(" ", "-"))
+    return slugs
+
+
+def markdown_files() -> list[pathlib.Path]:
+    out = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "*.md"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    return [ROOT / name for name in out]
+
+
+def main() -> int:
+    problems: list[str] = []
+    cache: dict[pathlib.Path, set[str]] = {}
+    for path in markdown_files():
+        relative = path.relative_to(ROOT)
+        if any(part in SKIP_DIRS or part.startswith(".") for part in relative.parts[:-1]):
+            continue
+        kept = [
+            line
+            for line in path.read_text(encoding="utf-8", errors="replace").split("\n")
+            if not FENCE.match(line)
+        ]
+        text = INLINE.sub("", "\n".join(kept))
+        for match in LINK.finditer(text):
+            target = match.group(1)
+            if target.startswith(("http://", "https://", "mailto:", "tel:", "#")):
+                continue
+            file_part, _, anchor = target.partition("#")
+            if not file_part:
+                continue
+            if file_part.endswith(INDEX_NAME) and anchor:
+                problems.append(
+                    f"{relative}: links an anchor on the archive index ({target}); "
+                    "cite the section number or link the part"
+                )
+                continue
+            resolved = (path.parent / file_part).resolve()
+            if not resolved.exists():
+                problems.append(f"{relative}: {target} does not resolve")
+                continue
+            if anchor and resolved.suffix == ".md":
+                if resolved not in cache:
+                    cache[resolved] = heading_slugs(resolved)
+                if anchor not in cache[resolved]:
+                    problems.append(f"{relative}: {target} names an anchor its target does not hold")
+    if problems:
+        for problem in problems:
+            print(f"  FAIL  {problem}", file=sys.stderr)
+        print(f"{len(problems)} broken link(s)", file=sys.stderr)
+        return 1
+    print("  ok    every relative markdown link resolves")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

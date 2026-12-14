@@ -430,6 +430,83 @@ else
   done
 fi
 
+# 18) the archived records and their index are one artifact: HANDOFF-archive.md
+#     is generated from the parts by githooks/archive-index, and every section
+#     number the repository cites must resolve to a row. A record edited by
+#     hand, a part that lost its marker line, or a citation to a number that
+#     never existed all fail here — which is what keeps "cited by number, never
+#     read whole" true.
+if githooks/archive-index --check; then
+  echo "  ok    archive index matches the records and the citations"
+else
+  echo "  FAIL  archive index: run githooks/archive-index --write, then read its output" >&2
+  errors=$((errors + 1))
+fi
+
+# 19) the per-directory AGENTS.md files are one contract with the root one:
+#     every local rules file must be named there (an unlinked one is a file no
+#     agent will read), and every one it names must exist.
+while IFS= read -r nested; do
+  [ -n "$nested" ] || continue
+  expect "local rules linked from AGENTS.md: $nested" AGENTS.md "($nested)"
+done < <(git ls-files '*AGENTS.md' | grep -vx 'AGENTS.md' | sort)
+while IFS= read -r named; do
+  [ -n "$named" ] || continue
+  if [ -f "$named" ]; then
+    echo "  ok    AGENTS.md names an existing local rules file: $named"
+  else
+    echo "  FAIL  AGENTS.md names $named, which does not exist" >&2
+    errors=$((errors + 1))
+  fi
+done < <(grep -oE '[a-z]+/AGENTS\.md' AGENTS.md | sort -u)
+
+# 20) markdown links are part of the documentation contract: a relative link
+#     must resolve from the file that writes it, and an anchor must name a
+#     heading its target holds. The archive's split moved 40 000 lines one
+#     directory deeper and broke 33 links that this now catches.
+if ! githooks/check-links; then
+  errors=$((errors + 1))
+fi
+
+# 21) every action is pinned to a commit, with the release named beside it: a
+#     tag is mutable, and a moved tag would change what the gate runs without a
+#     diff. Local actions (./.github/actions/...) are this repository's code.
+pin_errors=0
+while IFS= read -r entry; do
+  [ -n "$entry" ] || continue
+  file="${entry%%:*}"
+  rest="${entry#*:}"
+  line="${rest#*:}"
+  # `read` skips the leading spaces and splits on the first word, so a leading
+  # space does not turn the whole extraction into an empty string (it did on the
+  # first draft, which made this check pass everything).
+  read -r use _ <<< "${line#*uses:}"
+  case "$use" in
+    ./*) continue ;;
+  esac
+  [ -n "$use" ] || continue
+  case "$use" in
+    *@*) ;;
+    *) echo "  FAIL  $file: uses: without a ref: $use" >&2; pin_errors=$((pin_errors + 1)); continue ;;
+  esac
+  sha="${use##*@}"
+  repo="${use%@*}"
+  if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+    echo "  FAIL  $file: $repo is not pinned to a commit ($sha)" >&2
+    pin_errors=$((pin_errors + 1))
+    continue
+  fi
+  case "$line" in
+    *'#'*) ;;
+    *) echo "  FAIL  $file: $repo@${sha:0:7} carries no version comment" >&2; pin_errors=$((pin_errors + 1)) ;;
+  esac
+done < <(grep -n 'uses:' .github/workflows/*.yml .github/actions/*/action.yml || true)
+if [ "$pin_errors" -eq 0 ]; then
+  echo "  ok    every action is pinned to a commit, with its release named"
+else
+  errors=$((errors + pin_errors))
+fi
+
 # soft notice: stale upstream references are expected only in provenance docs
 if grep -qiF 'rathole-org' README.md README.zh.md 2>/dev/null; then
   echo "  note: upstream 'rathole-org' references present (expected: provenance links only)"

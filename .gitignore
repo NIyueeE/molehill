@@ -19,3 +19,9 @@ __pycache__/
 # the durable, committed record of the same decisions is `HANDOFF.md` §5, and
 # a user-facing summary would belong in `CHANGELOG.md`. Never `git add` this.
 /MHD-FINALIZATION-PLAN.md
+
+# Local build output that is not part of the crate: the container build
+# context (`just container`) and the plotter's default output
+# (`just bench plot`). Both land in the checkout.
+/img
+/bench-charts

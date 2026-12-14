@@ -105,9 +105,9 @@ take a `security-scan:allow` marker with a reason; `check-secrets` skips them.
 | 1 | fmt | `cargo fmt --all -- --check` | code style |
 | 2 | secrets | `githooks/check-secrets` | secret scan on staged changes (or on a pushed range with `--range <base>...HEAD`, which is what CI scans — nothing is staged there) |
 | 3 | machete | `cargo machete` | unused dependencies |
-| 4 | docs | `githooks/check-docs` | docs ↔ code alignment (includes the feature-name registry: every `[features]` row must be documented in docs/build-guide.md; and the explicit feature lists that build the release artifacts — `release.yml`'s full-set musl entries, the CI musl check's full-set list, `just container` — must equal Cargo.toml's default set) |
-| 5 | python lint | `just py-lint` | ruff check + format over the `bench/` project (config in `bench/pyproject.toml`; auto-fix: `just py-fmt`) |
-| 6 | python types | `just py-typecheck` | pyright standard over `bench/src`; the adapter files opt into strict |
+| 4 | docs | `githooks/check-docs` | docs ↔ code alignment (includes the feature-name registry: every `[features]` row must be documented in docs/build-guide.md; and the explicit feature lists that build the release artifacts — `release.yml`'s full-set musl entries, the CI musl check's full-set list, `just container` — must equal Cargo.toml's default set); and the archive's generated index is verified against its verbatim parts and every cited §4.N (`just archive-index` regenerates it), every per-directory `AGENTS.md` is linked from the root one, a markdown link check proves every relative link resolves (an anchor must name a heading its target holds; the archive is cited by section, not by anchor), and every action a workflow uses is pinned to a commit with its release named beside it |
+| 5 | python lint | `just py-lint` | ruff check + format over the `bench/` project and `tools/` (config in `bench/pyproject.toml`; auto-fix: `just py-fmt`) |
+| 6 | python types | `just py-typecheck` | pyright standard over `bench/src` and `tools/`; the adapter files opt into strict |
 | 7 | bench model | `just bench-selfcheck` | the performance model's own rules: metric registry, verdicts, comparability (see "The performance model", below) |
 | 8 | clippy | `cargo clippy --all-targets -- -D warnings` | strict lints, default features |
 | 9 | clippy (gates) | `cargo clippy --all-targets --no-default-features --features server,client -- -D warnings` | feature-gated code paths |
