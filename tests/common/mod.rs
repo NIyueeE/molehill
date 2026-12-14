@@ -70,6 +70,20 @@ pub mod ports {
     /// enough that a platform giving nothing usable still fails quickly.
     const ATTEMPTS: usize = 2048;
 
+    /// The band the kernel does not hand out by itself: below the ephemeral
+    /// range (`32768`–`60999` here, `49152`+ on the BSDs and Windows).
+    ///
+    /// Asking for port `0` puts the number *inside* that range, which is the
+    /// pool a test's own outbound connections draw from. That is harmless while
+    /// the listener is held, and a losing race the moment the caller drops it so
+    /// a child process can bind: on the `test noise` leg of the 1.0.0 release
+    /// (2026-12-14) the server refused its own exposed port with "Port 47674 is
+    /// already in use" because the client had taken it as a source port in
+    /// between. A number from this band stays free until someone asks for it by
+    /// name, which is what `reserve` now prefers.
+    const STABLE_FROM: u16 = 2600;
+    const STABLE_TO: u16 = 32_000;
+
     /// One reserved port: its TCP listener and its UDP socket, both held, so
     /// nothing else can take the number while the caller writes its config.
     pub struct Held {
@@ -77,8 +91,25 @@ pub mod ports {
         _udp: std::net::UdpSocket,
     }
 
+    /// Bind both protocols on one number, or say nothing.
+    fn bind_pair(port: u16) -> Option<Held> {
+        // UDP first: a Windows host excludes whole ranges of ports for UDP,
+        // and its allocator is the one that knows to skip them.
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+        Some(Held {
+            _tcp: tcp,
+            _udp: udp,
+        })
+    }
+
     /// `N` free localhost ports, reserved for both protocols and held until the
     /// caller drops them.
+    ///
+    /// The stable band is scanned first, so a caller that drops the hold for a
+    /// child process to bind gets a number nothing else will take; the kernel's
+    /// own allocator is the fallback for a host whose band is busy with real
+    /// services.
     ///
     /// # Panics
     /// When the platform will not give out a loopback port that is free for
@@ -93,7 +124,16 @@ pub mod ports {
         let mut held = Vec::with_capacity(N);
         for slot in &mut ports {
             let mut chosen = None;
+            for port in STABLE_FROM..STABLE_TO {
+                if let Some(h) = bind_pair(port) {
+                    chosen = Some((port, h));
+                    break;
+                }
+            }
             for _ in 0..ATTEMPTS {
+                if chosen.is_some() {
+                    break;
+                }
                 // **UDP first, and it is not a detail.** Windows excludes whole
                 // ranges of ports for UDP (Hyper-V/WinNAT), and its *UDP*
                 // allocator is the one that knows to skip them; asking TCP for
@@ -109,16 +149,19 @@ pub mod ports {
                 };
                 let port = udp.local_addr().unwrap().port();
                 if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-                    chosen = Some((port, tcp, udp));
+                    chosen = Some((
+                        port,
+                        Held {
+                            _tcp: tcp,
+                            _udp: udp,
+                        },
+                    ));
                     break;
                 }
             }
-            let (port, tcp, udp) = chosen.expect("a loopback port free for TCP and for UDP");
+            let (port, reservation) = chosen.expect("a loopback port free for TCP and for UDP");
             *slot = port;
-            held.push(Held {
-                _tcp: tcp,
-                _udp: udp,
-            });
+            held.push(reservation);
         }
         (ports, held)
     }

@@ -60,7 +60,11 @@ const KNOB_BUFFER_SIZE: usize = 1024;
 // Ports for the transparent-visibility regression
 // (`dead_backend_fails_one_visitor_and_stays_registered`): one service whose
 // backend is not running, and one healthy service on the same client.
-const DEAD_BACKEND: &str = "127.0.0.1:8099";
+const DEAD_BACKEND_FIXTURE: &str = "tests/for_tcp/dead_backend.toml";
+/// The fixture's `local_addr` for the service with nothing behind it. The
+/// number is replaced with one this run reserved from the OS and released;
+/// see `dead_backend_config`.
+const DEAD_BACKEND_PLACEHOLDER: &str = "127.0.0.1:8099";
 const DEAD_EXPOSED: &str = "127.0.0.1:2350";
 const DEAD_NEIGHBOUR_EXPOSED: &str = "127.0.0.1:2351";
 
@@ -1630,6 +1634,31 @@ async fn udp_pingpong_hitter(addr: &'static str) -> Result<()> {
 /// fails instead of hanging; the service is *still registered*, so it forwards
 /// the moment the backend appears, with no client restart and no
 /// re-registration; and a healthy service on the same client never noticed.
+///
+/// The dead service's port comes from `dead_backend_config`, not from the
+/// fixture: see the comment there.
+fn dead_backend_config() -> Result<(String, String)> {
+    let (ports, held) = common::ports::reserve::<1>();
+    let addr = format!("127.0.0.1:{}", ports[0]);
+    // The number has to be free when the client dials it, so the reservation is
+    // released here: nothing between this line and the first dial asks the OS
+    // for a port, and a dial to a released loopback port is refused at once.
+    drop(held);
+    let contents = std::fs::read_to_string(DEAD_BACKEND_FIXTURE)?;
+    let rewritten = contents.replace(DEAD_BACKEND_PLACEHOLDER, &addr);
+    if rewritten == contents {
+        return Err(anyhow::anyhow!(
+            "{DEAD_BACKEND_FIXTURE} no longer carries {DEAD_BACKEND_PLACEHOLDER}, so the dead service's port cannot be redirected"
+        ));
+    }
+    let variant = std::env::temp_dir().join(format!(
+        "molehill_it_dead_backend_{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&variant, rewritten)?;
+    Ok((variant.to_string_lossy().into_owned(), addr))
+}
+
 #[tokio::test]
 async fn dead_backend_fails_one_visitor_and_stays_registered() -> Result<()> {
     if cfg!(not(all(feature = "client", feature = "server"))) {
@@ -1638,17 +1667,25 @@ async fn dead_backend_fails_one_visitor_and_stays_registered() -> Result<()> {
     init();
     spawn_tcp_backends();
 
+    // The dead backend's address is reserved here instead of being taken from
+    // the fixture: a port that is *supposed* to have nothing on it is the one a
+    // host process can steal without failing the suite loudly, and a stolen one
+    // turns this test's assertion into the ten-second hang it exists to catch.
+    let (config, dead_backend) = dead_backend_config()?;
+
     let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
     let (server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
 
+    let client_config = config.clone();
     let client = tokio::spawn(async move {
-        run_molehill_client("tests/for_tcp/dead_backend.toml", client_shutdown_rx)
+        run_molehill_client(&client_config, client_shutdown_rx)
             .await
             .unwrap();
     });
     settle(1.0).await;
+    let server_config = config.clone();
     let server = tokio::spawn(async move {
-        run_molehill_server("tests/for_tcp/dead_backend.toml", server_shutdown_rx)
+        run_molehill_server(&server_config, server_shutdown_rx)
             .await
             .unwrap();
     });
@@ -1666,7 +1703,7 @@ async fn dead_backend_fails_one_visitor_and_stays_registered() -> Result<()> {
     // 2. The backend appears. Nothing is restarted: the registration was never
     //    withdrawn, so the same exposed port starts forwarding.
     let backend = tokio::spawn(async move {
-        let _ = common::tcp::echo_server(DEAD_BACKEND).await;
+        let _ = common::tcp::echo_server(&dead_backend).await;
     });
     wait_for_echo(DEAD_EXPOSED, Type::Tcp).await?;
 
