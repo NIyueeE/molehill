@@ -1119,7 +1119,7 @@ fn stream_migration_enabled() -> bool {
 /// on it instead of opening a second one.
 ///
 /// Its two halves arrive at different times, and the difference is the fix for the
-/// truncation in `HANDOFF.md` §4.558: the read half is free the moment the group's
+/// truncation in `HANDOFF-archive.md` §4.558: the read half is free the moment the group's
 /// send direction ends, while the write half is still owed to a receive direction
 /// whose last write is parked on the far side's backpressure. Waiting for the two
 /// together deadlocked any request/response service — the backend answers only
@@ -3927,7 +3927,7 @@ const LEND_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 /// minutes, each rebuild re-pairing the visitor's streams, and two of the
 /// `l3` arm's eighteen stages then carried no bulk at all because their
 /// `iperf3` could not open its data streams through the claim while it was
-/// rebuilding (`HANDOFF.md` §4.548). A genuinely broken carrier stays broken
+/// rebuilding (`HANDOFF-archive.md` §4.548). A genuinely broken carrier stays broken
 /// for the whole stage — the stages are 120 s — so the budget can be long
 /// without losing the recovery it exists for.
 #[cfg(mh_l3_client)]
@@ -3995,7 +3995,7 @@ struct SilenceWindow {
     /// of a lane that is busy and simply has not been heard from — which is how
     /// a claim on a 1 %-loss tunnel leg came to be called silent five seconds
     /// after it started carrying and rebuilt every few seconds for thirty
-    /// minutes (`HANDOFF.md` §4.548).
+    /// minutes (`HANDOFF-archive.md` §4.548).
     offered: Option<u64>,
     /// Packets this end has enqueued into the lane, cumulative over its life.
     fed: u64,
@@ -4008,7 +4008,7 @@ struct SilenceWindow {
     /// verdict built on `fed` alone goes **blind exactly when the lane is worst**
     /// — measured 2026-12-11, 25 500 frames of one claim refused in four bursts
     /// across a release sweep while the claim looked healthy from both ends
-    /// (`HANDOFF.md` §4.552).
+    /// (`HANDOFF-archive.md` §4.552).
     refused: u64,
 }
 
@@ -4062,7 +4062,7 @@ fn claim_silent(
 /// about the traffic. Measured 2026-12-10 on the release sweep: within a second
 /// of each rebuild the claim's lane was lent to the busiest claim, and the
 /// `iperf3` that started in that window could not open a data stream for the
-/// rest of the stage (`HANDOFF.md` §4.549). Thirty seconds is twice the lane
+/// rest of the stage (`HANDOFF-archive.md` §4.549). Thirty seconds is twice the lane
 /// join grace, which is how long a rebuilt plane needs to be serving again.
 #[cfg(mh_l3_client)]
 const REBUILD_LEND_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -4352,7 +4352,7 @@ impl LanePool {
     /// A drain that is never answered is called off: a lane nobody may use is
     /// worse than the carrier the drain was trying to leave.
     fn drain_step(&self) {
-        use crate::protocol::{LANE_DRAIN_CANCELLED, LANE_DRAIN_READY, LANE_DRAIN_UNKNOWN};
+        use crate::protocol::LANE_DRAIN_READY;
         let asked: Vec<(ServiceId, LaneId)> = self
             .draining
             .lock()
@@ -4376,11 +4376,22 @@ impl LanePool {
                 continue;
             };
             if state != LANE_DRAIN_READY {
-                if matches!(state, LANE_DRAIN_UNKNOWN | LANE_DRAIN_CANCELLED)
-                    && let Ok(mut draining) = self.draining.lock()
-                {
-                    draining.remove(&(service, lane));
-                }
+                // **A terminal answer can belong to an older ask.** Answers are
+                // matched to asks by (service, lane) and nothing else, while a
+                // claim mints its lane ids from 1 — so after a cancelled drain
+                // (whose own `CANCELLED` ack arrives after this end stopped
+                // tracking it) the next ask for the same lane can consume that
+                // stale ack, believe the peer is not draining, and never send
+                // the cancel it owes. The peer then keeps the lane drained on
+                // this end's account: its slot takes no new flow, so the claim
+                // routes nothing and every packet for it is dropped as
+                // unclaimed, with the lane held and idle and nothing reporting
+                // a fault — the silence in `HANDOFF-archive.md` §4.552/§4.553 that only
+                // a rebuild cleared. A cancel is idempotent and answers
+                // `CANCELLED` or `UNKNOWN` either way, so the safe reply to any
+                // terminal answer is to cancel: `ask_drain` removes the entry
+                // and sends it.
+                self.ask_drain(service, lane, true);
                 debug!("Lane {lane} of service {service}: drain answer {state}, not retiring it");
                 continue;
             }
@@ -4417,9 +4428,10 @@ impl LanePool {
                     "Lane {lane} of claim {endpoint}: the peer answered ready but this end holds \
                      no such lane; not retiring anything"
                 );
-                if let Ok(mut draining) = self.draining.lock() {
-                    draining.remove(&(service, lane));
-                }
+                // Same rule as a terminal answer above: this end owes the peer
+                // a cancel for every ask it made, whatever this end can find
+                // locally.
+                self.ask_drain(service, lane, true);
                 continue;
             };
             let idle = hub.retire_lane(&endpoint, slot);
@@ -4856,7 +4868,7 @@ impl LanePool {
         // cooldown that does not exist would have run out: measured 2026-12-10,
         // six rebuilds of one claim in thirty minutes on the release sweep's
         // tunnel leg, each of them re-pairing the visitor's streams
-        // (`HANDOFF.md` §4.548). Pacing it does not take the recovery away —
+        // (`HANDOFF-archive.md` §4.548). Pacing it does not take the recovery away —
         // `hopeless` still answers at once for a claim that has no lane at all.
         let service = self.hopeless(&endpoint).or_else(|| {
             if switched {
@@ -6758,6 +6770,46 @@ mod tests {
     )]
     use super::*;
 
+    /// **A stale drain answer still owes the peer a cancel.**
+    ///
+    /// Answers are matched to asks by `(service, lane)` and nothing else, while
+    /// a claim mints its lane ids from 1: the `CANCELLED` ack of a
+    /// budget-expired cancel is still in the state map when the *next* ask for
+    /// the same lane arrives, and is taken as its answer. Treating that as "the
+    /// peer is not draining" without telling the peer is what left its slot
+    /// marked `peer_draining` on a healthy lane for good — the claim then routes
+    /// nothing, the visitor's SYN is blackholed, and only a rebuild clears it
+    /// (`HANDOFF-archive.md` §4.552, §4.553). The cancel is idempotent, so the safe
+    /// reply to any terminal answer is to send it.
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_stale_drain_answer_still_sends_the_cancel() {
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        let drain_state = std::sync::Arc::new(LaneDrainState::default());
+        let pool = LanePool::new(false, req_tx, std::sync::Arc::clone(&drain_state));
+        let service = ServiceId::new(7);
+        let lane = LaneId::new(1);
+
+        // The ack of a cancelled drain, left behind because its ask had already
+        // been forgotten.
+        drain_state.set(service, lane, crate::protocol::LANE_DRAIN_CANCELLED);
+        // A new ask for the same lane id — every claim mints its ids from 1.
+        pool.ask_drain(service, lane, false);
+        // The stale answer is taken as this ask's.
+        pool.drain_step();
+
+        let sent: Vec<SessionRequest> = std::iter::from_fn(|| req_rx.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|request| matches!(request, SessionRequest::DrainLane { cancel: true, .. })),
+            "a terminal answer to an ask this end made must cancel the peer's mark"
+        );
+        assert!(
+            pool.draining.lock().unwrap().is_empty(),
+            "and the ask is forgotten either way"
+        );
+    }
+
     /// A lane the peer has never reported cannot be called silent: its
     /// `offered` counter is a constant zero, so the "the peer's counter did not
     /// advance" test is true of a lane that is busy and merely has not been
@@ -6852,7 +6904,7 @@ mod tests {
     /// full) and the claim never repaired, because `fed` stops moving exactly
     /// while the queue refuses and the verdict only read `fed`. The peer's own
     /// counters do not move either way: from the far end a full queue and a
-    /// delivering lane's silence are the same fact (`HANDOFF.md` §4.552).
+    /// delivering lane's silence are the same fact (`HANDOFF-archive.md` §4.552).
     #[cfg(mh_l3_client)]
     #[test]
     fn a_claim_whose_lanes_refuse_its_frames_is_silent_too() {

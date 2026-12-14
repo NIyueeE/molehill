@@ -331,9 +331,15 @@ class Topology:
         self.ns_run(CLI_NS, ["sysctl", "-qw", f"net.ipv4.conf.{TUN_CLI}.rp_filter=0"])
 
     def down(self) -> None:
+        """Remove every namespace, whatever else failed on the way down.
+
+        **The MTU restore is not a precondition for the deletion.** A failed
+        `ip link set ... mtu` used to raise here — before the pids were killed
+        and the namespaces deleted — so one refused MTU left three namespaces,
+        their veths and the TUN devices behind, for the next run to find as
+        stale. Everything is attempted and the failures are reported together.
+        """
         failures = self.restore_mtus()
-        if failures:
-            raise TopologyError(f"could not restore interface MTUs: {failures}")
         for ns in NS_ALL:
             pids = run(["ip", "netns", "pids", ns], check=False).stdout.split()
             for pid in pids:
@@ -342,8 +348,13 @@ class Topology:
             run(["ip", "netns", "del", ns], check=False)
         time.sleep(0.2)
         left = [ns for ns in NS_ALL if ns in self._list()]
+        reasons: list = []
+        if failures:
+            reasons.append(f"MTUs not restored: {failures}")
         if left:
-            raise TopologyError(f"namespaces survived teardown: {left}")
+            reasons.append(f"namespaces survived: {left}")
+        if reasons:
+            raise TopologyError("teardown incomplete: " + "; ".join(reasons))
 
     @staticmethod
     def stale() -> list:
@@ -663,7 +674,12 @@ class Topology:
         """
         out: dict = {}
         for ns in NS_ALL:
-            text = run(self.ns_argv(ns, ["cat", "/proc/net/dev"]), check=False).stdout
+            # **A read that failed is a failure, not an empty reading.** With
+            # `check=False` a vanished namespace produced `{}`, and `delta` then
+            # published `rx_dropped: 0` for every interface — the one number
+            # this counter exists to make visible. `sockets()` below already
+            # reports its failure; these three did not.
+            text = run(self.ns_argv(ns, ["cat", "/proc/net/dev"])).stdout
             for line in text.splitlines():
                 if ":" not in line:
                     continue
@@ -702,7 +718,7 @@ class Topology:
         """
         out: dict = {}
         for ns in NS_ALL:
-            text = self.ns_run(ns, ["tc", "-s", "qdisc", "show"], check=False).stdout
+            text = self.ns_run(ns, ["tc", "-s", "qdisc", "show"]).stdout
             for iface, counters in parse_qdisc(text).items():
                 out[f"{ns}/{iface}"] = counters
         return out
@@ -718,7 +734,7 @@ class Topology:
         """
         out: dict = {}
         for short, ns in (("visitor", VIS_NS), ("server", SRV_NS), ("client", CLI_NS)):
-            text = run(self.ns_argv(ns, ["cat", "/proc/net/snmp"]), check=False).stdout
+            text = run(self.ns_argv(ns, ["cat", "/proc/net/snmp"])).stdout
             for line in text.splitlines():
                 if not line.startswith("Tcp: ") or line.startswith("Tcp: Rto"):
                     continue

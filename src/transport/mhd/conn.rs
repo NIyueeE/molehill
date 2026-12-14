@@ -52,7 +52,7 @@ const DEAD_AFTER: Duration = Duration::from_secs(20);
 /// *is* alive), and refuses every visitor that arrives through it. Measured on
 /// the 2026-12-11 release sweep: one claim answered nothing for **5 min 45 s**
 /// while its lanes looked healthy from both ends, and the only thing that brought
-/// it back was an unrelated rebuild (`HANDOFF.md` §4.552). The same wedge appears
+/// it back was an unrelated rebuild (`HANDOFF-archive.md` §4.552). The same wedge appears
 /// in the diagnostic log as 19 s of `none_reason="no eligible stream"` with 1.2 GB
 /// of bytes waiting.
 ///
@@ -308,7 +308,7 @@ const REPAIR_LIMIT: u32 = 64;
 /// budget never refreshes. Measured 2026-12-10 on the bench's `l3-stall`
 /// profile: a 130-byte hole in one stream parked its reader with bytes held,
 /// that claim's forwarding stopped for the rest of the stage, and the stage
-/// carried no bulk at all (`HANDOFF.md` §4.548). Two seconds is three round
+/// carried no bulk at all (`HANDOFF-archive.md` §4.548). Two seconds is three round
 /// trips on the slowest path this bench shapes, and a peer that has stopped
 /// acknowledging for that long is the one the budget was written for.
 const PEER_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1140,7 +1140,7 @@ pub(crate) struct Conn {
     /// The one liveness fact a repair decision needs, and cheaper than deriving it
     /// from the counters: a peer that is still acknowledging has *not* retired the
     /// stream it is parked on, so refusing its repairs is a deadlock rather than
-    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF.md` §4.548).
+    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF-archive.md` §4.548).
     last_ack_at: Option<std::time::Instant>,
     /// Declared-loss ranges that covered a stream's frontier, and those that sat
     /// above it. Only the first kind can unblock a stalled stream.
@@ -1953,7 +1953,7 @@ impl Conn {
         // write is blocked, on a path whose window holds megabytes — is behind
         // exactly when the peer's `fin` lands. Retiring there threw the rest of
         // the stream away and answered the next read with a clean end
-        // (`HANDOFF.md` §4.562: a striped group called a truncated receive
+        // (`HANDOFF-archive.md` §4.562: a striped group called a truncated receive
         // direction clean, and the visitor lost 2 760 704 bytes of its echo).
         let closed_both = state.local_fin
             && state.peer_fin
@@ -2167,7 +2167,7 @@ impl Conn {
     ///
     /// **A closed connection is not a finish.** It used to answer `true` for
     /// every stream the moment the connection ended, which is the same silent
-    /// truncation one layer down as `HANDOFF.md` §4.562: a reader behind at a
+    /// truncation one layer down as `HANDOFF-archive.md` §4.562: a reader behind at a
     /// close read an *end* where the carrier should have said the stream was
     /// cut. The two are now separate questions — this one and [`Self::cut_short`]
     /// — and a stream whose bytes are all here finishes normally whatever
@@ -6064,7 +6064,7 @@ mod tests {
     /// window holds megabytes — had its remaining bytes discarded and its stream
     /// removed, so the next read answered a clean end. The stripe group above
     /// read that as a peer that had said everything and continued the visitor
-    /// with a hole in it (HANDOFF.md §4.562: CI `49058066483` lost 2 760 704
+    /// with a hole in it (HANDOFF-archive.md §4.562: CI `49058066483` lost 2 760 704
     /// bytes of an echo and still called the group's receive direction clean).
     #[test]
     fn a_reader_that_is_behind_keeps_the_bytes_the_peer_finished_with() {
@@ -6480,7 +6480,7 @@ mod tests {
     /// stage: the lane stays open, keeps answering keepalives (so [`DEAD_AFTER`]
     /// never fires, because the peer is alive), accepts writes and delivers
     /// nothing, and the claim above it reads as healthy from both ends
-    /// (`HANDOFF.md` §4.552). The ages are what the verdict is made of, so this
+    /// (`HANDOFF-archive.md` §4.552). The ages are what the verdict is made of, so this
     /// test moves the clock rather than the network.
     /// Puts one packet carrying stream bytes on the wire, and says it did.
     ///
@@ -8608,7 +8608,7 @@ mod tests {
     /// repairs leaves the hole unfilled, the base unmoved and the budget unspent
     /// for ever. Measured 2026-12-10: a 130-byte hole parked a lane's reader with
     /// bytes held and the claim carried nothing for the rest of the stage
-    /// (`HANDOFF.md` §4.548).
+    /// (`HANDOFF-archive.md` §4.548).
     #[test]
     fn a_stream_whose_peer_keeps_acknowledging_keeps_repairing() {
         let mut conn = Conn::new(7, true);

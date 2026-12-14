@@ -357,7 +357,7 @@ fn primitives() {
     // The lane does not seal a buffer of its own: it seals each packet **inside
     // the run it is building**, so a 1 400-byte region at a moving offset in a
     // 64 KiB buffer. These rows price that shape, and the copy that would
-    // replace it if the cold region is what costs (HANDOFF.md §4.523, §4.530).
+    // replace it if the cold region is what costs (HANDOFF-archive.md §4.523, §4.530).
     println!("== the same call, in the buffer the lane seals in ==");
     let mut run = vec![0u8; RUN];
     bench_per_kib("seal 1400 at a fixed offset in 64 KiB", DATAGRAM, || {

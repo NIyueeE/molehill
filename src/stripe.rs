@@ -133,7 +133,7 @@ pub const STRIPE_BACKPRESSURE: Duration = Duration::from_millis(250);
 /// width a *visitor* needs, which its own traffic answers within one transfer.
 /// What used to live here — a target that grew one stripe per stalled group —
 /// is gone: its only reader was a `Debug` impl and a log line that said "the
-/// target grew" while no code consumed the value (`HANDOFF.md` §4.529).
+/// target grew" while no code consumed the value (`HANDOFF-archive.md` §4.529).
 pub struct StripePlan {
     target: std::sync::atomic::AtomicUsize,
 }
@@ -514,7 +514,7 @@ pub struct GroupControl<R, D> {
     /// ever: measured on CI, the receive direction was still parked on a full
     /// backend connection two seconds after the send direction had ended, the move
     /// found no continuation, and the visitor was truncated at 3 432 448 of
-    /// 8 388 608 bytes (`HANDOFF.md` §4.558). Handing the source half over the
+    /// 8 388 608 bytes (`HANDOFF-archive.md` §4.558). Handing the source half over the
     /// moment it is free is what lets the re-paired group start reading, which
     /// unblocks that write and lets the destination half follow.
     pub dest_back: tokio::sync::oneshot::Receiver<D>,
@@ -1048,7 +1048,7 @@ async fn recv_loop<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>
         // empty, so ending there drops the frames the readers had handed over but
         // the destination had not taken yet. Measured in CI as the last 65 536
         // bytes of a backed-up uplink vanishing at a move, with every reader
-        // ending at a frame boundary and no gap (`HANDOFF.md` §4.559). The two
+        // ending at a frame boundary and no gap (`HANDOFF-archive.md` §4.559). The two
         // directions have independent sequence spaces, so `final_seq` — this
         // end's own last frame — is not that condition either: gating on it ended
         // the direction mid-transfer and lost those bytes (an 11 264-byte
@@ -2208,7 +2208,7 @@ mod tests {
     /// cannot take the rest of a frame until someone reads this group's source, so
     /// a mover that waited for both halves at once waited for ever — and the
     /// visitor was truncated when the re-pair gave up and opened a second backend
-    /// connection (`HANDOFF.md` §4.558). The source half must come back the moment
+    /// connection (`HANDOFF-archive.md` §4.558). The source half must come back the moment
     /// its direction ends; the destination only once its own write has completed.
     #[tokio::test]
     async fn a_move_frees_the_source_before_the_destination_has_drained() {
@@ -2267,7 +2267,7 @@ mod tests {
     /// channel, and `rx.is_closed()` turning true is the readers being *gone*, not
     /// the queue being *drained*. Ending on the former drops whatever was still
     /// queued — measured in CI as the last 65 536 bytes of a backed-up uplink
-    /// (`HANDOFF.md` §4.559), with every reader ending at a frame boundary and no
+    /// (`HANDOFF-archive.md` §4.559), with every reader ending at a frame boundary and no
     /// gap, which is what made it look like a carrier fault.
     #[tokio::test]
     async fn a_group_that_ends_delivers_the_frames_its_readers_already_read() {
@@ -2537,7 +2537,7 @@ mod tests {
     /// long its group stalls.
     ///
     /// This is a guard on a *removal*: the plan used to grow one stripe per
-    /// stalled group, and nothing read the value it grew (`HANDOFF.md` §4.529).
+    /// stalled group, and nothing read the value it grew (`HANDOFF-archive.md` §4.529).
     /// A future adaptive width would have to move frames between channels, which
     /// reorders them — so if someone wires growth back in, this test fails and
     /// the reordering question has to be answered first.

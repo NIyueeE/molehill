@@ -7,47 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- A stream the peer has finished is no longer dropped while its reader is
-  still behind. The carrier retired a stream once both `fin`s had crossed and
-  this end's bytes were acknowledged, which says nothing about whether the
-  reader had taken what arrived: a `fin` leaves only after the bytes before it
-  are acknowledged, and an acknowledgement means *arrived*, not *read*. A
-  reader behind at that instant — a visitor socket whose write is blocked, on a
-  path whose window holds megabytes — had the rest of its stream discarded and
-  its next read answered with a clean end. A moved connection could therefore
-  lose a window's worth of reply and still report both directions clean: the
-  whole-matrix macOS leg read 5 627 904 of 8 388 608 bytes that way, with the
-  transfer's own log saying the visitor had written every byte. A stream now
-  retires only when its reader has caught up with the peer's `fin`, and the
-  reader retires it there, so nothing is left in the stream table waiting for
-  an acknowledgement that already happened.
-
-- A lane that dies mid-stream is reported as a cut, not as an end. The
-  carrier answered "the peer finished this stream" for *every* stream the
-  moment the connection closed, so a reader that was still behind took the
-  bytes it had for the whole stream and everything above it saw a clean short
-  read — the same failure as the entry above, one layer lower. A stream now
-  ends cleanly when its `fin` is here and every byte before it arrived,
-  whether or not the connection around it survived; a stream whose lane ended
-  with bytes missing or unterminated hands its reader those bytes and then an
-  error, which the forwarding layer reports as a broken connection instead of
-  forwarding a hole.
-
-- A carrier move whose socket comes back late no longer loses the bytes the
-  old backend connection still owed the visitor. The client kept a moved
-  connection for five seconds; the server waits for its own receive direction
-  to drain before pairing again, and that wait is deliberately unbounded, so a
-  slow drain left nothing to continue on: the re-pair dialled a **second**
-  backend connection and the reply still queued on the first was dropped
-  silently (measured: 3 930 112 of 8 388 608 bytes, one move, the connection
-  parked twelve seconds before the lookup). The connection is now kept for a
-  minute — the table's bound is its size, not the clock — and a re-pair that
-  finds no connection to continue **fails** instead of opening a second one,
-  so the failure is a closed visitor rather than a short reply.
-
-## [1.0.0] - 2026-12-10
+## [1.0.0] - 2026-12-13
 
 ### Changed
 
@@ -89,6 +49,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A stream the peer has finished is no longer dropped while its reader is
+  still behind. The carrier retired a stream once both `fin`s had crossed and
+  this end's bytes were acknowledged, which says nothing about whether the
+  reader had taken what arrived: a `fin` leaves only after the bytes before it
+  are acknowledged, and an acknowledgement means *arrived*, not *read*. A
+  reader behind at that instant — a visitor socket whose write is blocked, on a
+  path whose window holds megabytes — had the rest of its stream discarded and
+  its next read answered with a clean end. A moved connection could therefore
+  lose a window's worth of reply and still report both directions clean: the
+  whole-matrix macOS leg read 5 627 904 of 8 388 608 bytes that way, with the
+  transfer's own log saying the visitor had written every byte. A stream now
+  retires only when its reader has caught up with the peer's `fin`, and the
+  reader retires it there, so nothing is left in the stream table waiting for
+  an acknowledgement that already happened.
+
+- A lane that dies mid-stream is reported as a cut, not as an end. The
+  carrier answered "the peer finished this stream" for *every* stream the
+  moment the connection closed, so a reader that was still behind took the
+  bytes it had for the whole stream and everything above it saw a clean short
+  read — the same failure as the entry above, one layer lower. A stream now
+  ends cleanly when its `fin` is here and every byte before it arrived,
+  whether or not the connection around it survived; a stream whose lane ended
+  with bytes missing or unterminated hands its reader those bytes and then an
+  error, which the forwarding layer reports as a broken connection instead of
+  forwarding a hole.
+
+- A carrier move whose socket comes back late no longer loses the bytes the
+  old backend connection still owed the visitor. The client kept a moved
+  connection for five seconds; the server waits for its own receive direction
+  to drain before pairing again, and that wait is deliberately unbounded, so a
+  slow drain left nothing to continue on: the re-pair dialled a **second**
+  backend connection and the reply still queued on the first was dropped
+  silently (measured: 3 930 112 of 8 388 608 bytes, one move, the connection
+  parked twelve seconds before the lookup). The connection is now kept for a
+  minute — the table's bound is its size, not the clock — and a re-pair that
+  finds no connection to continue **fails** instead of opening a second one,
+  so the failure is a closed visitor rather than a short reply.
+
 - A group that ended while its destination was catching up no longer drops the
   frames its stripe readers had already handed over. The receive direction ended
   on "every reader is gone", but a closed reorder channel still holds its queued
@@ -123,15 +121,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known gaps
 
-- **A long-lived striped connection can still be cut by a carrier move, rarely.**
-  Measured once on CI (`striped_data_channels`, macOS arm64): 5 111 808 of
-  8 388 608 bytes arrived and the visitor then read a clean end of file. The
-  move itself reported success end to end, and the same code passed the whole
-  matrix on its previous run, so this is a race, not a route — the two candidates
-  are a consent that speaks only for the send side, and a stream shutdown that is
-  not a flush. It blocks the tag and `HANDOFF.md` §4.562 carries the evidence,
-  the two candidates and what would falsify each; the next change is an
-  instrument that names the direction, not another patch here.
+- **A transparent claim went silent for minutes with every signal reading
+  healthy, and two mechanisms behind it are fixed here.** Both are marks a live
+  lane must see cleared: a slot asked to retire (`draining`), and a slot the
+  peer asked to stop taking flows (`peer_draining`). Either one staying set
+  drops every new flow for the claim — the visitor's SYN disappears rather than
+  being refused — while the lane reads held and idle and nothing reports a
+  fault; a rebuild was the only cure. The retire wait could miss its only wake
+  (`notify_waiters` stores no permit, and the waiter registered after reading
+  the flag), and a drain *answer* could be matched to the wrong ask (answers are
+  keyed by service and lane id, and a claim mints its lane ids from 1, so a
+  cancelled drain's ack answered the next ask and the cancel was never sent).
+  The wait now registers before it checks and re-checks on a timer, every
+  terminal answer cancels the peer's mark, a peer's drain is a **lease** that
+  expires when nobody has renewed it, and `MOLEHILL_L3_STATS` splits
+  `unclaimed` into `unclaimed` / `no_slot` with the per-member flags, so a next
+  sighting names the end. The sighting itself was never reproduced on demand,
+  so this release does not claim the state is unreachable — it claims the two
+  mechanisms are closed and that the counters now point at the owner
+  (`HANDOFF-archive.md` §4.552, §4.553).
+
+- **A moved connection that cannot be continued is closed, not continued.** A
+  carrier move hands the visitor's backend connection back to this end and the
+  next pairing picks it up; if that hand-back never arrives, the pairing now
+  fails rather than opening a second backend connection, because a second
+  connection is a hole in the middle of a stream. The trade is deliberate — a
+  closed visitor over a silently short reply — and the three rules that make the
+  hand-over exact are in `### Fixed` above. One thread inside it is measured and
+  open: a move's drain has been seen to take twelve seconds (one stripe's end
+  arrived ten seconds after the last frame), which the rules above survive but
+  do not explain (`HANDOFF-archive.md` §4.562).
 
 - A carrier decision is still learned after a session's first streams have
   opened, and a move is offered only to a connection that has carried four
@@ -474,7 +493,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing. Measured on a diagnostic run of the eighteen-stage schedule, one lane
   starved for **67 s** with **14 167 453** retransmissions on one stream and the
   application's last 13 KiB never handed to the wire at all, and nothing replaced
-  it (`HANDOFF.md` §4.552). The prefix is what separates a wedged lane from a busy
+  it (`HANDOFF-archive.md` §4.552). The prefix is what separates a wedged lane from a busy
   one: a lane in a legitimate repair storm moves it, and is never ended. A lane
   blocked on the peer's credit is excluded too — that is the far end's reader,
   and a fresh lane inherits the same one.
@@ -494,7 +513,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lent that lane to the busiest claim within a second, and the connections that
   arrived in the window had nowhere to be placed — measured as two release-sweep
   stages on the `l3` arm whose `iperf3` could not open a data stream at all
-  (`HANDOFF.md` §4.549). The rule is now that a claim rebuilt inside thirty
+  (`HANDOFF-archive.md` §4.549). The rule is now that a claim rebuilt inside thirty
   seconds is not a donor. The recovery triggers themselves are unchanged: a
   rebuild is what brings a wedged claim back, and with the lane protected it
   costs the claim nothing — measured, a longer trigger only made a 5 %-loss stage
@@ -524,7 +543,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the recovery still fires inside a 120 s stage), and the silence path
   spends the same per-claim cooldown the other stall triggers do. This is one
   of two causes in that cell; the carrier wedge underneath it is open and
-  recorded in `HANDOFF.md` §4.548, which is why the release is not tagged.
+  recorded in `HANDOFF-archive.md` §4.548, which is why the release is not tagged.
 
 - A stream whose prologue never arrives can no longer stop a whole tunnel. The
   per-tunnel accept loop read each stream's prologue before the next stream, with

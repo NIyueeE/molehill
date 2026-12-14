@@ -89,7 +89,7 @@ def cmd_list(args) -> int:
         print(
             f"  {name:<8} {profile['rounds']} rounds "
             f"(+{profile['warmup_rounds']} warm-up), ~{profile['budget_s']:.0f}s "
-            f"per arm, A/A {'on' if profile.get('aa') else 'off'}"
+            f"per run, A/A {'on' if profile.get('aa') else 'off'}"
         )
         print(f"      {profile['what']}")
         print(f"      scenarios: {', '.join(profile['scenarios'])}")
@@ -145,8 +145,21 @@ def cmd_run(args) -> int:
     return runner.run(args)
 
 
+def _load_results(path: str) -> dict:
+    """One results file, or a refusal that names it.
+
+    `analysis.load` raises what the parser raised, so a mistyped or truncated
+    path reached the user as a traceback with no instruction — and every one of
+    `report`, `gate` and `compare` is a user typing a path by hand.
+    """
+    try:
+        return analysis.load(path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{path}: not a results file ({exc})") from exc
+
+
 def cmd_report(args) -> int:
-    results = analysis.load(args.file)
+    results = _load_results(args.file)
     meta = results.get("meta", {})
     print(
         f"{meta.get('profile')} run, fingerprint {meta.get('fingerprint')}, "
@@ -163,8 +176,8 @@ def cmd_report(args) -> int:
 
 def cmd_gate(args) -> int:
     """What a run must satisfy before its numbers are published."""
-    results = analysis.load(args.file)
-    baseline = analysis.load(args.baseline) if args.baseline else None
+    results = _load_results(args.file)
+    baseline = _load_results(args.baseline) if args.baseline else None
     lines, failures = analysis.gate(results, baseline)
     print("\n".join(lines))
     if failures:
@@ -177,7 +190,7 @@ def cmd_gate(args) -> int:
 
 def cmd_compare(args) -> int:
     text, refused, _claims = analysis.compare_files(
-        analysis.load(args.a), analysis.load(args.b)
+        _load_results(args.a), _load_results(args.b)
     )
     print(text)
     return 2 if refused else 0
@@ -2144,6 +2157,51 @@ def _check_bulk_gate(c: Checker) -> None:
     )
 
 
+def _check_harness_invariants(c: Checker) -> None:
+    """Three ways a harness fault used to become published evidence.
+
+    Each was found by reading this package, and each produced a number nobody
+    could tell from a measurement: a *negative* CPU time from a daemon that died
+    mid-stage, a five-second "arrival gap" that was the probe's own attempt
+    timeout, and a `gate: PASS` for a file with no samples in it at all. The
+    release record is the artifact these three would have corrupted, so they are
+    asserted here rather than trusted to stay fixed.
+    """
+    counters = inst.delta(
+        {"t": 1.0, "cpu": {"server": 100, "client": 50}},
+        {"t": 2.0, "cpu": {"client": 60}, "io": {}, "dev": {}, "tcp": {}},
+    )
+    c.check(
+        "a daemon that vanished reports no CPU, not a negative CPU",
+        "server" not in counters["cpu_s"] and counters["cpu_s_total"] >= 0.0,
+        str(counters["cpu_s"]),
+    )
+    points = [
+        {"t": float(t), "metric": metric, "v": 1.0}
+        for t, metric in (
+            (0.0, "rtt_ms"),
+            (1.0, "loss"),
+            (2.0, "rtt_ms"),
+            (3.0, "loss"),
+            (4.0, "rtt_ms"),
+            (5.0, "loss"),
+            (6.0, "rtt_ms"),
+        )
+    ]
+    gaps = workloads._gap_p99(points)
+    c.equal(
+        "an arrival gap is measured between replies, never across a lost one",
+        gaps,
+        2000.0,
+    )
+    _lines, empty = analysis.gate({})
+    c.check(
+        "the gate refuses a record with nothing in it rather than passing",
+        bool(empty),
+        "an empty file gated PASS",
+    )
+
+
 def cmd_selfcheck(args) -> int:
     del args
     c = Checker()
@@ -2168,6 +2226,7 @@ def cmd_selfcheck(args) -> int:
     _check_carrier_evidence(c)
     _check_bulk_gate(c)
     _check_series_argv(c)
+    _check_harness_invariants(c)
     return c.report()
 
 
@@ -2196,7 +2255,10 @@ def _add_model_parsers(sub: argparse._SubParsersAction) -> None:
         help="an arm as data: id=l3,pool_cap=10,txqueuelen=10000 (repeatable)",
     )
     run.add_argument("--scenarios", default="", help="comma list of scenario ids")
-    run.add_argument("--rounds", type=int, default=0, help="measured rounds per arm")
+    # `None`, not 0: an unset flag and an explicit `--rounds 0` are different
+    # things, and the second one used to mean "take the profile's" — i.e. a
+    # request that silently did nothing.
+    run.add_argument("--rounds", type=int, default=None, help="measured rounds per arm")
     run.add_argument(
         "--scale",
         type=float,
@@ -2304,7 +2366,12 @@ def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     if args_list and args_list[0] in UTILITY_COMMANDS:
         return UTILITY_COMMANDS[args_list[0]](args_list[1:])
-    if not args_list or args_list[0].startswith("-"):
+    # **A bare `-h`/`--help` belongs to the dispatcher.** Rewriting every
+    # leading flag to `run` printed `usage: bench run` for `bench --help`, so
+    # the one list of the utility commands was unreachable from `--help`, and
+    # `bench help` was an invalid choice.
+    help_flag = args_list[0] in ("-h", "--help") if args_list else False
+    if not args_list or (args_list[0].startswith("-") and not help_flag):
         args_list.insert(0, "run")
     args = build_parser().parse_args(args_list)
     return args.func(args)

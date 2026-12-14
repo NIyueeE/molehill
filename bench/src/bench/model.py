@@ -2046,8 +2046,9 @@ SCENARIOS: dict[str, Scenario] = {s.id: s for s in scenario_catalog()}
 # --------------------------------------------------------------------------
 #: A profile is a time budget with a method attached: which scenarios run, how
 #: many rounds each arm is measured for, and the workload sizes the scenarios
-#: take. `budget_s` is the profile's own estimate for one arm across every
-#: scenario it names, measured on the host the model was built on — the run
+#: take. `budget_s` is the profile's own estimate for the **whole run** — every
+#: arm, every round, every scenario it names — measured on the host the model
+#: was built on. The run
 #: prints the estimate beside the actual cost, so a profile that has drifted is
 #: visible instead of assumed.
 PROFILES: dict[str, dict] = {
@@ -2164,8 +2165,8 @@ PROFILES |= {
     },
     # A comparison, not a release artifact: the single cells a reader wants side
     # by side across arms, priced with enough rounds and a twin to be judged.
-    # The release `sweep` cannot do this — one round and no A/A is what a
-    # twenty-minute timeline per arm affords — and a rate difference inside a
+    # The release `sweep` cannot do this — one round and no A/A is what the
+    # fifty-minute schedule it runs per arm affords — and a rate difference inside a
     # twin's own spread is not a comparison, it is a coin toss.
     "compare": {
         "what": "arms side by side on the single cells, with rounds and an A/A twin",
@@ -2401,8 +2402,8 @@ PROFILES |= {
         "scenarios": ("timeline", "capacity", "half-close"),
         # The real cost of the schedule, not the holds alone: every stage pays a
         # drain before the next one is imposed (25 to 35 s on this host), so
-        # 2 220 s of holds is 40 to 45 minutes per arm and about four hours for
-        # five arms.
+        # 2 220 s of holds is about fifty minutes per arm and five hours for the
+        # six arms this profile names.
         # The budget is what a run is *planned* against and what its record
         # prints; a run that overruns it says so rather than being cut.
         "budget_s": 18500.0,
@@ -2460,10 +2461,20 @@ def profile_of(name: str, args) -> dict:
         )
     profile = dict(PROFILES[name])
     profile = {**profile, "params": {k: dict(v) for k, v in profile["params"].items()}}
-    if getattr(args, "rounds", None):
-        profile["rounds"] = args.rounds
-    if getattr(args, "warmup_rounds", None) is not None:
-        profile["warmup_rounds"] = args.warmup_rounds
+    # **A round count that measures nothing is refused.** `--warmup-rounds -1`
+    # on the sweep made the campaign's total zero: it built the namespaces,
+    # measured no cell, wrote a record and exited 0 — the one outcome a run
+    # whose whole purpose is evidence must never produce.
+    rounds = getattr(args, "rounds", None)
+    warmup = getattr(args, "warmup_rounds", None)
+    if rounds is not None and rounds < 1:
+        raise SystemExit(f"--rounds {rounds}: a profile needs at least one round")
+    if warmup is not None and warmup < 0:
+        raise SystemExit(f"--warmup-rounds {warmup}: a warm-up is zero or more rounds")
+    if rounds:
+        profile["rounds"] = rounds
+    if warmup is not None:
+        profile["warmup_rounds"] = warmup
     overrides = staged_overrides(args)
     if overrides:
         for scenario in SCENARIOS.values():

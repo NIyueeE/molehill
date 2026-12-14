@@ -5201,7 +5201,7 @@ where
                     // below. The
                     // suite's CI occurrences of a visitor truncated at the drain point
                     // — 1 004 032 and 6 127 616 bytes of 8 MiB — are consistent with
-                    // this and not proof of it; `HANDOFF.md` §4.558 keeps the
+                    // this and not proof of it; `HANDOFF-archive.md` §4.558 keeps the
                     // distinction.
                     biased;
                     _ = &mut control.peer_done => break,

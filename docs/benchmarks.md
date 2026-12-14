@@ -59,6 +59,20 @@ and the SLO behaviour are what travel. The topology exists so that an L4 arm
 measured on **the same path**: they differ in the address the visitor dials and
 in the mode written into their configuration.
 
+**What each arm's transport is.** A transport is part of a throughput column, so
+each arm's is stated rather than assumed: the peers run **as they ship** —
+`rathole` states a plain TCP transport on both sides, `nps` runs its default
+(plain), and `frp` writes no `transport` block, so it runs its own default, which
+is **TLS on the `frpc`–`frps` connection since frp 0.50.0** ([frp client
+configuration](https://gofrp.org/zh-cn/docs/reference/client-configures/)). A
+reader comparing frp's throughput with rathole's is comparing an encrypted tunnel
+with a plaintext one. molehill's own L4 arms are not exempt: they run the client
+default `data_enable = true`, so every data channel pays a Noise handshake, which
+is what the `l4` / `l4-plain` pair prices (see "What the model cannot answer").
+No arm is reconfigured to make the columns tighter, because "each tool in its own
+default configuration" is the question this bench asks and a per-arm transport
+cut would be a different one (`HANDOFF-archive.md` §4.561).
+
 An interactive stream's p99 at or under **50 ms**, with an error rate at or
 under **0.5 %**, is the SLO: the break condition of the capacity ramp, the
 dashed line in every chart, and what the gate checks on the clean stages.

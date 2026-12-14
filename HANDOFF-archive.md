@@ -20,6 +20,7 @@ Two rules apply to everything below, and they are the reason it was split out:
 
 ## Contents
 
+- [The truncation cycle and the L3 claim: closed records (moved 2026-12-13)](#the-truncation-cycle-and-the-l3-claim-closed-records-moved-2026-12-13)
 - [The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12)](#the-100-lines-closed-exploration-as-it-closed-archived-2026-12-12)
 - [The 1.0.0 line's dependency pass and its closed release-tooling entries (archived 2026-12-12)](#the-100-lines-dependency-pass-and-its-closed-release-tooling-entries-archived-2026-12-12)
 - [§4.556 in full: the withdrawn 1.0.0 release and the shape of its rollback (moved 2026-12-12)](#4556-in-full-the-withdrawn-100-release-and-the-shape-of-its-rollback-moved-2026-12-12)
@@ -38636,6 +38637,11 @@ order declines.
 
 ### §4.546 The scheduler against a pinned carrier: what the 14 % is (2026-12-10)
 
+**Superseded 2026-12-13.** The pool-cycle paragraph at the end of this record is
+withdrawn — the retirements it described take only empty tunnels, so they re-pair
+nothing — and the corrected reading of the same rotation is the §4.546 record in
+"The truncation cycle and the L3 claim: closed records" below.
+
 The acceptance pairing compares the move against its own kill switch, which
 cannot answer "should the pool have chosen the other carrier for this traffic in
 the first place". Three arms in one rotation do: the shipping default, the **same
@@ -39424,3 +39430,803 @@ that was just removed; v0.11.2's own version only ever carried `v0.11.2`, and th
 packages API cannot re-point a tag onto an existing version. `latest` comes back
 with the next real release, or with a manifest copy pushed by a token that also
 has `write:packages` — neither is worth doing for a withdrawn release.
+
+## The truncation cycle and the L3 claim: closed records (moved 2026-12-13)
+
+Moved from [HANDOFF.md](HANDOFF.md) once every record in it had closed: the
+scheduler's pinned-carrier rotation (**§4.546's corrected copy — the one above is
+superseded**), the truncations of §4.558, §4.559 and
+§4.562, the L3 claim's silence of §4.552/§4.553, the two verification rounds
+(§4.560, §4.561) and the fixed-on-the-way list. The rules at the top of this page
+apply: a record here says what was believed and why a decision was taken, and no
+number in it is a measurement of the current code. §4.556 is the one record of
+that cycle that stayed live, because its rollback is not finished.
+
+### §4.546 The scheduler against a pinned carrier: what the 14 % is (2026-12-10; corrected 2026-12-13, supersedes the copy above)
+
+Three arms in one rotation answer "should the pool have chosen the other carrier
+for this traffic in the first place": the shipping default, the **same build with
+`MOLEHILL_DATA_CARRIER=tcp`** (a forced carrier stands the policy down, so every
+stream rides the kernel carrier), and the default again as the run's A/A twin.
+`stage` / `cost` / `clean`, four rounds, `~/tmp/dec-clean.json`, fingerprint
+`702f3fdc011c03fb`.
+
+| cell, `clean` | default | kernel pinned | A/A |
+|---|---|---|---|
+| throughput | 12.197 Gbit/s | **14.167** | 12.282 |
+| CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
+| interactive p99 | **1.590 ms** | 2.324 | 1.701 |
+| cores used (mean over the window) | **6.46** | 8.20 | 6.47 |
+
+The run's verdict is `directional`: each difference clears its materiality floor
+and its interval excludes zero, but four rounds cannot reach the significance this
+scatter needs (p 0.125 against alpha_eff 0.125). Pinning is 14 % faster and pays
+46 % on the tail and 27 % on cores; against the datagram carrier alone (kill-switch
+arm, 8.470 Gbit/s, p99 1.718 ms) the default is ahead on both axes at once.
+
+`mhd` is not the explanation: in one 63-second window `clean` moved 93 GB, of
+which the datagram lanes carried 0.7 GB, and at `loss1@tunnel` 8.8 MB of 24.5 GB
+while re-sending 57 % and 61 % of their datagrams. The window's detail — per-tunnel
+byte counts, the pool's growth cycle, both legs' windows — is
+`HANDOFF-archive.md`, "Former §4.546".
+
+**The cycle's cost, corrected on 2026-12-13.** The window's `4 -> 5 -> 6 -> 5 ->
+6 -> 5` was written up as a cycle whose retirements re-paired the streams they
+held, and that is wrong: the claim is withdrawn from §3, from `CHANGELOG.md` and
+from `docs/benchmarks.md` (both languages). A mix retirement (`trim_step`) removes
+a tunnel only when it holds no stream, no reserved open and no pinned UDP peer,
+and the handover's own drain has the same emptiness gate — "nothing that is
+carrying traffic is ever removed". What the cycle spends is **dials**: one size
+change per 50 ms maintenance tick, bounded at `count + SPARE_MAX`, ending when the
+stable mix is reached or when no idle tunnel of the over-represented carrier
+exists — which is how a window can end one over its count with a kernel tunnel
+idle, by design and not as a leak. Reproduced locally on 2026-12-12, from the
+integration suite's stalled-reader scenario with `MOLEHILL_POOL_STATS=1`: the walk
+from an all-datagram pool at `count = 4` to the stable mix `(1, 3)` is **six size
+changes — three kernel dials and three idle retirements — inside half a second**,
+which is the minimum the arithmetic implies for that change of mix, and it stopped
+there. The cost this still leaves is the three dials per convergence, and the
+retirement of a lane that has just been proven to hold nothing.
+
+### §4.547-§4.551 Fixed on the way here, in one place
+
+Five entries, each with its full text in `HANDOFF-archive.md` under "The 1.0.0
+line's closed exploration":
+
+- **§4.547 the interop matrix could not start the released binary** — a test that
+  wrote one config for both sides, so the previous release's binary refused a key
+  the new one had renamed. Fixed by writing each side its own.
+- **§4.548 the l3 arm's bulk holes (a rebuild storm)** — `offered` unreported read
+  as silence, so a claim rebuilt itself repeatedly; and a hole nothing repaired
+  held a reader. Fixed: no report is not silence, the budget is 30 s, the silence
+  paths share one rebuild cooldown, and the verdict is logged at `DEBUG`.
+- **§4.549 a rebuilt claim lost its lane to the allocator** — its emptiness is an
+  artefact of the rebuild, so it is not a donor for 30 s (`ClaimLoad::fresh`).
+- **§4.550 the 2026-12-11 sweep died in the instrument** — a failed sample is
+  retried with a **fresh sink**, a harness-bound timeout counts as the
+  instrument's, and a probe that times out is "not ready yet".
+- **§4.551 SIGKILLed samples were the container's page cache** — the run's own
+  artifacts pin the group's `memory.max`, and the largest process dies; the recipe
+  now releases the page cache at **every stage** and every arm
+  (`bench/src/bench/utils/pressure.py`), and a signalled sample writes `kill.txt`
+  (the signal, the cgroup's `memory.events`, the parent's pid) so the next kill
+  names its killer.
+
+### §4.552 The l3 refusal: a claim that answers nothing while both ends read it as healthy (2026-12-11, mitigated; mechanisms and their bounds found — see §4.553)
+
+The 2026-12-11 sweep lost two of the l3 arm's eighteen stages to `unable to
+connect to server` — 135 s of connect timeouts each, while the same stages'
+interactive, datagram and churn series ran normally. Read from the artifacts, it
+is one contiguous **5 min 45 s** outage of one claim (`10.99.0.1:2402`), which
+recovered at an unrelated rebuild at `07:12:46`:
+
+```
+stage            sample window        bulk sample
+rate100_shallow  07:03:57 → 07:06:00  exit 0
+loss1_rate100    07:07:01 → 07:09:17  exit 1   <- first timeout
+jitter           07:10:19 → 07:12:34  exit 1   <- still failing
+rtt100@tunnel    07:12:45 → 07:14:52  exit 0   <- recovered
+```
+
+Three readings narrowed it, and each is a fact about *invisibility*:
+
+1. the visitor's SYN was **blackholed, not refused** (`Connection timed out`);
+2. the tool knew nothing for five minutes: the client logged one line in the whole
+   window, a lane handed from the bulk claim to the interactive one at exactly the
+   stage boundary, then silence until the rebuild;
+3. the repairs for the earlier stalls stayed silent, because the allocator's
+   snapshot read the claim as healthy — one lane held, no flows, no shortfall.
+
+The short diagnostic that holds those two conditions (`--profile l3-shaped`) ran
+twice, **green every cell**: the shapes are the surface, not the cause.
+
+**What the next run established, and what it did not.** The same schedule with
+both daemons at `RUST_LOG=molehill=debug` did *not* reproduce the outage, and it
+ruled out the first explanation: the 25 500 `l3 frame dropped with no lane` lines
+are all `lane_absent=false` — the lane present and its queue full — which is the
+hub's 128-batch queue working as designed on healthy bulk stages. What it *did*
+establish is the state the outage needs: a carrier lane that holds **1.2 GB** and
+puts no stream packet on the wire for **19 s** (`none_reason="no eligible
+stream"`), and one that starves for **67 s** while a single stream shows
+**14 167 453** retransmissions and the application's last 13 KiB never reaches the
+wire. Both accept writes and answer keepalives throughout, so every signal the
+claim has says "healthy".
+
+Two invariants now hold whatever the mechanism was (§4.555's commit `76e4225`):
+
+1. **`mhd` ends a lane whose acknowledged byte prefix has not moved for fifteen
+   seconds** while it holds bytes (`STALL_DEAD_AFTER`), so the pool replaces it.
+   The *prefix*, not "nothing was sent": the 67 s lane was emitting repairs the
+   whole time. Blocked on the peer's credit is excluded — that is the far end's
+   reader and a fresh lane inherits it. Fifteen is above the twelve this carrier
+   has been measured to recover a real stall in, below the twenty after which the
+   peer is called gone (which it cannot be: it answers keepalives). In the run
+   that measured it, one lane passed fifteen seconds and no other reached 204 ms.
+2. **The claim's silence verdict counts refused frames**, not only accepted ones:
+   `fed` stops moving exactly while a full queue refuses, so the verdict could not
+   be reached in the state it exists for.
+
+### §4.553 The claim that answers nothing reproduces at debug, and the diagnostic's rate is not the sweep's (2026-12-11, three rules fixed from the state machines; field confirmation pending)
+
+A second and third diagnostic run of the release timeline (`--profile full
+--scenarios timeline --arms l3`, both daemons at debug, one round) lost cells in
+**five of eighteen** stages on the third: `loss5`, `rate20`, `mtu1280@tunnel`,
+`rate100_shallow@tunnel` and an instrument death on `jitter`. Four facts from it:
+
+- the per-frame trace settles what the failure is not: claim 2402 carried **10,
+  2, 0** frames a minute through `loss5` and **18, 2, 6** through `rate20`,
+  against **640 324** in the stage before and **132 512-331 439** after — so the
+  claim carried nothing at all for two minutes and then resumed, rather than
+  serving what it held and refusing the rest;
+- `l3 device frame unclaimed` fired **25** times for that claim in the whole run,
+  not the thousands a refusal would produce; no TUN reader died; no drain was in
+  force;
+- the two errors name the two halves: `unable to connect to server` (the control
+  connection timing out) and `unable to connect stream` (control established,
+  data stream timing out), and both ends placed only **three** of the five
+  connections an `iperf3 -P 4` run opens, in equal number.
+
+**The rate is not a measurement.** That run took 1 h 47 m against the schedule's
+~55 min, and the per-stage cache release fired with the group at **13 311 MiB of
+13 312** by its last stage: `RUST_LOG=molehill=debug` writes ~500 MB a stage,
+which is more than the container absorbs between stages. A daemon starved by its
+own logging is a different experiment from the one the sweep runs, so **five of
+eighteen may not be quoted as a failure rate** — the INFO-level sweep's two are
+the number, and the current build has none.
+
+**The instrument for the next attempt exists already and costs nothing.**
+`spawn_stats_reporter` prints, once a second at **`INFO`** and gated only on
+`MOLEHILL_MHD_STATS=1`, the per-end `forwarded` and
+`dropped(not_ip, malformed, unclaimed, no_channel)`, the read/write/queue gaps and
+the offered rate. Run the eighteen-stage diagnostic at that setting and the column
+that stops names the owner: `malformed` climbing is a frame that never parsed;
+`unclaimed` is no live slot or no claim in the table; `no_channel` with
+`lane_absent=false` is the lane's queue; `forwarded` frozen while
+`offered_per_s > 0` is read-and-lost inside; a large `read_gap_max_ms` is the
+device no longer handing frames over, and the owner is the kernel or the routing
+rather than this tool. The command is §7's, with `--binary ~/tmp/arm-l3-stats`.
+
+**Third pass: read the state machines instead of the log.** The field evidence
+says the visitor's SYN was **blackholed** — it entered the tunnel and nothing
+came back, with no error anywhere — and a claim reads healthy while forwarding
+nothing. Both halves of a claim's forwarding are guarded by a *mark on a live
+lane*, and both marks had a way to stay set with nothing to clear them. Either
+one names the symptom exactly:
+
+1. **A lane's retire wait could lose its only wake.** The source end marks the
+   slot `draining` and notifies; the lane's relay ends when it reads the mark.
+   The wait was written as "create the `Notified`, read the flag, then await it"
+   — but `Notify::notify_waiters` **stores no permit**: it wakes the futures
+   registered at that instant, and a `Notified` that has never been polled is not
+   registered yet. A waiter that reads the flag first and registers second can
+   therefore miss the only ask its lane will ever get, and then parks for ever
+   with its slot marked draining: every new flow for the claim is dropped as
+   `Unclaimed`, nothing errors, the lane still reads held, and only a rebuild
+   brings the claim back. Fixed by registering before the check
+   (`Notified::enable`, the pattern in tokio's own docs), by making the flag
+   Acq/Rel, and by re-checking on a five-second timer so *any* other lost wake
+   costs the claim a hiccup instead of a rebuild.
+   `a_drain_mark_whose_wake_was_lost_still_ends_the_lane` writes the mark
+   **without** a notify — the exact state a lost wake leaves — and fails against
+   the old wait.
+
+2. **A drain answer could be matched to the wrong ask.** Answers are keyed by
+   `(service, lane)` and nothing else, while a claim mints its lane ids from 1 —
+   so the `CANCELLED` ack of a budget-expired cancel sat in the state map and was
+   consumed as the answer to the *next* ask for the same lane. The client then
+   believed the peer had not marked it, sent no cancel, and the **destination**
+   end — the end whose device the visitor's packets enter — kept `peer_draining`
+   on a healthy lane for ever. Its new flows are all dropped as `unclaimed`,
+   which is precisely a blackholed SYN, and only a rebuild re-registers the claim
+   and clears it. Fixed: any terminal answer to an ask this end made now sends
+   the cancel anyway (a cancel is idempotent; the peer answers `CANCELLED` or
+   `UNKNOWN`). A wire sequence number would correlate answers properly and is
+   the cleaner follow-up; the cancel is what makes the mispairing harmless.
+   `a_stale_drain_answer_still_sends_the_cancel` builds the exact state — a
+   stale `CANCELLED` in the table, then a new ask for the same lane id — and
+   fails against the branch that only forgot the ask.
+
+**And neither mark had a bound.** The two fixes above close the mechanisms
+found; the rule they leave behind is the one a third mechanism would violate:
+a mark a live lane carries must expire unless the end that made it is still
+waiting. The retire wait now re-checks every five seconds (mechanism 1), and a
+peer's drain is a **lease** — the dialer's own budget is thirty seconds, so a
+mark nobody renewed for forty-five has nobody waiting on it and the slot takes
+flows again, with one debug line saying a cancel never arrived
+(`a_peer_drain_nobody_renews_goes_back_into_service`). `docs/internals.md`
+states the rule where the lane set is described.
+
+**The instrument that would have named it in one run.** `unclaimed` is now two
+counters: `unclaimed` (no claim registered — the reconnect window) and
+`no_slot` (the claim is registered and every member refuses — a retirement that
+has not finished), and the per-member line already prints `draining` /
+`peer_draining`. One sighting at `MOLEHILL_L3_STATS=1` now says which end's mark
+it is, instead of needing a debug-level run that starves the daemon it traces
+(§4.553's own note about the diagnostic's rate).
+
+**What the field still has to confirm.** Neither mechanism was reproduced on
+demand: the shape the second one needs — a cancelled drain followed by a re-ask
+on the same lane id under the sweep's churn — is exactly what a sweep produces
+and what this host does not. The tree carries both fixes and the split counters;
+a run that hits it again names the end, and the five-second re-arm bounds the
+first mechanism even if a third exists.
+
+### §4.558 A striped visitor truncated at a carrier move: the ended group held its source half behind a destination write that could not finish (2026-12-12, fixed)
+
+**Symptom.** `striped_data_channels` fails with `echo service closed after N/8388608
+bytes`: the visitor's own TCP connection is closed mid-transfer, and the test's reader
+sees a clean EOF. Four occurrences, all in CI, all on that one test:
+
+| run | commit | platform | bytes delivered | chain |
+|---|---|---|---|---|
+| [48680381770](https://github.com/NIYueeE/molehill/actions/runs/48680381770) | `379141d0` | macOS arm64 | 6 127 616 | red |
+| [48960700137](https://github.com/NIYueeE/molehill/actions/runs/48960700137) | `5b0aae6` | ubuntu | 1 004 032 | red |
+| [48966886827](https://github.com/NIYueeE/molehill/actions/runs/48966886827) | `7ef01d2` | macOS arm64 | 4 980 736 | red |
+| [48987461566](https://github.com/NIYueeE/molehill/actions/runs/48987461566) | `7bf8dab` | macOS arm64 | 5 472 256 | red |
+
+Four in roughly twenty-five chain runs, and **never** on this project's local box (§
+below). The count is wherever the reply had got to, not a byte threshold. In every
+sighting the failure line's pool snapshot reads `carrier moves: 1`, so the move
+**completed** and the cut happened afterwards, on the **continuation** pairing.
+
+**The fourth sighting named it, because `63f574e` had put a line on each branch of the
+hand-back.** Read in order (macOS arm64, `local=127.0.0.1:8080` is the client's echo
+backend):
+
+1. `prepare-to-move arrived group=111 running=true` — the client consented.
+2. The client's **send** direction ended cleanly (`send direction finished frames=23
+   bytes=720896`), and the server re-paired immediately (`the visitor is paired again
+   so its class can place it`).
+3. The client's stripes asked for the continuation and waited the whole 2 s budget:
+   `carrier move: continuation lookup group=111 found=false`. **No `parked a
+   continuation` line exists anywhere in that log, and no `stripe group ended` line for
+   the client's old group either** — the group's receive direction never finished, so
+   there was nothing to park.
+4. The re-pair opened a **second** backend connection (`found=false` → `TcpStream::
+   connect`), and the reply bytes still queued on the old one — up to 2.9 MB — were
+   lost with it. The visitor's connection then ended at 5 472 256 bytes, and the
+   keeper only reported `the group never handed its socket back: channel closed` at
+   the test's teardown, 2.05 s after the consent.
+
+**The defect, by construction.** `spawn_managed` handed its two halves back through
+one `oneshot` that resolved only when **both** directions had ended, and the client
+parked a continuation only when that pair arrived. But the receive direction's last
+write can only finish if the far side of *that same connection* reads — and for a
+request/response service (an echo, a proxy, anything that answers what it receives)
+the far side stops reading the moment its own answers are not being taken. Its answers
+were being taken by the group's **send** direction. So the order is a deadlock: the
+send direction ends on the consent (`stop` at a frame boundary), the backend's replies
+then have no reader, its socket buffer fills, it stops reading requests, the client's
+receive direction parks inside `write_all` for ever — and the halves, which the mover
+waits for, are held by that parked write. The load-bearing detail is that the client's
+`stop` ends its **send** direction, and with it the only reader of the destination.
+
+**The fix.** The source half is handed back the moment its send direction ends; the
+destination half only once its receive direction has drained. `GroupControl` therefore
+has `src_back` and `dest_back` instead of `halves`, and the client's continuation is a
+struct whose `dest` is a `ClientDest` — the half, or the **promise** of it — so the
+re-paired group starts on the read half alone and its own reading is what releases the
+old group's parked write (the promise is walked by the write's own `poll_write`; a
+promise that never resolves fails the write rather than hanging, and the group's idle
+watchdog is what bounds that). The ordering is pinned by
+`stripe::tests::a_move_frees_the_source_before_the_destination_has_drained`, which on
+the old code could not pass at all: it holds a destination with no room for a frame,
+ends the source, and requires the source half back while the destination is still
+parked. `striped_data_channels_under_a_stalled_reader` keeps the end-to-end shape —
+a visitor that does not read for its first 2.5 s, which is the state every sighting
+was in when its move was offered.
+
+**Why no local run ever caught it.** The deadlock needs the destination's write to be
+parked at the instant the send direction ends, and that needs the whole stalled chain
+— visitor socket, four `mhd` lanes, the backend connection, and the backend's own echo
+— to hold at least the four megabytes that trigger the move before the visitor's
+reader starts. Measured locally at the offer: 3.3 MB carried, so the move fires a
+moment after the reader has drained everything and nothing is parked. The CI failure
+carried 4.3 MB at its offer (the server's send had read 3 637 248 bytes while only
+720 896 had been delivered to the visitor): macOS grants 6 291 456-byte socket buffers
+there, which is enough chain. Raising this box's `net.ipv4.tcp_rmem`/`tcp_wmem` to
+32 MB and re-running the same scenario on the **old** code still parked correctly —
+the local echo backend answers faster than the offer can arrive — so the mechanism is
+demonstrated at the unit level rather than by a local end-to-end run.
+
+**The consent-tie fix that came before this (`7ef01d2`) was real and is kept.**
+`pair_striped_group`'s offer wait was an unbiased `tokio::select!` over
+`control.peer_done` and the group's own `task`, which are ready together whenever the
+runtime does not poll the waiter between the client's consent and the group's last
+teardown step; the `task` arm answers "the offer was declined" and returns, dropping
+the halves a consented move had already handed back. `biased;` puts `peer_done` first.
+It is a different defect from this one — the fourth sighting happened with that fix in
+place — and it is worth keeping for the same reason: a taken move must never reach the
+"declined" arm.
+
+**What would falsify this.** The next red run's two keeper lines. If it reads
+`parked a continuation` and still truncates, the parked connection was dropped
+somewhere else and this entry is wrong; if it reads `the group never handed its socket
+back` with `send_clean`/`recv_clean` true and no `stripe group ended` for that group,
+the same deadlock is back under a different name.
+
+**First confirmation (the run after the fix, `9d01238`).** The stalled-reader shape
+was put into the suite and run on the same macOS arm64 runner: the client's send
+direction ended at 15:52:04.128, `parked a continuation` was logged in the same
+millisecond — **1.4 s before** the old receive direction finished at 05.560, where
+the old code could not park at all — `continuation lookup found=true`, and the move
+completed on both ends. That run still failed, by 65 536 bytes and for a different
+reason: §4.559.
+
+**What the sightings cost, and what is kept from the search.** None of the earlier
+attempts found it, and the record is kept so nobody repeats them:
+
+- **~100 runs of the striped scenario alone**: plain (30), 64 MiB payload (5), pinned to
+  one core with a burner (20), 1 ms of `netem` delay on `lo` (12), frozen 120 ms out of
+  every 220 ms with `SIGSTOP`/`SIGCONT` (22) — all green;
+- **eight runs of the whole integration binary** (four with the move's own `debug!`
+  lines on) — all green;
+- **further shape-matching runs**: the CI failure's own pool shape reproduced by
+  forcing the datagram carrier (`MOLEHILL_DATA_CARRIER=mhd`, twelve runs, the
+  continuation on four `mhd` tunnels as in the snapshot) — green; the TCP side
+  clamped to CI-sized autotuning (`net.ipv4.tcp_rmem`/`tcp_wmem`, ten runs) — green;
+  1 % and 0.2 % loss on `lo` (twelve and six runs, the second with a 64 MiB payload
+  so the continuation carried tens of megabytes) — green, and note that at 1 % the
+  move is *declined* (re-send share above its threshold), which removes the path the
+  cut needs;
+- full-suite runs: one on 16 CPU burners, one pinned to a single core, and the two
+  pre-push runs of `cargo test --quiet -- --test-threads=1` — green.
+
+Three instruments came out of the search and stay: `init()` keeps
+`molehill_rathole::stripe`, `::core::server` and `::core::client` at `debug` for the
+integration suite (the striped scenario's log grows 4 KB → 59 KB, the whole binary
+300 KB → 1 MB), the failure line carries the carrier-move count and the live pool
+shapes, and the `mhd` carrier reads its socket buffers back
+(`src/transport/mhd/pump.rs`, printed as `mhd socket buffers`) because a `setsockopt`
+that succeeds is not a buffer that was granted — macOS returns 6 291 456 here where
+32 MiB was asked for. That last one is what turned "the chain cannot hold four
+megabytes" from a guess into the numbers in the paragraph above.
+
+### §4.559 A backed-up group's receive direction ended with its readers' frames still queued (2026-12-12, fixed the same day; found by the §4.558 confirmation run)
+
+**Symptom.** `striped_data_channels_under_a_stalled_reader` — the §4.558 shape, a
+visitor that does not read for its first 2.5 s — fails on macOS arm64 with `echo
+service closed after 8323072/8388608 bytes`, i.e. exactly **65 536 bytes = two
+stripe frames** short, and *without* the truncation signature: the visitor's
+connection ends at a clean EOF at the end of the transfer, not part way through it.
+The run is
+[48993750614](https://github.com/NIYueeE/molehill/actions/runs/48993750614)
+(`5c39658`), job `build aarch64-apple-darwin`.
+
+**What the log says.** One visitor, group 115, two moves' worth of pairs of groups:
+
+| direction | produced (one end) | delivered (other end) | frames lost |
+|---|---|---|---|
+| visitor → backend (uplink) | 241 + 15 frames = 8 388 608 B | 239 + 15 frames = 8 323 072 B | **2 (65 536 B)** |
+| backend → visitor (downlink) | 46 + 209 frames = 8 323 072 B | 46 + 209 frames = 8 323 072 B | 0 |
+
+The two lost frames are the **tail of the old group's uplink**. Its send direction
+ended at 15:52:04.128 with `frames=241`, the move drained and re-paired cleanly
+(`the visitor is paired again` at 05.5329, `continuation lookup found=true` at
+05.5367), and the client's receive direction for that group ended at 05.5600 having
+delivered `frames=239 seen=239` — **no gap and no parked sequence**, with every
+reader ending at a frame boundary. So the two frames were written by the send
+direction and never seen by the peer: not a torn frame, not a withheld half, and not
+a tunnel retire (the pool only grows, `grows: 2, shrinks: 0`, and the snapshot's
+four `mhd` tunnels are `handover: None`).
+
+**What was ruled out first, wrongly.** Not the move's teardown: this is the run that *confirms*
+§4.558's fix — the continuation was parked at 04.128, **1.4 s before** the old
+receive direction finished (05.560), which is exactly the early hand-back that
+entry is about; both ends ended their groups `send_clean=true recv_clean=true`
+`stopped=true` and the re-pair completed. So the bytes were not lost between the
+send direction and the writes; the peer had them and did not deliver them.
+
+**The defect.** `recv_loop` ended on `stop` **and** "the readers are gone"
+(`rx.is_closed()`) once the reorder map was empty. `rx.is_closed()` says every
+`StripeEvent` sender is dropped — the readers have exited — and says nothing about
+the queue: an `mpsc` receiver yields its queued messages *after* it reports closed.
+So a group that ended while the destination was still catching up dropped every
+frame its readers had already handed over: the **tail**, with no gap, no parked
+sequence and every reader ending at a frame boundary — which is exactly what made
+the two lost frames look like a carrier fault. The queue is bounded by
+`STRIPE_REORDER_QUEUE` (32 frames), so the loss is bounded by one queue, and it
+needs two things at once: a move (which is what made `stop` true) and a backed-up
+destination (which is what kept frames in the queue).
+
+**The fix.** The receive direction now ends where it always should have — on
+`rx.recv()` returning `None`, which is the channel closed **and drained** — and the
+pre-check is gone. `stop` no longer ends the direction at all; it only decides
+whether the destination is half-closed when the peer's close ends it. Two tests
+hold it: `stripe::tests::a_group_that_ends_delivers_the_frames_its_readers_already_read`
+(a destination with no room for a frame, three frames queued, then the peer's close
+and the stop — the old code delivers one of three; the fix delivers all) and
+`striped_data_channels_under_a_stalled_reader`, now in the chain rather than
+ignored.
+
+**Why it did not appear before.** The shipped `striped_data_channels` scenario
+starts reading as soon as the group's placement is observed, so its destination is
+never backed up when the move fires and the queue is empty at the end: it passed in
+the same run (23 of 24 tests green).
+
+### §4.560 The tree after the two fixes: what was verified, and why the scheduler was left alone (2026-12-13, agent round)
+
+**What this round changed in the product: nothing.** The two decisions that were
+open were whether to attempt the three scheduler gaps and who measures the release;
+the human's answer was "decide yourself, be aggressive, do not run the sweep" —
+this entry is the evidence that answer produced.
+
+**Verified on this tree, every line from this session's own output.**
+
+| check | result |
+|---|---|
+| `just check` | **green**, exit 0: 476 lib tests (475 passed, 1 ignored diagnostic) and all twelve test binaries, `integration_test` 25 of 25 |
+| the striped pair, repeated | `striped_data_channels` and `_under_a_stalled_reader`: **15 of 15 runs**, 30 executions, no truncation and no stall |
+| `just powerset` | **green** — both steps of CI's `features` job; the `dead_code`/`unused_variables` warnings under partial feature sets are the usual cfg artefacts (the field and the two methods each have a reader in a combination that build excludes) |
+| `cargo publish --dry-run --locked` | **passes**: 131 files, 3.2 MiB packed (860 KiB compressed), and the packaged crate compiles |
+| `just interop` | **3 of 3** |
+| CI, `c792be0` | run `48996451067`: the whole matrix green, macOS arm64 included |
+| `just tag-check` | **fails two lines, both by design**: `[Unreleased]` still holds the §4.562 fixes (they move into the dated section in the release commit), and the record was "measured at `v0.11.2-244-g5e0f3d8`, but code changed since" (the human's sweep re-run replaces it). Every other item in the review passes |
+
+**One scenario was written and taken out again, and why it matters.** `a stall that
+starts midway` — park the visitor's read side after six of the eight megabytes
+rather than before the first one — fires the move where the shipped pair often
+cannot (`migrations=1` on this host) and is a phase neither fix was witnessed in.
+It passes on the fixed code and **also on the pre-fix code, five runs of five**, so
+it separates nothing on this host: the window the fix closes is "the readers are
+gone while frames are still queued", and making that window land on demand needs
+the destination's own blockage at the moment the peer closes, which no visitor-side
+timer reaches here. Keeping it would have been coverage nobody can falsify, so it
+is not in the tree; the shape is described here for whoever builds a deterministic
+unit-level version, which is where §4.559's mechanism actually lives
+(`stripe::tests::a_group_that_ends_delivers_the_frames_its_readers_already_read`).
+
+**A cost in the record was wrong, and is corrected (§4.546).** The pool's
+`4 -> 5 -> 6 -> 5 -> 6 -> 5` window was written up as a cycle that re-paired the
+streams of every tunnel it retired. The code retires only an *empty* tunnel, so
+the cycle costs dials and cuts nothing; the sentence is withdrawn from this file's
+§3, from `CHANGELOG.md` and from `docs/benchmarks.md` (both languages), and §4.546
+now carries what the cycle does spend.
+
+**Why the scheduler gaps were left alone.** Three stand in `Known gaps` (§4 C,
+§4 F): a move needs four megabytes and a full second; there is no continuous
+path-quality estimate; the pool's width cycles. Each is a scheduling decision, and
+the rule for changing one is §10: a performance claim about a change is made with
+the bench model, against the run's own measured noise. Every one of the three
+first needs an instrument that does not exist — a trigger keyed on a connection's
+rate, a peer-side report of what it received, a width policy with a measured
+benefit — and the two discriminators closest to the first have already failed
+their own A/Bs (§6). Writing one tonight would have shipped a scheduling change
+nobody measured onto a tree whose release record is going to be re-measured
+anyway; the bench answers it and the human runs the bench. Being aggressive about
+a *defect* is what §4.558 and §4.559 were; being aggressive about a *policy*
+without its measurement is the one thing §6 has been burned by four times.
+
+### §4.561 The bench reviewed end to end: what could lose a sweep, what could fake a number, and what is left (2026-12-13, review round)
+
+**Why this round exists.** The release's evidence is produced by `bench/`, and
+the next thing that happens to it is a five-hour unattended sweep; a harness
+fault costs hours, a metric fault costs the release's truth. Four readers took
+the 19 666-line package in parallel — the execution core (`runner`,
+`topology`, `instruments`, `hostinfo`), the workloads and probes, the model and
+the CLI, and `analysis`/`plot`/the adapters — and every finding below was
+re-checked against the exact lines before anything was changed.
+
+**The harness could lose a run, and now cannot.**
+
+- `arm_turn` started the arm *outside* the `try` whose `finally` stops it, so a
+  start that raised left its daemons **and** the `_start_pressure` shell
+  (`/bin/sh` + `vmstat`) running with no owner: the in-namespace daemons are
+  reaped by `topo.down()`, the pressure shell lives on the host and survived the
+  harness entirely. Moved inside the `try`.
+- The per-arm postlude ran bare in the campaign loop — the host capture (a disk
+  write plus a dozen `ss`/`tc` reads) and then the topology rebuild — so one
+  failed diagnostic ended a five-hour sweep *after* its samples were saved. The
+  rule the loop applies to a cell ("one cell must not kill a run") was not
+  applied to its own postlude. Guarded now, and the final arm's rebuild is
+  skipped: three namespaces built only to be destroyed was the last place a
+  finished run could exit non-zero with every sample on disk.
+- `probe_startup` was the one subprocess call without a timeout, and it runs
+  immediately before the first round.
+- `--out` is proved writable (parent created, a real write attempted) before the
+  first arm. It used to fail at the first `camp.save()` — fifty minutes in, for
+  a sweep — as an exception raised *from* `_finish`, leaving no results file at
+  all.
+- Preflight now checks every arm's own executables. A missing reference tool
+  used to surface as a `FileNotFoundError` when *that* arm deployed: two hours
+  and four arms into a sweep, on time already spent. Measured on this tree:
+  `--peer-dir /nonexistent` now refuses in the first second, naming
+  `just bench peers fetch` and each missing binary.
+- `SIGTERM` unwinds like Ctrl-C (a container stop used to kill the process with
+  its namespaces in place); `topology.down()` deletes the namespaces whatever
+  the MTU restore did; `ArmTurn.tail()` reads the last 8 KiB of a log that can
+  be gigabytes at exactly the moment an arm has already failed; `--rounds 0` and
+  `--warmup-rounds -1` are refused instead of measuring nothing and exiting 0;
+  `--binary-b` without `--ab-arm` is refused instead of silently dropped; a
+  preflight refusal prints its own message instead of a traceback; a missing or
+  truncated results file names itself.
+
+**A harness fault could have been published as a measurement.**
+
+- A daemon that died mid-stage made `instruments.delta` publish a **negative**
+  CPU time — and a negative cost per carried gigabit — because a role absent
+  from the after-read became `0 - ticks`. Absent now.
+- `topology.dev()`, `qdisc()` and `tcp_mib()` ignored `rc`, so a failed read
+  became `rx_dropped: 0` / `qdisc_dropped: 0` / `retrans_segs: 0` — the three
+  counters that exist to make invisible loss visible. They raise, and the cell
+  fails with the reason.
+- `half-close`: every rep that failed to dial left `got: 0`, and the cell
+  published `half_close_bytes: 0, ok=true` — the exact value a *truncating tool*
+  produces, in the one cell that exists to detect truncation.
+- `capacity`: a ramp level that died to "the iperf3 sink never started" was
+  published as `capacity_streams: N-1` with `ok=true`, which `analysis` reads as
+  a capacity regression. An instrument-side stop now publishes no capacity
+  figure.
+- The harness's own sink failure matched no `INSTRUMENT_FAILURES` marker, so
+  the retry §10 asks for never fired; `run_udp` and `run_rr` built samples out of
+  a probe's own `{"error": ...}` and out of a round that carried **zero** round
+  trips; `run_udp_ladder` threw away the rates it had already measured when a
+  later sink failed.
+- `udp_gap_p99_ms` took its gaps from the probe's loss markers as well as its
+  replies. A marker is written *after* the five-second attempt timeout, so one
+  lost datagram on a `loss5` stage wrote a ~5000 ms "arrival gap" — the probe's
+  own clock, published as the path's spacing, on the stages the metric exists to
+  describe.
+- `churn_per_s` ("connections established per second") counted attempts that
+  never established: a setup that timed out was emitted as `setup_ms`, so the
+  rate *rose* on the stages whose connections were failing.
+
+**The gate could green-light silence.** `gate()` never looked at the record
+itself: an empty `{}`, and the 0.10.0 soak record (no schema, no samples), both
+printed `gate: PASS` with every counter at zero; a file labelled `profile:
+sweep` that measured two arms passed; the endpoint invariant skipped samples
+without a recorded endpoint, so the v1.0.0 record with `dial_host` removed from
+all 170 samples gated PASS printing "0 samples carry a dialed endpoint"; the
+clean-stage SLO gated nothing when the evidence lost its `condition`; and the
+`half-close` cell — the categorical cell `sweep` exists to publish — was never
+read at all, so a subject arm reporting 0 gated PASS. All seven are failures
+now (record shape, profile conformance, staged evidence, endpoint vacuity, SLO
+vacuity, half-close), and the untouched record still passes. Three of them are
+asserted in the selfcheck (`_check_harness_invariants`, 1 177 checks), which is
+a pre-commit gate.
+
+**Not changed, and why.**
+
+- **The four verdict-correctness findings in `analysis.py`.** The in-run noise
+  floor never reaches a verdict (`verdicts()` passes `summary.noise["metrics"]`
+  where `floor_for` expects `by_cell`/`metrics` inside it, and `_verdict_base`
+  reads `noise["pct"]` while the entries are keyed `floor_pct`, so `or 0.0` turns
+  a missing floor into "any difference is material"); `declared` is rebound
+  inside the cell loop, so a declared A/B pair vanishes after the first cell; the
+  A/A floor and the cross-file comparison both pair rounds by position rather
+  than by round index. They are real, they were reproduced, and **they do not
+  touch tomorrow's run**: the `sweep` profile is one round with no A/A pair, so
+  it emits no verdicts at all (the v1.0.0 record has an empty `verdicts` list),
+  and the release gate is run without `--baseline`. They matter for `compare`
+  and for a baseline comparison, which is where they should be fixed and
+  measured — not inside a release's last night.
+- **The `frp` arm's transport — decided, and no longer a tail.** Its adapter writes
+  no `transport` block, so frp applies its own default while `rathole` and `nps`
+  state plain TCP explicitly. The policy is now **stated on the benchmarks page
+  rather than changed in the adapter**: each peer runs as it ships, and frp's
+  default is TLS on the `frpc`–`frps` connection since 0.50.0 (frp's own client
+  reference, read 2026-12-13), so comparing frp's column with rathole's compares
+  an encrypted tunnel with a plaintext one — which the page now says, in both
+  languages, beside the note that molehill's L4 arms pay a Noise handshake per
+  data channel and that `l4` / `l4-plain` prices it. Reconfiguring the arm was
+  rejected: it moves published numbers, and "each tool in its own default
+  configuration" is the question this bench asks. `frpc verify` still prints no
+  defaults, so nothing here is a measurement of frp's configuration; it is a
+  quotation of its documentation.
+- **The UDP blast's ceiling.** `udp-blast` sends 40 000 × 1 200 B = 45.8 MiB of
+  replies into a 4 MiB receive buffer that it reads only afterwards, and drains
+  for a hardcoded 2 s, so `udp_loss_pct` on that cell is partly the probe's. It
+  is not in the `sweep` profile, which is why it is recorded here rather than
+  changed tonight.
+
+**What the round cost and what it leaves.** `just bench gate` on the
+uncommitted-but-unchanged v1.0.0 record still reports PASS; the engine hash
+moves (the metric definitions and two workloads changed), so the record is
+still not comparable with anything measured after this. The measurement
+corrections are what a re-measured record is *for*, and the human's sweep is the
+run that replaces it.
+
+### §4.562 The fifth truncation: three rules that each called a cut stream finished (2026-12-13, fixed)
+
+**Symptom.** CI run `49058066483` (its fifth whole-run draw), job `build
+aarch64-apple-darwin`, commit `c275477` — the code that passed the matrix twice
+before. 5 627 904 of 8 388 608 bytes, two carrier moves, clean EOF:
+
+```
+the reader failed e=echo service closed after 5627904/8388608 bytes
+  (carrier moves: 2, ...)
+Error: the visitor had written every byte
+```
+
+The write side is part of the evidence and it says the visitor **sent all
+8 MiB**; the sender never abandoned a half-written frame (no `half written`
+line); the failure is entirely on the reply path.
+
+**Three causes, one shape.** Each was independently enough to truncate a reply
+without a single line saying so, and each was found on evidence rather than by
+reading — the third only after the first two shipped:
+
+| # | the rule | what it called finished | the fix |
+|---|---|---|---|
+| 1 | `Conn::settle` | a stream whose **reader** was behind: a `fin` is released on *acknowledgement*, and an acknowledgement means arrived, not read | retirement requires `recv.is_complete()`; the reader retires a stream when it catches up |
+| 2 | `Conn::peer_finished` | **every** stream of a dead lane | `peer_finished` is the stream's own business, `cut_short` is the lane's, and a cut reader gets an error after the bytes that did arrive |
+| 3 | `CONTINUATION_TTL` | a moved visitor's backend connection, **five seconds** after it was parked | a minute, and a re-pair with nothing to continue fails instead of dialling a second connection |
+
+The lesson the three share, worth more than any of them: a layer that cannot
+distinguish *finished* from *cut* will report a cut as finished, and every layer
+above it will believe that. The first two fixes make the carrier tell the truth;
+the third removes the window in which the forwarding layer could be told a lie
+about the connection it is relaying.
+
+**Cause 1: retirement ignored the reader.** The carrier retired each of the old group's four stripe streams
+while its reader still had bytes to take. `Conn::settle` decides a stream is
+finished on `local_fin && peer_fin && send.unacked() == 0` — all of it about the
+two `fin`s and this end's *send* side. A `fin` is released only once every byte
+before it is acknowledged, and an acknowledgement means the bytes **arrived**,
+not that they were **read** (`RecvBuf::arrived` vs `RecvBuf::read`). So a reader
+that is behind is behind exactly when the peer's `fin` lands: on that ack the
+rule fired, `release_unread` discarded everything the reader had not taken,
+`streams.remove` dropped the entry, and the reader's next poll answered a
+**clean end** (`stream_open` false) at a truncated offset. The stripe group above
+read that as the peer having said everything, called its receive direction clean,
+and handed the visitor to the re-paired group — which is why every line that
+described the re-pair was healthy.
+
+**The arithmetic closes exactly.** The old group's sender committed 4 259 840
+bytes and its four readers took 1 499 136 into the visitor socket; the re-paired
+group then carried 4 128 768. 1 499 136 + 4 128 768 = 5 627 904, the visitor's
+total, to the byte. The loss is 2 760 704 bytes: precisely the committed but
+untaken tail of the old group, lost before the re-pair, not by it. 2.76 MB is
+also the size of a window on that leg (the macOS runner's `mhd socket buffers`
+are 6 291 456, two directions), which is why this needs a path whose window can
+hold megabytes of unread data and a reader that is behind when a `fin` crosses —
+a loaded macOS runner, not this host.
+
+**The first reading of this entry is withdrawn.** It said the re-pair handed the
+visitor a group whose channels carried nothing, on the evidence of
+`stripe source ended: eof frames=0` (server, new group), `stripe reader ended at
+a frame boundary last_seq=None` (client, new group, all four stripes) and
+`stripe source read has not returned for two seconds frames=127 bytes=4128768`.
+Every one of those lines is what a **healthy** group looks like at this point in
+the transfer:
+
+- the server's new group's *source* is the visitor's socket, and the visitor had
+  written every byte, so `eof frames=0` is the end of the upload — correct;
+- the client's new group's *readers* drain the stripes that carry that same
+  upload, which was complete, so `last_seq=None` on all four means "nothing was
+  owed", not "nothing arrived";
+- the client's new group's `frames=127 bytes=4128768` is the rest of the reply,
+  and the server's new group delivered **all of it** (the sum above leaves
+  nothing unaccounted), so no channel was ever carrying nothing.
+
+The reading also mis-predicted the shape of a failed handover: a group whose
+channels were not connected would have had to lose the bytes *after* the
+re-pair, and the arithmetic shows the loss was already complete when the old
+group ended at `.783`, 2 ms before the new one was asked for.
+
+**The fix.** Two lines of rule, in `src/transport/mhd/conn.rs`:
+
+- `settle`'s `closed_both` now also requires `state.recv.is_complete()` — the
+  peer's `fin` offset has been reached *by the reader*. A stream with unread
+  bytes stays in the table, where it belongs: the reader is still owed them.
+- `Conn::read` retires a stream when the reader catches up (`recv.is_complete()`
+  and the rest of `settle`'s conditions). Retirement now depends on the reader,
+  so the reader has to be able to trigger it; before this the only triggers were
+  an acknowledgement and this end's own `finish`, and a stream whose `fin` had
+  left long ago would have sat in the table until the lane's reaper.
+
+`a_reader_that_is_behind_keeps_the_bytes_the_peer_finished_with` pins it and
+fails on the old code with `the reader gets every byte the peer sent: got 4096
+of 262144`. All 140 `transport::mhd` unit tests pass with it, and so do the 476
+in `--lib`.
+
+**Cause 2: a dead lane was called a finish** — the same rule, one layer down. `Conn::peer_finished` answered `true` for
+**every** stream of a closed connection, so a lane that dies with bytes still
+held by a behind reader was the same silent short read: the reader took what it
+had for the whole stream and everything above it saw a clean end. That is fixed
+with it, because the two questions the one boolean was answering are separate:
+
+- `peer_finished` is now the stream's own business — its `fin` is here and every
+  byte before it has been **read**. A connection ending around it changes
+  nothing; a stream whose bytes all arrived still finishes normally.
+- `cut_short` is the other half: the connection is gone and the `fin` (or bytes
+  before it) never arrived, so nothing more can come. `StreamIo::poll_read`
+  delivers the bytes that did arrive and then answers `ConnectionReset` instead
+  of an end, which the stripe group reports as a broken connection rather than
+  forwarding a hole.
+
+`a_lane_that_dies_mid_stream_is_a_cut_and_not_an_end` pins both halves (it fails
+against the old blanket rule at its first new assertion, `a dead lane is not a
+finish`). The cost is a deliberate asymmetry with the TCP carrier, which cannot
+tell a cut from an end: mhd now says which one it was, and a group that is told
+"cut" drops the visitor instead of handing it to a re-pair with a hole in it.
+
+**Cause 3, found in the field: the re-pair outlived its own connection.** Eight
+whole-matrix runs of the tree that carried causes 1 and 2 (CI run `49069522744`, its
+attempts, on `a1e73d6`) went from green to green to **`feature powerset` red** on
+the seventh: `striped_data_channels_under_a_stalled_reader`, on a **Linux**
+runner this time, read 3 930 112 of 8 388 608 bytes with `carrier moves: 1`. The
+log made the cause unambiguous, and it is not the retirement rule:
+
+```
+server, old group's receive direction  122 frames, 3 930 112 bytes   <- everything the client sent, none lost
+server, move offered                    .578 prepare-to-move (client), both ends stopped, group clean
+client, the re-pair                     .586 continuation lookup found=false      <- 12 s after the park
+server, the re-pair                     source ended: eof frames=0                <- the visitor had written every byte
+client, the re-pair                     dials a *second* backend connection, which owes nothing
+```
+
+So the old group delivered **every byte the client sent** — this failure is not
+the thread the first two fixes closed. What it is: the client parks the visitor's
+backend connection for `CONTINUATION_TTL` (5 s), while the
+server waits for its own receive direction to drain before it pairs again and
+that wait is deliberately unbounded. Here the drain took **twelve seconds** (a
+stripe reader's end arrived ten seconds after the last frame), so the re-pair
+found nothing to continue, dialled a fresh backend connection — and a reply that
+was still queued on the first connection was lost with it, silently, because a
+second connection is a hole in the middle of a stream by construction.
+
+Two rules close it, and the second is the one that keeps the failure loud if the
+first is ever wrong again:
+
+- the parked connection is kept for **a minute**, and the comment says why: it is
+  a leak guard for connections nobody claims, never a budget for a move — a TTL
+  shorter than a drain converts the server's patience into a truncated visitor;
+  the table is bounded by `MAX_CONTINUATIONS`, not by the clock;
+- a re-pair that finds **no** connection to continue now **bails** instead of
+  dialling a second one. A moved visitor continues on its own connection or not
+  at all; the first costs it a closed connection, the second costs it bytes. The
+  condition is "the server asked to move this group" (`was_moved`), not "this
+  group was paired before": a group the server merely *re-gathered* — its attempt
+  broke and `pair_striped_group` retried under the same id — never had a running
+  connection and must pair like any first one, or every retried gather would pay
+  the wait and then refuse to serve.
+
+What is **not** explained yet, and is recorded rather than hidden: *why* that
+drain took twelve seconds. The fourth stripe reader ended ten seconds after the
+other three, and the line next to it is an accept task giving up at its own ten
+second selector deadline (`mhd transport selector timed out`) — a channel that
+was opened and never used. A drain that long is a latency defect of its own, and
+the TTL rule above is what makes it survivable instead of destructive; the stall
+itself is the next thread, and it is not what truncated the visitor.
+
+**The field tally, and what it is worth.** With all three rules in the tree (head
+`1f4be73`, whose Rust tree is `3ec05d3`) the whole matrix ran **six** times —
+macOS arm64 and both Apple legs in every one of them — and was green every time
+(CI run `49080327942`, attempts 1-6). The tree that carried only causes 1 and 2
+had gone seven of eight, its single red being cause 3.
+
+At the pre-fix rate (one whole-run draw in five to eight) six clean draws are
+**consistent with the fixes and not proof of them**: if the rate had not moved at
+all, that streak still happens about half the time. What the proof rests on is
+narrower and stronger than the streak:
+
+- causes 1 and 2 have rule-level tests that fail on the code before them
+  (`a_reader_that_is_behind_keeps_the_bytes_the_peer_finished_with` — `got 4096
+  of 262144`; `a_lane_that_dies_mid_stream_is_a_cut_and_not_an_end` — `a dead
+  lane is not a finish`), and both were identified from evidence that named them;
+- cause 3 was found by *not* trusting a green streak, and its fix includes the
+  guard that makes any future instance a closed visitor instead of a short reply.
+
+The honest one-line status for the release review: **no truncation in six draws,
+three causes closed by their own evidence, and the tag still the human's**.

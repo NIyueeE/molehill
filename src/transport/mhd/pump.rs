@@ -624,7 +624,7 @@ fn note_run_posted(sampled: bool, sent: usize) {
 /// stays in the claim's member set (so the claim looks healthy), it accepts writes
 /// (so the sender looks fine), and it answers keepalives (so the peer is proved
 /// alive) while every visitor that arrives through it is dropped. That is the
-/// five-minute refusal of `HANDOFF.md` §4.552.
+/// five-minute refusal of `HANDOFF-archive.md` §4.552.
 ///
 /// `DEBUG`, like the per-stream wedge reset beside it: this is a lane deciding it
 /// cannot make progress, one connection's business, and a healthy run has none.

@@ -489,7 +489,7 @@ impl AsyncRead for StreamIo {
         // **A stream the lane could not finish is an error, not an end.** The
         // bytes already read came out above; what is left of this stream will
         // never arrive, and answering zero bytes would tell the caller that what
-        // it has is the whole stream (`HANDOFF.md` §4.562 — the truncations this
+        // it has is the whole stream (`HANDOFF-archive.md` §4.562 — the truncations this
         // carrier reported as clean ends).
         if cut {
             return Poll::Ready(Err(std::io::Error::new(

@@ -939,6 +939,22 @@ def run_half_close(ctx: Ctx, params: dict) -> list:
     if not rows:
         return [Cell("", False, reason="the probe produced no rep")]
     got = [int(row.get("got", 0)) for row in rows]
+    if all(row.get("err") for row in rows):
+        # **Every rep failed to run, so there is no half-close reading.** A dial
+        # that timed out leaves `got: 0` — the exact value a *truncating tool*
+        # produces, in the one cell that exists to detect truncation. The
+        # per-rep `err` was copied into evidence and otherwise ignored, so a
+        # harness failure read as "the tool delivered nothing".
+        return [
+            Cell(
+                "",
+                False,
+                reason=(
+                    f"no rep completed ({len(rows)} tried): "
+                    f"{next(row['err'] for row in rows)[:120]}"
+                ),
+            )
+        ]
     return [
         Cell(
             "",
@@ -1081,6 +1097,19 @@ def run_rr(ctx: Ctx, params: dict) -> list:
             )
         ]
     ok = result.get("ok", 0)
+    if not ok:
+        # **Zero round trips is not a rate.** The probe exits 2 with "RR FAILED:
+        # the path carried no round trip at all", and the sample used to flow on
+        # as `rate_per_s: 0.0, rtt_*: null, ok=True` — a fabricated reading, and
+        # one that hid the probe's own verdict from the retry path. The staged
+        # path already guards this (`_stage_absences`).
+        return [
+            Cell(
+                cell,
+                False,
+                reason=f"the probe carried no round trip at all (exit {rc})",
+            )
+        ]
     metrics = {
         "rate_per_s": round(ok / result["wall_s"], 1) if result.get("wall_s") else None,
         "rtt_samples": len(result.get("latencies_us", [])),
@@ -1135,6 +1164,19 @@ def run_udp(ctx: Ctx, params: dict) -> list:
     if not result:
         return [Cell(cell, False, reason=f"the probe produced no result (exit {rc})")]
     sent, received = result.get("sent", 0), result.get("received", 0)
+    if result.get("error"):
+        # **The probe's own failure is not a datagram reading.** It prints
+        # `{"error": ...}` and exits 1 when its sockets cannot work at all, and
+        # the sample used to be built from that dict: `sent` absent, so
+        # `udp_loss_pct` was absent but `udp_recv_mbit` was `0.0` and `ok` was
+        # true — an unreachable probe published as a path that received nothing.
+        return [
+            Cell(
+                cell,
+                False,
+                reason=f"the probe failed (exit {rc}): {result['error'][:140]}",
+            )
+        ]
     window_s = max(result.get("wall_s", 0.0), 1e-9)
     metrics = {
         "udp_loss_pct": (round(100.0 * (sent - received) / sent, 4) if sent else None),
@@ -1170,7 +1212,12 @@ def run_udp_ladder(ctx: Ctx, params: dict) -> list:
             iperf_sink(ctx, f"udp{rate_mbit:g}", topology.IPERF_UDP_PORT) as sink,
         ):
             if not sink.ready():
-                return [Cell(cell, False, reason="the UDP sink never started")]
+                # **The rates already measured are kept.** Returning here threw
+                # away the cells this ladder had just measured, and the coverage
+                # gate then reported rates that *were* measured as never
+                # measured — a harness failure turned into missing evidence.
+                cells.append(Cell(cell, False, reason="the UDP sink never started"))
+                break
             result = iperf.iperf_result(
                 iperf.IperfDial(
                     topology.IPERF_UDP_PORT,
@@ -1640,8 +1687,16 @@ def _worst_second(points: list):
 
 
 def _gap_p99(points: list):
-    """The 99th percentile of the gaps between arriving datagram replies."""
-    times = [p["t"] for p in points if p["metric"] in ("rtt_ms", "loss")]
+    """The 99th percentile of the gaps between arriving datagram replies.
+
+    **Replies only.** A `loss` point is emitted *after* the probe's five-second
+    attempt timeout, so including it turned "one datagram was lost" into a ~5000
+    ms arrival gap — on exactly the lossy stages this metric exists to describe,
+    where the published reading was the probe's own clock rather than the path's
+    spacing. The definition is "the gaps between replies the probe received"
+    (`model.py`), and a reply that never arrived is not a reply.
+    """
+    times = [p["t"] for p in points if p["metric"] == "rtt_ms"]
     if len(times) < inst.MIN_WEDGE_POINTS:
         return None
     gaps = [(b - a) * 1000.0 for a, b in itertools.pairwise(times)]
@@ -1829,6 +1884,13 @@ INSTRUMENT_FAILURES = (
     # both attempts and still stands as a failure: `retried_after` keeps the
     # first reason on the cell.
     "harness bound",
+    # **The sink this harness starts, not the arm.** `_stage_bulk_with_sink`
+    # names this reason itself when iperf3's server never announced itself, and
+    # a stage that lost its bulk to it was recorded as a hole with no restart —
+    # the rule in AGENTS.md §10 is that a failed sample is retried once and the
+    # external tool is restarted, and this was the one harness-side reason that
+    # matched no marker.
+    "the iperf3 sink never started",
 )
 
 
@@ -2379,27 +2441,54 @@ def run_capacity(ctx: Ctx, params: dict) -> list:
                 break
             sustainable = level
         cells = again
-    cells.append(
-        Cell(
-            "ramp",
-            ok=True,
-            metrics={
-                "capacity_streams": sustainable,
-                "capacity_headroom_pct": round(
-                    100.0 * (1 - sustainable / params["streams_max"]), 2
-                ),
-            },
-            evidence={
-                "streams_max": params["streams_max"],
-                "levels_run": level,
-                "condition": params["condition"],
-                "slo": {
-                    "rtt_p99_ms": model.SLO_RTT_P99_MS,
-                    "error_rate_pct": model.SLO_ERROR_RATE_PCT,
-                },
-            },
-        )
+    # **A ramp that stopped on the instrument has no capacity to report.** The
+    # loop breaks on any `not cell.ok` and the ramp cell was written as
+    # `ok=True, capacity_streams=level-1` whatever the reason — so a level that
+    # died to "the iperf3 sink never started" was published as "the tool
+    # sustained N-1 streams", which the analysis reads as a capacity regression.
+    # A failure of the *arm* is an answer (the tool could not take the stream);
+    # a failure of the instrument is an absence, and it says so.
+    stopped = cells[-1] if cells else None
+    stopped_reason = (stopped.reason or "") if stopped is not None else ""
+    instrument = (
+        stopped is not None
+        and not stopped.ok
+        and not stopped.metrics.get("slo_broken")
+        and _instrument_failure(stopped_reason)
     )
+    if instrument:
+        cells.append(
+            Cell(
+                "ramp",
+                False,
+                reason=(
+                    f"L{level} failed on the instrument, so no capacity figure is "
+                    f"published: {stopped_reason[:120]}"
+                ),
+            )
+        )
+    else:
+        cells.append(
+            Cell(
+                "ramp",
+                ok=True,
+                metrics={
+                    "capacity_streams": sustainable,
+                    "capacity_headroom_pct": round(
+                        100.0 * (1 - sustainable / params["streams_max"]), 2
+                    ),
+                },
+                evidence={
+                    "streams_max": params["streams_max"],
+                    "levels_run": level,
+                    "condition": params["condition"],
+                    "slo": {
+                        "rtt_p99_ms": model.SLO_RTT_P99_MS,
+                        "error_rate_pct": model.SLO_ERROR_RATE_PCT,
+                    },
+                },
+            )
+        )
     return cells
 
 

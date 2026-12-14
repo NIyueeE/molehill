@@ -156,9 +156,16 @@ def snapshot(topo: topology.Topology, pids: dict) -> dict:
 
 def delta(before: dict, after: dict) -> dict:
     """The counters' difference over one window, in the units they are read in."""
+    # **A role absent from the after-read is absent from the window, not zero.**
+    # A daemon that died mid-stage leaves `ArmTurn.pids()` without its role, so
+    # `0 - ticks` published a *negative* CPU time — and `cpu_s_per_gbit` derived
+    # from it was negative too, in a record whose reader has no way to tell that
+    # from a real measurement. The split path below already guards the same
+    # thing; this one did not.
     cpu = {
-        role: round((after["cpu"].get(role, 0) - ticks) / topology.CLK_TCK, 4)
+        role: round((after["cpu"][role] - ticks) / topology.CLK_TCK, 4)
         for role, ticks in before["cpu"].items()
+        if role in after["cpu"]
     }
     split: dict = {"user": {}, "sys": {}}
     for role, was in before.get("cpu_split", {}).items():

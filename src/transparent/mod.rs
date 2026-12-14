@@ -207,10 +207,12 @@ impl<V> EndpointTable<V> {
     /// The value registered for exactly this endpoint, if it is still
     /// registered.
     ///
-    /// Test-only since placement became a table: the packet path edits a
-    /// claim's slot in place ([`Self::lookup_endpoint_mut`]), and the reader
-    /// that is left is the one the routing tests assert with.
-    #[cfg(test)]
+    /// The value registered for exactly this endpoint, if it is still
+    /// registered.
+    ///
+    /// The packet path edits a claim's slot in place
+    /// ([`Self::lookup_endpoint_mut`]); this is the read the *explanation* of a
+    /// dropped packet needs, and the routing tests assert with.
     pub fn lookup_endpoint(&self, endpoint: &Endpoint) -> Option<&V> {
         self.entries.get(&(endpoint.ip, endpoint.port))
     }
@@ -275,7 +277,15 @@ pub struct Stats {
     /// Packets whose version is neither 4 nor 6.
     pub dropped_not_ip: AtomicU64,
     pub dropped_malformed: AtomicU64,
+    /// Packets no registered endpoint claims (see [`DropReason::Unclaimed`]).
     pub dropped_unclaimed: AtomicU64,
+    /// Packets whose claim is registered but has **no live member slot**: the
+    /// claim exists and holds lanes that take no new flow. Counted apart from
+    /// [`Self::dropped_unclaimed`] because the two are different defects with
+    /// different owners — a claim that has left the table is a registration
+    /// window, while a claim whose slots are all draining is a retirement that
+    /// never finished (`HANDOFF-archive.md` §4.552, §4.553).
+    pub dropped_no_slot: AtomicU64,
     /// Packets whose channel was gone (reconnect window): UDP semantics, the
     /// visitor's own transport retries.
     pub dropped_no_channel: AtomicU64,
@@ -385,6 +395,13 @@ impl Stats {
     /// this is where that fate is counted per packet.
     pub fn count_no_channel_by(&self, packets: usize) {
         self.dropped_no_channel
+            .fetch_add(packets as u64, Ordering::Relaxed);
+    }
+
+    /// `packets` whose claim is registered but had no live slot (see
+    /// [`Self::dropped_no_slot`]).
+    pub fn count_no_slot_by(&self, packets: usize) {
+        self.dropped_no_slot
             .fetch_add(packets as u64, Ordering::Relaxed);
     }
 

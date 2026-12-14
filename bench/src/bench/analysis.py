@@ -789,7 +789,6 @@ def _verdict_base(
         "ci_high": None if ci_high is None else round(ci_high, ROUND_TO),
         "ci_level": BOOTSTRAP_LEVEL if ci_low is not None else None,
         "ci": _ci_state(imp[0], imp[1], threshold_abs),
-        "equivalent": False,
         "fragile": False,
         "better": None,
     }
@@ -1782,6 +1781,160 @@ MIN_DRIFT_SPAN_S = 900.0
 SUBJECT_KINDS = ("l4", "l3")
 
 
+def _record_shape(results: dict, lines: list) -> list:
+    """Whether there is a record to judge at all, before anything is judged.
+
+    **A gate with nothing to judge must never say PASS.** Every axis below
+    reports what it *saw*, and what it sees in an empty file, a truncated one,
+    an interrupted run or one written by another schema is nothing — so all of
+    their counters read zero and the verdict came out `gate: PASS`. Measured on
+    this release's own ritual: an empty `{}` gated PASS, and so did the v0.10.0
+    soak record (no schema, no samples). A release gate that green-lights
+    silence is the one failure this page cannot absorb, so each condition is a
+    named failure instead.
+
+    The record also has to be what it claims: a file that names a profile but
+    measured a different arm set describes a run nobody can reproduce.
+    """
+    from bench import runner  # noqa: PLC0415 - the runner imports this module
+
+    meta = results.get("meta") or {}
+    failures: list = []
+    if meta.get("model") != "bench":
+        failures.append(
+            f"record: not a bench record (meta.model is {meta.get('model')!r})"
+        )
+    if meta.get("schema") != runner.SCHEMA:
+        failures.append(
+            f"record: schema {meta.get('schema')!r} is not this engine's "
+            f"({runner.SCHEMA}); re-run it rather than judging it"
+        )
+    if meta.get("error"):
+        failures.append(f"record: the run did not finish ({meta['error']})")
+    if not meta.get("finished"):
+        failures.append("record: no `finished` stamp — the run was cut short")
+    samples = results.get("samples") or []
+    if not samples:
+        failures.append("record: no samples")
+    failures += _profile_conformance(meta)
+    failures += _staged_evidence(meta, samples)
+    lines.append(
+        f"record: {len(samples)} samples at schema {meta.get('schema')}, "
+        f"profile {meta.get('profile')}"
+    )
+    return failures
+
+
+def _profile_conformance(meta: dict) -> list:
+    """The arm set the record measured against the one its profile declares.
+
+    Twin arms are allowed: `~aa` is the noise floor's pair and `~b` is the second
+    build of an A/B, and both are added by the runner rather than declared.
+    """
+    name = meta.get("profile")
+    profile = model.PROFILES.get(name or "")
+    if profile is None:
+        return [f"record: profile {name!r} is not one this model declares"]
+    declared = set(profile.get("arms") or ())
+    if not declared:
+        return []
+    measured = {a.get("id", "") for a in meta.get("arms") or []}
+    missing = sorted(declared - measured)
+    extra = sorted(
+        arm
+        for arm in measured
+        if arm not in declared and not arm.endswith(TWIN_SUFFIXES)
+    )
+    failures: list = []
+    if missing:
+        failures.append(
+            f"record: profile {name!r} declares {len(declared)} arms; the run "
+            f"measured no {', '.join(missing)}"
+        )
+    if extra:
+        failures.append(f"record: profile {name!r} does not declare {', '.join(extra)}")
+    return failures
+
+
+def _staged_evidence(meta: dict, samples: list) -> list:
+    """Every staged sample carries the condition it ran under.
+
+    A stage's condition is what makes its cell comparable with another run's and
+    what `_is_clean` reads to decide whether the SLO applies at all; a record
+    whose evidence lost that key gated **zero** clean cells and said PASS —
+    measured on the v1.0.0 record with its evidence stripped. The absence is the
+    instrument's, so it is a failure rather than a silence.
+    """
+    failures: list = []
+    for scenario in meta.get("scenarios") or []:
+        declared = model.SCENARIOS.get(scenario.get("id") or "")
+        if declared is None or declared.kind != model.Kind.STAGED:
+            continue
+        bare = sorted(
+            {
+                sample.get("cell") or "run"
+                for sample in samples
+                if sample.get("scenario") == scenario.get("id")
+                and (sample.get("cell") or "") != "run"
+                and "condition" not in (sample.get("evidence") or {})
+            }
+        )
+        if bare:
+            failures.append(
+                f"record: {scenario.get('id')} cell(s) {', '.join(bare)} carry no "
+                "condition, so no staged cell can be gated"
+            )
+    return failures
+
+
+def _half_close(results: dict, lines: list) -> list:
+    """The half-close cell must carry the answer the visitor was owed.
+
+    `sweep` publishes this cell as a categorical fact — a tool either delivers
+    what a half-closed visitor is owed or it does not — and nothing in the gate
+    read its value: a subject arm reporting **0** bytes gated PASS (measured on
+    the v1.0.0 record with `molehill`'s value set to 0). A *peer* at 0 is a
+    finding about the peer and is published as one (that record has frp and nps
+    at 0), so only the product's own arms are refused here.
+    """
+    failures: list = []
+    judged = 0
+    for summary_cell in results.get("summary", {}).get("cells", []):
+        if summary_cell["scenario"] != "half-close":
+            continue
+        owed = _half_close_owed(results, summary_cell["cell"])
+        for arm, stats in summary_cell["arms"].items():
+            if _arm_kind(results, arm) not in SUBJECT_KINDS or not stats.get("rounds"):
+                continue
+            delivered = (stats["metrics"].get("half_close_bytes") or {}).get("median")
+            judged += 1
+            where = f"{arm} / {summary_cell['scenario']}[{summary_cell['cell']}]"
+            if delivered is None:
+                failures.append(
+                    f"half-close: {where} measured {stats['rounds']} round(s) and "
+                    "carries no half_close_bytes"
+                )
+            elif owed is not None and delivered < owed:
+                failures.append(
+                    f"half-close: {where} delivered {delivered} of the {owed} bytes "
+                    "a half-closed visitor is owed"
+                )
+    if judged:
+        lines.append(f"half-close: {judged} subject cell(s) carried the tail")
+    return failures
+
+
+def _half_close_owed(results: dict, cell: str) -> int | None:
+    """The tail the scenario asked the backend for, from a sample's evidence."""
+    for sample in results.get("samples", []):
+        if sample.get("scenario") != "half-close" or (sample.get("cell") or "") != cell:
+            continue
+        tail = (sample.get("evidence") or {}).get("tail_bytes")
+        if isinstance(tail, int):
+            return tail
+    return None
+
+
 def gate(results: dict, baseline: dict | None = None) -> tuple:
     """What a run must satisfy before its numbers may be published.
 
@@ -1809,10 +1962,12 @@ def gate(results: dict, baseline: dict | None = None) -> tuple:
         f"gate: profile {meta.get('profile')} fingerprint {meta.get('fingerprint')} "
         f"revision {(meta.get('provenance') or {}).get('revision')}"
     )
+    failures += _record_shape(results, lines)
     failures += _coverage(results, lines)
     failures += _bulk(results, lines)
     failures += _endpoints(results, lines)
     failures += _slo(results, lines)
+    failures += _half_close(results, lines)
     failures += _drowned(results, lines)
     failures += _drift(results, lines)
     failures += _ramp(results, lines)
@@ -1965,9 +2120,20 @@ def _bulk(results: dict, lines: list) -> list:
 
 
 def _endpoints(results: dict, lines: list) -> list:
-    """A tool arm's probe must dial what the tool exposes, never its backend."""
+    """A tool arm's probe must dial what the tool exposes, never its backend.
+
+    **The invariant's own input must be there, or the check is a silence.** A
+    sample without a recorded endpoint was skipped, so a record whose evidence
+    lost that key printed "0 samples carry a dialed endpoint" and gated PASS —
+    measured on the v1.0.0 record with `dial_host` removed from all 170 samples.
+    The samples this applies to are therefore counted from the arm registry as
+    well: an l4 or peer arm that measured a throughput has a dialed endpoint,
+    and one that cannot produce it is a failure about the evidence rather than
+    silence about the path.
+    """
     failures: list = []
     checked = 0
+    expected = 0
     for sample in results.get("samples", []):
         evidence = sample.get("evidence") or {}
         dial, backend, kind = (
@@ -1975,6 +2141,11 @@ def _endpoints(results: dict, lines: list) -> list:
             evidence.get("backend_bind"),
             evidence.get("arm_kind"),
         )
+        kind = kind or _registry_kind(results, sample.get("arm") or "")
+        if kind in ("l4", "peer") and "throughput_gbps" in (
+            sample.get("metrics") or {}
+        ):
+            expected += 1
         # A transparent arm is the exception that proves the rule: the visitor
         # dials the address the *client* owns, and the backend binds that same
         # address inside the client namespace, because the client's kernel
@@ -1989,6 +2160,11 @@ def _endpoints(results: dict, lines: list) -> list:
                 f"endpoint: {sample.get('arm')} / {sample.get('scenario')} dialed "
                 f"{dial}, which is the backend it forwards to"
             )
+    if expected and checked < expected:
+        failures.append(
+            f"endpoint: {expected - checked} of {expected} throughput samples carry "
+            "no dialed endpoint, so the invariant cannot be checked"
+        )
     lines.append(f"endpoint invariant: {checked} samples carry a dialed endpoint")
     return failures
 
@@ -2075,6 +2251,20 @@ def _arm_kind(results: dict, arm_id: str) -> str:
     for arm in results.get("meta", {}).get("arms", []):
         if arm["id"] == arm_id:
             return arm["kind"]
+    return ""
+
+
+def _registry_kind(results: dict, arm_id: str) -> str:
+    """An arm's kind from the record's own registry, `""` when unregistered.
+
+    Tolerant on purpose: the endpoint check asks this of every sample, and a
+    hand-built or older record may name an arm it does not describe. The
+    invariant is about the *path*, so an unknown arm is one this check does not
+    apply to — `_arm_kind` stays strict for the checks whose rules it decides.
+    """
+    for arm in results.get("meta", {}).get("arms") or []:
+        if arm.get("id") == arm_id:
+            return str(arm.get("kind") or "")
     return ""
 
 
@@ -2166,7 +2356,12 @@ def _judge_wedges(results: dict, summary_cell: dict, arm: str, lines: list) -> l
         worst = (summary_cell["arms"][arm]["metrics"].get("wedge_max_s") or {}).get(
             "median"
         )
-        return [f"wedge: {arm} went silent {wedges:.0f} time(s), longest {worst} s"]
+        length = (
+            f"longest {worst} s"
+            if worst is not None
+            else ("length unrecorded — this record predates the located axis")
+        )
+        return [f"wedge: {arm} went silent {wedges:.0f} time(s), {length}"]
     detail = (
         " ("
         + "; ".join(f"{span['length_s']} s {span['where']}" for span in spans)

@@ -77,7 +77,7 @@ pub struct ClaimLoad {
     /// 2026-12-10 on the release sweep: a claim rebuilt on `jitter` and again on
     /// `rtt100@tunnel`, and each time its lane was lent away within a second; the
     /// `iperf3` that started in that window could not open a single data stream
-    /// and the stage carried no bulk (`HANDOFF.md` §4.549).
+    /// and the stage carried no bulk (`HANDOFF-archive.md` §4.549).
     pub fresh: bool,
 }
 

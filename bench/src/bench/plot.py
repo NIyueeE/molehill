@@ -803,22 +803,31 @@ def stage_panel(ax, run: Run, scenario: str, cell: str, rows: dict) -> None:
                 clip_on=False,
             )
             continue
-        p99 = max(run.median(scenario, cell, arm, "rtt_p99_ms") or p50, p50)
+        tail = run.median(scenario, cell, arm, "rtt_p99_ms")
         worst = run.median(scenario, cell, arm, "rtt_max_ms")
         color = run.color(arm)
-        ax.plot(
-            [p50, p99],
-            [y, y],
-            lw=2.2,
-            color=color,
-            alpha=0.55,
-            solid_capstyle="butt",
-            zorder=2,
-        )
+        # **No bar when the tail was never measured.** Substituting the p50 drew
+        # a p99 bar of exactly p50 — an arm whose tail is unknown rendered as an
+        # arm with *no* tail — in the panel whose caption says "p50 dot, p99 bar".
+        # The `x` says the reading is absent instead.
+        if tail is None:
+            ax.plot([p50], [y], marker="x", ms=5, color=color, alpha=0.7, zorder=3)
+        else:
+            ax.plot(
+                [p50, max(tail, p50)],
+                [y, y],
+                lw=2.2,
+                color=color,
+                alpha=0.55,
+                solid_capstyle="butt",
+                zorder=2,
+            )
         ax.plot([p50], [y], "o", ms=4.5, color=color, zorder=3)
         if worst is not None:
             ax.plot([worst], [y], "|", ms=6, color=color, alpha=0.6, zorder=3)
-        measured += [p50, p99, *([worst] if worst is not None else [])]
+        measured += [p50, *([tail] if tail is not None else [])]
+        if worst is not None:
+            measured.append(worst)
     low, high = axis_range(measured, model.SLO_RTT_P99_MS)
     ax.axvspan(low, min(model.SLO_RTT_P99_MS, high), color=CLEAN_FACE, zorder=0, lw=0)
     ax.axvline(model.SLO_RTT_P99_MS, color=SLO_COLOR, ls="--", lw=1.0, zorder=1)
