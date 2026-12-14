@@ -1,6 +1,18 @@
 # HANDOFF: Working State & Future Work
 
-> **State as of 2026-10-19.** **v0.11.1 is released: the tag names `4874f05`,
+> **State as of 2026-10-20.** **v0.11.2 is released: the tag names `64d8ebc`,
+> the release commit on `main`.** The GitHub release is published (ten
+> archives and `SHA256SUMS`), GHCR carries `:v0.11.2` and `:latest`, and
+> crates.io has `molehill-rathole 0.11.2`. v0.11.2 moves the wire to
+> **protocol v5.2** (dynamic striping; `StartForwardTcp` and
+> `[server.data].stripe_count` are gone), consolidates the configuration
+> model (one pool per forwarding session, one L3 lane budget, fixed KK Noise
+> in four flat layers), derives the UDP and heartbeat policies from the path,
+> adds a global `max_tunnels`, splits the status API into configured/actual
+> state, and gives Linux the symmetric L3 device/address step. Its sweep is
+> the next baseline (the details are under "Where this stands").
+>
+> **v0.11.1 is released: the tag names `4874f05`,
 > the `main` tip at tag time; `main` carries `version = "0.11.1"`.** v0.11.1 moves the wire to
 > **protocol v5.1** (a deliberate v5.0 break), makes transparent (L3)
 > services cross-platform through `tun-rs` — Linux/macOS clients and servers,
@@ -15,19 +27,12 @@
 > record is `benches/records/results-bench-v0.11.1.json` and it was the
 > baseline until the v0.11.2 record.
 >
-> **v0.11.2 is ready for review on `feat/v0.11.2` (2026-10-19):** the
-> branch's manifest carries `version = "0.11.2"`; `main` stays at the released
-> 0.11.1 until the PR merges. The cycle consolidates the configuration model
-> (one pool per forwarding session, one L3 lane budget, fixed KK Noise in four
-> flat layers), adds a global `max_tunnels`, adaptive retry/heartbeat
-> defaults, the path-derived UDP policy, protocol v5.2 with dynamic striping,
-> the configured/actual status API and the symmetric L3 device/address step.
-> `just check` is green. **The release sweep was re-run after the CI fix**
-> (19:19–21:04 UTC, 90 samples, five arms, fingerprint `257343fa3fd158d3`;
-> `just bench gate` PASS **without** a baseline); the record is
-> `benches/records/results-bench-v0.11.2.json` and it is the next baseline.
-> The branch is squashed to eight commits, with the benchmark record as a
-> docs-only commit on top. No tag exists: the release is a human decision.
+> **The v0.11.2 branch is merged and released (2026-10-20).** The tag names
+> the `chore(release)` commit `64d8ebc`; `main` carries it plus this record.
+> `[Unreleased]` is empty and the next cycle is not open yet. The merged
+> branch `feat/v0.11.2` was retired locally and on `origin` on 2026-10-22;
+> the local `backup/v0.11.2-presquash` branch is the only non-`main` ref
+> left, and it is unmerged by design (the pre-squash history).
 >
 > **Operator decision (2026-10-19):** the maintainer's deployment stays on
 > forwarding (L4) until L3 is stable; the open threads record the gaps that
@@ -47,8 +52,8 @@
 
 ## Where this stands
 
-- **The release sweep is done and the PR is ready (2026-10-19).** The
-  published run is the second one: 19:19–21:04 UTC (6265.5 s, 90 samples) at
+- **v0.11.2 is released, and its sweep is the next baseline (2026-10-20).**
+  The published run is the second one: 19:19–21:04 UTC (6265.5 s, 90 samples) at
   `69e8bd9` with `tree_clean: true`, host `86ab43dd4d4010c3` (the same
   identity as the v0.11.1 record; CPU probe 417.3 MiB/s, loopback
   21.06 Gbit/s), fingerprint `257343fa3fd158d3`. The first run
@@ -66,7 +71,10 @@
   discarded run with the same host identity and calibration; both runs pass
   the gate's 50 ms SLO, and the difference is recorded as run-to-run variance,
   not a claim about the fix (its cfg changes add nothing to the default
-  build's data path). Charts and README are refreshed from the record.
+  build's data path). Charts and README are refreshed from the record. The
+  release workflow then built all ten archives, published the GitHub release
+  (`v0.11.2`, 2026-10-20), the GHCR image and crates.io `molehill-rathole
+  0.11.2`.
 - **The interop matrix was fixed and is green (2026-10-19).** v0.11.2 moved the
   Noise tables, and the matrix wrote one config for both binaries, so the
   released side refused the file before the wire was tested. Each side now
@@ -208,14 +216,17 @@
   run that did show it converging was voided by the shaper bug recorded in the
   archive. A long-hold scenario is what would settle it; the arms already exist
   (`l3-budget10-lending` against `l3-budget10-nolend`).
-- **The repository state**: v0.11.1 is released and the tag names `4874f05`,
-  the `main` tip at tag time; `main` carries `version = "0.11.1"`. The
-  `## [0.11.1] - 2026-10-17` section is dated, and the 0.11.2 work sits under
-  `[Unreleased]`. `v0.11.0` names `f3295e8`. `feat/v0.11.2` carries
-  `version = "0.11.2"` and is squashed to eight commits plus the benchmark
-  record; the PR is open and no tag exists. The measured v0.11.2 revision is
-  `69e8bd9` (`tree_clean` true; the record commit is docs/assets only, so the
-  tag review's drift check still holds). The previous cycle's branches
+- **The repository state**: v0.11.2 is released; the tag names `64d8ebc`
+  (the release commit), and `main` carries it plus this record.
+  `CHANGELOG.md` keeps the dated `## [0.11.2] - 2026-10-20` section and an
+  empty `[Unreleased]`; the next cycle is not open yet. `v0.11.1` names
+  `4874f05`, `v0.11.0` names `f3295e8`. The merged `feat/v0.11.2` branch
+  was retired locally and on `origin` on 2026-10-22;
+  `backup/v0.11.2-presquash` (24 pre-squash commits, its tree superseded by
+  `main`) is the only local non-`main` branch left, kept as the squash's
+  recovery point. The measured v0.11.2 revision is `69e8bd9` (`tree_clean`
+  true; the record commit is docs/assets only, so the tag review's drift check
+  held). The previous cycle's branches
   (`feat/v0.11.1-builds`, `bench/v0.11.1-measured` and the four local
   `backup/*`) were retired on 2026-10-19. The measured v0.11.1 revision is
   `0b56438`, recorded here and in the results file's `meta.provenance`; the
@@ -273,11 +284,14 @@
     shape, so the key is removed (or kept as a no-op for one release — to be
     decided).
   - The proposed `default_tunnels` name no longer describes the key. With no
-    per-service inheritance it is the pool's width, not a default; the final
-    name is open (`tunnels` today).
-  - The UDP-derived floor becomes the deepest demand across every UDP service
-    that draws on the pool, and validation and runtime must read the same
-    source; the first-service-width defect below disappears with the model.
+    per-service inheritance it is the pool's width, not a default; the name
+    stays `tunnels` (decided 2026-10-22, see the naming entry below).
+  - The UDP-derived floor this entry planned was **dropped in 0.11.2**
+    (correction 2026-10-22): a UDP service starts one worker and grows on
+    demand (`max_udp_workers`), and those workers are streams inside the pool,
+    so the width has nothing to cover. Validation and runtime still read one
+    source (`[client.data].tunnels`); the first-service-width defect below
+    disappears with the model either way.
   - Per-service `remote_addr` and `transport` still fragment the L4 pool today
     (the key is session + data endpoint, and the transport is the first
     service's), so the model needs a rule for them: refuse the override, or
@@ -304,36 +318,31 @@
   and the per-service `carrier` are gone, the carrier is chosen at runtime
   (KCP, TCP fallback), and a host that both forwards and claims runs two
   processes. No code change is implied by this decision.
-- **Recipe B's single-IP client side is a documentation gap (found
+- **Recipe B's single-IP client side is documented (2026-10-22; found
   2026-10-19).** With the claim on the server's own public address, the client
   assigns that address to its TUN, so the kernel treats it as local and the
-  client's control channel to `<server-ip>:2333` loops back to itself.
-  `docs/deployment.md` says the client side is "recipe A's, unchanged"; that is
-  not sufficient. Verified in a network namespace: demote the `local` table
-  (`ip rule add pref 200 lookup local; ip rule del pref 0`) and add
-  `ip rule add pref 100 iif lo to <server-ip> lookup main` — locally generated
-  traffic then leaves via the gateway while inbound visitor packets are still
-  delivered locally. Both language pages need the extra steps, and a single-IP
-  acceptance case would keep it from regressing. A documentation and
-  acceptance gap, not a data-path defect.
-- **Naming decision pending: `[client.data].tunnels` vs `default_tunnels`
-  (raised 2026-10-19).** The key is the client-wide default for every service
-  that does not write its own `[client.services.<name>].tunnels`, which is
-  exactly what `default_token`, `default_remote_addr` and
-  `default_retry_interval` signal, so the unprefixed name reads as an
-  inconsistency. It is `tunnels` today because the per-service key has the same
-  name (the `default_` family is used where the child key is named
-  differently), and because 0.10 deliberately replaced `default_count` with
-  `tunnels` when the pool became pinned — the old "initial size" reading no
-  longer applied. Options: a sentence in the configuration page naming it the
-  default for services (cheap, preferred while the line is stabilizing), or a
-  rename to `default_tunnels` through the removed-keys migration (parser
-  refusal, the `githooks/check-docs` removed-key table, both language pages, an
-  invalid-config test and an `[Unreleased]` entry). A rename leaves the
-  per-service `tunnels` and `[transparent.data].tunnels` (a lane budget) alone.
-  Superseded (2026-10-19) by the one-pool decision above: with no per-service
-  inheritance the key is the pool's width, not a default, so `default_tunnels`
-  no longer describes it. The final name is open.
+  client's control channel to `<server-ip>:2333` loops back to itself. Both
+  deployment pages now carry the client half of the recipe: the demoted local
+  lookup (`ip rule add pref 200 lookup local; ip rule del pref 0`) and
+  `ip rule add pref 100 iif lo to <server-ip> lookup main`, which sends
+  locally generated traffic out by the gateway while the packets the server
+  delivers still reach the local lookup on the tunnel interface. The steps
+  were verified in a network namespace on 2026-10-19. Still open: a single-IP
+  acceptance case (the L3 harness has no such arm), so this stays a
+  documentation fix until one exists.
+- **Decision (2026-10-22): the key stays `[client.data].tunnels`; there is
+  no rename to `default_tunnels`.** The question was raised on 2026-10-19,
+  while the key was still the client-wide default for every service that did
+  not write its own `[client.services.<name>].tunnels` — the shape the
+  `default_token` / `default_remote_addr` / `default_retry_interval` family
+  names. The one-pool decision above removed the child key: the width belongs
+  to the session's pool, nothing inherits it, so `default_tunnels` would name
+  a relationship that no longer exists. Keeping `tunnels` also keeps 0.10's
+  deliberate replacement of `default_count` intact (the pinned pool ended the
+  "initial size" reading), avoids a removed-key migration for a name whose
+  meaning the configuration page already states, and leaves
+  `[transparent.data].tunnels` — a lane budget, a different quantity with its
+  own default — untouched. `[client.services.<name>].tunnels` stays removed.
 - **`shared_pool`'s width is decided by whichever service activates first
   (verified 2026-10-19).** With `[client.data].shared_pool = true`, the session
   pool is created by the first service to become active and uses *that
@@ -363,9 +372,18 @@
   parser-based check was blind: 24 documented examples, every bench arm's
   configs, both L3-acceptance ends and all three interop cases refused to start
   while `just check` stayed green. Two guards now exist (the doc-example test
-  and `from_str`; `just bench selfcheck` loads each arm's config). **The general
-  hole is open**: a rule enforced at runtime rather than parse time has no
-  check that names it; start the next one in `from_str`.
+  and `from_str`; `just bench selfcheck` loads each arm's config). **The
+  general hole is closed for the rules that were still late (2026-10-22):**
+  a config-intrinsic refusal belongs in `from_str`, and the two that were
+  still enforced later are there — a forwarding `local_addr` without a
+  usable port (refused with the service named, instead of failing at the
+  first visitor's dial) and, on Linux, a TUN name the kernel cannot carry
+  (refused with the key named, instead of `interface does not exist` at the
+  first packet). What stays at runtime is what `from_str` cannot judge: host
+  state (devices, routes, forwarding, privileges) and peer behaviour. The
+  macOS and Windows device-name rules stay at device creation, because the
+  deployment page shows every platform's names and the doc-example test
+  parses all of them on the running platform.
 - **Build times were decomposed (2026-10-13, 20 cores, rustc 1.99); the
   workspace split is measured and declined for now.** The inner loop is fast
   (check 1.3 s, clippy pass 1 9 s, the lib test binary 4.5 s); the felt
@@ -438,12 +456,14 @@
   support is implemented (Wintun + `wintun.dll` + route/forwarding recipe) but
   also needs a real-host acceptance run; that run is deferred for v0.11.1 (see
   the deferral note below).
-- **Deferred by operator decision for v0.11.1 (2026-10-18): macOS/Windows L3
-  real-host acceptance, the `tun-rs` screen A/B and the lending measurement.**
-  Linux `l3-accept` on both wire formats remains the only end-to-end L3
-  evidence; the macOS pf/utun and Windows Wintun/routing recipes are documented
-  but unvalidated on hardware. No tun-rs performance claim or lending claim is
-  made from this release. These are accepted gaps, not blockers.
+- **Deferred by operator decision (2026-10-18, re-affirmed 2026-10-22):
+  macOS/Windows L3 real-host acceptance, the `tun-rs` screen A/B and the
+  lending measurement.** Linux `l3-accept` on both wire formats remains the
+  only end-to-end L3 evidence; the macOS pf/utun and Windows Wintun/routing
+  recipes are documented but unvalidated on hardware. No tun-rs performance
+  claim or lending claim is made by any release so far. These are accepted
+  gaps, not blockers, and the next cycle does not pick them up unless the
+  operator asks: the 2026-10-22 decision was to leave them out of scope.
 - **The five test-only env-mutation `unsafe` blocks can be wrapped, but the
   trade was declined.** `temp-env` 0.3.6 (`async_closure`) makes
   `set_var`/`remove_var` scoped and safe at the call site; a worktree

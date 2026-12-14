@@ -19,7 +19,9 @@ not part of `just check` — it needs a release state (dated changelog section,
 committed bench results) and would fail on ordinary development commits.
 release.yml re-enforces the version and changelog invariants remotely. CI runs
 pre-commit + pre-push via `just check` on every pull request and on pushes to
-`main`/`dev` **that touch code**. A change limited to markdown, `docs/` or
+`main`/`dev` **that touch code**; a push that only deletes a branch carries no
+commits, so both workflows skip it (`github.event.deleted`) — the same rule
+pre-push applies. A change limited to markdown, `docs/` or
 `assets/` cannot move the Rust gates, so `ci.yml` filters those paths out and
 a second workflow, `docs.yml`, runs the doc gates for them instead — the
 docs-alignment check, which is precisely what a docs edit can break. A commit
@@ -70,7 +72,8 @@ Three properties make this safe rather than a bypass:
 - the classifier reads the **actual change set** — the staged paths for a
   commit, the pushed commit range for a push — and the three patterns are
   exactly `ci.yml`'s `paths-ignore` / `docs.yml`'s `paths`, so the hooks and CI
-  can never disagree about what "docs-only" means;
+  can never disagree about what "docs-only" means (`githooks/check-docs`
+  asserts the three agree);
 - the two gates a docs-only change *can* still break always run: the secret
   scan (a leaked key in a README is still a leaked key) and the docs-alignment
   check (which is what such a change moves);
@@ -78,7 +81,11 @@ Three properties make this safe rather than a bypass:
   branch with no remote to diff against, a **tag push that also carries a
   branch** (never docs-only; the release review runs first, then the branch's
   heavy gates), and a commit that mixes docs with code paths. A tag-only push
-  is not ambiguous: it runs the release review and stops there.
+  is not ambiguous: it runs the release review and stops there. A
+  **deletion-only push** is not ambiguous either: the refs it names carry no
+  commits, so there is nothing for audit, deny, outdated or the tests to
+  judge, and pre-push stops after classification. Deleting a `v*` tag is
+  excepted — that is a release act, so it takes the full chain.
 
 `githooks/docs-only` is the classifier itself: paths on stdin, exit 0 when all
 of them are docs. Deleting it makes both hooks run the full chain again, which
@@ -140,7 +147,9 @@ the heavy gates are not re-run on the tag.
 | 17 | `Containerfile` + release.yml GHCR job / image tags / `--help` smoke test | container build review (mechanical part) |
 | 18 | advisory checklist: CHANGELOG & docs audit, container review, benchmark gate, deliberate-release confirm | human/agent review items |
 
-At tag creation (local mode only) it additionally requires a clean working
+Row 15's three rules are one extractor, `githooks/changelog-notes`, called by
+this review and by `release.yml` — the local verdict and the release cannot
+disagree. At tag creation (local mode only) it additionally requires a clean working
 tree and that the tag does not exist yet. On a tag push (evaluated against a
 commit), missing bench assets are a note instead of a failure — a historical
 tag legitimately predates the ritual, and re-pushing one to fix a failed

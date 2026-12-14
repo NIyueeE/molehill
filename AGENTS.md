@@ -156,9 +156,9 @@ is the voice contract for writing it.
   pages, both READMEs, and this file **in the same commit**.
 - The mechanical part is automated in `githooks/check-docs`, wired into the
   pre-commit chain. It only covers greppable invariants (hook commands ↔
-  docs/checks, lint names ↔ docs/lint-policy, edition, channel, just recipes,
-  README docs index, CI entry, CHANGELOG extraction, test-build entry,
-  secret-scan gate).
+  docs/checks, lint names ↔ docs/lint-policy, the docs-only paths ↔ the three
+  places that define them, edition, channel, just recipes, README docs index,
+  CI entry, CHANGELOG extraction, test-build entry, secret-scan gate).
   **Semantic alignment** (outdated prose, runnable examples, consistent tone)
   cannot be mechanized — it stays with the agent or a human reviewer.
 
@@ -279,7 +279,9 @@ Details: [docs/release.md](docs/release.md).
   keeps only the docs check; and anything ambiguous — an empty change set, a
   new branch, a commit mixing docs or benches with code — falls back to the
   full chain. A tag-only push is not ambiguous: it runs the release review and
-  stops there. Deleting a classifier restores the full chain, which is the safe
+  stops there. A push that only deletes branches is not ambiguous either: it
+  carries no commits, so pre-push stops after classification (deleting a `v*`
+  tag still takes the full chain). Deleting a classifier restores the full chain, which is the safe
   direction. `main`
   is not branch-protected today — the
   `full check chain` check and the no-force-push rule are enforced by
