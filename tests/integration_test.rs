@@ -103,7 +103,14 @@ fn exposed_addrs(t: Type) -> (&'static str, &'static str) {
 fn init() {
     molehill_rathole::set_initial_stripes(1);
 
-    let level = "info";
+    // **The move's own lines stay on, or a truncated visitor cannot be explained
+    // from a CI log.** The one rare failure this suite has is a visitor connection
+    // closed mid-transfer, and both ends' reasons for ending a stripe group are
+    // `debug!`: which direction stopped, whether the halves were handed back, and
+    // what a carrier move decided. At `info` the CI log holds the byte count and
+    // nothing else. `RUST_LOG` still overrides this.
+    let level = "info,molehill_rathole::stripe=debug,molehill_rathole::core::server=debug,\
+                 molehill_rathole::core::client=debug";
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from(level)),
@@ -416,6 +423,26 @@ fn spawn_bulk_writer<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     })
 }
 
+#[cfg(feature = "multiplex")]
+/// What the visitor's *write* side did, as one clause for a failure line.
+///
+/// A read that ends early has two causes and they are opposite facts: the tool
+/// cut a transfer the visitor had finished sending, or the tool closed the
+/// connection while the visitor was still sending. The read fails first in both,
+/// so its own message cannot tell them apart — and the writer's outcome can, in
+/// the same process, without another run.
+fn wrote_by_the_visitor(
+    outcome: std::result::Result<std::result::Result<(), std::io::Error>, tokio::task::JoinError>,
+) -> String {
+    use std::result::Result::{Err as Failed, Ok as Done};
+
+    match outcome {
+        Done(Done(())) => "the visitor had written every byte".to_owned(),
+        Done(Failed(e)) => format!("the visitor's write failed: {e}"),
+        Failed(e) => format!("the visitor's writer task died: {e}"),
+    }
+}
+
 /// Read exactly `pattern.len()` bytes back and verify they are `pattern`: the
 /// striped group's reassembly contract (in sequence, no byte lost, none
 /// duplicated), in both directions at once because the echo service mirrors
@@ -438,11 +465,39 @@ async fn read_bulk_echo<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, pattern: &[
         let n = time::timeout(Duration::from_secs(60), rd.read(&mut got[read..]))
             .await
             .context("striped bulk echo read timed out")??;
-        anyhow::ensure!(n > 0, "echo service closed after {read}/{len} bytes");
+        // **Carry the state that tells this apart from a slow path.** A truncated
+        // reply arrives as a clean EOF, and the two ways to produce one look
+        // identical from here: a group that failed to hand its socket back at a
+        // carrier move, and one that ended on its own. The move's count says which.
+        anyhow::ensure!(
+            n > 0,
+            "echo service closed after {read}/{len} bytes (carrier moves: {}, pools: {:?}, \
+             mhd socket buffers: {:?})",
+            molehill_rathole::stream_migrations(),
+            molehill_rathole::live_pools(),
+            mhd_socket_buffers(),
+        );
         read += n;
     }
     assert_eq!(got, pattern, "the striped path corrupted the byte stream");
     Ok(())
+}
+
+/// What the kernel granted the `mhd` sockets' buffers, or `None` in a build
+/// without that carrier.
+///
+/// The accessor exists only when `mhd` is compiled in, and this helper is what
+/// keeps a `multiplex`-only build (`--features noise,multiplex`, one of CI's
+/// feature legs) compiling: the striping code is not the carrier's to gate on.
+#[cfg(all(feature = "multiplex", feature = "mhd"))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    molehill_rathole::mhd_socket_buffers()
+}
+
+/// See the `mhd` variant: no datagram carrier, no buffers to report.
+#[cfg(all(feature = "multiplex", not(feature = "mhd")))]
+fn mhd_socket_buffers() -> Option<(usize, usize)> {
+    None
 }
 
 /// Push a deterministic pattern through the echo service and verify the
@@ -569,11 +624,13 @@ async fn striped_data_channels() -> Result<()> {
     info!("watching the four stripe channels' placement while the transfer runs");
     wait_for_a_stream_on_every_stripe_tunnel(Duration::from_secs(15)).await?;
 
-    read_bulk_echo(&mut visitor_rd, &pattern).await?;
-    writer
-        .await
-        .context("bulk writer task failed")?
-        .context("bulk writer returned an error")?;
+    let read = read_bulk_echo(&mut visitor_rd, &pattern).await;
+    let wrote = wrote_by_the_visitor(writer.await);
+    let _ = read
+        .as_ref()
+        .map_err(|e| info!(%e, wrote, "the reader failed"));
+    read.context(wrote.clone())?;
+    info!(wrote, "the visitor wrote every byte");
     // The visitor's end: the group's four channels are released with it.
     drop(visitor_rd);
 
@@ -628,6 +685,81 @@ async fn striped_data_channels() -> Result<()> {
     echo_hitter(exposed_addrs(Type::Tcp).0, Type::Tcp)
         .await
         .unwrap();
+
+    server_shutdown_tx.send(true)?;
+    client_shutdown_tx.send(true)?;
+    let _ = tokio::join!(server, client);
+
+    Ok(())
+}
+
+/// The same striped transfer with a visitor that does not read for its first
+/// seconds.
+///
+/// This is the shape every CI truncation lived in (§4.558): the replies have no
+/// reader, so the visitor's socket, the server's receive direction, the client's
+/// send direction and the backend's own echo are all full when the drain-point
+/// move is offered. It is the shape that found §4.558's deadlock, and then the
+/// one behind §4.559: the run of `9d01238` showed the continuation parked 1.4 s
+/// before the old receive direction finished and the move completing on both
+/// ends — and still lost the last 65 536 bytes, because the group's receive
+/// direction ended on "the readers are gone" while two frames its readers had
+/// already handed over were still in the reorder queue.
+///
+/// The stall is what makes the queue non-empty at the end: with the visitor
+/// reading, the frames are written as fast as they are read.
+#[cfg(feature = "multiplex")]
+#[tokio::test]
+async fn striped_data_channels_under_a_stalled_reader() -> Result<()> {
+    init();
+    // Same width as the scenario above: the move is what this test is about, and
+    // a group of four is what gives it four carrier channels to drain.
+    molehill_rathole::set_initial_stripes(4);
+
+    spawn_tcp_backends();
+
+    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
+    let (server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
+
+    let client = tokio::spawn(async move {
+        run_molehill_client(
+            "tests/for_tcp/striped_data_channels.toml",
+            client_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    settle(1.0).await;
+    let server = tokio::spawn(async move {
+        run_molehill_server(
+            "tests/for_tcp/striped_data_channels.toml",
+            server_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    wait_for_echo(exposed_addrs(Type::Tcp).0, Type::Tcp).await?;
+
+    info!("bulk round trip with the visitor's read side parked");
+    let visitor = TcpStream::connect(exposed_addrs(Type::Tcp).0).await?;
+    let (mut visitor_rd, visitor_wr) = visitor.into_split();
+    let pattern = bulk_pattern(STRIPE_BULK_BYTES);
+    let writer = spawn_bulk_writer(visitor_wr, pattern.clone());
+    // The write runs and nothing reads it: every hop behind the visitor fills up,
+    // which is the state the CI sightings were in when the move was offered.
+    time::sleep(Duration::from_millis(2500)).await;
+    let read = read_bulk_echo(&mut visitor_rd, &pattern).await;
+    let wrote = wrote_by_the_visitor(writer.await);
+    let _ = read
+        .as_ref()
+        .map_err(|e| info!(%e, wrote, "the reader failed"));
+    read.context(wrote.clone())?;
+    info!(wrote, "the visitor wrote every byte");
+    drop(visitor_rd);
+    info!(
+        migrations = molehill_rathole::stream_migrations(),
+        "carrier moves during the stalled-reader transfer"
+    );
 
     server_shutdown_tx.send(true)?;
     client_shutdown_tx.send(true)?;

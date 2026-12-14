@@ -984,6 +984,15 @@ impl RecvBuf {
         self.fin_at == Some(self.read) && self.pieces.is_empty()
     }
 
+    /// Where the peer said this stream ends, once it did.
+    ///
+    /// Beside [`Self::arrived`] it answers the question a reader of a *dead*
+    /// lane has: whether everything the peer sent is here, or whether the lane
+    /// took the rest with it.
+    pub(crate) fn finished_at(&self) -> Option<u64> {
+        self.fin_at
+    }
+
     /// The first hole: how many bytes are missing and where the next piece is.
     #[cfg(test)]
     pub(crate) fn hole(&self) -> Option<(u64, u64)> {

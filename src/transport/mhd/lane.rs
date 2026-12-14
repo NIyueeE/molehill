@@ -435,7 +435,7 @@ impl AsyncRead for StreamIo {
         }
         let dst = buf.initialize_unfilled();
         let lock_at = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
-        let (taken, ready_before, ended, open, credit_due) = this.shared.with(|conn| {
+        let (taken, ready_before, ended, cut, open, credit_due) = this.shared.with(|conn| {
             lock_at.stop(&crate::transport::stats::PHASES.rx_lock);
             // Read *before* the read: taking the bytes clears the stamp.
             let ready_before = conn.ready_for(stream, std::time::Instant::now());
@@ -448,6 +448,7 @@ impl AsyncRead for StreamIo {
                 taken,
                 ready_before,
                 conn.peer_finished(stream) || conn.reset_reason(stream).is_some(),
+                conn.cut_short(stream),
                 conn.stream_open(stream),
                 conn.credit_due(),
             )
@@ -484,6 +485,17 @@ impl AsyncRead for StreamIo {
             }
             buf.advance(taken);
             return Poll::Ready(Ok(()));
+        }
+        // **A stream the lane could not finish is an error, not an end.** The
+        // bytes already read came out above; what is left of this stream will
+        // never arrive, and answering zero bytes would tell the caller that what
+        // it has is the whole stream (`HANDOFF.md` §4.562 — the truncations this
+        // carrier reported as clean ends).
+        if cut {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "the mhd lane ended before this stream did",
+            )));
         }
         if ended || !open {
             return Poll::Ready(Ok(()));

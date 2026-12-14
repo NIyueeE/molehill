@@ -1117,16 +1117,123 @@ fn stream_migration_enabled() -> bool {
 /// A local connection a carrier move left behind: the backend socket the group was
 /// forwarding to, kept so the server's next pairing of the same visitor continues
 /// on it instead of opening a second one.
-type Continuation = (
-    tokio::net::tcp::OwnedReadHalf,
-    tokio::net::tcp::OwnedWriteHalf,
-);
+///
+/// Its two halves arrive at different times, and the difference is the fix for the
+/// truncation in `HANDOFF.md` §4.558: the read half is free the moment the group's
+/// send direction ends, while the write half is still owed to a receive direction
+/// whose last write is parked on the far side's backpressure. Waiting for the two
+/// together deadlocked any request/response service — the backend answers only
+/// what it has read, and it reads only once its answers are taken — so the
+/// continuation is parked as soon as the read half is here and the write half
+/// follows as [`ClientDest::Owed`].
+struct Continuation {
+    /// The backend connection's read half: the group's source until it ended.
+    read: tokio::net::tcp::OwnedReadHalf,
+    /// The backend connection's write half, or the promise of it.
+    dest: ClientDest,
+}
+
+/// A forwarded group's destination side: the backend connection's write half, or
+/// the promise of it from the group this connection is moving away from.
+///
+/// A move hands the write half over only after the old group's receive direction
+/// has finished writing into it, and that write can only finish once someone
+/// reads the other direction of the same connection. The re-paired group is
+/// therefore started on the read half alone and waits here for the write half,
+/// because its own reading is what lets the old group finish (see
+/// [`Continuation`]). The wait is bounded by the group's idle watchdog: an old
+/// end that never drains is aborted after `FORWARD_IDLE_TIMEOUT`, which drops the
+/// promise and fails the write below rather than hanging the visitor silently.
+enum ClientDest {
+    Here(tokio::net::tcp::OwnedWriteHalf),
+    /// Boxed because the promise resolves to another `ClientDest`: a connection
+    /// that moved twice has a chain of two, and the chain is walked by the poll
+    /// below rather than by a type that cannot be sized.
+    Owed(Box<tokio::sync::oneshot::Receiver<ClientDest>>),
+}
+
+impl AsyncWrite for ClientDest {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        loop {
+            let owed = match this {
+                ClientDest::Here(half) => return std::pin::Pin::new(half).poll_write(cx, buf),
+                ClientDest::Owed(owed) => owed,
+            };
+            match std::pin::Pin::new(&mut **owed).poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(dest)) => *this = dest,
+                std::task::Poll::Ready(Err(_)) => {
+                    return std::task::Poll::Ready(Err(closed_before_it_arrived()));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            let owed = match this {
+                ClientDest::Here(half) => return std::pin::Pin::new(half).poll_flush(cx),
+                ClientDest::Owed(owed) => owed,
+            };
+            match std::pin::Pin::new(&mut **owed).poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(dest)) => *this = dest,
+                std::task::Poll::Ready(Err(_)) => {
+                    return std::task::Poll::Ready(Err(closed_before_it_arrived()));
+                }
+            }
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            ClientDest::Here(half) => std::pin::Pin::new(half).poll_shutdown(cx),
+            // Nothing was written through a half this end never held: there is no
+            // stream here to half-close, and the end that holds it decides.
+            ClientDest::Owed(_) => std::task::Poll::Ready(std::result::Result::Ok(())),
+        }
+    }
+}
+
+/// The write half a move promised never arrived: the connection did not continue,
+/// so a write on it cannot be pretended into succeeding.
+fn closed_before_it_arrived() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "the connection a carrier move was carrying did not come back",
+    )
+}
 
 static CONTINUATIONS: std::sync::Mutex<Vec<(u32, String, std::time::Instant, Continuation)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// How long an unclaimed continuation is kept, and how many are kept.
-const CONTINUATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+///
+/// **This is a leak guard, never a budget for a move.** The end that asks for the
+/// move waits for its own receive direction to drain before it pairs again, and
+/// that wait is deliberately unbounded (`pair_striped_group`: dropping the socket
+/// on a slow drain truncates the visitor). A TTL shorter than a drain turns that
+/// patience into a truncated transfer: the continuation is gone when the re-pair
+/// looks for it, the re-pair dials a *second* backend connection, and the reply
+/// still queued on the first is lost. Measured — CI, `feature powerset` leg,
+/// 2026-12-13: `striped_data_channels_under_a_stalled_reader` read 3 930 112 of
+/// 8 388 608 bytes, `carrier moves: 1`, `continuation lookup found=false` for a
+/// group whose socket had been parked 12 s earlier under a 5 s TTL. A minute is
+/// three orders of magnitude above the teardown this actually has to cover, and
+/// [`MAX_CONTINUATIONS`] is what bounds the table, not the clock.
+const CONTINUATION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_CONTINUATIONS: usize = 64;
 
 /// How long a completed group waits for the connection its move left behind.
@@ -1166,23 +1273,6 @@ const MOVE_PROOF_UNITS: u64 = 4;
 /// continuation and never will, so it must not wait for one: waiting there delays
 /// every ordinary visitor by the whole budget (measured: raising it to two seconds
 /// made the exposed service fail to come up inside fifteen).
-static SEEN_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-
-/// Whether this group has been paired before, and record it if it has not.
-fn first_pairing(group: u32) -> bool {
-    let mut seen = SEEN_GROUPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.contains(&group) {
-        return false;
-    }
-    if seen.len() >= MAX_CONTINUATIONS {
-        seen.remove(0);
-    }
-    seen.push(group);
-    true
-}
-
 /// One running group's controls: its id, the stop its send direction watches, and
 /// the flag that keeps its socket from being half-closed (see
 /// [`crate::stripe::GroupControl::hand_back`]).
@@ -1217,6 +1307,39 @@ fn unregister_running_group(group: u32) {
     running.retain(|(id, _, _)| *id != group);
 }
 
+/// Groups a prepare-to-move has been accepted for.
+///
+/// The distinction a re-pair turns on: a group the server asked to move has a
+/// connection this end is trying to park, so a re-pair that finds nothing to
+/// continue must fail rather than dial a second one; a group the server merely
+/// re-gathered (its attempt broke, `pair_striped_group`'s retry) never had a
+/// running connection and dials as any first pairing does. Bounded like
+/// `MAX_CONTINUATIONS`; an id falls off the front only after sixty-four later
+/// ones.
+static MOVED_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that a move was accepted for this group.
+fn note_moved(group: u32) {
+    let mut moved = MOVED_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if moved.contains(&group) {
+        return;
+    }
+    if moved.len() >= MAX_CONTINUATIONS {
+        moved.remove(0);
+    }
+    moved.push(group);
+}
+
+/// Whether this group was moved: its re-pair must continue a connection.
+fn was_moved(group: u32) -> bool {
+    MOVED_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&group)
+}
+
 /// Stop a running group so both ends can drain: the server asked to move it.
 fn stop_running_group(group: u32) -> bool {
     let stopped = RUNNING_GROUPS
@@ -1241,6 +1364,10 @@ fn stop_running_group(group: u32) -> bool {
         // stop below is even read; the flag is what keeps that end from writing
         // the FIN that would end the local connection the visitor is using.
         .is_some_and(|(_, stop, hand_back)| {
+            // Recorded before the stop: the re-pair that follows this move has to
+            // be able to tell "continue the connection this end is parking" from
+            // "this group is new to me" (see `was_moved`).
+            note_moved(group);
             hand_back.store(true, std::sync::atomic::Ordering::Release);
             stop.send(true).is_ok()
         })
@@ -1257,32 +1384,54 @@ fn stop_running_group(group: u32) -> bool {
 /// changed 200 ms after the first offer, the kernel tunnel 250 ms after that) and
 /// every offer in between is one the placement can only decline.
 ///
-/// **The park**: await the *halves*, not the group. A client-side group does not
-/// end on the server's stop alone — its receive direction waits for the peer's
-/// channels to close, which the peer does when its own send finishes — so awaiting
-/// the whole group parked nothing, ever (measured: `found=false` on every lookup).
+/// **The park**: await the *source half*, not the group and not both halves. A
+/// client-side group does not end on the server's stop alone — its receive
+/// direction waits for the peer's channels to close, which the peer does when its
+/// own send finishes — so awaiting the whole group parked nothing, ever
+/// (measured: `found=false` on every lookup). And waiting for the destination half
+/// as well parked nothing whenever the backend still had a write outstanding,
+/// which is the deadlock §4.558 records; the destination is carried along as a
+/// promise instead (see [`Continuation`]).
 #[cfg(feature = "multiplex")]
 fn spawn_group_keeper(
     group: u32,
     local: String,
-    control: crate::stripe::GroupControl<
-        tokio::net::tcp::OwnedReadHalf,
-        tokio::net::tcp::OwnedWriteHalf,
-    >,
+    control: crate::stripe::GroupControl<tokio::net::tcp::OwnedReadHalf, ClientDest>,
     pool: Option<&Tunnels>,
     service_id: ServiceId,
 ) {
     let pool = pool.cloned();
     let frames = std::sync::Arc::clone(&control.frames);
-    let mut halves = control.halves;
+    let mut src_back = control.src_back;
+    let dest_back = control.dest_back;
     tokio::spawn(async move {
         let mut proved = false;
         loop {
             tokio::select! {
-                parked = &mut halves => {
-                    if let Ok((read, write)) = parked {
-                        unregister_running_group(group);
-                        park_continuation(group, &local, (read, write));
+                parked = &mut src_back => {
+                    // **Whether the socket was parked is the question a truncated
+                    // visitor turns on.** A re-pair looks for the continuation under
+                    // this group's id and address; a lookup that finds nothing opens
+                    // a fresh backend connection and the bytes still queued on the
+                    // old one are lost. A group that ends without handing its halves
+                    // back looks identical from the server's end, so both outcomes
+                    // say so here rather than being inferred from the clock.
+                    match parked {
+                        Ok(read) => {
+                            unregister_running_group(group);
+                            // The destination half goes along as the promise it still
+                            // is: the receive direction may be parked on a write that
+                            // only the re-paired group's reading can release, so
+                            // awaiting it here would put the deadlock back.
+                            let dest = ClientDest::Owed(Box::new(dest_back));
+                            park_continuation(group, &local, Continuation { read, dest });
+                            debug!(group, local = %local, "carrier move: parked a continuation");
+                        }
+                        Err(e) => debug!(
+                            group,
+                            local = %local,
+                            "carrier move: the group never handed its socket back: {e}"
+                        ),
                     }
                     return;
                 }
@@ -1306,24 +1455,21 @@ fn spawn_group_keeper(
 fn spawn_group_keeper(
     group: u32,
     local: String,
-    control: crate::stripe::GroupControl<
-        tokio::net::tcp::OwnedReadHalf,
-        tokio::net::tcp::OwnedWriteHalf,
-    >,
+    control: crate::stripe::GroupControl<tokio::net::tcp::OwnedReadHalf, ClientDest>,
     _pool: Option<&Tunnels>,
     _service_id: ServiceId,
 ) {
-    let halves = control.halves;
     tokio::spawn(async move {
-        if let Ok((read, write)) = halves.await {
+        if let Ok(read) = control.src_back.await {
             unregister_running_group(group);
-            park_continuation(group, &local, (read, write));
+            let dest = ClientDest::Owed(Box::new(control.dest_back));
+            park_continuation(group, &local, Continuation { read, dest });
         }
     });
 }
 
 /// Park a connection whose group just ended, for the server's next pairing.
-fn park_continuation(group: u32, local: &str, halves: Continuation) {
+fn park_continuation(group: u32, local: &str, continuation: Continuation) {
     let mut parked = CONTINUATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1332,7 +1478,7 @@ fn park_continuation(group: u32, local: &str, halves: Continuation) {
     if parked.len() >= MAX_CONTINUATIONS {
         parked.remove(0);
     }
-    parked.push((group, local.to_owned(), now, halves));
+    parked.push((group, local.to_owned(), now, continuation));
 }
 
 /// Take the connection a group left behind, if it is still within its TTL.
@@ -2268,7 +2414,11 @@ async fn forward_data_channel(
                 // opening a fresh backend connection in that window would strand the
                 // one the visitor is actually using. Migration path only, bounded.
                 // A first pairing has nothing to continue and must not wait.
-                let waiting = stream_migration_enabled() && !first_pairing(group);
+                // **Only a group that was moved waits**, and only a moved group
+                // refuses to dial: a group the server merely re-gathered has no
+                // connection to continue and must pair like any first one, or
+                // every retried gather would pay this wait and then refuse.
+                let waiting = stream_migration_enabled() && was_moved(group);
                 let continued = if stream_migration_enabled() {
                     let deadline = std::time::Instant::now() + CONTINUATION_WAIT;
                     let mut found = take_continuation(group, &done.local_addr);
@@ -2289,14 +2439,34 @@ async fn forward_data_channel(
                 } else {
                     None
                 };
-                let (read, write) = if let Some(halves) = continued {
-                    halves
+                let (read, dest) = if let Some(continued) = continued {
+                    // The connection the move was carrying: its read half is here,
+                    // its write half may still be finishing a write the group it came
+                    // from could not complete (see [`ClientDest`]).
+                    (continued.read, continued.dest)
                 } else {
+                    // **A group that was moved continues on its own connection or
+                    // not at all.** A fresh dial here is a visitor whose first
+                    // backend connection is still holding bytes the visitor is
+                    // owed, and the second connection cannot deliver them: it is a
+                    // hole in the middle of a stream, made by the code that was
+                    // supposed to keep the stream continuous (measured as a
+                    // silently short reply — 3 930 112 of 8 388 608 bytes — before
+                    // [`CONTINUATION_TTL`] outlived the drain that hid it). Failing
+                    // here costs the visitor its connection loudly; continuing
+                    // costs it the bytes quietly.
+                    if was_moved(group) {
+                        bail!(
+                            "stripe group {group} was moved but its connection never came back: \
+                             refusing to open a second one"
+                        );
+                    }
                     let local = TcpStream::connect(&done.local_addr)
                         .await
                         .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
                     done.sock_opts.apply(&local);
-                    local.into_split()
+                    let (read, write) = local.into_split();
+                    (read, ClientDest::Here(write))
                 };
                 // The client does not size groups: no plan, so a stall here
                 // reports to nobody.
@@ -2309,7 +2479,7 @@ async fn forward_data_channel(
                     // the server's next pairing of the same visitor continues on them.
                     let (task, control) = crate::stripe::spawn_managed(
                         read,
-                        write,
+                        dest,
                         done.streams,
                         None,
                         Some(u64::from(group)),
@@ -2324,7 +2494,7 @@ async fn forward_data_channel(
                 } else {
                     crate::stripe::spawn_group_tagged(
                         read,
-                        write,
+                        dest,
                         done.streams,
                         None,
                         u64::from(group),

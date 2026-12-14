@@ -115,6 +115,8 @@ Every TCP visitor is a stripe group. The server starts it at **one** data channe
 - The receiving side reassembles by sequence number: out-of-order chunks wait in a bounded reorder map, contiguous ones are written to the destination. A frame always travels whole on one channel (a half-written frame cannot move — it would corrupt that channel's framing); a channel that refuses a frame *before* any byte of it is committed is skipped for that frame, so one backpressured channel does not stall the group.
 - A channel that ends mid-frame (not at a frame boundary) breaks the group instead of leaving the reassembler waiting for a sequence number that will never arrive.
 
+**The drain-point move.** A group whose connection has proved itself bulk is stopped at a frame boundary and paired again on the other carrier without the visitor noticing: the server offers the move, the client stops its send direction on that boundary as its consent, both ends drain exactly (the receive direction ends only once every frame its peer produced has been delivered), and each end hands its socket back so the next pairing continues the *same* visitor connection and the *same* backend connection. **The two halves of that socket come back at different times, and that is deliberate.** The source half is free the moment its send direction ends; the destination half is handed over only after its receive direction has finished, because its last write may still be parked behind the far side's backpressure — and a request/response service (an echo, a proxy) reads only once its own answers have been taken. Holding the source half until the destination is free therefore deadlocks the move: nothing reads the connection, the backend cannot answer, and the parked write never completes. Measured in this project's CI, the receive direction was still parked two seconds after the send direction had ended, the re-pair found no continuation and opened a second backend connection, and the visitor's transfer ended early at a clean EOF (`HANDOFF.md` §4.558). The continuation is parked as soon as the source half arrives, with the destination half carried as a promise, so the re-paired group starts reading while the old one is still finishing (`src/stripe.rs`, `src/core/client.rs`).
+
 The backpressure signal is measured where the traffic waits, not on the pairing path. A group's send direction parks when it cannot move a frame — every stripe refusing it, or the one writable stripe parking mid-frame — and a contiguous wait of at least `STRIPE_BACKPRESSURE` (250 ms) that then makes progress is one group reporting that one more stripe would have added one more window. Short parks are ordinary window flow and are not reported; a dead peer never reports, because no frame completes. A group's width never comes from another visitor's history. **Nothing consumes that report**: the plan once grew one stripe per parked group, but the number it grew had one reader — a debug line — and a group that widened mid-transfer would reorder its frames, so the observation is a log line and the width is what the pairing decided (`HANDOFF.md` §4.529).
 
 A group the server abandons before forwarding it — the visitor gave up or the session ended inside the pairing budget, or a gathered channel broke — is **released on the client** (`ReleaseStripedGroup`). The stripes that arrived are already parked there, and their channels are pool capacity the server will never use; the release drops them at once instead of at the registry's TTL, and tombstones the group id so a stripe still in flight when the release was written does not park after it. On the group's own side, a direction that ends without seeing the peer close must take its reader tasks with it: they own the read halves, and a reader left parked on a peer that still holds its stream would keep the group's channels out of the pool for good (`tests/pool_test.rs`, `a_saturated_pool_still_serves_the_next_visitor`).
@@ -605,6 +607,16 @@ mebibytes of credit is four milliseconds of a thirty-gigabit path and one and a
 quarter seconds of a hundred-megabit one — so a stage that narrows the path under
 a bulk stream would otherwise hand the lane a backlog that takes tens of seconds
 to drain.
+
+**Socket buffers are read back, not requested.** A lane asks the kernel for
+32 MiB of send and receive buffer, and a `setsockopt` that succeeds is not a
+buffer that was given: Linux clamps both to `net.core.rmem_max` / `wmem_max`,
+which a stock host leaves at 208 KiB — a hundred and fifty times smaller than
+the ask — and reports success. The carrier therefore reads the granted pair back
+after setting it (`src/transport/mhd/pump.rs`), logs it once when it fell short,
+and exposes it to the tests as `mhd_socket_buffers()`, which the integration
+suite prints beside a truncated visitor: whether a burst had room, or was
+dropped into a quarter-megabyte queue, is otherwise invisible from a log.
 
 Two rules keep one stream from owning a lane. A stream that has posted
 `REPAIR_LIMIT` repairs with **no byte of its own frontier confirmed** stops being
