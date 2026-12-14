@@ -134,7 +134,7 @@
 | 已移除的键 | 改写成 |
 |---|---|
 | `[client.data].default_count` | 无需填写:池的宽度是 `[client.data].tunnels`,默认 4 |
-| `[client.services.<name>].count` | 无需填写:池属于会话,不再属于单个服务。`[client.data].tunnels`(或服务自己的 `tunnels`)是它的宽度 |
+| `[client.services.<name>].count` | 无需填写:池属于会话,不再属于单个服务。`[client.data].tunnels` 是它的宽度 |
 | `[client.services.<name>].pool_size` | UDP 服务写 `[client.services.<name>].max_udp_workers`(默认 2)。TCP 服务按访客即时打开数据通道 |
 | `[client.services.<name>].heartbeat_timeout` | 无需填写:服务端在会话确认里声明自己的心跳节奏,客户端据此推导超时。`[client.control].default_heartbeat_timeout` 仍作为可选下限保留 |
 | `[server].max_pool_size` | `[server.data].max_tunnels`(服务端全局的存活隧道与 lane 上限;不设置 = 由打开文件上限推导,0 = 不限) |
@@ -167,7 +167,7 @@
 | 已移除的键 | 改写成 |
 |---|---|
 | `[client.data].default_carrier` | 什么都不写:数据面先拨 mhd,会话建立不起来时回退 TCP。需要把两条路径分开做测量或测试时用 `MOLEHILL_DATA_CARRIER=tcp\|mhd` 强制其一 |
-| `[client.services.<name>].carrier` | 什么都不写 —— 理由同上。服务自己的 `tunnels` 是它仍能写的数据面键 |
+| `[client.services.<name>].carrier` | 什么都不写 —— 理由同上:carrier 在运行时决定,服务自己没有数据面宽度,宽度是 `[client.data].tunnels` |
 | `[client.data.tcp]` | `[client.data].tunnels`:无论跑在哪个 carrier 上,都是一个池、一个宽度 |
 | `[client.data.kcp]` | `[client.data].tunnels` —— 同上 |
 | `[client.data].idle_timeout` | 什么都不写:固定池不会因空闲被回收,没有超时可设 |
@@ -483,8 +483,9 @@ remote_bind_addr = "0.0.0.0:5202"
 切换条目的性质,转发服务会用到的键在 schema 里根本没有位置:`local_addr`、`nodelay`
 与仅限 UDP 的那些键是**写不出来**,而不是写出来再被拒绝。`[client.services.<name>]`
 里的 `protocol = "transparent"` 会被拒绝并指向这里;同时写了 `[client]` 与
-`[transparent]` 的文件也会被拒绝——既转发又认领的机器跑**两个进程**,这也正是让
-`CAP_NET_ADMIN` 不落到不需要它的那个进程上的办法。
+`[transparent]` 的文件没有唯一的运行模式,除非用 `--client` 或
+`--transparent` 指定其一,否则会被拒绝——既转发又认领的机器跑**两个进程**,
+这也正是让 `CAP_NET_ADMIN` 不落到不需要它的那个进程上的办法。
 
 它支持 **Linux 与 macOS**,**Linux、macOS 或 Windows 服务端**都可以提供;
 Windows **不能做客户端**:它的协议栈没有源地址策略路由,应用发出的回包回不到
@@ -567,8 +568,9 @@ L3 车道遵循 `[transparent.noise].data_enable`,默认值为 `false`;每条认
 吃掉交互流的 SLO 余量;注明日期、并说明量于 v0.11.0 之前二进制的实测见
 [基准测试](./benchmarks.zh.md#l3-数据面瓶颈在哪2026-10-10本模型)。代价按连接数计:
 `车道数 × 认领数` 个 socket,每条车道再占服务端 `[server.data].max_tunnels`
-全局阀门的一个槽位(不设置 = 不限)。只承载**单条**流的认领从多出的车道里得不到
-任何东西,所以服务很多认领、或每条认领只有一条连接的客户端应当写出 `tunnels`
+全局阀门的一个槽位(不设置时由进程的打开文件上限推导;0 = 不限)。只承载
+**单条**流的认领从多出的车道里得不到任何东西,所以服务很多认领、或每条认领
+只有一条连接的客户端应当写出 `tunnels`
 以少付一些。**升级提示:** 这个缺省值原本是每条认领一条车道,想保留那种行为的部署
 把 `tunnels` 写成等于认领数即可。
 
@@ -695,9 +697,10 @@ TRACE)和当前 span 上下文,例如 `handle{service=ssh}:`——繁忙服务�
 
 ### 诊断开关(按需开启)
 
-六个环境变量用于打开聚合诊断,每个对象每秒一行 `INFO`;另有两个改变行为(数据面拨哪个
-carrier、`mhd` 车道是否密封);还有两个用于安排诊断性的 carrier 切换(认领一个、隧道一个)。前六个默认关闭，
-不改变转发路径。打开其中一个开关，才会输出需要提高 `RUST_LOG` 才能看到的行：
+下面的开关分两类:一类是上报开关,打开后给出聚合诊断(每个对象每秒一行
+`INFO`,默认关闭);另一类改变行为或安排一次诊断性的搬移,各自的出厂默认
+写在行内(多数关闭,隧道死亡规则默认开启)。打开某个上报开关,才会输出
+需要提高 `RUST_LOG` 才能看到的行：
 
 | 开关 | 输出 | 内容 |
 |---|---|---|

@@ -5,6 +5,7 @@
 > 2026-12-12 and withdrawn the same day at the human's request: the tag, the GitHub
 > Release and the ten container versions are deleted, and crates.io never received
 > it (§4.556). Since the rebuild the branch is fourteen themed commits based on
+> it (§4.556). Since the rebuild the branch is nine themed commits based on
 > `v0.11.2`; the withdrawn line's history is kept in
 > `backup/v1.0.0-pre-squash-2026-12-13` and its `--all` bundle, and the rebuild is
 > the §8 sanctioned exception (explicitly requested, backed up first). `main` is
@@ -24,6 +25,15 @@
 > owed, and "Open threads" below says how it is paid. Those records are in
 > [`HANDOFF-archive.md`](HANDOFF-archive.md) with their numbers unchanged, and
 > this page keeps the live questions.
+>
+> The last review round before the tag folded in: a pool's switches as one value,
+> so the crate's remaining test-side `unsafe` is two calls in
+> `tests/pool_test.rs` and nowhere else (see [docs/lint-policy.md](docs/lint-policy.md),
+> "Unsafe"); the configuration page's corrections against the parser, with the two
+> refusal messages that repeated the old advice; and two tool pins (ruff 0.17.7,
+> `taiki-e/install-action` v2.91.1) after the freshness audit found every product
+> dependency already at its latest release. The sweep's peer binaries are
+> fetched: frp 0.72.1, rathole 0.5.0, nps 0.26.10.
 >
 > The tag needs one ritual first. The release notes are already folded:
 > `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is empty, and
@@ -46,7 +56,7 @@
 
 | fact | value |
 |---|---|
-| branch | `feat/v1.0.0`, clean tree, **code commits beyond `main`**: dependency majors, the `mhd` buffer read-back, the move's consent fix, the suite's log filter, three truncation fixes (§4.558, §4.559, §4.562) and three L3 rules (§4.552, §4.553); **no `v1.0.0` tag** |
+| branch | `feat/v1.0.0`, clean tree, **code commits beyond `main`**: dependency majors, the `mhd` buffer read-back, the move's consent fix, the suite's log filter, three truncation fixes (§4.558, §4.559, §4.562), three L3 rules (§4.552, §4.553), the pool switches as one value (the last five test-side `unsafe` gone), the configuration page's corrections against the parser, and two tool pins; **no `v1.0.0` tag** |
 | pull request | **#9**, `feat/v1.0.0` -> `main`; the human merges it from the PR view, never an agent |
 | version / dialect | `1.0.0`; wire **6.0**, unreleased — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
@@ -221,7 +231,7 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Five things are open. Each one is the next experiment for whoever takes it on.
+Seven things are open. Each one is the next experiment for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
   mechanisms are closed with tests that fail on the code before them (a retire
@@ -255,6 +265,20 @@ Five things are open. Each one is the next experiment for whoever takes it on.
   estimate (two rules ship off, each refuted by its own A/B); and the pool's width
   cycles `4 → 5 → 6 → 5 → 6 → 5` inside one 63-second window. Each has a measured
   price and a pre-registered next experiment.
+- **The threading posture is the human's decision, and this round changed
+  nothing for it.** The binary already runs a `multi_thread` runtime
+  (`src/main.rs`, `min(cores, 8)` workers, `TOKIO_WORKER_THREADS` to override),
+  so "add multithreading" is not a missing implementation: it is a question of
+  whether to restructure. The evidence says more workers cost (0.93 s/Gbit at
+  twenty against 0.64 at four), and that the binding costs are per-byte work
+  (84 % of CPU in the kernel) and per-connection serialization (one yamux driver
+  per tunnel; the lane's blocking lock, where sixteen workers expired four
+  pairing budgets against one at four). §3 and the archive hold the numbers.
+- **The sweep moves the peer line.** frp 0.72.1 is fetched beside rathole 0.5.0
+  and nps 0.26.10, so the re-run records 0.72.1 while `README*.md` and
+  `docs/benchmarks*.md` still name 0.72.0 — correct today, because those pages
+  describe the published record. The numbers and that sentence move together, in
+  both languages, in the release commit.
 
 ### §4.556 The 1.0.0 release was withdrawn the same day, and two pieces of the rollback are still open (2026-12-12)
 
@@ -369,6 +393,11 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   `RUST_LOG=molehill=debug` — knowing that it writes ~500 MB a stage and that a
   daemon starved by its own logging is not the same experiment.
 - `just interop`, `just l3-accept` — dialect refusal and the L3 acceptance run.
+- **Peer binaries live in `~/tmp/bench-peers`.** `just bench peers fetch`
+  resolves each tool's *latest* GitHub release and records what it loaded in
+  `meta.method.peer_versions`, so the version line in a result is evidence rather
+  than configuration. On 2026-12-14 that is frp 0.72.1, rathole 0.5.0 and nps
+  0.26.10; rathole's releases follow the project's move to `rathole-org/rathole`.
 
 **Current gate evidence**
 
@@ -376,7 +405,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 |---|---|
 | `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured on the withdrawn line, which this history does not contain, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
 | `just bench run` product-only rehearsal (scale 0.2, 2026-12-13) | **green for the product arms**: capacity climbed to the declared 8 streams on control, `molehill` and `l3` (the `l3` arm failed to leave L3 earlier the same day, before the lease fix), half-close 65 536 bytes on all three, and the timeline's clean-stage p99 stayed in the 1.7–3.1 ms family; 87 samples. The peers are absent by design — the sweep that the record needs includes them, and this rehearsal is not a record |
-| `just check` | **green** on `feat/v1.0.0` at this commit: 482 lib tests (this session's seven new ones included — two carrier retirement, four L3 drain/retirement, the stale drain answer), all eleven test binaries, `integration_test` 24 of 24 |
+| `just check` | **green** on this tree — the whole chain, pre-commit and pre-push: 482 lib tests (the five rule tests now build their switches as a value), all eleven test binaries, `integration_test` 24 of 24, clippy three times, ruff 0.17.7 and pyright clean, bench selfcheck 1 177 checks |
 | `just tag-check` | **fails one line only, by design**: the record was measured on the withdrawn line, which this history does not contain, so the review refuses the tag until the sweep is re-run on the release commit. The notes are folded (`[Unreleased]` empty, one dated section), the working tree is clean, and **no `v1.0.0` tag exists** (§4.556) |
 | `just interop` | **3 of 3** on this tree (archive §4.560) |
 | `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 131 files and compiles (archive §4.560) |

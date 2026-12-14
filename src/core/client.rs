@@ -58,7 +58,7 @@ use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
 #[cfg(feature = "multiplex")]
 use crate::transport::multiplex::{
-    ClientTunnel, Dialer, PoolLane, StreamLease, TunnelPool, as_lane,
+    ClientTunnel, Dialer, PoolLane, PoolOptions, StreamLease, TunnelPool, as_lane,
 };
 
 use crate::common::constants::{
@@ -2762,7 +2762,7 @@ async fn establish_tunnels(
         Some(dialer),
         preferred,
         pins,
-        Some(Arc::clone(choice)),
+        PoolOptions::from_env().with_carrier_choice(Some(Arc::clone(choice))),
     )))
 }
 
