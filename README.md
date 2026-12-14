@@ -87,67 +87,76 @@ settings, and the two numbers worth measuring on your own path:
 
 ### The v1.0.0 run
 
-The harness drives every tool through the same workload and changes the path
-in place between stages, so it never rebuilds a session. This is the v1.0.0
-sweep run on **2026-12-11** on one host, with the v1.0.0 binary's defaults:
-the `mhd` carrier forwards over a pool of four UDP lanes that each carry their
-own streams, the control channel and every record are sealed with AES-256-GCM,
-and the pool places a service's **new** streams on the carrier that service's
-traffic suited. The reference tools are frp 0.72.0, rathole 0.5.0 and nps 0.26.10.
-One round, no A/A twin, so the tables report per-cell facts only — whether a cell
-met the SLO, a capacity result, a half-close result or a reading's side of a
-declared threshold — not a speed difference between arms. The comparability rule
-is in [Benchmarks](./docs/benchmarks.md#comparability).
+Single host, `visitor -> server -> client -> backend`, all four hops on one
+machine, measured through the tunnel: the probes dial each tool's exposed port,
+never the backend it forwards to. One sweep on **2026-12-14** with the v1.0.0
+binary's defaults (the `mhd` carrier over a pool of four UDP lanes that each
+carry their own streams, the control channel and every record sealed with
+AES-256-GCM, and a service's new streams placed on the carrier its traffic
+suits) beside frp 0.72.1, rathole 0.5.0 and nps 0.26.10. One round, no A/A twin,
+so every row is a per-cell reading rather than a speed difference between arms;
+the comparability rule is in [Benchmarks](./docs/benchmarks.md#comparability).
 
 The record is `benches/records/results-bench-v1.0.0.json`: revision
-`v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, and 170
-measured triples. `just bench gate` reports **PASS** without a baseline; it is the
-next baseline.
+`v0.11.2-17-g85a83c8`, clean tree, fingerprint `9e0c642f6b29cf1e`, and 172
+measured triples. `just bench gate` reports **PASS** without a baseline; this
+record is the next baseline.
 
 ![molehill and the peers over the stage schedule](assets/bench-v1.0.0-timeline.png)
 
-The same run as small multiples — one panel per stage, a lollipop per tool:
+The same run as small multiples, one panel per stage, a lollipop per tool:
 
 ![Interactive RTT per stage, per tool](assets/bench-v1.0.0-stages.png)
 
-**Interactive stream RTT p99, per stage, on the visitor leg** (ms). The degraded
-stages are shaped — the harness installed the queue or the delay that dominates
-it — so no winner is marked in those columns; `clean` and `clean#2` are unshaped.
-Sample counts and the full reading rules:
+**Interactive stream RTT p99, per stage, on the visitor leg** (ms). Every
+degraded stage is shaped, so no winner is marked in those columns; `clean` and
+`clean#2` are unshaped. Sample counts and the full reading rules:
 [Benchmarks](./docs/benchmarks.md#how-to-read-a-cell).
 
 | tool | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean (repeat) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| molehill (L4) | 1.883 | 401.716 | 1074.336 | 1062.959 | 2431.983 | 427.817 | 197.101 | 2929.365 | 1212.338 | 106.398 | 1.941 |
-| molehill (L3) | 1.818 | 401.632 | 1069.053 | 1062.216 | 2457.919 | 428.957 | 200.187 | 3118.864 | 1199.821 | 107.109 | 3.380 |
-| frp | 1.912 | 401.637 | 1065.857 | 1063.259 | 2059.066 | 426.701 | 199.735 | 4407.141 | 1219.393 | 104.806 | 27.227 |
-| rathole | 2.300 | 401.445 | 1061.913 | 1058.809 | 1456.948 | 429.522 | 195.474 | 3428.531 | 1218.099 | 107.078 | 1.949 |
-| nps | 49.028 | 483.529 | 1066.968 | 1064.176 | 1643.114 | 432.181 | 198.494 | 3911.494 | 1198.910 | 161.510 | 201.208 |
+| molehill (L4) | 1.934 | 401.868 | 1053.948 | 1073.876 | 1654.997 | 426.805 | 197.491 | 3394.796 | 1187.981 | 108.630 | 2.344 |
+| molehill (L3) | 1.471 | 401.625 | 1067.928 | 1069.747 | 1452.347 | 431.683 | 216.660 | 3941.060 | 1187.176 | 107.265 | 3.619 |
+| frp | 1.641 | 401.593 | 1081.027 | 1057.870 | 2057.953 | 431.862 | 197.748 | 2904.542 | 1210.611 | 106.422 | 17.247 |
+| rathole | 2.228 | 401.855 | 1059.825 | 1073.694 | 2441.820 | 436.156 | 197.902 | 3398.791 | 1212.432 | 106.033 | 2.633 |
+| nps | 200.776 | 414.278 | 1069.295 | 1067.902 | 2122.145 | 429.066 | 197.086 | 3424.376 | 1220.308 | 115.860 | 101.394 |
 
-On the visitor leg, `clean` / `clean#2` p99 reads 1.9 / 1.9 ms for
-`molehill (L4)` and 1.8 / 3.4 ms for `molehill (L3)`.
+**Against v0.11.2.** The previous tag published the same unshaped and shaped
+visitor-leg cells, measured with the model it had then on a shorter schedule and
+with no tool-free arm. Both are tag positions, so the two sets can be read side by
+side. Read the difference as the release's direction; the gate never compares
+across models. On the cells they
+share, `molehill` (L4) reads **12.645 Gbit/s** at `clean` against 8.641,
+**14.929** at `clean#2` against 7.066, and **12.547** at `loss1` against 6.950;
+`jitter` goes from 0.019 to **13.714 Gbit/s**, and p99 at `clean` from 30.797 ms
+to **1.934**; the capacity ramp holds 8 of 8 streams at 14.936 Gbit/s where
+v0.11.2 held 8 of 8 at 8.696. `rtt100`, `rate20` and `rate100` read the same in
+both runs, because the harness's own shaper bounds those cells and the proxy has
+nothing left to show in them.
 
-The **tunnel leg** is the second half of the schedule — the hop the tool owns,
-where its own carrier lives. At `loss1@tunnel`, p99 reads 69.9 ms for
-`molehill (L4)`, 61.7 ms for `molehill (L3)` and 1 060.1 ms for the tool-free
-control. At `udp_blocked@tunnel`, the two product arms read 1.7 ms and 3.4 ms,
-respectively. Full tunnel-leg table:
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-11-this-model).
+**Against the peers.** The reference tools are L4 forwarders, so `molehill` (L4)
+is the arm compared; `l3` is this project's second architecture and has no peer
+with a TUN path, which is why it sits in the tables beside `molehill` instead of
+in the comparison. On the unshaped visitor leg `molehill` reads 1.934 ms p99
+against 1.641 for frp, 2.228 for rathole and 200.776 for nps, and carries
+12.645 Gbit/s of bulk against 6.102, 27.366 and 0.134. On the tunnel leg, where
+each tool's own carrier lives, `loss1@tunnel` reads 65.718 ms for `molehill`,
+104.605 for frp, 258.502 for rathole and 289.673 for nps; at `udp_blocked@tunnel`
+it reads 1.711 ms against 10.373, 3.145 and 15.679. Per carried Gbit,
+`molehill` spends 0.518 CPU-seconds against 0.555 for frp, 0.289 for rathole and
+4.161 for nps.
 
-The published p99 tables here and in
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-11-this-model)
-report interactive RTT only; the timeline chart also shows bulk throughput.
-The capacity ramp sustains **8 of 8 streams** for the control, `molehill` (both
-architectures), rathole and nps, and **3 of 8** for frp. The half-close cell
-returns **65 536 bytes** for the control, `molehill` (both architectures) and
-rathole, and **0 bytes** for frp and nps.
+The capacity ramp sustains **8 of 8** streams for the control arm, `molehill`
+(both architectures) and rathole, **7 of 8** for frp and **5 of 8** for nps. The
+half-close cell returns **65 536 bytes** for the control arm, `molehill` (both
+architectures) and rathole, and **0 bytes** for frp and nps. nps carried nothing
+at `loss5@tunnel` and `rate100_shallow@tunnel` (its tunnel reset on both the
+first attempt and the retry); the record keeps those two cells as `-` with the
+instrument's reason, and `just bench gate` reports them as peer findings.
 
-
-**How to read the arms.** `molehill (L3)` is this project's second architecture,
-not a fifth tool: its comparison is `molehill (L4)` and the tool-free control
-arm. These are one host's v1.0.0 readings; only same-schema, same-method,
-same-host runs compare directly. The stage schedule, the run's own noise floor,
-the capacity ramp, the drift and cost panels, and how to reproduce a run are in
+These are one host's v1.0.0 readings: only same-schema, same-method, same-host
+runs compare directly. The stage schedule, the run's own noise floor, the drift
+and cost panels, and how to reproduce a run are in
 [Benchmarks](./docs/benchmarks.md).
 
 A deployment that wants the data plane unencrypted sets

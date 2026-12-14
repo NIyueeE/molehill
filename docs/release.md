@@ -91,13 +91,14 @@ The ritual produces three artifacts and one verdict: the results file
 refreshed README benchmark numbers, and `just bench gate`'s verdict on the run
 (plus its comparison against the previous tag when a baseline is given).
 
-The sweep uses one profile of the benchmark model, so the staged schedule and
-the load ramp travel in the same artifact: `--profile sweep` runs the `timeline`
-and `capacity` scenarios over the arms the profile names (`molehill`, `frp`,
-`rathole`, `nps`). They are two instruments and never cross-check each other —
-the schedule answers what happens as the path changes over time, the ramp
-answers where the ceiling is — and every cell records the scenario and stage it
-came from, so the gate compares like with like.
+The sweep uses one profile of the benchmark model, so the staged schedule, the
+load ramp and the half-close cell travel in the same artifact: `--profile sweep`
+runs the `timeline`, `capacity` and `half-close` scenarios over the six arms the
+profile names (the tool-free control first, then `molehill`, `l3`, frp, rathole
+and nps). The schedule and the ramp are two instruments and never cross-check
+each other — the schedule answers what happens as the path changes over time,
+the ramp answers where the ceiling is — and every cell records the scenario and
+stage it came from, so the gate compares like with like.
 
 Peers are frp, rathole (upstream) and nps, each fetched as the **latest GitHub
 release** binary, never built from source, with the resolved versions recorded

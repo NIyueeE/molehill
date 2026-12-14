@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-13
+## [1.0.0] - 2026-12-14
 
 ### Added
 
@@ -200,6 +200,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a hundred-millisecond threshold.
 
 ### Changed
+
+- **The published benchmark record is re-measured on this line and becomes
+  the next baseline.** The bench model changed during the 1.0.0 line, so the
+  record the previous line published is not comparable with this build by
+  construction and the gate runs without a baseline: coverage, the endpoint
+  invariant, the clean-stage SLO, the wedge and drift axes and the capacity ramp
+  still judge the run, and only the regression half has nothing to compare
+  against. `benches/records/results-bench-v1.0.0.json` is 172 measured triples at
+  fingerprint `9e0c642f6b29cf1e`, six arms, one round: `molehill` and `l3` carried
+  every declared cell, and the two peer cells that carried nothing (nps at
+  `loss5@tunnel` and `rate100_shallow@tunnel`) are recorded with the
+  instrument's reason. Against `v0.11.2`, whose sweep used the previous model on
+  a shorter schedule, the cells both runs share read 12.645 Gbit/s at `clean`
+  against 8.641 and 1.934 ms p99 against 30.797
+  ([Benchmarks](docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-14-this-model)).
 
 - The bench's gate refuses a record there is nothing to judge. A file that names
   another model or schema, records an error, was cut short, holds no samples, or
