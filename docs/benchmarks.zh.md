@@ -92,8 +92,11 @@ frp 0.50.0 起在 `frpc`–`frps` 连接上启用 TLS**([frp 客户端配
 部署类(见下文)。`expected_cells` 从**同一个**日程推导出这份清单,而 `just bench gate`
 会拒绝缺少已声明格子的记录,因此发布产物的覆盖率不会悄悄缩水。
 
-**改 bench 是一次 revision。** `bench/src/bench/` 下任何改动都会移动方法
-指纹,因此它使这之前的所有记录失效。所以一次改动必须同时带上:(1) `CHANGELOG.md` 里
+**改 bench 是一次 revision。** 引擎跑的每个模块——模型、分析、runner、拓扑、workload、
+仪器、适配器与探针——都在方法指纹里,因此改动其中任何一个都会使这之前的所有记录失效。
+命令行、绘图、路径辅助、模型自检与操作 harness 被声明在指纹之外;默认是*哈希内*,
+新加的方法模块无法漏出去,而 `just bench-selfcheck` 会让既未哈希、也未声明的模块失败。
+所以一次改动必须同时带上:(1) `CHANGELOG.md` 里
 的理由;(2) 重基线——新方法下的下一份记录成为基线,`just bench gate` 不带 `--baseline`
 跑;(3) 本页与落地页基准小节里受影响的表在同一 commit 里更新;(4) `HANDOFF.md` 记下
 动了什么、代价是什么。"加个场景看看"不是 revision:先用诊断形态量它,只有能分开臂、
@@ -1047,7 +1050,7 @@ staged 格子的绝对吞吐不够稳定,不能给旧的包大小结果定价。
 路径缺的只是声明:`IFF_VNET_HDR` 加 `TUNSETOFFLOAD`。实测:同样 3.85 GB 的 bulk TCP,
 无声明时以 576 071 次 1500 字节读抵达,有声明时以 59 160 次平均 65 212 字节的读抵达。
 该修复已进入出厂二进制;探针在
-[`bench/src/bench/utils/l3/tcp_tso_census.py`](../bench/src/bench/utils/l3/tcp_tso_census.py),
+[`bench/src/bench/harnesses/l3/tcp_tso_census.py`](../bench/src/bench/harnesses/l3/tcp_tso_census.py),
 下文「剩下的是逐包系统调用成本」一段已按此改写。
 
 ### carrier 这一维现在是路径条件
@@ -1337,8 +1340,8 @@ carrier 之间选择:一种跑起来之后胜过 TCP,另一种在运行的第一
 ## 透明 L3 的线上开销问题(验收 harness)
 
 L3 客户端承载的是整个 IP 包,所以"线上有多少是首部、其中又有多少能被压缩拿掉"
-这个问题有它自己的仪器:`bench/src/bench/utils/l3/run.sh` 在每个臂前后,于各自命名空间内
-采样 `/proc/net/dev`;`bench/src/bench/utils/l3/wire_report.py` 把差值换算成承载包的大小
+这个问题有它自己的仪器:`bench/src/bench/harnesses/l3/run.sh` 在每个臂前后,于各自命名空间内
+采样 `/proc/net/dev`;`bench/src/bench/harnesses/l3/wire_report.py` 把差值换算成承载包的大小
 与一个上限。两个接口是关键——客户端拨向服务端的那对 veth(隧道的线上流量,双向,
 包含载体自己的 TCP/IP 首部)与两个 TUN 设备(L3 路径真正承载的包)。分母每次都写明:
 **wire** 是 veth 的字节数,即链路真实成本;**carried** 是这些包加上本协议 2 字节的
@@ -1405,7 +1408,7 @@ bulk 臂期间做 `perf` 采样:**84% 的 CPU 在内核**,molehill 占 10%,libc 
   下文 8000 字节 MTU 这个运维杠杆买到的东西,只是这次由二进制自己拿到,而不依赖部署。本内核
   上 UDP GSO 即便有声明也在读端之前分段(UDP offload 在这里只有发送侧),所以收益是 TCP 形状
   的;探针在
-  [`bench/src/bench/utils/l3/tcp_tso_census.py`](../bench/src/bench/utils/l3/tcp_tso_census.py),
+  [`bench/src/bench/harnesses/l3/tcp_tso_census.py`](../bench/src/bench/harnesses/l3/tcp_tso_census.py),
   同一版本的线格式长度前缀改为 `u32`,让整个超级帧装进
   一帧。
 - **TUN MTU(运维设置):** 同样的字节用 8000 字节的包而不是 1400,实测吞吐 1.8 倍、每字节
@@ -1426,7 +1429,7 @@ materiality 10%、符号一致 1.0,并且越过本轮 A/A 地板)。同样比较
 所以 `just bench run --arms l3-budget10,l3-budget10-nolend --condition rtt100
 --condition-leg tunnel` 就是全部实验;完整记录在 `HANDOFF-archive.md`。
 
-**给多路复用开销做归因。** 上面 L4 各行说明多路复用要花多少(池上单条流大约只有独占连接的一半吞吐,而每字节 CPU 约为两倍);这些 CPU 去了哪里,由 `bench/src/bench/utils/mux/gap_profile.sh` 回答:它用 `perf` 在一条 iperf3 流穿过一条隧道时同时采样两端守护进程,并按守护进程打印最热的符号。本机上的形态是:**约 35% 在内核、约 15% 在 libc 的内存例程、mux 自己的 Rust 代码每个符号只有几个百分点**——每个叶子都很小,总量落在「每字节要拷贝几次、要几次系统调用」上,而不是某个热点函数。这与下文 TUN 路径得到的结论一致,也正是候选方案都是结构性的原因(一个包被拷贝几次、一次成帧写入多大),而不是去优化某个函数。
+**给多路复用开销做归因。** 上面 L4 各行说明多路复用要花多少(池上单条流大约只有独占连接的一半吞吐,而每字节 CPU 约为两倍);这些 CPU 去了哪里,由 `bench/src/bench/harnesses/mux/gap_profile.sh` 回答:它用 `perf` 在一条 iperf3 流穿过一条隧道时同时采样两端守护进程,并按守护进程打印最热的符号。本机上的形态是:**约 35% 在内核、约 15% 在 libc 的内存例程、mux 自己的 Rust 代码每个符号只有几个百分点**——每个叶子都很小,总量落在「每字节要拷贝几次、要几次系统调用」上,而不是某个热点函数。这与下文 TUN 路径得到的结论一致,也正是候选方案都是结构性的原因(一个包被拷贝几次、一次成帧写入多大),而不是去优化某个函数。
 
 **方法说明:bulk 臂曾经测的是一次死锁。** 它先发一整块再读回显,超过缓冲就必然卡死
 ——访客等回显,回显等访客读——其中 20 MB 与 100 MB 的两次运行被当成吞吐报了出去,而
@@ -1449,14 +1452,14 @@ materiality 10%、符号一致 1.0,并且越过本轮 A/A 地板)。同样比较
 ## UDP 队列问题(仅 molehill 的诊断)
 
 UDP 服务的数据报上限是**服务**的属性,不是阶段日程的属性,所以它有专门的仪器:
-`bench/src/bench/utils/udp_stress.py` 启动真实的一对进程(`max_udp_workers` 可配),用**限速或
+`bench/src/bench/harnesses/udp_stress.py` 启动真实的一对进程(`max_udp_workers` 可配),用**限速或
 全速**的访客打它,并在每一步前后读取服务端的 `MOLEHILL_UDP_STATS` 行;最后一步是
 对照——同样的访客**直接打 sink**。没有这个对照,慢 sink 和慢隧道从计数器上看是
 一样的。同一主机、1400 字节数据报实测:单个访客从不丢包(它自己的 socket 缓冲把它
 限在约 29.8k 数据报/秒),多访客把池打到约 1 Gbit/s 饱和,与 `max_udp_workers`(1/2/4 分别
 1.14/1.00/0.98)和访客数都无关,扩散保持均匀,而丢弃量与该上限之上的超出部分相差
 0.07% 以内。用户需要的数字在配置页 `max_udp_workers` 旁边。背后的探针是
-`bench/src/bench/utils/udp_stress.py`;用同样的方式运行,就能在自己的主机上复现这个上限。
+`bench/src/bench/harnesses/udp_stress.py`;用同样的方式运行,就能在自己的主机上复现这个上限。
 
 ## 可比性
 - **同模型、同方法、同主机。** 每份结果文件都记录指纹、主机身份与两个校准探针;

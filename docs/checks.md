@@ -225,7 +225,7 @@ path with a real server and a real client as subprocesses, one of them the
 *released asset* — a binary built from today's tree cannot test yesterday's
 protocol.
 
-`bench/src/bench/utils/interop.py` (run as `just bench interop`) downloads the
+`bench/src/bench/harnesses/interop.py` (run as `just bench interop`) downloads the
 newest release (asset for this host, cached under `~/tmp/interop`;
 `MOLEHILL_OLD_TAG=vX.Y.Z` skips the release listing), prints
 `MOLEHILL_OLD_BIN=…`, and the recipe hands that to
@@ -245,14 +245,14 @@ what it did not check.
 ### Transparent-L3 acceptance (`just l3-accept`)
 
 `just l3-accept` runs `just bench l3`, which runs
-`bench/src/bench/utils/l3/run.sh`: three network namespaces, a real `molehill`
+`bench/src/bench/harnesses/l3/run.sh`: three network namespaces, a real `molehill`
 server and client, and a visitor whose connection is owned by the **client**
 namespace — the server routes the packets into its TUN while holding no socket
 and no conntrack entry for the flow, and the backend sees the visitor's real
 address.
 
 It also measures: each arm is bracketed by `/proc/net/dev` samples inside the
-namespaces, and `bench/src/bench/utils/l3/wire_report.py` turns them into carried
+namespaces, and `bench/src/bench/harnesses/l3/wire_report.py` turns them into carried
 packet sizes and the ceiling a header compressor could reach. The method and the
 numbers it produced belong to [benchmarks.md](benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness);
 its verdict was that compression is not worth building.
@@ -276,7 +276,7 @@ macOS/Windows peer uses. That is the gate for the mixed-format path; the
 default run covers the Linux↔Linux `Vnet` path.
 
 `sudo -n just l3-accept-ipv6` runs the focused IPv6 acceptance
-(`bench/src/bench/utils/l3/run_ipv6.sh`): a visitor on an IPv6 path reaches a
+(`bench/src/bench/harnesses/l3/run_ipv6.sh`): a visitor on an IPv6 path reaches a
 client-owned `/128` through the tunnel, the backend sees the visitor's IPv6
 address, the server holds no socket for the flow, and a 60 KiB stream
 round-trips byte-exactly. Add `MOLEHILL_L3_WIRE=ip` for the same run on the
@@ -311,7 +311,7 @@ One of its commands is in the check chain, and the rest are measurements:
 | `just bench report` / `just bench compare` / `just bench gate` | no | render a stored run; A/B two of them (or refuse); gate a release run |
 | `just bench plot` | no | the charts and markdown tables of a results file |
 | `just bench peers fetch` | no | fetch the peer tools' release binaries into `~/tmp/bench-peers` (override with `--peer-dir`) |
-| `just bench interop`, `just bench udp-stress`, `just bench l3`, `just bench l3-census`, `just bench mux`, `just bench phases`, `just bench observe` | no | the supporting instruments in `bench/src/bench/utils/`: `phases` turns the carrier's own meters into a per-phase budget, `observe` samples a process set's resident set over time |
+| `just bench interop`, `just bench udp-stress`, `just bench l3`, `just bench l3-census`, `just bench mux`, `just bench phases`, `just bench observe` | no | the supporting instruments in `bench/src/bench/harnesses/`: `phases` turns the carrier's own meters into a per-phase budget, `observe` samples a process set's resident set over time |
 
 The model asserts nothing about the tool and gates nothing in CI: it produces
 numbers and verdicts, and the gate decides whether a *release* run may be

@@ -14,8 +14,8 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parents[1]
 #: The molehill checkout the model measures.
 REPO_ROOT = PROJECT_ROOT.parent
-#: The non-model utilities that ship with the project.
-UTILS_DIR = PACKAGE_DIR / "utils"
+#: The operator harnesses that ship with the project (bench/harnesses).
+HARNESS_DIR = PACKAGE_DIR / "harnesses"
 #: The binary a run measures unless `--binary` names another build.
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "molehill"
 

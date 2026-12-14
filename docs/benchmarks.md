@@ -116,9 +116,13 @@ eighteen stages over every deployment class the product is meant to survive
 runs, and `just bench gate` refuses a record that is missing a declared cell, so
 a release artifact cannot silently lose coverage.
 
-**A change to the bench is a revision.** Anything under
-`bench/src/bench/` moves the method fingerprint, so it invalidates every record
-measured before it. Therefore: a change lands with (1) the reason in
+**A change to the bench is a revision.** Every module the engine runs — the
+model, the analysis, the runner, the topology, the workloads, the instruments,
+the adapters and the probes — is covered by the method fingerprint, so a change
+to one invalidates every record measured before it. The command line, the
+plotter, the path helpers, the model's own checks and the operator harnesses are
+declared outside it, the default is *hashed* so a new method module cannot slip
+out, and `just bench-selfcheck` fails a module that is neither. Therefore: a change lands with (1) the reason in
 `CHANGELOG.md`, (2) a re-baseline — the next record measured under the new method
 becomes the baseline and `just bench gate` is run without `--baseline`, (3) the
 affected tables in this page and the landing page's benchmark section updated in
@@ -1347,7 +1351,7 @@ virtio-net header, relayed whole, `NEEDS_CSUM` intact). What the path lacked
 was the declaration: `IFF_VNET_HDR` plus `TUNSETOFFLOAD`. Measured: 3.85 GB of
 bulk TCP arrived as 576 071 reads of 1 500 bytes without it and 59 160 reads
 averaging 65 212 bytes with it. That fix is in the shipping binary; the probe
-is [`bench/src/bench/utils/l3/tcp_tso_census.py`](../bench/src/bench/utils/l3/tcp_tso_census.py),
+is [`bench/src/bench/harnesses/l3/tcp_tso_census.py`](../bench/src/bench/harnesses/l3/tcp_tso_census.py),
 and "What is left is per-packet syscall cost" below now reads differently.
 
 ### The carrier axis is a path condition now
@@ -1779,8 +1783,8 @@ trade.
 
 An L3 client carries whole IP packets, so the question "how much of the wire is
 header, and how much of *that* could a compressor take?" has its own instrument:
-`bench/src/bench/utils/l3/run.sh` samples `/proc/net/dev` inside its namespaces around
-each arm, and `bench/src/bench/utils/l3/wire_report.py` turns the difference into
+`bench/src/bench/harnesses/l3/run.sh` samples `/proc/net/dev` inside its namespaces around
+each arm, and `bench/src/bench/harnesses/l3/wire_report.py` turns the difference into
 carried packet sizes and a ceiling. Two interfaces matter — the veth the client
 dials the server on (the tunnel's wire, both directions, including the carrier's
 own TCP/IP headers) and the two TUN devices (the packets the L3 path actually
@@ -1869,7 +1873,7 @@ userspace hotspot exists to fix — a synchronous data path would chase the
   by the binary instead of the deployment. UDP GSO segments before the reader
   on this kernel even with the declaration (UDP offload is TX-only here), so
   the win is TCP-shaped; the probe is
-  [`bench/src/bench/utils/l3/tcp_tso_census.py`](../bench/src/bench/utils/l3/tcp_tso_census.py),
+  [`bench/src/bench/harnesses/l3/tcp_tso_census.py`](../bench/src/bench/harnesses/l3/tcp_tso_census.py),
   and the
   wire's length prefix moved to `u32` the same release so a whole super-frame
   fits one frame.
@@ -1902,7 +1906,7 @@ same binary with `[transparent.data].lend = false`), so
 **Attributing the multiplexing overhead.** The L4 rows above say what
 multiplexing costs (a single flow on a pinned pool carries about half what a
 connection of its own does, at roughly twice the CPU per byte); where that CPU
-goes is `bench/src/bench/utils/mux/gap_profile.sh`, which samples both daemons with
+goes is `bench/src/bench/harnesses/mux/gap_profile.sh`, which samples both daemons with
 `perf` while one iperf3 flow crosses one tunnel and prints the top symbols per
 daemon. The shape it reports on this host: **~35 % kernel, ~15 % libc's memory
 routines, and the mux's own Rust code a few percent per symbol** — every leaf is
@@ -1939,7 +1943,7 @@ while the claim keeps serving on the rest).
 ## The UDP queue question (a molehill-only diagnostic)
 
 A UDP service's datagram ceiling is a property of the *service*, not of the
-stage schedule, so it has its own instrument: `bench/src/bench/utils/udp_stress.py`
+stage schedule, so it has its own instrument: `bench/src/bench/harnesses/udp_stress.py`
 starts a real pair with a configurable `max_udp_workers`, blasts paced or flat-out
 visitors at it, reads the server's `MOLEHILL_UDP_STATS` line around each step,
 and ends with a control step that blasts the same visitors **straight at the
@@ -1950,7 +1954,7 @@ saturate the pool at ~1 Gbit/s regardless of `max_udp_workers` (1.14 / 1.00 / 0.
 1 / 2 / 4) or visitor count, the spread stays even, and the drops equal the
 excess over that ceiling to within 0.07 %. The number a user needs is on the
 configuration page beside `max_udp_workers`. The probe behind it is
-`bench/src/bench/utils/udp_stress.py`; run it the same way to reproduce the ceiling on
+`bench/src/bench/harnesses/udp_stress.py`; run it the same way to reproduce the ceiling on
 your own host.
 
 ## Comparability

@@ -37,8 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench import instruments as inst
-from bench import iperf, model, paths, topology
-from bench.utils import pressure
+from bench import iperf, model, paths, pressure, topology
 
 HERE = Path(__file__).resolve().parent
 RR_PROBE = HERE / "probes" / "rr.py"

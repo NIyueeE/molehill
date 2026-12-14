@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bench.utils import pressure
+from bench import pressure
 
 
 def _signal_name(rc: int | None) -> str | None:

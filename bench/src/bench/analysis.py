@@ -1796,18 +1796,16 @@ def _record_shape(results: dict, lines: list) -> list:
     The record also has to be what it claims: a file that names a profile but
     measured a different arm set describes a run nobody can reproduce.
     """
-    from bench import runner  # noqa: PLC0415 - the runner imports this module
-
     meta = results.get("meta") or {}
     failures: list = []
     if meta.get("model") != "bench":
         failures.append(
             f"record: not a bench record (meta.model is {meta.get('model')!r})"
         )
-    if meta.get("schema") != runner.SCHEMA:
+    if meta.get("schema") != model.SCHEMA:
         failures.append(
             f"record: schema {meta.get('schema')!r} is not this engine's "
-            f"({runner.SCHEMA}); re-run it rather than judging it"
+            f"({model.SCHEMA}); re-run it rather than judging it"
         )
     if meta.get("error"):
         failures.append(f"record: the run did not finish ({meta['error']})")

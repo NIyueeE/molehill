@@ -13,7 +13,7 @@ gate**: it is not part of `just bench selfcheck`, the pre-commit chain or the
 release ritual. It exists so that a future round asking "is the load generator
 the stall?" can answer with a run instead of an inference::
 
-    uv run --project bench --locked python src/bench/utils/echo_check.py
+    uv run --project bench --locked python src/bench/harnesses/echo_check.py
 
 Three questions, in the order a stalled transfer raises them:
 

@@ -4,7 +4,7 @@ Adds to [../AGENTS.md](../AGENTS.md); where they disagree, the root file wins.
 The binding rules are AGENTS.md §10 and [docs/benchmarks.md](../docs/benchmarks.md).
 
 What is here: the uv project (`src/bench/`: model, runner, probes, adapters,
-instruments), `transport_harness/` (a workspace member that links this crate
+instruments, harnesses), `transport_harness/` (a workspace member that links this crate
 to price the engine), `benches/records/` (the published evidence — never a
 scratch area), and `uv.lock`.
 
@@ -19,8 +19,10 @@ The rules that bite:
   binary, with the run's method fingerprint written before its first sample.
 - **A peer is an adapter plus a `PEERS` row** in `src/bench/targets/`, never
   a runner branch.
-- **The engine hash** covers the method modules, the adapters and the probes;
-  changing one invalidates comparability, which is the point.
+- **The engine hash** covers everything the engine runs; `runner.py` declares
+  the exceptions (`cli.py`, `plot.py`, `paths.py`, `selfcheck.py`, `harnesses/`)
+  and hashes the rest, so a new method module cannot slip out of it. Changing a
+  hashed module invalidates comparability, which is the point.
 - The python gates (`just py-lint`, `just py-typecheck`; config in
   `pyproject.toml`) run in the commit chain, and they cover `tools/` too.
 

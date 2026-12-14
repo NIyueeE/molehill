@@ -12,9 +12,13 @@ victim is always the instrument, never the path under test (`HANDOFF.md`
 So the hygiene lives here, once, and both callers use it: the runner drops the
 cache before an arm and the staged workload before a stage. It is **not a
 measurement knob** — the topology, the tool and the schedule are untouched, and
-the drop is a no-op wherever it cannot run (a non-root bench). It is
-deliberately outside `_METHOD_MODULES`: what a run measures is unchanged, which
-is why this module does not move the fingerprint.
+the drop is a no-op wherever it cannot run (a non-root bench).
+
+It is part of the fingerprint anyway. A guard that runs *inside* a campaign can
+move a sample, and the engine hash's safe direction is to over-invalidate: this
+module sat in `utils/`, declared outside the method as a diagnostic, and that
+stopped being true the moment the engine called it — so it sits beside its
+callers now, where the hash sees it.
 
 Under `/sys/fs/cgroup` directly because the container's own group is the one
 that matters; a cgroup v2 mount that is not at the root is read from

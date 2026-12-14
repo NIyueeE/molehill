@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The bench model's vocabulary: metrics, arms, scenarios, profiles.
+"""The bench model's vocabulary: metrics, arms, scenarios, profiles, and the
+results file they are written to.
 
 This module is the standard, written down once. Everything else in
 `bench/src/bench/` executes it, and nothing may add a metric, an arm or a
@@ -27,6 +28,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
+
+# --------------------------------------------------------------------------
+# The results file
+# --------------------------------------------------------------------------
+#: The results file's schema version. It changes when the *shape* of a file
+#: changes — the analysis version (`method.analysis_version`) covers the
+#: statistics instead, and the fingerprint covers the meaning. A reader refuses
+#: a file written under another number rather than guessing at its keys.
+SCHEMA = 3
 
 # --------------------------------------------------------------------------
 # Metrics

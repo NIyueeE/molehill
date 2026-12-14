@@ -41,34 +41,30 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from bench import analysis, hostinfo, model, paths, topology, workloads
+from bench import analysis, hostinfo, model, paths, pressure, topology, workloads
 from bench import instruments as inst
 from bench.targets import adapter_for, peer_version
 from bench.targets.base import DeploymentContext, Ports
-from bench.utils import pressure
 
-#: The results file's schema version. It changes when the *shape* of a file
-#: changes — the analysis version (`method.analysis_version`) covers the
-#: statistics instead, and the fingerprint covers the meaning.
-SCHEMA = 3
 HERE = Path(__file__).resolve().parent
 
-#: The modules that decide what a number means. `engine_hash` covers exactly
-#: these: a change to the launch/configuration path (`targets/`) or a probe's
-#: measurement (`probes/`) is a method change; a change to the CLI, the
-#: plotter, the path helpers or a diagnostic utility is not. `githooks/pre-tag`
-#: stays conservative and watches the whole package.
-_METHOD_MODULES = (
-    "model.py",
-    "analysis.py",
-    "runner.py",
-    "topology.py",
-    "workloads.py",
-    "instruments.py",
-    "iperf.py",
-    "hostinfo.py",
+#: What `engine_hash` leaves out of the fingerprint, and nothing else: the
+#: interface, the output surface, the path helpers, the self-check suite and the
+#: harnesses. Everything remaining in the package is hashed, because the opposite
+#: default — a list of method modules, which this was — fails *silently*: a new
+#: method module added at the top level would be invisible to the hash, so a
+#: method change could not invalidate comparability, which is the one thing the
+#: hash exists to do. Forgetting an entry here costs an over-hash instead: a
+#: record retired that need not have been, which is the safe direction and the
+#: one `githooks/pre-tag` already takes by watching the whole package.
+_NON_METHOD_MODULES = (
+    "__init__.py",
+    "cli.py",
+    "paths.py",
+    "plot.py",
+    "selfcheck.py",
 )
-_METHOD_DIRS = ("targets", "probes")
+_NON_METHOD_DIRS = ("harnesses",)
 
 
 class PreflightError(RuntimeError):
@@ -157,11 +153,28 @@ def preflight(
 
 
 def engine_paths() -> list[Path]:
-    """The files whose change is a method change, relative to the package."""
-    paths = [HERE / name for name in _METHOD_MODULES]
-    for directory in _METHOD_DIRS:
-        paths.extend((HERE / directory).rglob("*.py"))
-    return sorted(path.relative_to(HERE) for path in paths)
+    """The files whose change is a method change, relative to the package.
+
+    Everything the package holds minus `non_method_paths()`. `selfcheck`
+    asserts that the two sets cover the package and do not overlap, so a module
+    cannot land in neither.
+    """
+    excluded = set(non_method_paths())
+    return sorted(
+        path.relative_to(HERE)
+        for path in HERE.rglob("*.py")
+        if path.relative_to(HERE) not in excluded
+    )
+
+
+def non_method_paths() -> list[Path]:
+    """The files `engine_hash` leaves out, relative to the package."""
+    paths = [Path(name) for name in _NON_METHOD_MODULES]
+    for directory in _NON_METHOD_DIRS:
+        paths.extend(
+            path.relative_to(HERE) for path in (HERE / directory).rglob("*.py")
+        )
+    return sorted(paths)
 
 
 def engine_hash() -> str:
@@ -869,7 +882,7 @@ def build_results(camp: Campaign, pre: dict, provenance: dict, started: str) -> 
     return {
         "meta": {
             "model": "bench",
-            "schema": SCHEMA,
+            "schema": model.SCHEMA,
             "runner": "bench/src/bench/cli.py",
             "fingerprint": fingerprint(camp.method),
             "method": camp.method,
