@@ -38,9 +38,9 @@ up by number: find the section below and read the row's location.
 | [08-open-problems-4.7-4.102.md](HANDOFF-archive/08-open-problems-4.7-4.102.md) | 4316 | 95 | 4.7-4.102 | The open-problems record (archived 2026-11-21) (continued) |
 | [09-the-account-this-file-opened-with.md](HANDOFF-archive/09-the-account-this-file-opened-with.md) | 1415 | 0 | none | The account this file used to open with (archived 2026-11-21) |
 | [10-1.0.0-cycle-working-record.md](HANDOFF-archive/10-1.0.0-cycle-working-record.md) | 4047 | 11 | 4.535-4.545 | The 1.0.0 cycle's working record, and the numbered rounds §4.510-§4.534… |
-| [11-1.0.0-closed-exploration.md](HANDOFF-archive/11-1.0.0-closed-exploration.md) | 2598 | 21 | 4.546-4.562 | The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12) |
+| [11-1.0.0-closed-exploration.md](HANDOFF-archive/11-1.0.0-closed-exploration.md) | 2692 | 22 | 4.546-4.563 | The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12) |
 
-## Entries (405 numbered, 509 cited)
+## Entries (406 numbered, 510 cited)
 
 | Entry | Date | State | What it settles | Where |
 |---|---|---|---|---|
@@ -449,6 +449,7 @@ up by number: find the section below and read the row's location.
 | §4.560 | 2026-12-13 | agent round | The tree after the two fixes: what was verified, and why the scheduler was left alone | `11-1.0.0-closed-exploration.md:2233` |
 | §4.561 | 2026-12-13 | review round | The bench reviewed end to end: what could lose a sweep, what could fake a number, and w… | `11-1.0.0-closed-exploration.md:2286` |
 | §4.562 | 2026-12-13 | fixed | The fifth truncation: three rules that each called a cut stream finished | `11-1.0.0-closed-exploration.md:2415` |
+| §4.563 | 2026-12-14 | closed | The 1.0.0 tree lands on `main`, and one pre-tag round of tooling and bench internals | `11-1.0.0-closed-exploration.md:2600` |
 
 ## Cited without an entry heading (153)
 

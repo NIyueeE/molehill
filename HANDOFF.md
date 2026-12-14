@@ -1,82 +1,44 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-13, after the history rebuild).** 1.0.0 is not released, and its
-> work sits on `feat/v1.0.0`; there is no `v1.0.0` tag. The release was published on
-> 2026-12-12 and withdrawn the same day at the human's request: the tag, the GitHub
-> Release and the ten container versions are deleted, and crates.io never received
-> it (§4.556). Since the rebuild the branch is fourteen themed commits based on
-> it (§4.556). Since the rebuild the branch is nine themed commits based on
-> `v0.11.2`; the withdrawn line's history is kept in
-> `backup/v1.0.0-pre-squash-2026-12-13` and its `--all` bundle, and the rebuild is
-> the §8 sanctioned exception (explicitly requested, backed up first). `main` is
-> therefore not an ancestor: the merge is a force push to `main` by the human
-> (`--force-with-lease`; the ruleset admits a repository admin), PR #9 is
-> conflicting by construction, and the PR view runs no CI on this head. The `main`
-> push runs the full chain on the release commit. Merging and tagging are the
-> human's acts, and no agent re-creates the tag (§2).
+> **State (2026-12-14).** `main` carries the whole 1.0.0 tree, the tree is clean,
+> and **no `v1.0.0` tag exists**. The release was published on 2026-12-12 and
+> withdrawn the same day at the human's request — the tag, the GitHub Release and
+> ten container versions deleted, and crates.io never received it; §4.556 keeps the
+> two items still open on that rollback, and §4.563 is how the tree was rebuilt and
+> what has landed since. PR #9 reads **merged**: the rebuilt tree was force-pushed
+> to `main` (the §8 sanctioned history exception), and `feat/v1.0.0` stops one
+> commit behind it.
 >
-> Three truncations closed since the withdrawal, all of one shape: a stripe group
-> calling a cut stream finished. The ended group held its source half behind a
-> write that could not finish (§4.558); a receive direction ended with its
-> readers' frames still queued (§4.559); the carrier retired a stream whose reader
-> was still behind (§4.562, three rules). The L3 claim that answered nothing while
-> both ends read it as healthy is closed on two mechanisms, each with a test, plus
-> the bound both marks now carry (§4.552, §4.553). The field confirmation is still
-> owed, and "Open threads" below says how it is paid. Those records are in
-> [`HANDOFF-archive.md`](HANDOFF-archive.md) with their numbers unchanged, and
-> this page keeps the live questions.
+> **`main` is pushed and green.** Sixteen commits separate `v0.11.2` from this
+> tree: the release's nine, and seven themed ones that closed the round after it —
+> the archive index, the repo hygiene round, the UPX and pin step, the dependency
+> audit, the bench package's interior, the one `just` entry point, and this state
+> record (§4.563). CI and Docs are green on `ccaab87`. Nothing is released until a
+> tag.
 >
-> The last review round before the tag folded in: a pool's switches as one value,
-> so the crate's remaining test-side `unsafe` is two calls in
-> `tests/pool_test.rs` and nowhere else (see [docs/lint-policy.md](docs/lint-policy.md),
-> "Unsafe"); the configuration page's corrections against the parser, with the two
-> refusal messages that repeated the old advice; and two tool pins (ruff 0.17.7,
-> `taiki-e/install-action` v2.91.1) after the freshness audit found every product
-> dependency already at its latest release. The sweep's peer binaries are
-> fetched: frp 0.72.1, rathole 0.5.0, nps 0.26.10. The agent entry point is an orientation now — §0 of
-> `AGENTS.md` gives the reading order, the tools that answer questions about the
-> tree, and the tree in one screen — with local rules in `tests/`, `bench/` and
-> `githooks/` (the root links all three, and `check-docs` fails an unlinked one). The same pass repaired what the archive's move broke:
-> 33 relative links and three stale anchors in `docs/`, now caught by
-> `githooks/check-links` — which also refuses an anchor on the archive index, so
-> a record is cited by number or by part. `.gitattributes` states LF once (a CRLF
-> checkout would break the extension-less hooks), the two local build outputs
-> (`/img`, `/bench-charts`) are ignored, and `Cargo.toml` deliberately declares
-> no `rust-version`: the toolchain follows stable, and an MSRV would be a
-> second answer to the same question — the one that goes stale. The release's compressor moved to UPX
-> 5.3.1 with a stronger packed-binary check (`--version` plus `--genkey`, which
-> initialises ring/snow, instead of `--help`); the three cross-built arm legs
-> still cannot execute their artifacts on an x86 runner, so they remain
-> compression-verified only. Every action was already at its newest release —
-> `actions/checkout` v7.0.1, `upload-artifact` v7.0.2, `download-artifact`
-> v8.0.2, `rust-cache` v2.9.3, `setup-uv` v10.4.2, `install-action` v2.91.1,
-> `ghaction-upx` v4.1.0, the docker actions v7.4.0 / v4.8.0 / v4.4.1, and
-> `dtolnay/rust-toolchain` still on the same `stable` head — and `check-docs` now
-> refuses an action pinned to anything but a commit.
->
-> The tag needs one ritual first. The release notes are already folded:
+> **The tag needs one ritual first.** The release notes are folded:
 > `## [1.0.0] - 2026-12-13` is the one dated section, `[Unreleased]` is empty, and
-> the date moves with the day the tag is cut. `just tag-check` fails one line
-> only, because the record was measured on the withdrawn line — a revision this
-> history does not contain — so the sweep has to be re-run on the release commit
-> (about five hours, `docs/release.md` step 3), then `just bench gate`,
-> `just bench plot` and the README table. The rest of the checklist already
-> passes on this tree: `just check`, the whole matrix six times on the fixed code,
-> and `cargo publish --dry-run --locked`. Of the withdrawn release's rollback only
-> GHCR `:latest` is still missing, and the next real release restores it (§4.556).
+> the date moves with the day the tag is cut. `just tag-check` fails one line only,
+> because the benchmark record was measured on the withdrawn line — a revision this
+> history does not contain — and the bench refactor of §4.563 moved the method
+> fingerprint on top of that, so the record describes neither the current tree nor a
+> tree that can be rebuilt. The sweep is re-run on the commit the tag will name
+> (~5 h, `docs/release.md` step 3), then `just bench gate`, `just bench plot` and the
+> README table; the tag is the human's act (§2). Of the rollback only GHCR `:latest`
+> is still missing, and the next real release restores it (§4.556).
 >
 > Acceptance and the carrier trade are §4 C's record and
 > [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
-> kill switch, the same build pinned to the kernel carrier, and the acceptance
-> run, each with its measured floor beside it. `just bench report` prints every
-> one of them from the record.
+> kill switch, the same build pinned to the kernel carrier, and the acceptance run,
+> each with its measured floor beside it. `just bench report` prints every one of
+> them from the record.
 
 ## 1. Current state
 
 | fact | value |
 |---|---|
-| branch | `feat/v1.0.0`, clean tree, **code commits beyond `main`**: dependency majors, the `mhd` buffer read-back, the move's consent fix, the suite's log filter, three truncation fixes (§4.558, §4.559, §4.562), three L3 rules (§4.552, §4.553), the pool switches as one value (the last five test-side `unsafe` gone), the configuration page's corrections against the parser, and two tool pins; **no `v1.0.0` tag** |
-| pull request | **#9**, `feat/v1.0.0` -> `main`; the human merges it from the PR view, never an agent |
+| branch | `main` == `origin/main`, clean tree, **sixteen commits from `v0.11.2`**: the release's nine and seven themed ones (§4.563), CI and Docs green on `ccaab87`. `feat/v1.0.0` stops one commit behind; **no `v1.0.0` tag** |
+| pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
 | version / dialect | `1.0.0`; wire **6.0**, unreleased — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
@@ -84,6 +46,7 @@
 | release notes | **`## [1.0.0] - 2026-12-13` is the one dated section and `[Unreleased]` is empty** — the three §4.562 fixes and the bench-review corrections are folded in, and the section's date is provisional: it must be the day the tag is cut, so it moves with the human's re-tag (AGENTS.md §5). `pre-tag` does not check the day, so that is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — 35 manifest entries across 32 crates, re-audited 2026-12-14 on this tree: `cargo update` locks nothing, `cargo outdated --root-deps-only` reports no outdated root dependency (its one row, `embedded-io` 0.4.0, is `postcard`'s own optional dependency), `cargo audit` finds no advisory and no unmaintained crate, and `deny` and `machete` are green. The one patch the graph was missing, `autocfg` 1.5.1 -> 1.5.2 (build-time, under `memoffset` <- `nix`), is in this commit; nothing else moved. `postcard` **2.0.0-rc** is the control channel's codec, so crossing 1 -> 2 is a new dialect (AGENTS.md §5) — a release decision, never a dependency bump — and `libc` 1.0.0-alpha is not a candidate either. |
+| bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite (1 180 checks) left `cli.py`, the results-file schema left `runner.py` — which killed the package's only import cycle — and `utils/` split into `harnesses/` plus the page-cache guard. `engine_hash` is `069a1e63aa592b03` over 23 files: a method change, so the record this tree publishes has to be measured on it (the sweep was owed anyway). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
 | open, blocking the tag | **nothing in the code; two acts of the release ritual, both the human's.** The sweep has to be re-run on the release commit (the record describes a tree that no longer exists; it is the one line `just tag-check` fails, §7), then the merge and the tag. What is open *in the product* is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, GHCR `:latest`, three bench leftovers, and the scheduler gaps behind §4 B/C/F |
 
@@ -164,7 +127,9 @@ baseline, and it becomes the next one. Capacity is 8 of 8 for control,
 bytes for control, both product architectures and rathole, zero for frp and nps.
 The published tables and charts own the readings ([benchmarks.md](docs/benchmarks.md),
 "Where the product stands against the peers"); treat the record as the baseline
-for a structural change, not as a promise about another host.
+for a structural change, not as a promise about another host. **It is stale for
+this tree** (§1): the bench refactor of §4.563 moved the method fingerprint, so
+its numbers describe a revision this history does not contain.
 
 The superseded `c8b8e6f` record (87 triples, 2026-12-03) and the older `p3330`
 one are in `HANDOFF-archive.md`, "The 1.0.0 line's closed exploration": neither
@@ -341,12 +306,6 @@ neither carries — the decisions that were *made* and are not visible in the co
   (`.gitignore` names it) and is now **historical**: its rounds, its reading list
   and the 2026-11-06 order are archived (see §8). Never `git add` it and never
   rewrite it as release copy.
-- **The bench model is 定型 from v1.0.0 and is the product's only feedback
-  channel.** A change under `bench/src/bench/` is a **revision**: reason in the
-  CHANGELOG, re-baseline (`just bench gate` without `--baseline`), the affected
-  tables updated in the same commit, and this file told what moved. "Add a
-  scenario to see" is not a revision — measure it as a diagnostic first, and only
-  a scenario that separates arms or asks a categorical question earns a place.
 - **A change that does not beat its own gate is reverted whole**, with its
   measurement kept. More complexity is not more advanced.
 - **Cost of a cell, for planning**: a full `timeline` arm-round is ~17 minutes and
@@ -393,6 +352,9 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 **Tools and entry points**
 
+- `just` — the one entry point, in eight layers (`just` alone lists them);
+  `just doc <words>` searches the pages, `just build-release` builds what the
+  bench measures, and every recipe below is one of its groups.
 - `just check` — the full chain (fmt, machete, ruff, pyright, bench selfcheck,
   clippy three times, serial tests, docs, secrets).
 - `just bench doctor` — **run this first after any container restart.** The
@@ -430,10 +392,10 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 |---|---|
 | `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline: 170 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 104 samples, four clean-stage SLO cells, no drowned cell, no in-cell wedge; capacity 8/8 except frp 3/8. It was measured on the withdrawn line, which this history does not contain, so the gate is evidence about that tree: the record is re-measured on the commit the tag will name |
 | `just bench run` product-only rehearsal (scale 0.2, 2026-12-13) | **green for the product arms**: capacity climbed to the declared 8 streams on control, `molehill` and `l3` (the `l3` arm failed to leave L3 earlier the same day, before the lease fix), half-close 65 536 bytes on all three, and the timeline's clean-stage p99 stayed in the 1.7–3.1 ms family; 87 samples. The peers are absent by design — the sweep that the record needs includes them, and this rehearsal is not a record |
-| `just check` | **green** on this tree — the whole chain, pre-commit and pre-push: 482 lib tests (the five rule tests now build their switches as a value), all eleven test binaries, `integration_test` 24 of 24, clippy three times, ruff 0.17.7 and pyright clean, bench selfcheck 1 177 checks |
+| `just check` | **green** on this tree — the whole chain, pre-commit and pre-push: 482 lib tests (the five rule tests now build their switches as a value), all ten test binaries, `integration_test` 24 of 24, clippy three times, ruff 0.17.7 and pyright clean, bench selfcheck 1 180 checks |
 | `just tag-check` | **fails one line only, by design**: the record was measured on the withdrawn line, which this history does not contain, so the review refuses the tag until the sweep is re-run on the release commit. The notes are folded (`[Unreleased]` empty, one dated section), the working tree is clean, and **no `v1.0.0` tag exists** (§4.556) |
 | `just interop` | **3 of 3** on this tree (archive §4.560) |
-| `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 131 files and compiles (archive §4.560) |
+| `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 132 files and compiles (archive §4.560) |
 
 **Host and harness traps (each cost real time)**
 
@@ -477,6 +439,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 | topic | what is there |
 |---|---|
 | **The truncation cycle and the L3 claim** (moved 2026-12-13) | §4.546-§4.562 with their numbers unchanged: the scheduler's pinned-carrier rotation, the three truncation fixes of §4.558/§4.559/§4.562, the L3 claim's silence and the two mechanisms behind it (§4.552/§4.553), the two verification rounds (§4.560/§4.561) and the fixed-on-the-way list (§4.547-§4.551) |
+| **The tree lands on `main`, and the pre-tag round** (moved 2026-12-14) | §4.563: the account the live §0 carried until 2026-12-14, verbatim — the withdrawal and the history rebuild, the truncation closures, the review round's pins and page repairs, UPX 5.3.1 and the action pins — and then the seven commits that followed it, each with the evidence that closed it |
 | **The 1.0.0 line's closed exploration** (2026-12-12) | the superseded `c8b8e6f` baseline; **§4 C** in full (the carrier choice and the move at a drain point); **§4.546** in full (the three-arm pinned-carrier run and the pool's windows); **§4.547-§4.551** (the interop fix, the two l3 fixes, the instrument and page-cache incidents); **§4.555** in full (the four release-tooling defects); and **§5's** plan history — D0-D5, the 2026-11-06 order and the reading list |
 | The transparent-L3 cycle | closed records from the L3 work, including the three fixes measurement refused |
 | Carrier evolution | the mhd carrier's design history: lanes, pool, striping, sealing, the stride metric |
