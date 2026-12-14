@@ -38,7 +38,7 @@ up by number: find the section below and read the row's location.
 | [08-open-problems-4.7-4.102.md](HANDOFF-archive/08-open-problems-4.7-4.102.md) | 4316 | 95 | 4.7-4.102 | The open-problems record (archived 2026-11-21) (continued) |
 | [09-the-account-this-file-opened-with.md](HANDOFF-archive/09-the-account-this-file-opened-with.md) | 1415 | 0 | none | The account this file used to open with (archived 2026-11-21) |
 | [10-1.0.0-cycle-working-record.md](HANDOFF-archive/10-1.0.0-cycle-working-record.md) | 4047 | 11 | 4.535-4.545 | The 1.0.0 cycle's working record, and the numbered rounds §4.510-§4.534… |
-| [11-1.0.0-closed-exploration.md](HANDOFF-archive/11-1.0.0-closed-exploration.md) | 2734 | 23 | 4.546-4.563 | The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12) |
+| [11-1.0.0-closed-exploration.md](HANDOFF-archive/11-1.0.0-closed-exploration.md) | 2742 | 23 | 4.546-4.563 | The 1.0.0 line's closed exploration, as it closed (archived 2026-12-12) |
 
 ## Entries (407 numbered, 511 cited)
 

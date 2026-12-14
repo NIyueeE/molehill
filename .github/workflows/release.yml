@@ -264,12 +264,14 @@ jobs:
   # the job never ran. Nothing is weakened: an attempt that produced no result is
   # repeated, and an attempt that ran and failed ends the chain.
   #
-  # The attempts ask **three different pools**. `macos-26`, `macos-15` and
-  # `macos-14` are all arm64 macOS images with their own fleets, so a drought in
-  # one is not a drought in all of them. Measured on 2026-12-14: the `macos-26`
-  # arm64 pool refused six attempts in a row (fifteen minutes queued each, never
-  # started) while the Intel label got a runner every time, and `macos-15`
-  # answered once in three. Whichever pool builds it, the artifact is the same.
+  # Two distinct fleets, then the newest again. `macos-26` and `macos-15` are
+  # separate arm64 macOS fleets, so a drought in one need not be a drought in the
+  # other; the third attempt re-asks the newest (`macos-latest`, the macos-26
+  # fleet) a quarter of an hour later. Measured on 2026-12-14: `macos-26`
+  # refused six attempts in a row (fifteen minutes queued each, never started)
+  # while the Intel label got a runner every time, `macos-15` answered once in
+  # three, and `macos-14` — retired — was cancelled in 1 s, which is why the
+  # chain no longer names it. Whichever pool builds it, the artifact is the same.
   macos-arm64:
     name: build aarch64-apple-darwin
     needs: check
@@ -312,7 +314,7 @@ jobs:
     name: build aarch64-apple-darwin (third attempt)
     needs: [macos-arm64, macos-arm64-retry]
     if: ${{ always() && needs.macos-arm64.result != 'success' && needs.macos-arm64-retry.result != 'success' && needs.macos-arm64.result != 'failure' && needs.macos-arm64-retry.result != 'failure' }}
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -35,7 +35,7 @@
 | version / dialect | `1.0.0`; wire **6.0**, released with the tag — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `85a83c8`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline, and it is the next baseline. No source has changed between that revision and this commit, so the record describes the tree the tag names |
+| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline, and it is the next baseline. No source has changed between that revision and this commit, so the record describes the tree the tag names |
 | release notes | **`## [1.0.0] - 2026-12-14` is the one dated section and `[Unreleased]` is empty** — the three §4.562 fixes, the bench-review corrections and the re-measured record are folded in. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0 |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
@@ -113,7 +113,7 @@ Binding constraints, all still in force:
 ## 3. Measured baseline
 
 The current release baseline is `benches/records/results-bench-v1.0.0.json`,
-measured on **2026-12-14 at `85a83c8`**: six arms, one round, **172 measured
+measured on **2026-12-14 at `93bb859`**: six arms, one round, **172 measured
 arm/scenario/cell triples**, clean tree, fingerprint `9e0c642f6b29cf1e`, 4 h 42 m
 (16 937 s against an 18 500 s budget). `just bench gate` passes it without a
 baseline and it becomes the next one; the gate's own lines are §7. Capacity is 8
@@ -122,6 +122,13 @@ for nps; half-close is 65 536 bytes for control, both product architectures and
 rathole, zero for frp and nps. The two cells nps could not carry
 (`loss5@tunnel`, `rate100_shallow@tunnel`) are nulls with the instrument's
 reason, and the gate reports them as peer findings rather than violations.
+
+**The revision it names is the folded one.** The run was measured at `85a83c8`,
+the state record the sweep was published after; the 26-commit line became 14
+themes on 2026-12-14, and that name resolves only through the backup branch, so
+`provenance.revision` now reads `v0.11.2-11-g93bb859`, the theme that folds it.
+`src`, `Cargo.*`, `build.rs` and `bench/src/bench` are identical between the two,
+so the anchor stands on main alone.
 
 The published tables and charts own the readings ([benchmarks.md](docs/benchmarks.md),
 "Where the product stands against the peers"); treat the record as the baseline
@@ -389,7 +396,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline, 2026-12-14: 172 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 106 samples, four clean-stage SLO cells, no drowned cell; capacity 8/8 for control, `molehill`, `l3` and rathole, 7/8 for frp, 5/8 for nps. The `l3` arm was silent only between stages (65.1 s, the harness changing the path), so the wedge axis reports it without judging it, and the two empty nps cells come back as peer findings. Measured at `85a83c8`, a commit this history contains; the method change of §4.563 moved the fingerprint, so the allowed form is a run without a baseline, and this record becomes the next one |
+| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline, 2026-12-14: 172 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 106 samples, four clean-stage SLO cells, no drowned cell; capacity 8/8 for control, `molehill`, `l3` and rathole, 7/8 for frp, 5/8 for nps. The `l3` arm was silent only between stages (65.1 s, the harness changing the path), so the wedge axis reports it without judging it, and the two empty nps cells come back as peer findings. Measured at `93bb859`, a commit this history contains; the method change of §4.563 moved the fingerprint, so the allowed form is a run without a baseline, and this record becomes the next one |
 | `just bench run` product-only rehearsal (scale 0.2, 2026-12-13) | **green for the product arms**: capacity climbed to the declared 8 streams on control, `molehill` and `l3` (the `l3` arm failed to leave L3 earlier the same day, before the lease fix), half-close 65 536 bytes on all three, and the timeline's clean-stage p99 stayed in the 1.7–3.1 ms family; 87 samples. The peers are absent by design — the sweep that the record needs includes them, and this rehearsal is not a record |
 | `just check` | **green** on this tree — the whole chain, pre-commit and pre-push: 482 lib tests (the five rule tests now build their switches as a value), all ten test binaries, `integration_test` 24 of 24, clippy three times, ruff 0.17.7 and pyright clean, bench selfcheck 1 180 checks |
 | `just tag-check` | **passed before the tag existed**; after the release it reports `refs/tags/v1.0.0 already exists` — the review refuses to re-tag without deleting first, which is the point. Its checklist was the human's sign-off (§5, §7) |

@@ -1668,7 +1668,7 @@ row is a per-cell reading rather than a speed difference. `molehill` is the
 product as it ships (`l4`, auto carrier); `l3` is its transparent arm, which has
 no like-for-like peer among the reference tools, so the peer comparison below is
 `molehill`'s alone. The file is `benches/records/results-bench-v1.0.0.json`:
-revision `v0.11.2-17-g85a83c8`, clean tree, fingerprint `9e0c642f6b29cf1e`, 172
+revision `v0.11.2-11-g93bb859`, clean tree, fingerprint `9e0c642f6b29cf1e`, 172
 measured triples. `just bench gate` reports **PASS** without a baseline, and
 this record is the next one. `just bench plot <record> --markdown` prints these
 tables in full, per leg.

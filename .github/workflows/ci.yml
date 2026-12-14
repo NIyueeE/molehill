@@ -444,10 +444,11 @@ jobs:
     name: build aarch64-apple-darwin (third attempt)
     needs: [macos-arm64, macos-arm64-retry]
     # Same rule as the second attempt: any verdict stops the chain, and only a
-    # missing verdict earns another try. This one asks a third pool
-    # (`macos-14`), because the arm64 macOS fleets are separate and thin.
+    # missing verdict earns another try. This one re-asks the newest fleet
+    # (`macos-latest` = macos-26) a quarter of an hour later: the third label
+    # the chain first named, `macos-14`, is retired and was cancelled in 1 s.
     if: ${{ always() && needs.macos-arm64.result != 'success' && needs.macos-arm64-retry.result != 'success' && needs.macos-arm64.result != 'failure' && needs.macos-arm64-retry.result != 'failure' }}
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

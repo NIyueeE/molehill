@@ -98,7 +98,7 @@ so every row is a per-cell reading rather than a speed difference between arms;
 the comparability rule is in [Benchmarks](./docs/benchmarks.md#comparability).
 
 The record is `benches/records/results-bench-v1.0.0.json`: revision
-`v0.11.2-17-g85a83c8`, clean tree, fingerprint `9e0c642f6b29cf1e`, and 172
+`v0.11.2-11-g93bb859`, clean tree, fingerprint `9e0c642f6b29cf1e`, and 172
 measured triples. `just bench gate` reports **PASS** without a baseline; this
 record is the next baseline.
 
