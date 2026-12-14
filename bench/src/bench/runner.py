@@ -45,6 +45,7 @@ from bench import analysis, hostinfo, model, paths, topology, workloads
 from bench import instruments as inst
 from bench.targets import adapter_for, peer_version
 from bench.targets.base import DeploymentContext, Ports
+from bench.utils import pressure
 
 #: The results file's schema version. It changes when the *shape* of a file
 #: changes — the analysis version (`method.analysis_version`) covers the
@@ -720,6 +721,9 @@ def run_campaign(camp: Campaign) -> dict:
             f"{' -> '.join(a.id for a in order)}"
         )
         for arm in order:
+            pressure.release(
+                threshold=pressure.ARM_THRESHOLD, why=f"before arm {arm.id}"
+            )
             samples = arm_turn(camp, arm, rnd, warmup)
             camp.results["samples"].extend(samples)
             camp.save()

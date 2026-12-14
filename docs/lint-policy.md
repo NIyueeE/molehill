@@ -65,14 +65,14 @@ follow the same discipline.
 `cargo build` and not only the `-D warnings` gate. The modules that need it ask
 per item, with `#[expect(unsafe_code, reason = "...")]` plus a
 `// SAFETY:` comment directly above the item — **none in production** and
-5 test-only:
+7 test-only:
 
 - production: none. The TUN device layer is `tun-rs`; its platform syscalls
   live in the dependency, outside this crate's `unsafe_code` lint. That is a
   dependency-audit boundary, not a licence to ignore it: `cargo deny`, the
   advisory audit and the dependency review cover the crate, and
   `src/transparent/tun.rs` contains no `unsafe`.
-- test-only: 5 expectations for edition-2024 environment mutation (3 in
+- test-only: 7 expectations for edition-2024 environment mutation (5 in
   `src/transport/multiplex.rs`'s tests, 2 in `tests/pool_test.rs`). These are
   serial-suite tests; `std::env::set_var`/`remove_var` are `unsafe` since
   edition 2024 and have no safe replacement. A `temp-env` wrapper works, but

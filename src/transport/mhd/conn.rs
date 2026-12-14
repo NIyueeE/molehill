@@ -41,6 +41,37 @@ pub(crate) const KEEPALIVE: Duration = Duration::from_secs(2);
 /// own traffic, not an acknowledgement of ours.
 const DEAD_AFTER: Duration = Duration::from_secs(20);
 
+/// Silence after which a lane that *has* bytes to send is not slow but dead.
+///
+/// The invariant this bounds: a lane that was handed bytes and puts **no** stream
+/// byte on the wire for this long is not a lane that is behind, it is one whose
+/// scheduler can no longer make progress — and the repair is a different lane,
+/// which only ending this connection gets. A lane that stays open is worse than a
+/// missing one: it holds its slot in the claim, accepts writes nobody will
+/// deliver, answers keepalives (so [`DEAD_AFTER`] never fires, because the peer
+/// *is* alive), and refuses every visitor that arrives through it. Measured on
+/// the 2026-12-11 release sweep: one claim answered nothing for **5 min 45 s**
+/// while its lanes looked healthy from both ends, and the only thing that brought
+/// it back was an unrelated rebuild (`HANDOFF.md` §4.552). The same wedge appears
+/// in the diagnostic log as 19 s of `none_reason="no eligible stream"` with 1.2 GB
+/// of bytes waiting.
+///
+/// "No progress" is the peer's **acknowledged byte prefix**, not "nothing was
+/// sent": a lane can emit a repair storm for a minute — measured 14 167 453
+/// retransmissions on one stream with the app's last 13 KiB never handed to the
+/// wire at all — and be as stuck as one that sends nothing. Both shapes are
+/// `unsent_ms` in the tens of seconds; only the prefix says whether the lane is
+/// moving.
+///
+/// Fifteen seconds is chosen against the measurements on both sides: this carrier
+/// has been measured to recover a genuine stall within twelve, so a bound below
+/// that would end lanes that were about to come back, and [`DEAD_AFTER`] is
+/// twenty, so a lane ended here is one the peer-liveness check cannot see. What
+/// it does **not** replace: a lane blocked on the peer's credit is excluded —
+/// that is the peer's reader, closing it would blame the wrong end, and a fresh
+/// lane would inherit the same reader.
+const STALL_DEAD_AFTER: Duration = Duration::from_secs(15);
+
 /// The window this end advertises: how many bytes a peer may have in flight.
 ///
 /// A lane stays full while its window covers `bandwidth × RTT`, so this number
@@ -264,6 +295,23 @@ const GAIN_DEN: u64 = 4;
 /// path with nothing on the other end of it. The abandoned-stream reaper is what
 /// finally retires the stream; this is what keeps the lane serving while it waits.
 const REPAIR_LIMIT: u32 = 64;
+
+/// How recently the peer must have acknowledged for its repairs to outrank the
+/// budget.
+///
+/// [`REPAIR_LIMIT`] refuses a repair after sixty-four of them without the
+/// acknowledged base moving, and its reason is a peer that *retired* the stream:
+/// such a peer drops what arrives and acknowledges nothing. A peer that is
+/// **still acknowledging** is the opposite case — its reader is parked on
+/// exactly the range being repaired — and there the budget is a deadlock: the
+/// repair is refused, so the hole never fills, so the base never moves, so the
+/// budget never refreshes. Measured 2026-12-10 on the bench's `l3-stall`
+/// profile: a 130-byte hole in one stream parked its reader with bytes held,
+/// that claim's forwarding stopped for the rest of the stage, and the stage
+/// carried no bulk at all (`HANDOFF.md` §4.548). Two seconds is three round
+/// trips on the slowest path this bench shapes, and a peer that has stopped
+/// acknowledging for that long is the one the budget was written for.
+const PEER_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long one full round of **repeat** reports takes.
 ///
@@ -1032,6 +1080,15 @@ pub(crate) struct Conn {
     /// When a stall line was last written, so one long stall costs one line a
     /// second rather than one per pass.
     stall_logged_at: Option<Instant>,
+    /// The bytes of every stream the peer has acknowledged, and when that total
+    /// last changed.
+    ///
+    /// The measurement [`Self::stalled_to_death`] is made of. A lane that is
+    /// delivering moves this within a round trip; one in a repair storm does not
+    /// move it at all, however busy its wire is, and neither does one whose
+    /// scheduler has stopped handing the buffer over.
+    acked_total: u64,
+    acked_at: Instant,
     /// Which bound refused the last partial write (see [`Conn::write`]).
     last_refusal: Option<Refusal>,
     /// When the recovery table's hold was last logged, so a refused write in a hot
@@ -1078,6 +1135,13 @@ pub(crate) struct Conn {
     last_ack_bits: u64,
     /// The highest packet number the peer reports having seen.
     last_ack_largest: u32,
+    /// When any acknowledgement from the peer last arrived.
+    ///
+    /// The one liveness fact a repair decision needs, and cheaper than deriving it
+    /// from the counters: a peer that is still acknowledging has *not* retired the
+    /// stream it is parked on, so refusing its repairs is a deadlock rather than
+    /// protection (see [`REPAIR_LIMIT`] and `HANDOFF.md` §4.548).
+    last_ack_at: Option<std::time::Instant>,
     /// Declared-loss ranges that covered a stream's frontier, and those that sat
     /// above it. Only the first kind can unblock a stalled stream.
     repairs_at_base: u64,
@@ -1425,6 +1489,8 @@ impl Conn {
             idle_queued: None,
             idle_passes: 0,
             stall_logged_at: None,
+            acked_total: 0,
+            acked_at: now,
             last_refusal: None,
             table_logged_at: std::cell::Cell::new(None),
             none_reason: None,
@@ -1440,6 +1506,7 @@ impl Conn {
             last_ack_below: 0,
             last_ack_bits: 0,
             last_ack_largest: 0,
+            last_ack_at: None,
             repairs_at_base: 0,
             repairs_above: 0,
             stall_rescues: 0,
@@ -3164,6 +3231,11 @@ impl Conn {
             self.abandon_stuck_streams();
         }
         let cursor = self.cursor;
+        // One read, before the closure: whether the peer has acknowledged inside
+        // its budget, which is what outranks a spent repair budget below.
+        let peer_alive = self
+            .last_ack_at
+            .is_some_and(|at| at.elapsed() <= PEER_ACK_BUDGET);
         let eligible = |(id, state): (&u32, &StreamState)| {
             // `Finished` ends the peer's *write* direction, not the stream: the
             // other direction is still ours to use (that is what half-close
@@ -3179,7 +3251,12 @@ impl Conn {
             // that retired the stream drops what arrives and acks nothing, so the
             // repairs would be re-queued for ever and every other stream on the lane
             // would wait behind them (see [`REPAIR_LIMIT`]).
-            let stuck = state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
+            // **Except when the peer is still talking.** The budget's premise is a
+            // peer that retired the stream and acknowledges nothing; a peer that
+            // keeps acknowledging is waiting for this very range, so its repairs
+            // are admitted however many have been posted (see [`PEER_ACK_BUDGET`]).
+            let stuck = !peer_alive
+                && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
             if !stuck && let Some((offset, len)) = state.send.next_repair(MAX_STREAM_PAYLOAD) {
                 return Some(Pick {
                     id: *id,
@@ -3456,6 +3533,41 @@ impl Conn {
     pub(crate) fn waiting(&self, now: Instant) -> (Option<Duration>, Option<Duration>) {
         let unsent = self.unsent_at.map(|at| now.saturating_duration_since(at));
         (unsent, self.recovery.oldest_flight_age(now))
+    }
+
+    /// How long this lane has had bytes it could not put on the wire, when that
+    /// is long enough to mean it never will.
+    ///
+    /// The three exclusions are the whole judgement, and each one is a way a
+    /// stalled-looking lane is in fact fine:
+    ///
+    /// * **nothing is unsent** — a quiet lane has nothing to be late with;
+    /// * **the peer's credit is spent** — the peer's own reader is behind, which
+    ///   closing this end would blame on the wrong end and fix nothing;
+    /// * **stream bytes left recently** — the scheduler is working, however
+    ///   slowly; a repair loop's own limits bound it.
+    ///
+    /// What is left is a lane holding bytes whose scheduler has produced no
+    /// stream packet for [`STALL_DEAD_AFTER`], and the answer is the age, so the
+    /// caller can say it in one line.
+    pub(crate) fn stalled_to_death(&mut self, now: Instant) -> Option<Duration> {
+        // The progress reading, maintained here because a hot lane pays one sum
+        // over its (single-digit) stream count per pass and nothing else.
+        let acked = self
+            .streams
+            .values()
+            .fold(0u64, |sum, state| sum.saturating_add(state.send.base()));
+        if acked != self.acked_total {
+            self.acked_total = acked;
+            self.acked_at = now;
+        }
+        if self.closed.is_some() || self.credit_blocked() {
+            return None;
+        }
+        // Something has to be owed, or there is nothing to be late with.
+        self.waiting(now).0?;
+        let quiet = now.saturating_duration_since(self.acked_at);
+        (quiet >= STALL_DEAD_AFTER).then_some(quiet)
     }
 
     /// The ages worth one log line, at most once a second.
@@ -4521,6 +4633,7 @@ impl Conn {
         self.last_ack_below = ack.below;
         self.last_ack_bits = ack.bits;
         self.last_ack_largest = ack.largest;
+        self.last_ack_at = Some(now);
         let ack_timing = stats::Timing::start(sampled);
         let acked = self.recovery.on_ack(now, ack);
         for sent in acked.newly {
@@ -6177,6 +6290,123 @@ mod tests {
     /// from a lost opening in a couple of retransmission timers is a lane; one that recovers after
     /// the stage has ended is the ship-wreck §4.249 measured, and both would pass a test that only
     /// checked the bytes eventually arrived.
+    /// A lane whose acknowledged byte prefix stops moving while it holds bytes is
+    /// dead, and the pump ends it so the pool can replace it.
+    ///
+    /// The failure this bounds is the one that cost five minutes of a release
+    /// stage: the lane stays open, keeps answering keepalives (so [`DEAD_AFTER`]
+    /// never fires, because the peer is alive), accepts writes and delivers
+    /// nothing, and the claim above it reads as healthy from both ends
+    /// (`HANDOFF.md` §4.552). The ages are what the verdict is made of, so this
+    /// test moves the clock rather than the network.
+    /// Puts one packet carrying stream bytes on the wire, and says it did.
+    ///
+    /// A pass can answer `Some` with a credit frame, a keepalive or an
+    /// acknowledgement, so a test that polled once would be pinning the clock
+    /// against whichever of those came first rather than against the stream.
+    /// Puts stream bytes on the wire and acknowledges them, so a lane under test
+    /// starts from "this lane is delivering".
+    ///
+    /// A pass can answer `Some` with a credit frame, a keepalive or an
+    /// acknowledgement, so a test that polled once would be pinning the clock
+    /// against whichever of those came first rather than against the stream; and
+    /// `acked_at` only moves when the *peer's* prefix does, which the test drives
+    /// directly.
+    #[cfg(test)]
+    fn deliver_once(conn: &mut Conn, now: Instant) -> u32 {
+        let stream = conn.open();
+        assert!(conn.write(stream.id, b"payload") > 0);
+        let mut buf = Vec::new();
+        for _ in 0..8 {
+            if conn.poll_transmit(now, &mut buf).is_none() {
+                break;
+            }
+        }
+        // The peer acknowledging the bytes: the frontier the verdict reads.
+        for state in conn.streams.values_mut() {
+            state.send.advance_to(u64::MAX);
+        }
+        assert!(
+            conn.stalled_to_death(now).is_none(),
+            "the premise is a lane that HAS delivered"
+        );
+        stream.id
+    }
+
+    #[test]
+    fn a_lane_whose_acknowledged_prefix_stops_moving_is_declared_dead() {
+        let now = Instant::now();
+        let mut conn = Conn::new(9, true);
+        let _ = deliver_once(&mut conn, now);
+        // Bytes the scheduler has not put on the wire, which a real wedge reaches
+        // through a stream the picker refuses (`none_reason="no eligible stream"`).
+        // Set rather than driven, because the age is what is under test; the
+        // refusal path has its own tests.
+        conn.unsent_at = Some(now);
+        assert!(
+            conn.stalled_to_death(now + STALL_DEAD_AFTER.saturating_sub(Duration::from_millis(1)))
+                .is_none(),
+            "a lane inside the bound is late, not dead"
+        );
+        assert_eq!(
+            conn.stalled_to_death(now + STALL_DEAD_AFTER),
+            Some(STALL_DEAD_AFTER),
+            "a lane whose acknowledged prefix has not moved for the whole bound is dead"
+        );
+    }
+
+    /// The same lane, blocked on the peer's **credit**, is not dead.
+    ///
+    /// The exclusion that matters most: the peer's advertised window being spent
+    /// means the peer's own reader is behind, and ending the lane for it would
+    /// close a healthy connection and fix nothing — the blame is the far
+    /// application's, and a fresh lane inherits the same reader.
+    #[test]
+    fn a_lane_blocked_on_the_peers_credit_is_not_declared_dead() {
+        let now = Instant::now();
+        let mut conn = Conn::new(9, true);
+        let _ = deliver_once(&mut conn, now);
+        conn.unsent_at = Some(now);
+        // What a write refused by the peer's window records.
+        conn.last_refusal = Some(Refusal::Credit);
+        assert!(
+            conn.stalled_to_death(now + STALL_DEAD_AFTER * 4).is_none(),
+            "the peer's reader is behind, which no lane replacement fixes"
+        );
+    }
+
+    /// A lane whose peer keeps acknowledging is never dead, however long its
+    /// backlog has been waiting.
+    ///
+    /// The repair-storm shape lives here: a lane can re-send for far longer than
+    /// the bound and still be making progress, and ending lanes then would turn a
+    /// lossy path into lane churn.
+    #[test]
+    fn a_lane_whose_peer_keeps_acknowledging_is_not_declared_dead() {
+        let now = Instant::now();
+        let mut conn = Conn::new(9, true);
+        let stream = deliver_once(&mut conn, now);
+        conn.unsent_at = Some(now);
+        // More bytes queued, and the peer acknowledging them three bounds later:
+        // the frontier moves, so the lane is alive. This is the shape a lane in a
+        // *legitimate* repair storm has — busy wire, moving prefix — and the one
+        // the verdict must never end.
+        let later = now + STALL_DEAD_AFTER * 3;
+        assert!(conn.write(stream, b"more") > 0);
+        for state in conn.streams.values_mut() {
+            state.send.advance_to(u64::MAX);
+        }
+        let moved = conn
+            .streams
+            .values()
+            .fold(0u64, |sum, state| sum.saturating_add(state.send.base()));
+        assert!(moved > 0, "the test needs acknowledged bytes to exist");
+        assert!(
+            conn.stalled_to_death(later).is_none(),
+            "a lane whose prefix moved has not stalled, whatever the backlog's age"
+        );
+    }
+
     /// The stalled-prefix rescue fires, and then stops instead of duplicating for ever.
     ///
     /// This is the case nothing else covers: a hole whose recovery record was
@@ -8185,6 +8415,51 @@ mod tests {
         assert!(
             repaired > 0,
             "and it does repair before the budget is spent"
+        );
+    }
+
+    /// A repair is not refused while the peer is still acknowledging.
+    ///
+    /// The budget's premise is a peer that retired the stream; a peer that keeps
+    /// acknowledging is parked on the very range being repaired, and refusing its
+    /// repairs leaves the hole unfilled, the base unmoved and the budget unspent
+    /// for ever. Measured 2026-12-10: a 130-byte hole parked a lane's reader with
+    /// bytes held and the claim carried nothing for the rest of the stage
+    /// (`HANDOFF.md` §4.548).
+    #[test]
+    fn a_stream_whose_peer_keeps_acknowledging_keeps_repairing() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(1));
+        conn.cwnd = 1024 * 1024;
+        let stream = conn.open();
+        let bytes = payload(8 * 1024);
+        assert_eq!(conn.write(stream.id, &bytes), bytes.len());
+        let now = Instant::now();
+        let mut buf = Vec::new();
+        for _ in 0..64 {
+            let _ = conn.poll_transmit(now, &mut buf);
+        }
+        let _ = conn.on_timeout(now + Duration::from_millis(500));
+        let mut repaired = 0usize;
+        for _ in 0..4_000 {
+            // The peer is alive: it acknowledged just now, which is the fact the
+            // budget must not outrank.
+            conn.last_ack_at = Some(Instant::now());
+            let before = conn.streams[&stream.id].repairs_sent;
+            if conn
+                .poll_transmit(now + Duration::from_millis(600), &mut buf)
+                .is_none()
+            {
+                let _ = conn.on_timeout(now + Duration::from_millis(600));
+                continue;
+            }
+            if conn.streams[&stream.id].repairs_sent > before {
+                repaired += 1;
+            }
+        }
+        assert!(
+            repaired > usize::try_from(REPAIR_LIMIT).unwrap() + 1,
+            "a live peer's repairs are admitted past the budget, posted {repaired}"
         );
     }
 

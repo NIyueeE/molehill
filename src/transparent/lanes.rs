@@ -69,6 +69,16 @@ pub struct ClaimLoad {
     pub endpoint: Endpoint,
     /// The lanes it holds right now, in slot order.
     pub lanes: Vec<LaneLoad>,
+    /// Whether this claim's data plane was rebuilt less than a grace ago.
+    ///
+    /// A rebuilt claim's flow table is empty **by construction** — the rebuild
+    /// threw it away — so judging it idle and lending its only lane to a busier
+    /// claim leaves it with nothing to place a new connection in. Measured
+    /// 2026-12-10 on the release sweep: a claim rebuilt on `jitter` and again on
+    /// `rtt100@tunnel`, and each time its lane was lent away within a second; the
+    /// `iperf3` that started in that window could not open a single data stream
+    /// and the stage carried no bulk (`HANDOFF.md` §4.549).
+    pub fresh: bool,
 }
 
 impl ClaimLoad {
@@ -336,6 +346,10 @@ pub fn plan(loads: &[ClaimLoad], budget: usize, used: usize) -> Option<Plan> {
     let donor = loads
         .iter()
         .filter(|claim| claim.endpoint != short.endpoint && claim.lanes.len() > 1)
+        // A claim that was just rebuilt is empty for a reason the allocator did
+        // not measure: its lane is not spare, it is the one it needs to serve the
+        // connections its rebuild interrupted.
+        .filter(|claim| !claim.fresh)
         .filter_map(|claim| claim.lendable().map(|lane| (lane, claim)))
         // Emptiness, not merely quiet: it is the condition the hub retires on
         // (`MemberSlot::flows == 0`), so the retire below is atomic — the
@@ -362,6 +376,7 @@ mod tests {
     fn claim(last_octet: u8, flows: &[usize]) -> ClaimLoad {
         ClaimLoad {
             endpoint: Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, last_octet)), 8443),
+            fresh: false,
             lanes: flows
                 .iter()
                 .enumerate()
@@ -478,6 +493,26 @@ mod tests {
 
     /// One claim on its own cannot lend to itself, and an empty set decides
     /// nothing: the policy is silent rather than inventing a reason to act.
+    /// A claim that was just rebuilt is not a donor.
+    ///
+    /// Its flow table was thrown away by the rebuild, so "no flows, therefore a
+    /// spare lane" is a statement about the rebuild. Lending that lane leaves the
+    /// claim with nothing to place the connections it is about to receive, which
+    /// is the state the release sweep read as a bulk stage with no throughput.
+    #[test]
+    fn a_claim_that_was_just_rebuilt_is_not_a_donor() {
+        // The receiver is short (two flows, one lane) and the only claim with a
+        // spare lane is fresh: nothing moves, and the budget does not grow either.
+        let mut reborn = claim(1, &[0, 0]);
+        reborn.fresh = true;
+        assert_eq!(plan(&[reborn, claim(2, &[2])], 2, 3), None);
+        // The same shape with a claim that was not rebuilt does lend.
+        assert!(matches!(
+            plan(&[claim(1, &[0, 0]), claim(2, &[2])], 3, 3),
+            Some(Plan::Lend { .. })
+        ));
+    }
+
     #[test]
     fn one_claim_alone_is_never_a_donor() {
         assert_eq!(plan(&[claim(1, &[50, 0, 0])], 3, 3), None);

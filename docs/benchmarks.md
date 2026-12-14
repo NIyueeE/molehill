@@ -4,7 +4,7 @@ One model produces every performance number in this repository, and this page
 owns its method: what is measured, how a metric is defined, how to read a
 chart, what the numbers may be compared with, and how to reproduce a run. The
 published release tables are in the [README](../README.md#benchmarks) and the
-[peer comparison](#where-the-product-stands-against-the-peers-2026-12-03-this-model).
+[peer comparison](#where-the-product-stands-against-the-peers-2026-12-11-this-model).
 
 Chinese mirror: [benchmarks.zh.md](benchmarks.zh.md).
 
@@ -1214,7 +1214,7 @@ TUN boundary; the shipped one declares its segmentation offloads and receives
 GSO super-frames — see the retraction-turned-correction below. The paired
 evidence for the fix is a single-flow smoke A/B: 2.0 → 3.4 Gbit/s. The staged
 L3 clean cell cannot carry an absolute comparison against this section's 4.335:
-the published 2026-12-03 sweep reads 5.220 Gbit/s at `clean` and 14.735 at
+the published 2026-12-11 sweep reads 5.031 Gbit/s at `clean` and 23.098 at
 `clean#2`, so the staged cell's absolute throughput is not stable enough to price
 the old packet-size result. "Does not scale with flows" and "packet size is the
 lever" remain the conclusions of the paired measurement above, but the packet
@@ -1479,36 +1479,52 @@ move on (the shipping default since this entry), `B` the same binary with
 `MOLEHILL_STREAM_MIGRATION=0` (a wrapper script — the bench takes a binary, not an
 environment), and `A/A` is a second copy of `A` under its own name, which is the
 run's noise floor. Profile `stage`, scenario `cost`, condition `clean` unless
-stated; 4 rounds per pairing (8 where noted); medians over the run's samples. The
-first table is the default-on confirmation; the second is the same contrast
-measured before the default was flipped, when `A` was the shipped binary.
+stated; 4 rounds per pairing (8 where noted); **medians over the measured rounds
+only** — the warm-up round is not a sample, and `just bench report` prints these
+same readings, so every row here can be checked against its record. The first
+table is the default-on confirmation; the second is the same contrast measured
+before the default was flipped, when `A` was the shipped binary.
 
 | cell, **default-on pairing** | A (move on) | B (`=0`) | A/A twin |
 |---|---|---|---|
-| `clean` throughput | **12.213 Gbit/s** | 8.264 | 12.142 |
-| `clean` CPU per carried Gbit | **0.537 s** | 0.882 | 0.539 |
-| `clean` interactive p99 | 1.760 ms | 1.738 ms | 1.720 ms |
-| `loss1@tunnel` throughput | **2.789** | 0.488 | 1.865 |
+| `clean` throughput | **12.210 Gbit/s** | 8.470 | 12.077 |
+| `clean` CPU per carried Gbit | **0.535 s** | 0.885 | 0.541 |
+| `clean` interactive p99 | 1.835 ms | 1.718 ms | 1.715 ms |
+| `loss1@tunnel` throughput | 2.001 | 0.724 | 1.870 |
 | `capacity` | **8 of 8**, `slo_broken` 0 on L1–L8 | 8 of 8 | 8 of 8 |
-| `rr-16` interactive p99 | **7.16 ms** | 7.55 ms | 6.89 ms |
+| `rr-16` interactive p99 | 7.31 ms | 6.95 ms | 6.88 ms |
 
 | cell, opt-in pairing (before the flip) | A (shipped) | **B (move on)** | A/A twin |
 |---|---|---|---|
-| `clean` throughput | 8.642 Gbit/s | **11.988** | 8.685 |
-| `clean` CPU per carried Gbit | 0.868 s | **0.542** | 0.876 |
-| `clean` interactive p99 | 1.871 ms | **1.727 ms** | 1.765 ms |
-| `clean` throughput, second run | 8.844 | **11.974** | 8.795 |
-| `clean` CPU, second run | 0.903 | **0.545** | 0.869 |
-| `loss1@tunnel` throughput | 0.639 | **1.891** | 0.291 |
-| `loss1@tunnel` CPU per carried Gbit | 2.853 | **0.636** | 3.577 |
-| `loss5@tunnel` throughput | 0.0007 [0.0001..0.0657] | 0.0594 | 0.0225 |
+| `clean` throughput | 8.599 Gbit/s | **11.989** | 8.688 |
+| `clean` CPU per carried Gbit | 0.866 s | **0.541** | 0.887 |
+| `clean` interactive p99 | 1.821 ms | 1.733 ms | 1.754 ms |
+| `clean` throughput, second run | 8.856 | **12.054** | 8.811 |
+| `clean` CPU, second run | 0.886 | **0.541** | 0.869 |
+| `loss1@tunnel` throughput | 0.635 | **1.902** | 0.404 |
+| `loss1@tunnel` CPU per carried Gbit | 4.164 | **0.607** | 2.738 |
+| `loss5@tunnel` throughput | 0.0004 | 0.063 | 0.029 |
 | `capacity` | 8 of 8 | **8 of 8** | 8 of 8 |
 
 The move recovers most of what pinning the kernel carrier buys without pinning
 anything: on the clean cell it lands at 11.99 Gbit/s against the pinned kernel's
-13.85 and the default's 8.6, and its CPU per carried Gbit is the pinned kernel's
-(0.54 against 0.60). The capacity ramp is unchanged with `slo_broken` 0 at every
+13.85 in that run, and its CPU per carried Gbit is the pinned kernel's (0.54
+against 0.60). The same contrast measured the other way — three arms in one
+rotation, the default against the same build **pinned** to the kernel carrier —
+is the next section. The capacity ramp is unchanged with `slo_broken` 0 at every
 level, in two independent ramps.
+
+Two rows need their reading stated, because the label is not the evidence:
+
+- **The `clean` tail is unresolved, not level.** The default reads 1.835 ms, its
+  A/A twin 1.715 and the kill-switch arm 1.718: the default sits 7 % above its own
+  twin, and that run resolves p99 to 5.4 %. A difference larger than the pair's
+  own spread is this cell's noise at four rounds, not a regression the run can
+  attribute — the acceptance claims are throughput and CPU, and the tail is
+  reported as unresolved.
+- **`rr-16` is indistinguishable.** 7.31 ms against 6.95 (kill switch) and 6.88
+  (twin) is a 5-6 % difference inside that run's 11.2 % p99 floor, so neither a
+  regression nor parity is claimed.
 
 What this table does **not** say, and the next reader must not overlook:
 
@@ -1523,8 +1539,8 @@ What this table does **not** say, and the next reader must not overlook:
 - **The visitor-leg loss cell does not separate the arms.** It used to be stated as a
   −26 % cost; that reading came from a tree where a slow drain closed the visitor's
   connection (the bug fixed in the drain awaiting its halves), and on the fixed tree
-  the same cell reads **11.125 Gbit/s for the default, 11.785 for the carrier pinned to
-  the kernel and 11.378 for the default's A/A twin** — the kernel carrier is the
+  the same cell reads **11.008 Gbit/s for the default, 11.749 for the carrier pinned to
+  the kernel and 11.448 for the default's A/A twin** — the kernel carrier is the
   fastest arm there, so "this cell needs mhd" was an artefact. The cell is bimodal
   across runs (one round in a later pairing read 0.013 Gbit/s while the twin read 11.3),
   so it needs far more rounds than four before anything is claimed about it.
@@ -1551,16 +1567,61 @@ What this table does **not** say, and the next reader must not overlook:
   shift (CPU per Gbit clears its 3.83 % noise floor by an order of magnitude).
   The numbers and their intervals are the evidence; the label is not.
 
-### Where the product stands against the peers (2026-12-03, this model)
+### Against a pinned carrier, in one run (2026-12-10, this model)
 
-One `sweep` run of this model on **2026-12-03** — the staged timeline, the
+The tables above compare the move against the kill switch. The question a
+reader actually asks is whether the scheduler beats simply pinning the faster
+carrier, so this run puts three arms on one rotation: the shipping default, the
+**same build with `MOLEHILL_DATA_CARRIER=tcp`** — no policy at all, every stream
+on the kernel carrier — and the default again as the run's A/A twin. Profile
+`stage`, scenario `cost`, condition `clean`, four rounds, medians.
+
+| cell, `clean` | default (moves) | kernel carrier, pinned | A/A twin |
+|---|---|---|---|
+| throughput | 12.197 Gbit/s | **14.167** | 12.282 |
+| CPU per carried Gbit | **0.536 s** | 0.582 | 0.533 |
+| interactive p99 | **1.590 ms** | 2.324 ms | 1.701 ms |
+| cores used (mean over the window) | **6.46** | 8.20 | 6.47 |
+
+Pinning is 14 % faster and pays for it on the other two axes: the tail is 46 %
+worse and it burns 27 % more cores. The default is not buying speed with CPU
+either — 0.536 s/Gbit against the pin's 0.582 — and against the datagram carrier
+alone (the kill-switch arm: 8.470 Gbit/s at p99 1.718 ms) it is ahead on both
+axes at once. Under this project's ordering — latency first, then throughput,
+then CPU — the default is the only arm no single carrier dominates.
+
+**Where the bytes went.** `MOLEHILL_POOL_STATS` with `MOLEHILL_TUNNEL_STATS` on
+the same cell shows the default's pool ending as **three kernel tunnels and two
+datagram tunnels**: the transfer is split over two of the kernel ones (46.2 GB
+and 46.1 GB of the 93 GB the window moved), 0.7 GB rides the datagram lanes, and
+the third kernel tunnel carries 167 KB. On `loss1@tunnel` the split is sharper —
+24.5 GB through two kernel tunnels, 8.8 MB on the two datagram lanes, which
+re-sent **57 % and 61 %** of their datagrams to carry it. Whatever costs the
+14 %, it is not bulk left behind on mhd.
+
+**What the pool does while it decides**, in the same window: `4 → 5 → 6 → 5 → 6
+→ 5` — it grows a kernel tunnel on the class proof, hands the spare back when the
+mix converges, and grows again, twice in 63 seconds. Each retire re-pairs the
+streams it held, and one of the three kernel tunnels ends up idle. That cycle is
+the first candidate for the next release: a policy question, not a carrier one.
+
+None of these rows is a claim in the model's sense. Three arms in one rotation
+analyse as one arm measured twice, so the contrast reads `directional`: the
+throughput difference clears its 10 % materiality floor and its interval
+excludes zero (2.3-1.86 Gbit/s), and four rounds cannot reach the significance
+the run's own scatter needs (p 0.125 against alpha_eff 0.125). The numbers and
+their intervals are the evidence; the label is not.
+
+### Where the product stands against the peers (2026-12-11, this model)
+
+One `sweep` run of this model on **2026-12-11** — the staged timeline, the
 capacity ramp and the half-close cell, the product's two architectures beside
 frp 0.72.0, rathole 0.5.0 and nps 0.26.10 — **one round, no A/A twin**, so every
 row is a per-cell reading, not a speed difference. `molehill` is the product as
 it ships (`l4`, auto carrier); `l3` is its transparent arm, which has no
 like-for-like peer among the reference tools. The file it comes from is
 `benches/records/results-bench-v1.0.0.json`: revision
-`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+`v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, and 170
 measured triples. `just bench gate` reports **PASS** without a baseline; this
 record is the next baseline. `just bench plot <record> --markdown` prints these
 tables in full, per leg.
@@ -1571,36 +1632,36 @@ crosses. Every degraded stage is shaped, so no winner is marked in those columns
 
 | arm | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean#2 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| control | 3.032 | 401.508 | 1064.385 | 1055.627 | 1649.576 | 431.506 | 196.947 | 3396.235 | 1210.053 | 108.429 | 3.339 |
-| molehill | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
-| l3 | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
-| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
-| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
-| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
+| control | 2.661 | 401.199 | 1060.325 | 1067.836 | 1463.176 | 430.349 | 199.608 | 3931.618 | 1209.932 | 106.001 | 2.683 |
+| molehill | 1.883 | 401.716 | 1074.336 | 1062.959 | 2431.983 | 427.817 | 197.101 | 2929.365 | 1212.338 | 106.398 | 1.941 |
+| l3 | 1.818 | 401.632 | 1069.053 | 1062.216 | 2457.919 | 428.957 | 200.187 | 3118.864 | 1199.821 | 107.109 | 3.380 |
+| frp | 1.912 | 401.637 | 1065.857 | 1063.259 | 2059.066 | 426.701 | 199.735 | 4407.141 | 1219.393 | 104.806 | 27.227 |
+| rathole | 2.300 | 401.445 | 1061.913 | 1058.809 | 1456.948 | 429.522 | 195.474 | 3428.531 | 1218.099 | 107.078 | 1.949 |
+| nps | 49.028 | 483.529 | 1066.968 | 1064.176 | 1643.114 | 432.181 | 198.494 | 3911.494 | 1198.910 | 161.510 | 201.208 |
 
 **Interactive p99 (ms), tunnel leg** — the hop the tool owns, where its own carrier
 lives. The stage names' `@tunnel` suffix is omitted from the column labels:
 
 | arm | rtt100 | loss1 | loss5 | rate100_shallow | mtu1280 | udp_throttled | udp_blocked |
 |---|---|---|---|---|---|---|---|
-| control | 401.218 | 1071.813 | 1457.189 | 3452.179 | 3.178 | 3.201 | 3.338 |
-| molehill | 410.638 | 66.480 | 1047.973 | 1405.807 | 2.858 | 1.677 | 65.760 |
-| l3 | 626.788 | 61.597 | 1024.810 | 340.541 | 3.723 | 1.598 | 3.516 |
-| frp | 806.045 | 85.455 | 3469.997 | 2262.429 | 7.773 | 31.373 | 18.022 |
-| rathole | 201.455 | 262.769 | 1215.710 | 2324.807 | 2.195 | 1.997 | 2.095 |
-| nps | 2996.047 | 315.335 | 3777.324 | 2867.904 | 17.503 | 201.079 | 16.379 |
+| control | 401.480 | 1060.129 | 1445.977 | 3137.963 | 2.434 | 2.526 | 2.385 |
+| molehill | 427.983 | 69.865 | 959.764 | 349.118 | 2.469 | 2.389 | 1.657 |
+| l3 | 423.426 | 61.704 | 1153.556 | 352.248 | 3.682 | 4.010 | 3.447 |
+| frp | 805.415 | 95.781 | 1989.692 | 2286.735 | 3.751 | 18.917 | 22.458 |
+| rathole | 201.639 | 263.156 | 1114.668 | 2321.086 | 2.328 | 1.776 | 1.734 |
+| nps | 2108.599 | 205.514 | 1590.255 | 1446.240 | 23.101 | 33.610 | 30.073 |
 
 Capacity ramp: control, molehill, `l3`, rathole and nps sustain **8 of 8** streams;
-frp sustains **6 of 8**. Half-close: control, molehill, `l3` and rathole deliver
+frp sustains **3 of 8**. Half-close: control, molehill, `l3` and rathole deliver
 **65 536 bytes**; frp and nps deliver **0 bytes**.
 
 **Per-cell readings.** On the visitor leg, `clean` / `clean#2` p99 reads 1.9 /
-1.7 ms for `molehill` and 1.9 / 4.2 ms for `l3`. On the tunnel leg,
-`loss1@tunnel` reads 66.5 ms for `molehill`, 61.6 ms for `l3` and 1 071.8 ms
-for the control. At `udp_blocked@tunnel`, `molehill` reads 65.8 ms and `l3`
-3.5 ms. For `frp`, `rtt100@tunnel` reads 806.0 ms and `loss5@tunnel` 3 470.0 ms.
-The lowest `nps` tunnel-leg reading is 16.4 ms (`udp_blocked@tunnel`); its
-`rtt100@tunnel` reading is 2 996.0 ms.
+1.9 ms for `molehill` and 1.8 / 3.4 ms for `l3`. On the tunnel leg,
+`loss1@tunnel` reads 69.9 ms for `molehill`, 61.7 ms for `l3` and 1 060.1 ms
+for the control. At `udp_blocked@tunnel`, `molehill` reads 1.7 ms and `l3`
+3.4 ms. For `frp`, `rtt100@tunnel` reads 805.4 ms and `loss5@tunnel` 1 989.7 ms.
+The lowest `nps` tunnel-leg reading is 23.1 ms (`mtu1280@tunnel`); its
+`rtt100@tunnel` reading is 2 108.6 ms.
 
 
 ### Warm and cold
@@ -1615,8 +1676,8 @@ and they answer different questions:
 | first `clean` stage, minutes after start | 12.13 ms | 51.65 ms | 103.70 ms |
 | last `clean#2` stage, the same run | **1.87** | **2.27** | **15.07** |
 
-The 2026-12-03 release sweep does not reproduce the old median gap in its p99
-readings: L4 reads 1.881 ms at `clean` and 1.703 at `clean#2`. The distributions
+The 2026-12-11 release sweep does not reproduce the old median gap in its p99
+readings: L4 reads 1.883 ms at `clean` and 1.941 at `clean#2`. The distributions
 below remain the diagnostic that named the mechanism, not the release record.
 
 Read against TCP on the same cell — p50 2.24 ms, p99 2.58 — **the warm carrier was faster

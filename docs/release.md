@@ -148,7 +148,11 @@ only third-party runtime dependency is the optional `plot` extra.
    p50/p99 and the bulk throughput, wedges marked), the small multiples, the
    capacity curve, the UDP ladder, the drift panels and the cost bars; the
    figures are written per results file, so the release renames/moves the ones
-   the README embeds and deletes the previous tag's. Update the README
+   the README embeds and deletes the previous tag's. Two naming rules make the
+   set addressable: each figure is renamed to `bench-vX.Y.Z-<figure>.png` (the
+   README embeds those names), and **`bench-vX.Y.Z.png` is a copy of the timeline
+   figure** — it is the master a reader links without picking a panel, and
+   `githooks/pre-tag` fails a tag without it. Update the README
    Benchmarks section with them and their numbers.
    The release review enforces the provenance half of this step: the results
    file records the revision it was measured at, and `githooks/pre-tag` fails
@@ -241,7 +245,12 @@ own scatter.
    release is created, so a partial checksum list is never published.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
-   then smoke-tests it.
+   then smoke-tests it. **Both tags ride one package version**, so removing a
+   release's images removes `latest` with them, and the packages API cannot point
+   a tag at an existing version — `latest` then waits for the next real release.
+   Deleting a version needs a token with `read:packages` and `delete:packages`
+   (`gh auth refresh -h github.com -s read:packages,delete:packages`); the web
+   package settings page needs no token at all.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
    secret. It runs beside the release rather than before it: a crates.io
    failure leaves the binaries and the image published, and the job is

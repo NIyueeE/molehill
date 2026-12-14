@@ -3748,8 +3748,20 @@ const LEND_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 /// all of them are fed, none of them hears anything back, and the carrier believes its
 /// path is up. Then the endpoint moves once and the claim is rebuilt on the new carrier
 /// (`HANDOFF.md` §4 I).
+///
+/// **Five seconds was too short, and it rebuilt healthy claims.** A TCP stream
+/// on a lossy path legitimately stops handing its peer new bytes for several
+/// seconds while its window closes and reopens, so the peer's `offered` counter
+/// stands still for reasons that are not the carrier's. Measured on the release
+/// sweep's tunnel leg (2026-12-10): one claim rebuilt six times in thirty
+/// minutes, each rebuild re-pairing the visitor's streams, and two of the
+/// `l3` arm's eighteen stages then carried no bulk at all because their
+/// `iperf3` could not open its data streams through the claim while it was
+/// rebuilding (`HANDOFF.md` §4.548). A genuinely broken carrier stays broken
+/// for the whole stage — the stages are 120 s — so the budget can be long
+/// without losing the recovery it exists for.
 #[cfg(mh_l3_client)]
-const CLAIM_SILENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+const CLAIM_SILENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a claim's lanes may refuse the device's frames for want of queue space
 /// before they are judged too slow and the claim rebuilt.
@@ -3797,7 +3809,93 @@ const CLAIM_RATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3)
 /// What a lane's peer last reported and what this end last handed it, for the
 /// claim-wide silence test.
 #[cfg(mh_l3_client)]
-type LaneSilence = (u64, u64, std::time::Instant);
+type LaneSilence = (u64, u64, u64, std::time::Instant);
+
+/// One lane's evidence in a claim's silence window.
+#[cfg(mh_l3_client)]
+#[derive(Clone, Copy, Debug)]
+struct SilenceWindow {
+    /// The lane's key in the per-slot bookkeeping.
+    key: (Endpoint, usize),
+    /// What the peer last reported offering this lane, or `None` when it has
+    /// never reported at all.
+    ///
+    /// A lane with no report cannot be judged. `offered` is then a constant
+    /// zero, so the window's "the peer's counter did not advance" test is true
+    /// of a lane that is busy and simply has not been heard from — which is how
+    /// a claim on a 1 %-loss tunnel leg came to be called silent five seconds
+    /// after it started carrying and rebuilt every few seconds for thirty
+    /// minutes (`HANDOFF.md` §4.548).
+    offered: Option<u64>,
+    /// Packets this end has enqueued into the lane, cumulative over its life.
+    fed: u64,
+    /// Packets this end **could not** enqueue into the lane, cumulative over its
+    /// life: the lane was there and refused them (a full queue), or its member
+    /// was gone.
+    ///
+    /// The second half of "this end kept handing the lane packets": a lane whose
+    /// queue is full refuses them at the door, so `fed` stops moving and a
+    /// verdict built on `fed` alone goes **blind exactly when the lane is worst**
+    /// — measured 2026-12-11, 25 500 frames of one claim refused in four bursts
+    /// across a release sweep while the claim looked healthy from both ends
+    /// (`HANDOFF.md` §4.552).
+    refused: u64,
+}
+
+/// Whether **every** lane of one claim has been fed into a void for
+/// [`CLAIM_SILENT_BUDGET`]: this end kept handing the lane packets while the
+/// peer's own `offered` counter did not move.
+///
+/// "Handing" includes the packets the lane **refused**: a full queue is the same
+/// fact as a queue that takes them and delivers nothing — the peer's counts do
+/// not move either way — and reading only the accepted ones made the verdict
+/// unreachable in precisely the state it exists for.
+///
+/// A lane the peer has never reported is not evidence either way and keeps the
+/// verdict false; its window is dropped rather than kept, so a report that
+/// arrives later starts its own budget instead of inheriting a stale `since`.
+#[cfg(mh_l3_client)]
+fn claim_silent(
+    windows: &[SilenceWindow],
+    seen: &mut HashMap<(Endpoint, usize), LaneSilence>,
+    now: std::time::Instant,
+) -> bool {
+    let mut all = !windows.is_empty();
+    for window in windows {
+        let Some(offered) = window.offered else {
+            seen.remove(&window.key);
+            all = false;
+            continue;
+        };
+        if let Some((seen_offered, seen_fed, seen_refused, since)) = seen.get(&window.key).copied()
+        {
+            if offered != seen_offered || window.fed < seen_fed || window.refused < seen_refused {
+                seen.insert(window.key, (offered, window.fed, window.refused, now));
+                all = false;
+            } else if (window.fed == seen_fed && window.refused == seen_refused)
+                || now.saturating_duration_since(since) < CLAIM_SILENT_BUDGET
+            {
+                all = false;
+            }
+        } else {
+            seen.insert(window.key, (offered, window.fed, window.refused, now));
+            all = false;
+        }
+    }
+    all
+}
+
+/// How long a claim that was just rebuilt is kept out of the lending pool.
+///
+/// Its emptiness is an artefact: the rebuild threw the flow table away, so the
+/// allocator's "no flows, therefore spare" reading is about the rebuild and not
+/// about the traffic. Measured 2026-12-10 on the release sweep: within a second
+/// of each rebuild the claim's lane was lent to the busiest claim, and the
+/// `iperf3` that started in that window could not open a data stream for the
+/// rest of the stage (`HANDOFF.md` §4.549). Thirty seconds is twice the lane
+/// join grace, which is how long a rebuilt plane needs to be serving again.
+#[cfg(mh_l3_client)]
+const REBUILD_LEND_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a freshly registered claim may have no lane before the allocator
 /// stops treating that as "still joining".
@@ -4000,9 +4098,28 @@ impl LanePool {
                 })
                 .collect();
             used += lanes.len();
+            // Fresh for lending purposes when either recovery path rebuilt it
+            // inside the grace: the flow table it was judged on is gone.
+            let fresh = {
+                let plain = self
+                    .restarted
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(endpoint).map(|(at, _)| *at));
+                let stalled = self
+                    .restarted_stalled
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(endpoint).copied());
+                plain
+                    .into_iter()
+                    .chain(stalled)
+                    .any(|at| at.elapsed() < REBUILD_LEND_GRACE)
+            };
             loads.push(ClaimLoad {
                 endpoint: *endpoint,
                 lanes,
+                fresh,
             });
         }
         (loads, used)
@@ -4563,16 +4680,20 @@ impl LanePool {
         // stall"). The one-rebuild-per-carrier-move guard below still applies, so
         // this cannot loop: the second call finds the carrier already moved and
         // `prefer_for_lane` answers false.
+        // **One recovery per cooldown**, the same one the stall triggers spend.
+        // The silence verdict is made from a five-second window, so a claim on a
+        // path that loses the peer's reports can satisfy it again as soon as the
+        // cooldown that does not exist would have run out: measured 2026-12-10,
+        // six rebuilds of one claim in thirty minutes on the release sweep's
+        // tunnel leg, each of them re-pairing the visitor's streams
+        // (`HANDOFF.md` §4.548). Pacing it does not take the recovery away —
+        // `hopeless` still answers at once for a claim that has no lane at all.
         let service = self.hopeless(&endpoint).or_else(|| {
-            if !switched {
-                return None;
+            if switched {
+                self.stalled_rebuild(&endpoint)
+            } else {
+                None
             }
-            let claims = self.claims.lock().ok()?;
-            let entry = claims.get(&endpoint)?;
-            if self.started.elapsed() < LANE_REBUILD_GRACE {
-                return None;
-            }
-            Some(entry.args.service_id)
         });
         if let Some(service) = service {
             warn!(
@@ -4760,27 +4881,44 @@ impl LanePool {
             if !known {
                 continue;
             }
-            let mut all_silent = true;
-            for member in &members {
-                let offered = member.remote.map_or(0, |remote| u64::from(remote.offered));
-                let fed = member.counters.enqueued_packets;
-                let key = (endpoint, member.slot);
-                if let Some((seen_offered, seen_fed, since)) = silence.get(&key).copied() {
-                    if offered != seen_offered || fed < seen_fed {
-                        silence.insert(key, (offered, fed, now));
-                        all_silent = false;
-                    } else if fed == seen_fed || since.elapsed() < CLAIM_SILENT_BUDGET {
-                        all_silent = false;
-                    }
-                } else {
-                    silence.insert(key, (offered, fed, now));
-                    all_silent = false;
-                }
-            }
+            let windows: Vec<SilenceWindow> = members
+                .iter()
+                .map(|member| SilenceWindow {
+                    key: (endpoint, member.slot),
+                    offered: member.remote.map(|remote| u64::from(remote.offered)),
+                    fed: member.counters.enqueued_packets,
+                    refused: member.no_channel,
+                })
+                .collect();
+            let all_silent = claim_silent(&windows, &mut silence, now);
             drop(silence);
             if !all_silent {
                 continue;
             }
+            // The verdict's own inputs, at one line: which slots were judged,
+            // what the peer last reported for each, and how much this end had
+            // fed it — accepted and refused apart, because a lane that is
+            // refusing its frames and one that is taking them into a void are
+            // the same silence and different repairs. `no report` is not silence
+            // — it is a lane that cannot be judged, and a verdict made of those
+            // is the one this line exists to make impossible to reach again.
+            debug!(
+                "Claim {endpoint}: every lane fed and silent ({})",
+                windows
+                    .iter()
+                    .map(|window| match window.offered {
+                        Some(offered) => format!(
+                            "slot {}: peer offered {offered}, fed {}, refused {}",
+                            window.key.1, window.fed, window.refused
+                        ),
+                        None => format!(
+                            "slot {}: no report, fed {}, refused {}",
+                            window.key.1, window.fed, window.refused
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
             // **Or it is fed, answering, and too slow.** Backpressure first (the queue
             // says so directly), then the rate itself.
             if self.lanes_slow(endpoint, &members) && self.rebuild_for_backpressure(endpoint) {
@@ -6449,6 +6587,132 @@ mod tests {
         reason = "tests unwrap and expect on values they just constructed"
     )]
     use super::*;
+
+    /// A lane the peer has never reported cannot be called silent: its
+    /// `offered` counter is a constant zero, so the "the peer's counter did not
+    /// advance" test is true of a lane that is busy and merely has not been
+    /// heard from yet.
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_claim_is_silent_only_when_its_peer_reports_and_stops_advancing() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let endpoint = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 2)), 2402);
+        let key = (endpoint, 0usize);
+        let mut seen = HashMap::new();
+        let t0 = std::time::Instant::now();
+
+        // No report at all: never silent, however long this end keeps feeding.
+        let unreported = [SilenceWindow {
+            key,
+            offered: None,
+            fed: 1_000,
+            refused: 0,
+        }];
+        assert!(!claim_silent(&unreported, &mut seen, t0));
+        assert!(
+            !claim_silent(
+                &[SilenceWindow {
+                    key,
+                    offered: None,
+                    fed: 9_000,
+                    refused: 0,
+                }],
+                &mut seen,
+                t0 + CLAIM_SILENT_BUDGET * 4
+            ),
+            "a lane with no report is not evidence of silence"
+        );
+        assert!(seen.is_empty(), "an unreported lane keeps no window");
+
+        // A report that stands still while this end keeps feeding: silent, and
+        // only once the budget has passed.
+        assert!(!claim_silent(
+            &[SilenceWindow {
+                key,
+                offered: Some(7),
+                fed: 1_000,
+                refused: 0,
+            }],
+            &mut seen,
+            t0
+        ));
+        assert!(
+            !claim_silent(
+                &[SilenceWindow {
+                    key,
+                    offered: Some(7),
+                    fed: 1_500,
+                    refused: 0,
+                }],
+                &mut seen,
+                t0 + CLAIM_SILENT_BUDGET / 2
+            ),
+            "inside the budget the window is not yet a verdict"
+        );
+        assert!(claim_silent(
+            &[SilenceWindow {
+                key,
+                offered: Some(7),
+                fed: 2_000,
+                refused: 0,
+            }],
+            &mut seen,
+            t0 + CLAIM_SILENT_BUDGET * 2
+        ));
+
+        // A report that advances is progress: the window starts again.
+        assert!(!claim_silent(
+            &[SilenceWindow {
+                key,
+                offered: Some(8),
+                fed: 2_500,
+                refused: 0,
+            }],
+            &mut seen,
+            t0 + CLAIM_SILENT_BUDGET * 3
+        ));
+    }
+
+    /// A lane whose queue **refuses** this end's frames is as silent as one that
+    /// takes them into a void, and it is the state the verdict was blind to.
+    ///
+    /// Measured on the 2026-12-11 release sweep: one claim's frames were refused
+    /// 25 500 times in four bursts (`lane_absent=false` — the lane was there and
+    /// full) and the claim never repaired, because `fed` stops moving exactly
+    /// while the queue refuses and the verdict only read `fed`. The peer's own
+    /// counters do not move either way: from the far end a full queue and a
+    /// delivering lane's silence are the same fact (`HANDOFF.md` §4.552).
+    #[cfg(mh_l3_client)]
+    #[test]
+    fn a_claim_whose_lanes_refuse_its_frames_is_silent_too() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let endpoint = Endpoint::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 2)), 2402);
+        let key = (endpoint, 0usize);
+        let mut seen = HashMap::new();
+        let t0 = std::time::Instant::now();
+        // Fed nothing (the queue refused it all) and the peer reporting nothing
+        // new: this is the black hole, and the refusal is the only evidence.
+        let mut refused = |fed: u64, refused: u64, at: std::time::Instant| {
+            let windows = [SilenceWindow {
+                key,
+                offered: Some(7),
+                fed,
+                refused,
+            }];
+            claim_silent(&windows, &mut seen, at)
+        };
+        assert!(!refused(0, 1_000, t0));
+        assert!(
+            !refused(0, 1_500, t0 + CLAIM_SILENT_BUDGET / 2),
+            "inside the budget a refused frame is not yet a verdict"
+        );
+        assert!(
+            refused(0, 2_000, t0 + CLAIM_SILENT_BUDGET * 2),
+            "refusals the peer never answers are silence, with nothing accepted at all"
+        );
+    }
 
     /// Services start in name order, so which service starts a session — and
     /// with it which service's `retry_backoff_max` the session's single

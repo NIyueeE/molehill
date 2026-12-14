@@ -11,6 +11,10 @@ conventions in it are what several numbers mean:
   writes into its socket buffer and reports a full path as an empty one);
 * a **failure is typed**: `ok`/`reason` with the raw artifact directory written
   on every outcome, so a later null can be diagnosed instead of guessed at.
+* a **killed client is evidence**: a negative exit names its signal, and the
+  container's cgroup counters are written beside it (`kill.txt`), because the
+  sample's `iperf3` is what the kernel kills when the group's page cache fills
+  and "`exit -9`" alone cost an hour of guessing (`HANDOFF.md` §4.551).
 
 The module has no dependencies outside the standard library and no knowledge of
 any arm: it was the soak sweep's, and it is the model's now that the sweep is a
@@ -21,11 +25,94 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from bench.utils import pressure
+
+
+def _signal_name(rc: int | None) -> str | None:
+    """The name of the signal that killed a child, `None` when it exited itself.
+
+    `subprocess` reports a signalled child as a negative return code, so `-9` is
+    `SIGKILL` — and *who* sent it is the question a record has to answer, because
+    a killed `iperf3` carried nothing while its path may have been fine
+    (`HANDOFF.md` §4.551).
+    """
+    if rc is None or rc >= 0:
+        return None
+    try:
+        return signal.Signals(-rc).name
+    except ValueError:
+        return f"signal {-rc}"
+
+
+def _autopsy(rc: int | None) -> dict:
+    """What the container looked like when the child was killed under us.
+
+    Three readings that separate the two possible killers:
+
+    * `killed_by` is `SIGKILL` and the cgroup's `oom_kill` counter has grown ⇒
+      the group's own limit; the counters say by how much.
+    * the counter has **not** grown ⇒ the kill came from outside the cgroup:
+      a supervisor, a policy, or a person, and the cgroup's readings rule the
+      instrument's own memory out.
+    * `parent_alive` is this process writing the record at all, which is why a
+      killed child with a live parent is never "the harness died with it".
+    """
+    name = _signal_name(rc)
+    return {
+        "exit": rc,
+        "signal": name,
+        "parent_pid": os.getpid(),
+        "cgroup": pressure.snapshot(),
+    }
+
+
+def _failure_reason(rc: int | None, detail: str, autopsy: dict) -> str:
+    """One line naming what the client said and, if it was killed, by what.
+
+    The signal is **appended**, never inserted: the instrument-failure
+    classifiers key on the text around the exit number
+    (`workloads.INSTRUMENT_FAILURES`, `…_REASONS`), and "`exit -9`: no output" is
+    what sends a killed sample down the retry path.
+
+    `rc` stays optional for the type checker: the timed-out path is the only one
+    that leaves it `None`, and it returns its own reason before this is reached.
+    """
+    reason = f"iperf3 exit {rc}: {detail or 'no output'}"
+    if autopsy["signal"] is not None:
+        reason += f" (killed by {autopsy['signal']})"
+    return reason
+
+
+def _write_artifacts(
+    artifact: Path,
+    cmd: list[str],
+    out: str,
+    err: str,
+    meta: dict,
+) -> None:
+    """The sample's raw evidence: what ran, what it said, and what killed it.
+
+    Every outcome writes the first four (`AGENTS.md` §10: a failure leaves
+    evidence, and a bare `null` is a guess); `kill.txt` exists only when the
+    child was signalled, so a healthy directory is unchanged. `meta` carries the
+    autopsy under `"autopsy"` rather than as a second parameter, because the two
+    are one reading: the exit status and what the container said about it.
+    """
+    (artifact / "cmd.txt").write_text(" ".join(cmd) + "\n")
+    (artifact / "stdout.json").write_text(out or "")
+    (artifact / "stderr.txt").write_text(err or "")
+    autopsy = meta.get("autopsy") or {}
+    if autopsy.get("signal") is not None:
+        (artifact / "kill.txt").write_text(json.dumps(autopsy, indent=1) + "\n")
+    (artifact / "meta.json").write_text(json.dumps(meta, indent=1))
 
 
 def iperf_active_seconds(doc: dict[str, Any], secs: float) -> float:
@@ -151,22 +238,23 @@ def iperf_result(
             else (e.stdout or b"").decode("utf-8", "replace")
         )
     wall = round(time.perf_counter() - t0, 2)
+    autopsy = _autopsy(rc)
     if artifact is not None:
-        (artifact / "cmd.txt").write_text(" ".join(cmd) + "\n")
-        (artifact / "stdout.json").write_text(out or "")
-        (artifact / "stderr.txt").write_text(err or "")
-        (artifact / "meta.json").write_text(
-            json.dumps(
-                {
-                    "streams": streams,
-                    "secs": secs,
-                    "timeout_s": timeout,
-                    "exit": rc,
-                    "timed_out": timed_out,
-                    "wall_s": wall,
-                },
-                indent=1,
-            )
+        _write_artifacts(
+            artifact,
+            cmd,
+            out,
+            err,
+            {
+                "streams": streams,
+                "secs": secs,
+                "timeout_s": timeout,
+                "exit": rc,
+                "signal": autopsy["signal"],
+                "timed_out": timed_out,
+                "wall_s": wall,
+                "autopsy": autopsy,
+            },
         )
     base = {
         "streams": streams,
@@ -175,6 +263,7 @@ def iperf_result(
         "wall_s": wall,
         "timed_out": timed_out,
         "exit": rc,
+        "signal": autopsy["signal"],
         "artifact": str(artifact / "stdout.json") if artifact else None,
     }
     doc: dict[str, Any] | None = None
@@ -191,10 +280,7 @@ def iperf_result(
         }
     if rc != 0:
         detail = f"{err or out}".strip().replace("\n", " ")[:200]
-        return base | {
-            "ok": False,
-            "reason": f"iperf3 exit {rc}: {detail or 'no output'}",
-        }
+        return base | {"ok": False, "reason": _failure_reason(rc, detail, autopsy)}
     if doc is None or "end" not in doc:
         return base | {"ok": False, "reason": "unparseable iperf3 output"}
     end: dict[str, Any] = doc["end"]

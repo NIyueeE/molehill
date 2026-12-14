@@ -89,7 +89,7 @@ settings, and the two numbers worth measuring on your own path:
 
 The harness drives every tool through the same workload and changes the path
 in place between stages, so it never rebuilds a session. This is the v1.0.0
-sweep run on **2026-12-03** on one host, with the v1.0.0 binary's defaults:
+sweep run on **2026-12-11** on one host, with the v1.0.0 binary's defaults:
 the `mhd` carrier forwards over a pool of four UDP lanes that each carry their
 own streams, the control channel and every record are sealed with AES-256-GCM,
 and the pool places a service's **new** streams on the carrier that service's
@@ -100,7 +100,7 @@ declared threshold — not a speed difference between arms. The comparability ru
 is in [Benchmarks](./docs/benchmarks.md#comparability).
 
 The record is `benches/records/results-bench-v1.0.0.json`: revision
-`v0.11.2-1492-gb7a8f59`, clean tree, fingerprint `9299db884687c577`, and 173
+`v0.11.2-244-g5e0f3d8`, clean tree, fingerprint `62554af22f0922e8`, and 170
 measured triples. `just bench gate` reports **PASS** without a baseline; it is the
 next baseline.
 
@@ -118,27 +118,27 @@ Sample counts and the full reading rules:
 
 | tool | clean | rtt100 | loss1 | loss1_deep | loss5 | rate20 | rate100 | rate100_shallow | loss1_rate100 | jitter | clean (repeat) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| molehill (L4) | 1.881 | 401.733 | 1074.847 | 1066.012 | 1461.652 | 430.308 | 195.968 | 3907.108 | 1211.189 | 105.281 | 1.703 |
-| molehill (L3) | 1.870 | 401.929 | 1071.560 | 1068.073 | 1656.815 | 424.574 | 197.522 | 3408.017 | 1199.968 | 105.535 | 4.178 |
-| frp | 1.638 | 401.602 | 1075.427 | 1064.782 | 1463.289 | 428.994 | 195.318 | 4385.262 | 1192.809 | 108.407 | 15.776 |
-| rathole | 2.500 | 401.613 | 1066.553 | 1071.846 | 1734.904 | 431.646 | 195.607 | 3428.926 | 1205.380 | 105.272 | 2.026 |
-| nps | 16.962 | 417.531 | 1067.092 | 1067.649 | 1464.908 | 431.478 | 196.186 | 3405.913 | 1222.677 | 115.281 | 15.882 |
+| molehill (L4) | 1.883 | 401.716 | 1074.336 | 1062.959 | 2431.983 | 427.817 | 197.101 | 2929.365 | 1212.338 | 106.398 | 1.941 |
+| molehill (L3) | 1.818 | 401.632 | 1069.053 | 1062.216 | 2457.919 | 428.957 | 200.187 | 3118.864 | 1199.821 | 107.109 | 3.380 |
+| frp | 1.912 | 401.637 | 1065.857 | 1063.259 | 2059.066 | 426.701 | 199.735 | 4407.141 | 1219.393 | 104.806 | 27.227 |
+| rathole | 2.300 | 401.445 | 1061.913 | 1058.809 | 1456.948 | 429.522 | 195.474 | 3428.531 | 1218.099 | 107.078 | 1.949 |
+| nps | 49.028 | 483.529 | 1066.968 | 1064.176 | 1643.114 | 432.181 | 198.494 | 3911.494 | 1198.910 | 161.510 | 201.208 |
 
-On the visitor leg, `clean` / `clean#2` p99 reads 1.9 / 1.7 ms for
-`molehill (L4)` and 1.9 / 4.2 ms for `molehill (L3)`.
+On the visitor leg, `clean` / `clean#2` p99 reads 1.9 / 1.9 ms for
+`molehill (L4)` and 1.8 / 3.4 ms for `molehill (L3)`.
 
 The **tunnel leg** is the second half of the schedule — the hop the tool owns,
-where its own carrier lives. At `loss1@tunnel`, p99 reads 66.5 ms for
-`molehill (L4)`, 61.6 ms for `molehill (L3)` and 1 071.8 ms for the tool-free
-control. At `udp_blocked@tunnel`, the two product arms read 65.8 ms and 3.5 ms,
+where its own carrier lives. At `loss1@tunnel`, p99 reads 69.9 ms for
+`molehill (L4)`, 61.7 ms for `molehill (L3)` and 1 060.1 ms for the tool-free
+control. At `udp_blocked@tunnel`, the two product arms read 1.7 ms and 3.4 ms,
 respectively. Full tunnel-leg table:
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model).
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-11-this-model).
 
 The published p99 tables here and in
-[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-03-this-model)
+[Benchmarks](./docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-11-this-model)
 report interactive RTT only; the timeline chart also shows bulk throughput.
 The capacity ramp sustains **8 of 8 streams** for the control, `molehill` (both
-architectures), rathole and nps, and **6 of 8** for frp. The half-close cell
+architectures), rathole and nps, and **3 of 8** for frp. The half-close cell
 returns **65 536 bytes** for the control, `molehill` (both architectures) and
 rathole, and **0 bytes** for frp and nps.
 

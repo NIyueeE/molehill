@@ -58,10 +58,13 @@
 //! other side's key fails to start — which the test would then report as an
 //! interop failure instead of the config error it is. v0.11.2 moved the wire
 //! tables (`[server.transport]` to `[server.noise]`, and the L3 client's), and
-//! this build inherits them, so for the 1.0.0 matrix the two schemas agree on
-//! every table these cases write. The branch is kept rather than collapsed:
-//! the next release that moves a table edits one arm, and a schema that has
-//! drifted is visible in the diff instead of implied by a shared string.
+//! this build inherits them, so the *server* table these cases write is one
+//! string; **1.0.0 renamed the client's control endpoint** from
+//! `[client.control].default_remote_addr` to `default_addr`, so the client
+//! config is written per side and the two differ in exactly that key. Collapsing
+//! it back into one string is what made the matrix fail to start the released
+//! binary at all, which reads as an interop failure rather than the config
+//! error it is.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -215,15 +218,24 @@ fn server_config(control: u16, exposed: u16) -> String {
     )
 }
 
-/// The client's config, in the schema both binaries read (see
-/// [`server_config`] for why that is one string).
-fn client_config(control: u16, exposed: u16, backend: u16) -> String {
+/// The client's config, written for the side that reads it.
+///
+/// `old` selects the released schema: v0.11.2's client names its control
+/// endpoint `[client.control].default_remote_addr`, and 1.0.0 renamed it to
+/// `default_addr` (the old key is refused with a message that names the new
+/// one, see `docs/configuration.md`). Everything else in this string is shared.
+fn client_config(control: u16, exposed: u16, backend: u16, old: bool) -> String {
+    let control_key = if old {
+        "default_remote_addr"
+    } else {
+        "default_addr"
+    };
     format!(
         "[client]\n\
          default_token = \"{TOKEN}\"\n\
          \n\
          [client.control]\n\
-         default_addr = \"127.0.0.1:{control}\"\n\
+         {control_key} = \"127.0.0.1:{control}\"\n\
          \n\
          [client.noise]\n\
          public_key = \"{NOISE_SERVER_PUBLIC}\"\n\
@@ -450,11 +462,11 @@ fn old_server_refuses_new_client_and_says_so() {
     let server_cfg = case.write("server-old.toml", &server_config(control, case.exposed));
     let old_client_cfg = case.write(
         "client-old.toml",
-        &client_config(control, case.exposed, backend),
+        &client_config(control, case.exposed, backend, true),
     );
     let new_client_cfg = case.write(
         "client-new.toml",
-        &client_config(control, case.exposed, backend),
+        &client_config(control, case.exposed, backend, false),
     );
     case.spawn("server", &old, "--server", &server_cfg);
     case.spawn("client", Path::new(NEW_BIN), "--client", &new_client_cfg);
@@ -520,7 +532,7 @@ fn new_server_refuses_old_client_and_keeps_serving() {
     let server_cfg = case.write("server-new.toml", &server_config(control, case.exposed));
     let client_cfg = case.write(
         "client-new.toml",
-        &client_config(control, case.exposed, backend),
+        &client_config(control, case.exposed, backend, false),
     );
     // The new server first.
     case.spawn("server", Path::new(NEW_BIN), "--server", &server_cfg);
@@ -619,7 +631,7 @@ fn old_server_rejects_unknown_dialect_and_survives() {
     let server_cfg = case.write("server-old.toml", &server_config(control, case.exposed));
     let client_cfg = case.write(
         "client-old.toml",
-        &client_config(control, case.exposed, backend),
+        &client_config(control, case.exposed, backend, true),
     );
     case.spawn("server", &old, "--server", &server_cfg);
 

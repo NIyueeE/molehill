@@ -7,199 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- **A live visitor connection moves to the other carrier at a drain point**, and it
-  does so **by default** — `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch.
-  The striped scenario asserts that a move really happens during its eight-megabyte
-  transfer, so the drain, the re-pair and the byte-for-byte check are covered
-  together. The carrier a stream opens on used to be final: the class policy
-  places *new* streams, and a visitor's streams are opened in its first second,
-  before any evidence exists. A connection that has proved itself bulk is now
-  stopped at a frame boundary, drained exactly, and paired again on channels of
-  the other carrier — the same visitor socket, the same backend connection, no
-  byte replayed. Only connections that have carried four megabytes for a full
-  second are offered a move, so a short transfer never pays its drain.
-  Re-measured with the move on by default against a build with the kill switch
-  set, in one run, with the run's own A/A twin: clean **8.65 → 11.94 Gbit/s**
-  and **0.861 → 0.548 s/Gbit** (the twin 12.06 / 0.537), `loss1@tunnel`
-  **0.488 → 2.789 Gbit/s** (the twin 1.865), and the capacity ramp unchanged at
-  **8 of 8** with the SLO intact at all eight levels.
-  The caveats are on the benchmarks page and in `HANDOFF.md`, and one of them is
-  a limit of the mechanism rather than of the measurement: **a move needs the
-  connection to have carried four megabytes**, so on a path that carries a
-  thousandth of that in a stage (`loss5@tunnel`) no move fires at all — that cell
-  is bimodal for the default and this feature does not change it. The move also
-  does not win when the loss is on the **visitor** side, which is the case the
-  kill switch is for.
-
-### Fixed
-
-- A stream whose prologue never arrives can no longer stop a whole tunnel. The
-  per-tunnel accept loop read each stream's prologue before the next stream, with
-  no bound: any client that opened a stream and wrote nothing held every later
-  visitor on that connection. The read is now bounded and a stream that misses
-  the budget is dropped.
-- A data channel whose claim is withdrawn now falls back to the shared queue
-  instead of being read as "stop the pool". The withdrawn-claim path returned
-  nothing, the caller read that as the end of the pool, and a visitor that
-  should have waited took the service's session down with it.
-
-- A pool that carries both bulk and conversational services now keeps one tunnel
-  free of bulk streams. A conversational open already preferred a tunnel no bulk
-  stream occupies, but bulk is what takes them all: with every tunnel carrying
-  bulk the placement choice was degenerate and an interactive flow queued behind
-  a saturated tunnel. A bulk open now leaves the last bulk-free serving tunnel
-  alone. Measured on the model's clean cell: the interactive p99 reads 1.72 ms
-  against 1.78 ms and the worst sample 2.48 ms against 4.22 ms, with throughput
-  level; the capacity ramp still reaches its ceiling (8 of 8) with the SLO intact
-  at every level.
-- One wedged stream no longer stops a whole lane. The packet picker's new-data
-  branch accepted any stream with something outstanding, including one whose
-  only outstanding work was a repair it had already been refused as stuck; it
-  then produced a zero-byte range, and the refusal aborted the pass for every
-  other stream on the connection. Twenty-four bulk streams on a 1 %-loss 20 ms
-  path delivered 2.53 MB in ten seconds and then nothing at all; the regression
-  test now holds that shape.
-- A stream waiting behind a hole is no longer abandoned by its own repair budget.
-  `REPAIR_LIMIT` exists for a peer that has *retired* a stream, but a stream whose
-  acknowledged frontier is stuck behind a hole is a different case: the peer is
-  alive and its reader is parked on exactly that range, and there the budget was a
-  deadlock — the repair was refused as stuck, so the hole never filled, so the
-  frontier never moved, so the budget never refreshed. Progress anywhere on the
-  connection now gives every waiting stream its budget back. On the model's
-  1 %-loss tunnel cell, two of four rounds go from a ceiling of 0.09 Gbit/s to
-  **1.24-1.33 Gbit/s**; the other two still collapse, so the cell is bimodal and
-  the remaining cause is open.
-- A quiet stream's arrival frontier is now said again while the lane has nothing
-  fresher to report. A report lost to a lossy path was never repeated for a
-  stream that then went quiet, so the peer kept counting bytes its own reader had
-  already taken against its window — 179 986 bytes still "in flight" after five
-  idle seconds on a 1 %-loss path — and once that window filled nothing could be
-  sent and no further acknowledgement could be earned. The stream whose bytes
-  just arrived still goes first, exactly as before, so a busy lane pays nothing;
-  a lane that has gone quiet repeats each waiting frontier once per 200 ms round.
-
-
-### Changed
-
-- The bench records which carrier carried each cell. A staged or capacity
-  cell's evidence now carries `carrier`: the endpoint's carrier at both edges
-  of its window, the L4 pool's size per carrier, and the fallback, switch,
-  reachability and rebuild events the client logged inside it, read from the
-  daemons' logs. `meta.molehill_switches` records every `MOLEHILL_*` variable
-  a run carried — it listed nine by name and omitted
-  `MOLEHILL_TUNNEL_CARRIER_RULE`, which is the switch that arms the pool's
-  carrier rule. `just bench gate` gained the bulk-spine check: a stage that
-  declared bulk streams and carries no throughput sample fails for a subject
-  or control arm and is reported as a finding for a peer. The v1.0.0 release
-  record fails it on two `l3` cells (`loss5@tunnel`, `udp_throttled@tunnel`),
-  whose bulk never started.
-
-- `[client.control].default_remote_addr` is `[client.control].default_addr` and
-  `[client.data].default_data_addr` is `[client.data].default_addr`: each key
-  lost the word that repeated its table. The old names are refused with the
-  replacement named; nothing else about them moved, and a per-service
-  `remote_addr` or `remote_bind_addr` is unchanged. A `[transparent]` block
-  takes the same two names under its own tables.
-
-### Added
-
-- The pool leaves a carrier whose tunnels keep dying under traffic. Two tunnels
-  lost while carrying traffic inside 30 s — or three inside two minutes, which
-  is the same verdict for a path that degrades at one tunnel every forty
-  seconds instead of collapsing — move the endpoint's carrier decision to TCP, so the next repair dials the other carrier instead of re-dialing one
-  that is killing its own tunnels — no probe and no handover, because the
-  tunnels it convicts are already gone. It is on by default and
-  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the product's four-tunnel pool
-  under a policer light enough to leave the tunnels alive (`chatty-shaped`,
-  1 428 packets/s at 215 connections/s) it carried 215.00 and 214.98
-  connections/s — the load generator's ceiling, 0.02 apart — against 163.65 and
-  187.67 with it off. Measured on a two-tunnel pool
-  under the chatty workload's policer: 199.9 connections/s in the policed stage
-  with the rule against 138.7-157.8 without, 1-2 tunnels lost against 7-10, and
-  12 mhd handshakes spent re-dialing a dying carrier in the runs without it. It
-  never fires on a lossy path, where mhd is the carrier to keep.
-
-### Fixed
-
-- The pool's carrier rule acts on a losing verdict without probing first. A
-  tunnel that stops delivering, or that is both re-sending and delivering less
-  than 90 % of what the peer handed it, now moves the endpoint's carrier
-  decision — so every later repair dials the other carrier, the fallback's own
-  mechanism on measured evidence — and hands the convicted tunnel over. It
-  probed first, and the probe's handover could not complete on the path that
-  armed it: the drained tunnel died, ordinary repair refilled the pool on the
-  losing carrier, and the service did not come back. A probe is also placed
-  like any other tunnel now; routing every new stream to it first made the
-  comparison a statement about placement on short-lived traffic. The rule stays
-  off by default: it has not been measured to improve a cell.
-
-- The server reports an mhd lane's health to the end that dialed it. A client's
-  pool judges a tunnel on both ends' ARQ counters and on the bytes the peer
-  handed it, and no server ever sent either for an mhd lane: the reporter was
-  only ever started for a TCP tunnel, whose handle is `None` because the kernel
-  holds its retransmit state. So `handed` read zero on every tunnel, and the
-  pool's carrier rule — which suspects a tunnel on the bytes handed to it —
-  could not suspect one at all. The report's three counters are deltas since
-  the previous report now: the frame's fields are 32 bits wide, and a cumulative
-  byte count saturated them within seconds on a busy lane, after which every
-  window read zero.
-
-- A carrier fallback and a carrier switch are each reported once at `INFO`,
-  whatever the other did first. They shared one notice, so the first switch
-  after a fallback — or the first fallback after a switch — was a `DEBUG` line,
-  and a release run's `udp_blocked@tunnel` fallback went unrecorded that way.
-
-- A pool's mhd dial tells the endpoint's carrier choice when it *succeeds*, the
-  way it already told it when it failed. Only a pool's first establishment
-  reported that, so an endpoint that had fallen back stayed on TCP in its state
-  and its logs while mhd tunnels carried beside it.
-
-- A transparent client whose default lane budget exceeds 1024 carrier
-  connections is refused when the config loads. The ceiling was checked only
-  against a written `[transparent.data].tunnels`, so a client with more than
-  512 claims silently defaulted to two lanes each; the refusal names the
-  default and the budget to write.
-
-- A session's reconnect-backoff cap no longer depends on start order. Services
-  started in the order the hash map yielded them, so two services on one
-  endpoint with different `retry_backoff_max` values gave the session a
-  different cap from one run to the next. They start in name order now, and
-  the configuration page says which service decides the cap.
-
-- A service's own `token` authenticates the control session it starts. The
-  session's credential was always the client-wide `default_token`, so the
-  documented way to reach a server with a token of its own — a service with
-  its own `remote_addr` and `token` — was refused at authentication and never
-  retried. The credential is part of a session's identity now: two services
-  share a session when endpoint, keys and token all match, and a service whose
-  token the server does not know is refused on a session of its own.
-
-- Editing a running server's `[server]` block restarts the instance. The
-  watcher compared only which blocks a file carried, so a changed
-  `default_token`, `allow_ports` or listener address produced no event at all:
-  the running server kept the old configuration, nothing was logged, and the
-  watcher moved on. A client service edit was never affected.
-
-## [1.0.0] - 2026-12-03
+## [1.0.0] - 2026-12-10
 
 ### Known gaps
 
-- A carrier decision is learned after a session's first streams have opened,
-  so a cold bulk transfer finishes on the datagram carrier at 62 % of the
-  kernel carrier's rate. The pool reads a service's class from what its
-  channels moved, and a stream that is already running is never moved onto
-  another carrier — moving one would reorder it — so the policy can only
-  redirect the streams that open after the evidence arrives. Measured on one
-  build, four rounds, only the switch differing: the automatic session carries
-  3.584 Gbit/s on `bulk-1` against 5.743 pinned to the kernel carrier (62 %),
-  15.299 on `bulk-n` against 18.912 (81 %), and 81.6 % on the `two-wave`
-  scenario, where a warm stream and a settle give the pool the chance the first
-  wave does not. Both halves are the design working as written, and
-  [Benchmarks](docs/benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19)
-  prices them; a deployment that knows its traffic is bulk should pin
-  `MOLEHILL_DATA_CARRIER=tcp` rather than wait to be taught.
+- A carrier decision is still learned after a session's first streams have
+  opened, and a move is offered only to a connection that has carried four
+  megabytes for a full second, so a cold bulk transfer spends its first seconds
+  on the datagram carrier. The drain point is what bridges the rest: a
+  connection that has proved itself bulk is stopped at a frame boundary and
+  paired again on the other carrier, so the transfer finishes there. What the
+  gap still costs is measurable on the same build, in two pairings of four
+  rounds each: against its own kill switch the clean cell reads **12.210
+  Gbit/s against 8.470**, and against the same build **pinned to the kernel
+  carrier** — a separate three-arm rotation — it reads **12.197 against
+  14.167**. So the move recovers most of what pinning buys without pinning
+  anything, and a deployment that knows its traffic is bulk can still pin
+  `MOLEHILL_DATA_CARRIER=tcp` and take the last 14 %. Both are directional;
+  [Benchmarks](docs/benchmarks.md#against-a-pinned-carrier-in-one-run-2026-12-10-this-model)
+  owns the method and the rows.
+
+- The pool's **width** is where the remaining throughput is lost, not the
+  carrier's speed. A session that proves itself bulk grows a kernel tunnel,
+  then hands the spare back when the mix converges, then grows it again — inside
+  one 63-second window: `4 → 5 → 6 → 5 → 6 → 5`, ending with three kernel
+  tunnels of which one carries nothing and two carry the transfer (46.2 GB and
+  46.1 GB), while the datagram lanes carry 0.7 GB of the 93 GB the window
+  moved. Each retire re-pairs the streams that were on it. Whether closing that
+  cycle recovers the gap above is unmeasured.
+
+- A move is triggered by **volume and duration**, not by a connection that is
+  slow. On `loss5@tunnel` the source is itself held to 56 KB/s by the same path,
+  so the four-megabyte and one-second gates never both hold inside a stage:
+  measured, 0 class proofs, 0 offers, 0 moves, and the default stays bimodal
+  (0.04-1.97 Gbit/s across runs). A trigger keyed on a connection's rate is the
+  recorded next instrument; two discriminators tried before it — the carrier's
+  ARQ re-send share, and a destination-parking share of the group's life — both
+  failed to separate the cells.
+
+- The scheduler reacts to two kinds of event — a service's class, and a tunnel
+  that dies under traffic — and not to a path that degrades quietly. The two
+  rules that read a quality signal (`MOLEHILL_TUNNEL_CARRIER_RULE`,
+  `MOLEHILL_TUNNEL_RATE_RULE`) ship **off**, and each one's own A/B failed to
+  show it beating the death rule: the sender's counters see what the path
+  dropped and not what the peer's queue refused. The missing instrument is a
+  peer-side report of what it received; until it exists, a deployment whose
+  path degrades gradually has the kill switch and the pin, and nothing
+  automatic.
 
 - Historical soak wedges have not been reproduced on demand, so this release
   does not claim to have fixed them. A wedge is a visitor stream that stops
@@ -230,6 +84,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `churn-16`'s tail moved from 20.4 to 19.4 ms inside its own scatter.
 
 ### Added
+
+- **A live visitor connection moves to the other carrier at a drain point**, and it
+  does so **by default** — `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch.
+  The striped scenario asserts that a move really happens during its eight-megabyte
+  transfer, so the drain, the re-pair and the byte-for-byte check are covered
+  together. The carrier a stream opens on used to be final: the class policy
+  places *new* streams, and a visitor's streams are opened in its first second,
+  before any evidence exists. A connection that has proved itself bulk is now
+  stopped at a frame boundary, drained exactly, and paired again on channels of
+  the other carrier — the same visitor socket, the same backend connection, no
+  byte replayed. Only connections that have carried four megabytes for a full
+  second are offered a move, so a short transfer never pays its drain.
+  Re-measured with the move on by default against the same build with the kill
+  switch set, in one run, with the run's own A/A twin: clean **8.470 →
+  12.210 Gbit/s** and **0.885 → 0.535 s/Gbit** (the twin 12.077 / 0.541),
+  `loss1@tunnel` **0.724 → 2.001 Gbit/s** (the twin 1.870), and the capacity
+  ramp unchanged at **8 of 8** with the SLO intact at all eight levels. Every
+  row is a median over the measured rounds; `just bench report` on the record
+  prints the same readings. Against
+  the same build with the carrier **pinned** to the kernel rather than moved,
+  the clean cell reads 14.167 Gbit/s at p99 2.32 ms where the default reads
+  12.197 at 1.59 — the pin buys throughput and pays the tail, which is the
+  trade this feature exists to avoid making.
+  The caveats are on the benchmarks page and in `HANDOFF.md`, and one of them is
+  a limit of the mechanism rather than of the measurement: **a move needs the
+  connection to have carried four megabytes**, so on a path that carries a
+  thousandth of that in a stage (`loss5@tunnel`) no move fires at all — that cell
+  is bimodal for the default and this feature does not change it. The move also
+  does not win when the loss is on the **visitor** side, which is the case the
+  kill switch is for.
+- The pool leaves a carrier whose tunnels keep dying under traffic. Two tunnels
+  lost while carrying traffic inside 30 s — or three inside two minutes, which
+  is the same verdict for a path that degrades at one tunnel every forty
+  seconds instead of collapsing — move the endpoint's carrier decision to TCP, so the next repair dials the other carrier instead of re-dialing one
+  that is killing its own tunnels — no probe and no handover, because the
+  tunnels it convicts are already gone. It is on by default and
+  `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the product's four-tunnel pool
+  under a policer light enough to leave the tunnels alive (`chatty-shaped`,
+  1 428 packets/s at 215 connections/s) it carried 215.00 and 214.98
+  connections/s — the load generator's ceiling, 0.02 apart — against 163.65 and
+  187.67 with it off. Measured on a two-tunnel pool
+  under the chatty workload's policer: 199.9 connections/s in the policed stage
+  with the rule against 138.7-157.8 without, 1-2 tunnels lost against 7-10, and
+  12 mhd handshakes spent re-dialing a dying carrier in the runs without it. It
+  never fires on a lossy path, where mhd is the carrier to keep.
 
 - A forwarding group that lived for a minute and then ended says so at `INFO`.
   Which side ends a long-lived visitor's connection is otherwise invisible: a release
@@ -376,6 +275,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bench retries an `iperf3` sample that failed in **setup** — under two
+  seconds, with "unable to receive control message", "control socket" or
+  "connection refused" in its reason — once, and records that it did. A sample
+  that dies that early measured nothing: it met the previous sample's sink on its
+  way out, which is the instrument's race rather than the arm's behaviour, and
+  `AGENTS.md` §10's rule ("restart the external tool after a failed sample") is
+  exactly this case.
+
+- The bench records which carrier carried each cell. A staged or capacity
+  cell's evidence now carries `carrier`: the endpoint's carrier at both edges
+  of its window, the L4 pool's size per carrier, and the fallback, switch,
+  reachability and rebuild events the client logged inside it, read from the
+  daemons' logs. `meta.molehill_switches` records every `MOLEHILL_*` variable
+  a run carried — it listed nine by name and omitted
+  `MOLEHILL_TUNNEL_CARRIER_RULE`, which is the switch that arms the pool's
+  carrier rule. `just bench gate` gained the bulk-spine check: a stage that
+  declared bulk streams and carries no throughput sample fails for a subject
+  or control arm and is reported as a finding for a peer. The v1.0.0 release
+  record fails it on two `l3` cells (`loss5@tunnel`, `udp_throttled@tunnel`),
+  whose bulk never started.
+
+- `[client.control].default_remote_addr` is `[client.control].default_addr` and
+  `[client.data].default_data_addr` is `[client.data].default_addr`: each key
+  lost the word that repeated its table. The old names are refused with the
+  replacement named; nothing else about them moved, and a per-service
+  `remote_addr` or `remote_bind_addr` is unchanged. A `[transparent]` block
+  takes the same two names under its own tables.
+
 - **A configuration that cannot serve is refused when it loads.** A
   forwarding service's `local_addr` must be `host:port` with a usable port:
   a missing, non-numeric or zero port used to load, register and fail at the
@@ -414,6 +341,169 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binaries are built from.
 
 ### Fixed
+
+- A carrier lane whose **acknowledged byte prefix stops moving** for fifteen
+  seconds while it holds bytes is now **ended**, so the pool replaces it instead
+  of keeping it. Such a lane is not distinguishable from a working one by
+  anything else: it stays in the claim's member set, it accepts writes, and it
+  answers keepalives, so the peer counts as alive while the claim delivers
+  nothing. Measured on a diagnostic run of the eighteen-stage schedule, one lane
+  starved for **67 s** with **14 167 453** retransmissions on one stream and the
+  application's last 13 KiB never handed to the wire at all, and nothing replaced
+  it (`HANDOFF.md` §4.552). The prefix is what separates a wedged lane from a busy
+  one: a lane in a legitimate repair storm moves it, and is never ended. A lane
+  blocked on the peer's credit is excluded too — that is the far end's reader,
+  and a fresh lane inherits the same one.
+
+- The transparent client's "every lane is fed and silent" verdict now counts the
+  frames its lanes **refused**, not only the ones they accepted. A lane's queue
+  is a burst buffer that drops what it cannot take, and it is the answer for a
+  transfer above the carrier's rate — so the accepted count stops moving exactly
+  while the claim is worst, and the verdict could not be reached in the state it
+  exists for. The verdict's own log line reports the accepted and refused counts
+  apart, because they are the same silence to the peer and different repairs
+  here.
+
+- A claim that has just been rebuilt no longer loses its only lane to the
+  allocator. A rebuild throws the claim's flow table away, so "no flows,
+  therefore a spare lane" describes the rebuild and not the traffic: the pool
+  lent that lane to the busiest claim within a second, and the connections that
+  arrived in the window had nowhere to be placed — measured as two release-sweep
+  stages on the `l3` arm whose `iperf3` could not open a data stream at all
+  (`HANDOFF.md` §4.549). The rule is now that a claim rebuilt inside thirty
+  seconds is not a donor. The recovery triggers themselves are unchanged: a
+  rebuild is what brings a wedged claim back, and with the lane protected it
+  costs the claim nothing — measured, a longer trigger only made a 5 %-loss stage
+  hang long enough for the harness to kill it.
+
+- A lane whose peer is still acknowledging keeps repairing its lost range. A
+  stream's repair was refused after sixty-four of them without the acknowledged
+  base moving, which protects against a peer that retired the stream — but a peer
+  that keeps acknowledging is waiting for exactly that range, so the refusal was
+  a deadlock: the hole never filled, the base never moved, and the budget never
+  refreshed. Measured on the bench's `l3-stall` profile: a 130-byte hole parked a
+  lane's reader with bytes held, that claim's forwarding stopped for the rest of
+  the stage, and the stage carried no bulk — which is what made two of the
+  release sweep's eighteen `l3` stages produce no throughput at all. The
+  connection now records when an acknowledgement last arrived, and two seconds of
+  silence is what the budget needs before it applies.
+
+- A claim is no longer rebuilt for being *unheard from*. The recovery judges
+  "every lane is fed and silent" from the peer's reported `offered` counter, and
+  that counter reads as a constant zero when the peer has not reported at all —
+  so a busy claim on a lossy path satisfied the five-second window and was
+  rebuilt, which re-pairs every visitor stream on it. Measured on the bench's
+  release sweep: six rebuilds of one transparent claim in thirty minutes on a
+  1 %-loss tunnel leg, and two of the `l3` arm's eighteen stages carried no bulk
+  as a result. A lane with no report cannot be silent now, the window is 30 s
+  (a TCP stream on a lossy path legitimately stands its peer still for seconds,
+  and the recovery still fires inside a 120 s stage), and the silence path
+  spends the same per-claim cooldown the other stall triggers do. This is one
+  of two causes in that cell; the carrier wedge underneath it is open and
+  recorded in `HANDOFF.md` §4.548, which is why the release is not tagged.
+
+- A stream whose prologue never arrives can no longer stop a whole tunnel. The
+  per-tunnel accept loop read each stream's prologue before the next stream, with
+  no bound: any client that opened a stream and wrote nothing held every later
+  visitor on that connection. The read is now bounded and a stream that misses
+  the budget is dropped.
+- A data channel whose claim is withdrawn now falls back to the shared queue
+  instead of being read as "stop the pool". The withdrawn-claim path returned
+  nothing, the caller read that as the end of the pool, and a visitor that
+  should have waited took the service's session down with it.
+
+- A pool that carries both bulk and conversational services now keeps one tunnel
+  free of bulk streams. A conversational open already preferred a tunnel no bulk
+  stream occupies, but bulk is what takes them all: with every tunnel carrying
+  bulk the placement choice was degenerate and an interactive flow queued behind
+  a saturated tunnel. A bulk open now leaves the last bulk-free serving tunnel
+  alone. Measured on the model's clean cell: the interactive p99 reads 1.72 ms
+  against 1.78 ms and the worst sample 2.48 ms against 4.22 ms, with throughput
+  level; the capacity ramp still reaches its ceiling (8 of 8) with the SLO intact
+  at every level.
+- One wedged stream no longer stops a whole lane. The packet picker's new-data
+  branch accepted any stream with something outstanding, including one whose
+  only outstanding work was a repair it had already been refused as stuck; it
+  then produced a zero-byte range, and the refusal aborted the pass for every
+  other stream on the connection. Twenty-four bulk streams on a 1 %-loss 20 ms
+  path delivered 2.53 MB in ten seconds and then nothing at all; the regression
+  test now holds that shape.
+- A stream waiting behind a hole is no longer abandoned by its own repair budget.
+  `REPAIR_LIMIT` exists for a peer that has *retired* a stream, but a stream whose
+  acknowledged frontier is stuck behind a hole is a different case: the peer is
+  alive and its reader is parked on exactly that range, and there the budget was a
+  deadlock — the repair was refused as stuck, so the hole never filled, so the
+  frontier never moved, so the budget never refreshed. Progress anywhere on the
+  connection now gives every waiting stream its budget back. On the model's
+  1 %-loss tunnel cell, two of four rounds go from a ceiling of 0.09 Gbit/s to
+  **1.24-1.33 Gbit/s**; the other two still collapse, so the cell is bimodal and
+  the remaining cause is open.
+- A quiet stream's arrival frontier is now said again while the lane has nothing
+  fresher to report. A report lost to a lossy path was never repeated for a
+  stream that then went quiet, so the peer kept counting bytes its own reader had
+  already taken against its window — 179 986 bytes still "in flight" after five
+  idle seconds on a 1 %-loss path — and once that window filled nothing could be
+  sent and no further acknowledgement could be earned. The stream whose bytes
+  just arrived still goes first, exactly as before, so a busy lane pays nothing;
+  a lane that has gone quiet repeats each waiting frontier once per 200 ms round.
+- The pool's carrier rule acts on a losing verdict without probing first. A
+  tunnel that stops delivering, or that is both re-sending and delivering less
+  than 90 % of what the peer handed it, now moves the endpoint's carrier
+  decision — so every later repair dials the other carrier, the fallback's own
+  mechanism on measured evidence — and hands the convicted tunnel over. It
+  probed first, and the probe's handover could not complete on the path that
+  armed it: the drained tunnel died, ordinary repair refilled the pool on the
+  losing carrier, and the service did not come back. A probe is also placed
+  like any other tunnel now; routing every new stream to it first made the
+  comparison a statement about placement on short-lived traffic. The rule stays
+  off by default: it has not been measured to improve a cell.
+
+- The server reports an mhd lane's health to the end that dialed it. A client's
+  pool judges a tunnel on both ends' ARQ counters and on the bytes the peer
+  handed it, and no server ever sent either for an mhd lane: the reporter was
+  only ever started for a TCP tunnel, whose handle is `None` because the kernel
+  holds its retransmit state. So `handed` read zero on every tunnel, and the
+  pool's carrier rule — which suspects a tunnel on the bytes handed to it —
+  could not suspect one at all. The report's three counters are deltas since
+  the previous report now: the frame's fields are 32 bits wide, and a cumulative
+  byte count saturated them within seconds on a busy lane, after which every
+  window read zero.
+
+- A carrier fallback and a carrier switch are each reported once at `INFO`,
+  whatever the other did first. They shared one notice, so the first switch
+  after a fallback — or the first fallback after a switch — was a `DEBUG` line,
+  and a release run's `udp_blocked@tunnel` fallback went unrecorded that way.
+
+- A pool's mhd dial tells the endpoint's carrier choice when it *succeeds*, the
+  way it already told it when it failed. Only a pool's first establishment
+  reported that, so an endpoint that had fallen back stayed on TCP in its state
+  and its logs while mhd tunnels carried beside it.
+
+- A transparent client whose default lane budget exceeds 1024 carrier
+  connections is refused when the config loads. The ceiling was checked only
+  against a written `[transparent.data].tunnels`, so a client with more than
+  512 claims silently defaulted to two lanes each; the refusal names the
+  default and the budget to write.
+
+- A session's reconnect-backoff cap no longer depends on start order. Services
+  started in the order the hash map yielded them, so two services on one
+  endpoint with different `retry_backoff_max` values gave the session a
+  different cap from one run to the next. They start in name order now, and
+  the configuration page says which service decides the cap.
+
+- A service's own `token` authenticates the control session it starts. The
+  session's credential was always the client-wide `default_token`, so the
+  documented way to reach a server with a token of its own — a service with
+  its own `remote_addr` and `token` — was refused at authentication and never
+  retried. The credential is part of a session's identity now: two services
+  share a session when endpoint, keys and token all match, and a service whose
+  token the server does not know is refused on a session of its own.
+
+- Editing a running server's `[server]` block restarts the instance. The
+  watcher compared only which blocks a file carried, so a changed
+  `default_token`, `allow_ports` or listener address produced no event at all:
+  the running server kept the old configuration, nothing was logged, and the
+  watcher moved on. A client service edit was never affected.
 
 - The carrier no longer lets a flight outlive its own retransmission timeout.
   This is the defect behind every stalled arrival this release had: a packet could
