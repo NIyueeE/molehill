@@ -2654,27 +2654,25 @@ impl TunnelPool {
     #[cfg(test)]
     #[must_use]
     pub fn snapshot(&self) -> PoolSnapshot {
-        self.try_snapshot().unwrap_or_else(|| PoolSnapshot {
-            held: (0, 0.0, 0.0),
-            key: self.inner.shared.key.clone(),
-            carrier: self.inner.shared.carrier.as_str(),
-            size: 0,
-            count: 0,
-            grows: 0,
-            shrinks: 0,
-            tunnels: Vec::new(),
-            bytes: Vec::new(),
-            mhd_health: Vec::new(),
-            draining: Vec::new(),
-            handover: None,
-        })
+        self.snapshot_wait()
     }
 
-    /// The same, without waiting for the pool lock: the telemetry task and the
-    /// live-pool registry must never block a data-channel placement.
+    /// The same, without waiting for the pool lock: the per-second telemetry
+    /// task skips a second rather than block behind a placement.
     fn try_snapshot(&self) -> Option<PoolSnapshot> {
-        use std::sync::atomic::Ordering;
         let state = self.inner.state.try_lock()?;
+        Some(self.snapshot_locked(&state))
+    }
+
+    /// The snapshot a status query can rely on: it waits for the pool lock
+    /// rather than dropping the whole pool from the answer.
+    fn snapshot_wait(&self) -> PoolSnapshot {
+        let state = self.inner.state.lock();
+        self.snapshot_locked(&state)
+    }
+
+    fn snapshot_locked(&self, state: &PoolState) -> PoolSnapshot {
+        use std::sync::atomic::Ordering;
         // Summed across the pool's tunnels: one figure for the whole pool, which
         // is the unit a reader compares against `streams`.
         let mut held = (0u64, 0.0f64, 0.0f64);
@@ -2684,7 +2682,7 @@ impl TunnelPool {
             held.1 = held.1.max(mean);
             held.2 = held.2.max(max);
         }
-        Some(PoolSnapshot {
+        PoolSnapshot {
             held,
             key: self.inner.shared.key.clone(),
             carrier: self.inner.shared.carrier.as_str(),
@@ -2730,7 +2728,7 @@ impl TunnelPool {
                 };
                 (handover.tunnel_id, handover.target, phase)
             }),
-        })
+        }
     }
 
     /// The client's pin accounting, shared with every UDP hub of the session.
@@ -3963,7 +3961,7 @@ pub fn live_pools() -> Vec<PoolSnapshot> {
     guard
         .iter()
         .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|inner| TunnelPool { inner }.try_snapshot())
+        .map(|inner| TunnelPool { inner }.snapshot_wait())
         .collect()
 }
 

@@ -258,11 +258,13 @@ mod test {
         // has no per-service config anymore); client service changes are
         // forwarded as incremental events.
         let old = Config {
+            config_version: None,
             server: Some(ServerConfig::default()),
             client: None,
             transparent: None,
         };
         let new = Config {
+            config_version: None,
             server: Some(ServerConfig::default()),
             client: Some(ClientConfig::default()),
             transparent: None,
@@ -273,6 +275,7 @@ mod test {
         );
 
         let server_a = Config {
+            config_version: None,
             server: Some(ServerConfig::default()),
             client: None,
             transparent: None,
@@ -288,6 +291,7 @@ mod test {
     #[test]
     fn a_server_block_edit_restarts_the_instance() {
         let with_token = |token: &str| Config {
+            config_version: None,
             server: Some(ServerConfig {
                 default_token: token.into(),
                 ..Default::default()
@@ -324,11 +328,13 @@ mod test {
     #[test]
     fn test_l3_block_changes_restart_the_instance() {
         let without = Config {
+            config_version: None,
             server: None,
             client: None,
             transparent: None,
         };
         let l3 = Config {
+            config_version: None,
             server: None,
             client: None,
             transparent: Some(crate::config::transparent::TransparentClientConfig::default()),
@@ -345,6 +351,7 @@ mod test {
         );
 
         let edited = Config {
+            config_version: None,
             server: None,
             client: None,
             transparent: Some(crate::config::transparent::TransparentClientConfig {

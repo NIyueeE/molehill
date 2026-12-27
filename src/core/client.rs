@@ -3,8 +3,8 @@ use crate::common::helper::{datagram_len, udp_connect};
 use crate::config::ClientServiceChange;
 use crate::config::ConfigChange;
 use crate::config::{
-    ClientConfig, ClientServiceConfig, Config, MaskedString, NoiseConfig, ServiceType,
-    TransportConfig, TransportType,
+    CarrierPreference, ClientConfig, ClientServiceConfig, Config, MaskedString, NoiseConfig,
+    ServiceType, TransportConfig, TransportType,
 };
 use crate::logging::RepeatNotice;
 use crate::protocol::Hello::{self, ControlChannelHello};
@@ -303,13 +303,18 @@ impl ClientTransport {
     /// A pool's encryption is fixed when it is built, while `data_enable` is
     /// resolved per service, so a plain and a Noise service of one session
     /// must each establish (and find) their own pool.
-    #[cfg(feature = "multiplex")]
-    fn pool_tag(&self) -> &'static str {
+    /// The transport's name in a status answer or a pool key.
+    fn kind(&self) -> &'static str {
         match self {
             ClientTransport::Plain(_) => "plain",
             #[cfg(feature = "noise")]
             ClientTransport::Noise(_) => "noise",
         }
+    }
+
+    #[cfg(feature = "multiplex")]
+    fn pool_tag(&self) -> &'static str {
+        self.kind()
     }
 
     /// The KK pair one service's session authenticates with: the client-wide
@@ -389,9 +394,9 @@ impl DataOpts {
         DataOpts {
             #[cfg(feature = "multiplex")]
             enabled: s.uses_pool(),
-            addr: s.endpoint_with(c.data_addr()).to_owned(),
+            addr: s.data_endpoint(c).to_owned(),
             #[cfg(feature = "multiplex")]
-            tunnels: c.tunnels(),
+            tunnels: s.effective_tunnels(c),
             #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
             noise: s
                 .data_enabled_with(c.noise.data_enable.unwrap_or(true))
@@ -643,6 +648,10 @@ struct SessionEntry {
     handle: ClientSessionHandle,
     /// Source of the service ids handed out on this session.
     next_id: u32,
+    /// The status task's window on this session, and the stable id the report
+    /// lists it under.
+    status_id: u64,
+    ask_tx: mpsc::UnboundedSender<crate::status::SessionAsk>,
 }
 
 /// Where one service was placed, so hot reload can deregister it.
@@ -658,11 +667,12 @@ struct Client {
     sessions: Vec<SessionEntry>,
     /// Every service this client runs, by name.
     services: HashMap<String, ServiceLocation>,
-    /// The status API's ask channels, by the endpoint a session dials: one
-    /// sender per session, consumed by the status task's report. An endpoint
-    /// without a `[client.status]` block has no entry, and nothing reads the
-    /// map.
-    status_asks: HashMap<String, mpsc::UnboundedSender<crate::status::SessionAsk>>,
+    /// The status API's live session table: one entry per session, updated as
+    /// sessions are created and reaped. A watch rather than a snapshot cloned
+    /// into the listener at startup, so a session added by hot reload is
+    /// visible and two sessions on one endpoint no longer shadow each other.
+    status_sessions: tokio::sync::watch::Sender<Vec<crate::status::StatusSession>>,
+    next_status_session_id: u64,
     /// The configured half of the status answer, kept current across hot
     /// reloads. The listener clones a receiver per request; a receiver that
     /// subscribes after a reload still sees the latest list.
@@ -688,11 +698,13 @@ impl Client {
     // to build here.
     fn from(config: ClientConfig) -> Client {
         let (status_configured, _) = tokio::sync::watch::channel(Vec::new());
+        let (status_sessions, _) = tokio::sync::watch::channel(Vec::new());
         Client {
             config,
             sessions: Vec::new(),
             services: HashMap::new(),
-            status_asks: HashMap::new(),
+            status_sessions,
+            next_status_session_id: 0,
             status_configured,
         }
     }
@@ -705,16 +717,45 @@ impl Client {
             .config
             .services
             .values()
-            .map(|service| crate::status::ConfiguredService {
-                name: service.name.clone(),
-                kind: crate::status::kind_name(service.service_type),
-                remote_addr: service.remote_bind_addr.clone(),
-                local_addr: service.local_addr.clone(),
-                lanes: (service.service_type == ServiceType::Transparent)
-                    .then_some(service.transparent_lanes),
+            .map(|service| {
+                let data_transport =
+                    if service.data_enabled_with(self.config.noise.data_enable.unwrap_or(true)) {
+                        "noise"
+                    } else {
+                        "plain"
+                    };
+                crate::status::ConfiguredService {
+                    name: service.name.clone(),
+                    kind: crate::status::kind_name(service.service_type),
+                    enabled: service.is_enabled(),
+                    profile: service
+                        .profile()
+                        .map_or_else(|| "default".to_owned(), |profile| profile.name.clone()),
+                    session: service.control_endpoint(&self.config).to_owned(),
+                    data_transport,
+                    remote_addr: service.remote_bind_addr.clone(),
+                    local_addr: service.local_addr.clone(),
+                    lanes: (service.service_type == ServiceType::Transparent)
+                        .then_some(service.transparent_lanes),
+                }
             })
             .collect();
         self.status_configured.send_replace(configured);
+    }
+
+    /// Publish the live session table to the status listener: one entry per
+    /// session, including sessions added or removed by hot reload.
+    fn sync_status_sessions(&self) {
+        let sessions: Vec<crate::status::StatusSession> = self
+            .sessions
+            .iter()
+            .map(|entry| crate::status::StatusSession {
+                id: entry.status_id,
+                endpoint: entry.key.addr.clone(),
+                ask: entry.ask_tx.clone(),
+            })
+            .collect();
+        self.status_sessions.send_replace(sessions);
     }
 
     // The entrypoint of Client
@@ -726,21 +767,25 @@ impl Client {
         // Every service dials its endpoint on a session the client shares with
         // the others; the session reconnects and re-registers on its own.
         for config in startup_order(&self.config.services) {
+            if !config.is_enabled() {
+                continue;
+            }
             self.add_service(config)?;
         }
 
         self.sync_status_configured();
 
         // The optional status API: one read-only listener the sessions answer.
-        // Off unless `[client.status]` exists; the asks map is empty without
-        // it, so spawning the task anyway would only cost a dead select arm —
-        // and one condition here reads clearer than one feature flag there.
+        // Off unless `[client.status]` exists; the live session table is empty
+        // without it, so spawning the task anyway would only cost a dead
+        // select arm — and one condition here reads clearer than a feature
+        // flag there.
         let status_task = self.config.status.clone().map(|status| {
-            let asks = self.status_asks.clone();
+            let sessions = self.status_sessions.subscribe();
             let shutdown = shutdown_rx.resubscribe();
             let configured = self.status_configured.subscribe();
             tokio::spawn(async move {
-                if let Err(e) = crate::status::run(status, shutdown, asks, configured).await {
+                if let Err(e) = crate::status::run(status, shutdown, sessions, configured).await {
                     error!("status API stopped: {e:#}");
                 }
             })
@@ -792,14 +837,9 @@ impl Client {
     /// control endpoint and token.
     fn session_key(&self, cfg: &ClientServiceConfig) -> SessionKey {
         SessionKey {
-            addr: cfg
-                .endpoint_with(&self.config.control.default_addr)
-                .to_owned(),
+            addr: cfg.control_endpoint(&self.config).to_owned(),
             noise: ClientTransport::noise_keys(&self.config, cfg),
-            token: cfg
-                .token
-                .clone()
-                .unwrap_or_else(|| self.config.default_token.clone()),
+            token: cfg.effective_token(&self.config),
         }
     }
 
@@ -810,6 +850,9 @@ impl Client {
     /// another endpoint the old registration is dropped first so its public
     /// port is released.
     fn add_service(&mut self, cfg: ClientServiceConfig) -> Result<()> {
+        if !cfg.is_enabled() {
+            return Ok(());
+        }
         let name = cfg.name.clone();
         let key = self.session_key(&cfg);
         // Two stacks per service: the session's control channel always speaks
@@ -845,9 +888,9 @@ impl Client {
         // startup that is the first service by name that dials the endpoint
         // (see [`startup_order`]); a service added by hot reload decides only
         // the session it creates.
-        let retry_backoff_max = cfg
-            .retry_backoff_max
-            .or(self.config.control.retry_backoff_max);
+        let retry_backoff_max = cfg.effective_retry_backoff_max(&self.config);
+        let heartbeat_timeout = cfg.effective_heartbeat_timeout(&self.config);
+        let carrier_preference = cfg.effective_carrier(&self.config);
 
         // A transparent service's prerequisites are the operator's to satisfy
         // and this process's to verify: on Linux it must already own the
@@ -872,7 +915,13 @@ impl Client {
             }
         }
 
-        let idx = self.session_index(key.clone(), control_transport, retry_backoff_max);
+        let idx = self.session_index(
+            key.clone(),
+            control_transport,
+            retry_backoff_max,
+            heartbeat_timeout,
+            carrier_preference,
+        );
         let entry = &mut self.sessions[idx];
         let id = match &previous {
             Some(loc) if loc.session == key => loc.id,
@@ -907,6 +956,7 @@ impl Client {
     /// behind for the client's whole lifetime.
     fn reap_idle_sessions(&mut self) {
         let live: Vec<SessionKey> = self.services.values().map(|l| l.session.clone()).collect();
+        let before = self.sessions.len();
         let mut i = 0;
         while i < self.sessions.len() {
             if live.contains(&self.sessions[i].key) {
@@ -920,6 +970,9 @@ impl Client {
             );
             entry.handle.shutdown();
         }
+        if self.sessions.len() != before {
+            self.sync_status_sessions();
+        }
     }
 
     /// The index of the session that owns `key`, starting it on first use.
@@ -928,10 +981,14 @@ impl Client {
         key: SessionKey,
         transport: Arc<ClientTransport>,
         retry_backoff_max: Option<u64>,
+        heartbeat_timeout: Option<u64>,
+        carrier_preference: CarrierPreference,
     ) -> usize {
         if let Some(i) = self.sessions.iter().position(|s| s.key == key) {
             return i;
         }
+        #[cfg(not(any(feature = "multiplex", mh_l3_client)))]
+        let _ = carrier_preference;
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (ask_tx, ask_rx) = mpsc::unbounded_channel::<crate::status::SessionAsk>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -943,7 +1000,9 @@ impl Client {
             remote_addr: key.addr.clone(),
             transport,
             token: key.token.clone(),
-            default_heartbeat_timeout: self.config.control.default_heartbeat_timeout,
+            default_heartbeat_timeout: heartbeat_timeout,
+            #[cfg(any(feature = "multiplex", mh_l3_client))]
+            carrier_preference,
             req_rx,
             ask_rx,
             shutdown_rx,
@@ -972,7 +1031,8 @@ impl Client {
             }
             .instrument(Span::current()),
         );
-        let endpoint = key.addr.clone();
+        let status_id = self.next_status_session_id;
+        self.next_status_session_id = self.next_status_session_id.wrapping_add(1);
         self.sessions.push(SessionEntry {
             key,
             handle: ClientSessionHandle {
@@ -980,11 +1040,13 @@ impl Client {
                 shutdown_tx,
             },
             next_id: 0,
+            status_id,
+            ask_tx,
         });
-        // The status task asks this session for its view by endpoint; a
-        // session that never answers (reconnecting) is a gap in one report,
-        // not an error.
-        self.status_asks.insert(endpoint, ask_tx);
+        // The status task asks every live session for its view; a session
+        // that never answers (reconnecting) is a gap in one report, not an
+        // error.
+        self.sync_status_sessions();
         self.sessions.len() - 1
     }
 
@@ -996,8 +1058,17 @@ impl Client {
                 ClientServiceChange::Add(cfg) => {
                     let name = cfg.name.clone();
                     self.config.services.insert(name.clone(), (*cfg).clone());
-                    if let Err(e) = self.add_service(*cfg) {
-                        warn!("Failed to start service {name}: {e:#}");
+                    if cfg.is_enabled() {
+                        if let Err(e) = self.add_service(*cfg) {
+                            warn!("Failed to start service {name}: {e:#}");
+                        }
+                    } else if let Some(loc) = self.services.remove(&name) {
+                        if let Some(session) =
+                            self.sessions.iter().find(|entry| entry.key == loc.session)
+                        {
+                            session.handle.deregister(loc.id);
+                        }
+                        self.reap_idle_sessions();
                     }
                 }
                 ClientServiceChange::Delete(s) => {
@@ -3703,6 +3774,10 @@ async fn wait_for_heartbeat(timeout: Option<Duration>) {
 struct ServiceEntry {
     slot: Box<ServiceSlot>,
     state: ServiceState,
+    /// The server's refusal reason when [`ServiceState::Rejected`] is set.
+    /// Kept for the status answer so an operator can see why a service is
+    /// down without reading the log from startup.
+    last_error: Option<String>,
 }
 
 /// The lifecycle of one service inside its session (D2): a service the server
@@ -5367,6 +5442,9 @@ struct ClientSession {
     /// `[client.control].default_heartbeat_timeout`: an explicit constraint,
     /// or `None` to derive the timeout from the server's declared cadence.
     default_heartbeat_timeout: Option<u64>,
+    /// The server profile's carrier preference for this session's data plane.
+    #[cfg(any(feature = "multiplex", mh_l3_client))]
+    carrier_preference: CarrierPreference,
     /// Registrations the client asks for.
     req_rx: mpsc::UnboundedReceiver<SessionRequest>,
     /// The status API's asks, answered from this session's own state. A
@@ -5641,7 +5719,14 @@ impl ClientSession {
                 req = self.req_rx.recv() => match req {
                     Some(SessionRequest::Register(slot)) => {
                         let id = slot.id;
-                        self.services.insert(id, ServiceEntry { slot, state: ServiceState::Registering });
+                        self.services.insert(
+                            id,
+                            ServiceEntry {
+                                slot,
+                                state: ServiceState::Registering,
+                                last_error: None,
+                            },
+                        );
                         self.register(id, &nonce, &mut rd, &mut wr).await?;
                         self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
                     }
@@ -5678,6 +5763,7 @@ impl ClientSession {
                                     ServiceEntry {
                                         slot: entry.slot,
                                         state: ServiceState::Registering,
+                                        last_error: None,
                                     },
                                 );
                                 self.register(id, &nonce, &mut rd, &mut wr).await?;
@@ -5739,6 +5825,7 @@ impl ClientSession {
         for entry in self.services.values_mut() {
             if !matches!(entry.state, ServiceState::Rejected) {
                 entry.state = ServiceState::Registering;
+                entry.last_error = None;
             }
         }
         let mut ids: Vec<ServiceId> = self
@@ -5876,6 +5963,11 @@ impl ClientSession {
                 crate::status::ServiceSnapshot {
                     name: service.name.clone(),
                     kind: crate::status::kind_name(service.service_type),
+                    profile: service
+                        .profile()
+                        .map_or_else(|| "default".to_owned(), |profile| profile.name.clone()),
+                    session: self.remote_addr.clone(),
+                    data_transport: entry.slot.transport.kind(),
                     remote_addr: service.remote_bind_addr.clone(),
                     local_addr: service.local_addr.clone(),
                     state: match entry.state {
@@ -5883,6 +5975,7 @@ impl ClientSession {
                         ServiceState::Active(_) => "active",
                         ServiceState::Rejected => "rejected",
                     },
+                    error: entry.last_error.clone(),
                 }
             })
             .collect();
@@ -5959,6 +6052,7 @@ impl ClientSession {
                         ServiceEntry {
                             slot,
                             state: ServiceState::Registering,
+                            last_error: None,
                         },
                     );
                 }
@@ -6021,6 +6115,7 @@ impl ClientSession {
                 );
                 if let Some(entry) = self.services.get_mut(&id) {
                     entry.state = ServiceState::Rejected;
+                    entry.last_error = Some(reason.clone());
                 }
                 return Ok(());
             }
@@ -6356,7 +6451,7 @@ impl ClientSession {
     fn carrier_for(&mut self, data_addr: &AddrMaybeCached) -> Arc<CarrierChoice> {
         let key = data_addr.addr.clone();
         Arc::clone(self.carriers.entry(key.clone()).or_insert_with(|| {
-            let choice = CarrierChoice::new(key.clone());
+            let choice = CarrierChoice::with_preference(key.clone(), self.carrier_preference);
             debug!(
                 endpoint = %key,
                 carrier = choice.carrier().as_str(),
@@ -6491,6 +6586,7 @@ impl ClientSession {
             ServiceEntry {
                 slot,
                 state: ServiceState::Active(Box::new(active)),
+                last_error: None,
             },
         );
         Ok(())
@@ -6724,6 +6820,7 @@ impl ClientSession {
         // rebuilds both.
         debug!(service = %entry.slot.service.name, "Service dropped by the server, re-registering");
         entry.state = ServiceState::Registering;
+        entry.last_error = None;
         self.register(id, nonce, rd, wr).await?;
         self.note_rebuilt(id);
         Ok(())

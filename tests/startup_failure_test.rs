@@ -140,3 +140,140 @@ fn a_server_whose_control_port_is_taken_exits_with_the_reason() {
         "the failure must name the key the operator has to change; output was:\n{output}"
     );
 }
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("failed to start molehill: {e}"))
+}
+
+/// `--check` resolves the same effective mapping the daemon runs, exposes the
+/// ops-relevant fields, and never prints a secret.
+#[test]
+fn config_check_prints_the_effective_mapping_without_secrets() {
+    let dir = workdir("check");
+    let cfg = dir.join("client.toml");
+    fs::write(
+        &cfg,
+        r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+data_addr = "203.0.113.10:2343"
+token = "edge-secret-token" # security-scan:allow test fixture token
+
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.services.ssh]
+server = "edge"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#,
+    )
+    .unwrap();
+    let out = run_cli(&["--check", cfg.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("server_profile edge"), "{text}");
+    assert!(text.contains("service ssh: profile=edge"), "{text}");
+    assert!(text.contains("data_transport=noise"), "{text}");
+    assert!(
+        !text.contains("edge-secret-token") && !text.contains("8JlJQXX"),
+        "the effective view must never print secrets: {text}"
+    );
+}
+
+/// A contradiction the daemon would refuse is refused by `--check` too, with
+/// the key named.
+#[test]
+fn config_check_refuses_a_service_that_mixes_profile_and_endpoint() {
+    let dir = workdir("check-bad");
+    let cfg = dir.join("client.toml");
+    fs::write(
+        &cfg,
+        r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+token = "edge-secret-token" # security-scan:allow test fixture token
+
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.services.ssh]
+server = "edge"
+remote_addr = "203.0.113.11:2333"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#,
+    )
+    .unwrap();
+    let out = run_cli(&["--check", cfg.to_str().unwrap()]);
+    assert!(!out.status.success(), "the check must fail on the conflict");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("remote_addr") && text.contains("server"),
+        "{text}"
+    );
+}
+
+/// `--migrate-config` turns a v1 file into the v2 profile model, and the
+/// result passes `--check` itself.
+#[test]
+fn migrate_config_rewrites_v1_and_the_result_checks_clean() {
+    let dir = workdir("migrate");
+    let old = dir.join("old.toml");
+    let new = dir.join("new.toml");
+    fs::write(
+        &old,
+        r#"
+[client]
+default_token = "migrate-token"
+
+[client.control]
+default_addr = "203.0.113.10:2333"
+
+[client.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.services.ssh]
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#,
+    )
+    .unwrap();
+    let out = run_cli(&["--migrate-config", old.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let migrated = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(migrated.contains("config_version = 2"), "{migrated}");
+    assert!(migrated.contains("[client.identities.host]"), "{migrated}");
+    assert!(migrated.contains("[client.servers.default]"), "{migrated}");
+    assert!(migrated.contains("server = \"default\""), "{migrated}");
+    fs::write(&new, migrated).unwrap();
+    let check = run_cli(&["--check", new.to_str().unwrap()]);
+    assert!(
+        check.status.success(),
+        "the migrated config must pass --check: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

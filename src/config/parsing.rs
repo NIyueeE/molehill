@@ -40,6 +40,205 @@ impl From<&str> for MaskedString {
     }
 }
 
+/// Resolve a secret written as `env:NAME` or `file:PATH`.
+///
+/// A literal value is returned unchanged. Relative `file:` paths are relative
+/// to the process working directory; a trailing newline from the file is
+/// stripped, as editors and secret mounts normally add one.
+fn resolve_secret(value: &mut MaskedString, what: &str) -> Result<()> {
+    let raw = value.0.clone();
+    if let Some(name) = raw.strip_prefix("env:") {
+        if name.is_empty() {
+            bail!("{what}: `env:` needs a variable name");
+        }
+        let resolved = std::env::var(name)
+            .with_context(|| format!("{what}: environment variable `{name}` is not set"))?;
+        value.0 = resolved;
+    } else if let Some(path) = raw.strip_prefix("file:") {
+        if path.is_empty() {
+            bail!("{what}: `file:` needs a path");
+        }
+        let resolved = std::fs::read_to_string(path)
+            .with_context(|| format!("{what}: cannot read secret file `{path}`"))?;
+        resolved
+            .trim_end_matches(['\r', '\n'])
+            .clone_into(&mut value.0);
+    }
+    Ok(())
+}
+
+fn resolve_secret_option(value: &mut Option<MaskedString>, what: &str) -> Result<()> {
+    if let Some(value) = value {
+        resolve_secret(value, what)?;
+    }
+    Ok(())
+}
+
+fn resolve_secret_sources(config: &mut Config) -> Result<()> {
+    if let Some(server) = config.server.as_mut() {
+        resolve_secret(&mut server.default_token, "[server].default_token")?;
+        resolve_secret(&mut server.noise.private_key, "[server.noise].private_key")?;
+        for (name, client) in &mut server.clients {
+            resolve_secret(&mut client.token, &format!("[server.clients.{name}].token"))?;
+            resolve_secret_option(
+                &mut client.previous_token,
+                &format!("[server.clients.{name}].previous_token"),
+            )?;
+        }
+    }
+    if let Some(client) = config.client.as_mut() {
+        resolve_secret(&mut client.default_token, "[client].default_token")?;
+        resolve_secret(
+            &mut client.noise.keys.private_key,
+            "[client.noise].private_key",
+        )?;
+        for (name, identity) in &mut client.identities {
+            resolve_secret(
+                &mut identity.private_key,
+                &format!("[client.identities.{name}].private_key"),
+            )?;
+        }
+        for (name, profile) in &mut client.servers {
+            resolve_secret_option(
+                &mut profile.token,
+                &format!("[client.servers.{name}].token"),
+            )?;
+            resolve_secret_option(
+                &mut profile.noise.private_key,
+                &format!("[client.servers.{name}.noise].private_key"),
+            )?;
+        }
+        for (name, service) in &mut client.services {
+            resolve_secret_option(
+                &mut service.token,
+                &format!("[client.services.{name}].token"),
+            )?;
+            if let Some(noise) = &mut service.noise {
+                resolve_secret_option(
+                    &mut noise.private_key,
+                    &format!("[client.services.{name}.noise].private_key"),
+                )?;
+            }
+        }
+        if let Some(status) = &mut client.status {
+            resolve_secret(&mut status.token, "[client.status].token")?;
+        }
+    }
+    if let Some(transparent) = config.transparent.as_mut() {
+        resolve_secret(
+            &mut transparent.default_token,
+            "[transparent].default_token",
+        )?;
+        resolve_secret(
+            &mut transparent.noise.keys.private_key,
+            "[transparent.noise].private_key",
+        )?;
+        for (name, claim) in &mut transparent.claims {
+            resolve_secret_option(
+                &mut claim.token,
+                &format!("[transparent.claims.{name}].token"),
+            )?;
+            if let Some(noise) = &mut claim.noise {
+                resolve_secret_option(
+                    &mut noise.private_key,
+                    &format!("[transparent.claims.{name}.noise].private_key"),
+                )?;
+            }
+        }
+        if let Some(status) = &mut transparent.status {
+            resolve_secret(&mut status.token, "[transparent.status].token")?;
+        }
+    }
+    Ok(())
+}
+
+/// A client's preference for the data plane's carrier to one server.
+///
+/// `Auto` keeps the measured policy (mhd first, TCP fallback and quality
+/// switching); `Tcp` is the answer for a path known to block UDP; `Mhd` starts
+/// on the datagram carrier and still falls back when the path cannot carry it.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CarrierPreference {
+    #[default]
+    Auto,
+    Mhd,
+    Tcp,
+}
+
+/// One named client host Noise identity (`[client.identities.<name>]`).
+///
+/// Server profiles are peer-level tables under `[client]`; each names one of
+/// these identities (or overrides the private key inline).
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIdentityConfig {
+    /// This host's Noise private key, base64 32 bytes.
+    #[serde(default)]
+    pub private_key: MaskedString,
+}
+
+/// Noise settings of one server profile (`[client.servers.<name>.noise]`).
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileNoiseConfig {
+    /// The server's Noise public key, base64 32 bytes. Required for an
+    /// explicit server profile.
+    pub public_key: Option<String>,
+    /// An optional private-key override for this server only; unset uses the
+    /// profile's `identity` (or the sole identity, or the legacy
+    /// `[client.noise].private_key`).
+    pub private_key: Option<MaskedString>,
+    /// Default data-channel encryption for the services of this profile.
+    pub data_enable: Option<bool>,
+}
+
+/// One server a client may dial (`[client.servers.<name>]`).
+///
+/// The profile owns everything a session shares: where its control and data
+/// planes connect, its credential and Noise peer identity, its pool width,
+/// reconnect cap, heartbeat policy and carrier preference. A service names
+/// the profile with `server = "<name>"`; without one it uses the legacy
+/// default server described by `[client.control]`, `[client.data]`,
+/// `[client.noise]` and `[client].default_token`.
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerProfile {
+    pub control_addr: Option<String>,
+    /// Data endpoint; defaults to the profile's control address.
+    pub data_addr: Option<String>,
+    pub token: Option<MaskedString>,
+    /// The named host identity (`[client.identities.<name>]`) this server
+    /// profile dials with. Unset: the sole identity, or the legacy
+    /// `[client.noise].private_key`.
+    pub identity: Option<String>,
+    #[cfg(feature = "multiplex")]
+    pub tunnels: Option<u16>,
+    pub retry_backoff_max: Option<u64>,
+    pub heartbeat_timeout: Option<u64>,
+    #[serde(default)]
+    pub carrier: CarrierPreference,
+    #[serde(default)]
+    pub noise: ProfileNoiseConfig,
+}
+
+/// The effective session profile after defaults, validation and legacy
+/// overrides have been applied. Runtime code reads this, never the raw table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedProfile {
+    pub(crate) name: String,
+    pub(crate) control_addr: String,
+    pub(crate) data_addr: String,
+    pub(crate) token: MaskedString,
+    #[cfg(feature = "multiplex")]
+    pub(crate) tunnels: usize,
+    pub(crate) retry_backoff_max: Option<u64>,
+    pub(crate) heartbeat_timeout: Option<u64>,
+    pub(crate) carrier: CarrierPreference,
+    pub(crate) noise: NoiseConfig,
+    pub(crate) data_enable: bool,
+}
+
 /// Wire stack of the control channel: plain bytes or Noise.
 ///
 /// Only the control channel, which is always TCP. The data plane's own carrier
@@ -87,6 +286,12 @@ pub struct ClientServiceConfig {
     pub service_type: ServiceType,
     #[serde(skip)]
     pub name: String,
+    /// The server profile this service belongs to
+    /// (`[client.servers.<name>]`). Absent: the legacy default server.
+    /// Requires `config_version = 2`.
+    pub server: Option<String>,
+    /// `false` keeps the service declared without starting it. Unset is true.
+    pub enabled: Option<bool>,
     /// The local service's address, e.g. `"127.0.0.1:6022"`. Required by
     /// `tcp`/`udp`, and refused by `transparent` — there the local service
     /// binds the claimed public address itself, and nothing dials anything.
@@ -94,6 +299,7 @@ pub struct ClientServiceConfig {
     pub local_addr: String,
     /// The public address (e.g. `"0.0.0.0:6022"`) this service is exposed at
     /// on the server. Required.
+    #[serde(alias = "public_bind_addr")]
     pub remote_bind_addr: String,
     /// This service's cap on the reconnect backoff. Unset inherits
     /// `[client.control].retry_backoff_max`; when that is unset too, the cap
@@ -136,6 +342,10 @@ pub struct ClientServiceConfig {
     /// the same value.
     #[serde(skip)]
     pub transparent_lend: bool,
+    /// The validated, effective server profile. Filled by
+    /// [`Config::from_str`] so every runtime reader uses one resolved answer.
+    #[serde(skip)]
+    pub(crate) resolved_server: Option<Box<ResolvedProfile>>,
 }
 
 impl ClientServiceConfig {
@@ -144,6 +354,18 @@ impl ClientServiceConfig {
             name: name.to_string(),
             ..Default::default()
         }
+    }
+
+    /// Whether this service should be started. Unset means enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// The effective server profile, when the config was validated.
+    #[must_use]
+    pub(crate) fn profile(&self) -> Option<&ResolvedProfile> {
+        self.resolved_server.as_deref()
     }
 
     /// The server this service dials: its own `remote_addr` when it declares
@@ -161,6 +383,9 @@ impl ClientServiceConfig {
     /// its own (the session key is the endpoint plus this pair), while a
     /// service that only flips `data_enable` keeps sharing one.
     pub fn noise_keys_with(&self, global: &NoiseConfig) -> NoiseConfig {
+        if let Some(profile) = self.profile() {
+            return profile.noise.clone();
+        }
         let Some(noise) = &self.noise else {
             return global.clone();
         };
@@ -179,10 +404,76 @@ impl ClientServiceConfig {
     /// Whether this service's data channels are encrypted: its own override,
     /// else the client-wide default.
     pub fn data_enabled_with(&self, global: bool) -> bool {
+        let default = self.profile().map_or(global, |profile| profile.data_enable);
         self.noise
             .as_ref()
             .and_then(|noise| noise.data_enable)
-            .unwrap_or(global)
+            .unwrap_or(default)
+    }
+
+    /// The control endpoint this service's session dials.
+    pub(crate) fn control_endpoint<'a>(&'a self, client: &'a ClientConfig) -> &'a str {
+        match self.profile() {
+            Some(profile) => &profile.control_addr,
+            None => self.endpoint_with(&client.control.default_addr),
+        }
+    }
+
+    /// The data endpoint this service's pool dials.
+    #[cfg(feature = "multiplex")]
+    pub(crate) fn data_endpoint<'a>(&'a self, client: &'a ClientConfig) -> &'a str {
+        match self.profile() {
+            Some(profile) => &profile.data_addr,
+            None => self.endpoint_with(client.data_addr()),
+        }
+    }
+
+    /// Without a pool the data plane follows the control endpoint.
+    #[cfg(not(feature = "multiplex"))]
+    pub(crate) fn data_endpoint<'a>(&'a self, client: &'a ClientConfig) -> &'a str {
+        self.control_endpoint(client)
+    }
+
+    /// The credential this service's session authenticates with.
+    pub(crate) fn effective_token(&self, client: &ClientConfig) -> MaskedString {
+        match self.profile() {
+            Some(profile) => profile.token.clone(),
+            None => self
+                .token
+                .clone()
+                .unwrap_or_else(|| client.default_token.clone()),
+        }
+    }
+
+    /// The pool width this service's session asks for.
+    #[cfg(feature = "multiplex")]
+    pub(crate) fn effective_tunnels(&self, client: &ClientConfig) -> usize {
+        match self.profile() {
+            Some(profile) => profile.tunnels,
+            None => client.tunnels(),
+        }
+    }
+
+    /// The reconnect cap this service's session is started with.
+    pub(crate) fn effective_retry_backoff_max(&self, client: &ClientConfig) -> Option<u64> {
+        match self.profile() {
+            Some(profile) => profile.retry_backoff_max,
+            None => self.retry_backoff_max.or(client.control.retry_backoff_max),
+        }
+    }
+
+    /// The heartbeat timeout this service's session starts with.
+    pub(crate) fn effective_heartbeat_timeout(&self, client: &ClientConfig) -> Option<u64> {
+        match self.profile() {
+            Some(profile) => profile.heartbeat_timeout,
+            None => client.control.default_heartbeat_timeout,
+        }
+    }
+
+    /// The carrier preference of this service's server profile.
+    pub(crate) fn effective_carrier(&self, _client: &ClientConfig) -> CarrierPreference {
+        self.profile()
+            .map_or(CarrierPreference::Auto, |profile| profile.carrier)
     }
 
     /// The lane count of a claim's data plane, at least one: a claim always has
@@ -307,8 +598,10 @@ impl Serialize for PortRange {
 #[serde(deny_unknown_fields)]
 pub struct NoiseConfig {
     /// The peer's public key, base64 32 bytes.
+    #[serde(default)]
     pub public_key: String,
     /// This host's private key, base64 32 bytes.
+    #[serde(default)]
     pub private_key: MaskedString,
 }
 
@@ -381,6 +674,7 @@ pub struct StatusConfig {
 pub struct ClientControlConfig {
     /// Server address of the control channel, e.g. `"example.com:2333"`.
     /// Required.
+    #[serde(default)]
     pub default_addr: String,
     /// Application-layer heartbeat timeout in seconds. Unset means *derive*
     /// it from the cadence the server declares in the session ack
@@ -503,6 +797,7 @@ impl Default for TransparentConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// Shared secret, must match `[server].default_token`. Required.
+    #[serde(default)]
     pub default_token: MaskedString,
     #[serde(default)]
     pub control: ClientControlConfig,
@@ -514,7 +809,17 @@ pub struct ClientConfig {
     #[serde(default)]
     pub status: Option<StatusConfig>,
     /// The fixed KK key pair and whether data channels are encrypted.
+    #[serde(default)]
     pub noise: ClientNoiseConfig,
+    /// The client host's named Noise identities
+    /// (`[client.identities.<name>]`), peer-level with server profiles.
+    /// Requires `config_version = 2`.
+    #[serde(default)]
+    pub identities: HashMap<String, ClientIdentityConfig>,
+    /// Named server profiles (`[client.servers.<name>]`). Requires
+    /// `config_version = 2`.
+    #[serde(default)]
+    pub servers: HashMap<String, ServerProfile>,
 }
 
 impl ClientConfig {
@@ -580,12 +885,33 @@ pub struct ServerDataConfig {
     pub max_tunnels: Option<u32>,
 }
 
+/// One authorized client identity (`[server.clients.<name>]`).
+///
+/// The name is for the operator; the handshake and the session policy use the
+/// public key and this entry's tokens. `previous_token` keeps a rotated-out
+/// credential valid while clients roll forward.
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerClientConfig {
+    /// This client's Noise public key, base64 32 bytes.
+    #[serde(default)]
+    pub public_key: String,
+    /// The shared token that authenticates this client, bound to its key.
+    #[serde(default)]
+    pub token: MaskedString,
+    /// An older token accepted during a rotation window.
+    pub previous_token: Option<MaskedString>,
+    /// This client's port whitelist; unset inherits `[server].allow_ports`.
+    pub allow_ports: Option<Vec<PortRange>>,
+}
+
 /// The server owns no per-service configuration. Services are registered at
 /// runtime by clients and validated against the policy below.
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Shared secret used to authenticate control channels. Required.
+    #[serde(default)]
     pub default_token: MaskedString,
     /// Port ranges a client may claim for its services, e.g.
     /// `["6000-6999", "8080"]`. This is the master switch for dynamic
@@ -601,6 +927,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub data: ServerDataConfig,
     /// The fixed KK key pair. Required: the control channel is never plain.
+    #[serde(default)]
     pub noise: NoiseConfig,
     /// `[server.transparent]`: **the presence of this table is the switch**
     /// that lets this server serve transparent (L3) services. Without it a
@@ -608,6 +935,11 @@ pub struct ServerConfig {
     /// looked at, so this process never touches `/dev/net/tun` on a
     /// client's say-so (see [`TransparentConfig`]).
     pub transparent: Option<TransparentConfig>,
+    /// Per-client identities (`[server.clients.<name>]`), peer-level with the
+    /// server's own legacy `[server.noise].public_key` + `default_token`
+    /// identity. Requires `config_version = 2`.
+    #[serde(default)]
+    pub clients: HashMap<String, ServerClientConfig>,
 }
 
 impl ServerConfig {
@@ -670,6 +1002,10 @@ impl ServerConfig {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The configuration schema version. Absent means 1; 2 adds server
+    /// profiles, a separate host identity and per-service enablement.
+    #[serde(default)]
+    pub config_version: Option<u8>,
     /// `[server]` block; `None` when absent.
     pub server: Option<ServerConfig>,
     /// `[client]` block; `None` when absent.
@@ -693,6 +1029,17 @@ enum ClientModel {
     /// `[transparent]`: services own their public address.
     Claiming,
 }
+
+/// One resolved session's identity and session-scoped settings, for the
+/// duplicate-identity consistency check.
+type SessionIdentitySeen = (
+    String,
+    String,
+    Option<u64>,
+    Option<u64>,
+    CarrierPreference,
+    usize,
+);
 
 impl ClientModel {
     /// What this model calls one entry, for messages about it. An L3 client
@@ -1138,6 +1485,11 @@ impl Config {
         reject_unreleased_keys(&doc)?;
         let mut config: Config =
             Config::deserialize(doc).with_context(|| "Failed to parse the config")?;
+        let version = config.config_version.unwrap_or(1);
+        if !(1..=2).contains(&version) {
+            bail!("unsupported `config_version = {version}`; this build understands 1 and 2");
+        }
+        resolve_secret_sources(&mut config)?;
 
         // The control channel's transport rule belongs to loading, not to
         // running: a file that cannot serve is not a loaded configuration, and
@@ -1145,7 +1497,7 @@ impl Config {
         // agree with the daemon — the fixtures, the doc examples, and a future
         // reader that parses a config to describe it.
         #[cfg(feature = "noise")]
-        Config::validate_noise_material(&config)?;
+        Config::validate_noise_material(&config, version)?;
 
         if config.transparent.is_some() && !transparent_client_supported() {
             bail!(
@@ -1184,11 +1536,11 @@ impl Config {
         }
 
         if let Some(server) = config.server.as_mut() {
-            Config::validate_server_config(server)?;
+            Config::validate_server_config(server, version)?;
         }
 
         if let Some(client) = config.client.as_mut() {
-            Config::validate_client_config(client, ClientModel::Forwarding)?;
+            Config::validate_client_config(client, ClientModel::Forwarding, version)?;
         }
 
         // An L3 block is validated in its *lowered* shape, so both models go
@@ -1199,7 +1551,7 @@ impl Config {
             #[cfg(feature = "carrier")]
             Config::validate_claim_lanes(transparent)?;
             let mut lowered = transparent.lower();
-            Config::validate_client_config(&mut lowered, ClientModel::Claiming)?;
+            Config::validate_client_config(&mut lowered, ClientModel::Claiming, version)?;
             transparent.lowered = Some(Box::new(lowered));
         }
 
@@ -1225,6 +1577,7 @@ impl Config {
     /// never validated — neither can happen through
     /// [`Config::from_str`], which fills the lowering in.
     pub fn into_l3_client(self) -> Result<Config> {
+        let config_version = self.config_version;
         let Some(transparent) = self.transparent else {
             return Err(anyhow!(
                 "Try to run as a transparent (L3) client, but the configuration is missing. \
@@ -1235,6 +1588,7 @@ impl Config {
             anyhow!("the `[transparent]` block was not validated before it was used")
         })?;
         Ok(Config {
+            config_version,
             server: None,
             client: Some(*client),
             transparent: None,
@@ -1249,12 +1603,77 @@ impl Config {
     /// here — rather than at the first handshake — is what turns a typo into a
     /// start-up refusal that names the block; the control channel is always
     /// encrypted, so a file without usable keys could never serve anyway.
-    pub(crate) fn validate_noise_material(config: &Config) -> Result<()> {
+    pub(crate) fn validate_noise_material(config: &Config, version: u8) -> Result<()> {
         if let Some(server) = &config.server {
-            Self::validate_noise_block("[server.noise]", &server.noise)?;
+            if version < 2 {
+                Self::validate_noise_block("[server.noise]", &server.noise)?;
+            } else {
+                if !server.noise.private_key.is_empty() {
+                    Self::validate_noise_key(
+                        "[server.noise]",
+                        "private_key",
+                        &server.noise.private_key,
+                    )?;
+                }
+                if !server.noise.public_key.is_empty() {
+                    Self::validate_noise_key(
+                        "[server.noise]",
+                        "public_key",
+                        &server.noise.public_key,
+                    )?;
+                }
+                for (name, client) in &server.clients {
+                    if !client.public_key.is_empty() {
+                        Self::validate_noise_key(
+                            &format!("[server.clients.{name}]"),
+                            "public_key",
+                            &client.public_key,
+                        )?;
+                    }
+                }
+            }
         }
         if let Some(client) = &config.client {
-            Self::validate_noise_block("[client.noise]", &client.noise.keys)?;
+            if version < 2 {
+                Self::validate_noise_block("[client.noise]", &client.noise.keys)?;
+            } else {
+                if !client.noise.keys.public_key.is_empty() {
+                    Self::validate_noise_key(
+                        "[client.noise]",
+                        "public_key",
+                        &client.noise.keys.public_key,
+                    )?;
+                }
+                if !client.noise.keys.private_key.is_empty() {
+                    Self::validate_noise_key(
+                        "[client.noise]",
+                        "private_key",
+                        &client.noise.keys.private_key,
+                    )?;
+                }
+                for (name, identity) in &client.identities {
+                    if !identity.private_key.is_empty() {
+                        Self::validate_noise_key(
+                            &format!("[client.identities.{name}]"),
+                            "private_key",
+                            &identity.private_key,
+                        )?;
+                    }
+                }
+                for (name, profile) in &client.servers {
+                    let block = format!("[client.servers.{name}.noise]");
+                    if let Some(public_key) = profile.noise.public_key.as_deref()
+                        && !public_key.is_empty()
+                    {
+                        Self::validate_noise_key(&block, "public_key", public_key)?;
+                    }
+                    if let Some(private_key) = &profile.noise.private_key
+                        && !private_key.is_empty()
+                    {
+                        Self::validate_noise_key(&block, "private_key", private_key)?;
+                    }
+                }
+            }
             for (name, service) in &client.services {
                 if let Some(noise) = &service.noise {
                     Self::validate_noise_overrides(
@@ -1316,9 +1735,59 @@ impl Config {
         Ok(())
     }
 
-    fn validate_server_config(server: &mut ServerConfig) -> Result<()> {
-        if server.default_token.is_empty() {
-            bail!("`[server].default_token` must not be empty");
+    fn validate_server_config(server: &mut ServerConfig, version: u8) -> Result<()> {
+        if version < 2 && !server.clients.is_empty() {
+            bail!("`[server.clients]` requires `config_version = 2` at the top of the config");
+        }
+        if server.noise.private_key.is_empty() {
+            bail!("`[server.noise].private_key` must not be empty");
+        }
+        let legacy = !server.noise.public_key.is_empty();
+        if legacy && server.default_token.is_empty() {
+            bail!(
+                "`[server].default_token` must not be empty when `[server.noise].public_key` \
+                 names a client"
+            );
+        }
+        if !legacy && server.clients.is_empty() {
+            bail!(
+                "the server has no client identities: set `[server.noise].public_key` with \
+                 `[server].default_token`, or add `[server.clients.<name>]` entries"
+            );
+        }
+        let mut seen: HashMap<String, String> = HashMap::new();
+        if legacy {
+            seen.insert(server.noise.public_key.clone(), "legacy".to_owned());
+        }
+        for (name, client) in &server.clients {
+            if client.public_key.is_empty() {
+                bail!("`[server.clients.{name}].public_key` must not be empty");
+            }
+            let tokens = u8::from(!client.token.is_empty())
+                + u8::from(
+                    client
+                        .previous_token
+                        .as_ref()
+                        .is_some_and(|token| !token.is_empty()),
+                );
+            if tokens == 0 {
+                bail!(
+                    "`[server.clients.{name}]` needs a `token` (or a non-empty `previous_token`)"
+                );
+            }
+            if client
+                .previous_token
+                .as_ref()
+                .is_some_and(|token| token.is_empty())
+            {
+                bail!("`[server.clients.{name}].previous_token` must not be empty");
+            }
+            if let Some(other) = seen.insert(client.public_key.clone(), name.clone()) {
+                bail!(
+                    "`[server.clients.{name}]` repeats the public key already used by \
+                     `{other}`; a Noise identity must name one client"
+                );
+            }
         }
 
         if server.control.bind_addr.is_empty() {
@@ -1335,21 +1804,106 @@ impl Config {
         Ok(())
     }
 
-    fn validate_client_config(client: &mut ClientConfig, model: ClientModel) -> Result<()> {
-        if client.control.default_addr.is_empty() {
-            bail!("`{}.default_addr` is required", model.control_block());
-        }
-        // The port is required, e.g. "example.com:2333"
-        if client.control.default_addr.rfind(':').is_none() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one validation pass over every client key and service; splitting it would \
+                  scatter the refusal order that the messages depend on"
+    )]
+    fn validate_client_config(
+        client: &mut ClientConfig,
+        model: ClientModel,
+        version: u8,
+    ) -> Result<()> {
+        let uses_new_model = model == ClientModel::Forwarding
+            && (!client.servers.is_empty()
+                || !client.identities.is_empty()
+                || client
+                    .services
+                    .values()
+                    .any(|service| service.server.is_some() || service.enabled.is_some()));
+        if version < 2 && uses_new_model {
             bail!(
-                "{}.default_addr is missing the port: {}",
-                model.control_block(),
-                client.control.default_addr
+                "`[client.servers]`, `[client.identities]` and a service's `server`/`enabled` \
+                 keys require `config_version = 2` at the top of the config"
             );
         }
+        if model == ClientModel::Claiming && uses_new_model {
+            bail!("`[transparent]` does not yet take `[client.servers]` or `[client.identities]`");
+        }
 
-        if client.default_token.is_empty() {
-            bail!("`{}.default_token` must not be empty", model.block());
+        let uses_legacy_default = model == ClientModel::Claiming
+            || client
+                .services
+                .values()
+                .any(|service| service.server.is_none());
+        if uses_legacy_default {
+            if client.control.default_addr.is_empty() {
+                bail!("`{}.default_addr` is required", model.control_block());
+            }
+            // The port is required, e.g. "example.com:2333"
+            if client.control.default_addr.rfind(':').is_none() {
+                bail!(
+                    "{}.default_addr is missing the port: {}",
+                    model.control_block(),
+                    client.control.default_addr
+                );
+            }
+            if client.default_token.is_empty() {
+                bail!("`{}.default_token` must not be empty", model.block());
+            }
+        }
+        for (name, identity) in &client.identities {
+            if identity.private_key.is_empty() {
+                bail!("`[client.identities.{name}].private_key` must not be empty");
+            }
+        }
+        for (name, profile) in &client.servers {
+            if let Some(identity) = profile.identity.as_deref()
+                && !client.identities.contains_key(identity)
+            {
+                bail!(
+                    "`[client.servers.{name}].identity` names `{identity}`, which is not defined \
+                     under `[client.identities]`"
+                );
+            }
+        }
+        for (name, profile) in &client.servers {
+            if let Some(addr) = profile.control_addr.as_deref() {
+                if addr.is_empty() {
+                    bail!("`[client.servers.{name}].control_addr` must not be empty");
+                }
+                if addr.rfind(':').is_none() {
+                    bail!("`[client.servers.{name}].control_addr` is missing the port: {addr}");
+                }
+            }
+            if let Some(addr) = profile.data_addr.as_deref()
+                && addr.rfind(':').is_none()
+            {
+                bail!("`[client.servers.{name}].data_addr` is missing the port: {addr}");
+            }
+            if profile.token.as_ref().is_some_and(|token| token.is_empty()) {
+                bail!("`[client.servers.{name}].token` must not be empty");
+            }
+            #[cfg(feature = "multiplex")]
+            if profile.tunnels == Some(0) {
+                bail!("`[client.servers.{name}].tunnels` must be at least 1");
+            }
+            if profile
+                .noise
+                .public_key
+                .as_deref()
+                .is_some_and(str::is_empty)
+            {
+                bail!("`[client.servers.{name}.noise].public_key` must not be empty");
+            }
+            if profile
+                .noise
+                .private_key
+                .as_ref()
+                .is_some_and(|key| key.is_empty())
+            {
+                bail!("`[client.servers.{name}.noise].private_key` must not be empty");
+            }
         }
 
         // The status API is off unless asked for; asked for, it is a
@@ -1422,6 +1976,306 @@ impl Config {
             }
         }
 
+        Config::resolve_client_profiles(client, model, version)?;
+        Ok(())
+    }
+
+    /// Turn the raw config into the effective profile every service runs on.
+    ///
+    /// Version 1 (and a v2 service without `server`) synthesizes the default
+    /// profile from the legacy `[client.control]`, `[client.data]`,
+    /// `[client.noise]` and per-service overrides; v2 explicit profiles inherit
+    /// the host identity and the client-wide defaults. Runtime code reads only
+    /// the resolved form.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one resolution pass: profile lookup, defaults, legacy synthesis and the \
+                  duplicate-identity check"
+    )]
+    #[expect(
+        clippy::single_match_else,
+        reason = "the two branches resolve the same profile from either the explicit table \
+                  or the legacy default; keeping the shape explicit reads as one decision"
+    )]
+    fn resolve_client_profiles(
+        client: &mut ClientConfig,
+        model: ClientModel,
+        version: u8,
+    ) -> Result<()> {
+        let legacy_private = (!client.noise.keys.private_key.is_empty())
+            .then(|| client.noise.keys.private_key.clone());
+        let sole_identity_private = (client.identities.len() == 1)
+            .then(|| client.identities.values().next())
+            .flatten()
+            .map(|identity| identity.private_key.clone());
+        let names: Vec<String> = client.services.keys().cloned().collect();
+        for name in names {
+            let Some(service) = client.services.get(&name).cloned() else {
+                continue;
+            };
+            let entry = model.entry();
+            let profile = match service.server.as_deref() {
+                Some(profile_name) => {
+                    let raw = client.servers.get(profile_name).ok_or_else(|| {
+                        anyhow!(
+                            "{entry} {name}: unknown server profile `{profile_name}`; define \
+                             `[client.servers.{profile_name}]` first"
+                        )
+                    })?;
+                    if service.remote_addr.is_some() {
+                        bail!(
+                            "{entry} {name}: `remote_addr` conflicts with `server = \
+                             \"{profile_name}\"`; put the endpoint in \
+                             `[client.servers.{profile_name}].control_addr`"
+                        );
+                    }
+                    if service.token.is_some() {
+                        bail!(
+                            "{entry} {name}: `token` conflicts with `server = \
+                             \"{profile_name}\"`; put the credential in \
+                             `[client.servers.{profile_name}].token`"
+                        );
+                    }
+                    if service.retry_backoff_max.is_some() {
+                        bail!(
+                            "{entry} {name}: `retry_backoff_max` is session-scoped in a server \
+                             profile; write `[client.servers.{profile_name}].retry_backoff_max`"
+                        );
+                    }
+                    if let Some(noise) = &service.noise
+                        && (noise.public_key.is_some() || noise.private_key.is_some())
+                    {
+                        bail!(
+                            "{entry} {name}: Noise keys belong to the server profile or \
+                             `[client.identities]`; a service using `server = \"{profile_name}\"` \
+                             may only override `data_enable`"
+                        );
+                    }
+                    let control = raw
+                        .control_addr
+                        .clone()
+                        .filter(|addr| !addr.is_empty())
+                        .or_else(|| {
+                            (!client.control.default_addr.is_empty())
+                                .then(|| client.control.default_addr.clone())
+                        })
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{entry} {name}: server profile `{profile_name}` has no \
+                                 `control_addr` and [client.control].default_addr is empty"
+                            )
+                        })?;
+                    if control.rfind(':').is_none() {
+                        bail!(
+                            "{entry} {name}: server profile `{profile_name}` control endpoint is \
+                             missing the port: {control}"
+                        );
+                    }
+                    let data = raw
+                        .data_addr
+                        .clone()
+                        .filter(|addr| !addr.is_empty())
+                        .unwrap_or_else(|| control.clone());
+                    if data.rfind(':').is_none() {
+                        bail!(
+                            "{entry} {name}: server profile `{profile_name}` data endpoint is \
+                             missing the port: {data}"
+                        );
+                    }
+                    let token = raw
+                        .token
+                        .clone()
+                        .filter(|token| !token.is_empty())
+                        .or_else(|| {
+                            (!client.default_token.is_empty()).then(|| client.default_token.clone())
+                        })
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{entry} {name}: server profile `{profile_name}` has no `token` \
+                                 and [client].default_token is empty"
+                            )
+                        })?;
+                    let public_key = raw
+                        .noise
+                        .public_key
+                        .clone()
+                        .filter(|key| !key.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{entry} {name}: server profile `{profile_name}` needs \
+                                 `[client.servers.{profile_name}.noise].public_key`"
+                            )
+                        })?;
+                    let identity_private = match raw.identity.as_deref() {
+                        Some(identity) => client
+                            .identities
+                            .get(identity)
+                            .map(|identity| identity.private_key.clone())
+                            .filter(|key| !key.is_empty()),
+                        None => sole_identity_private
+                            .clone()
+                            .or_else(|| legacy_private.clone())
+                            .filter(|key| !key.is_empty()),
+                    };
+                    let private_key = raw
+                        .noise
+                        .private_key
+                        .clone()
+                        .filter(|key| !key.is_empty())
+                        .or(identity_private)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{entry} {name}: server profile `{profile_name}` needs a private \
+                                 key: name a `[client.identities.<name>]` with `identity`, set \
+                                 `[client.servers.{profile_name}.noise].private_key`, or give the \
+                                 client a single identity"
+                            )
+                        })?;
+                    #[cfg(feature = "multiplex")]
+                    let tunnels = raw.tunnels.map_or_else(|| client.tunnels(), usize::from);
+                    ResolvedProfile {
+                        name: profile_name.to_owned(),
+                        control_addr: control,
+                        data_addr: data,
+                        token,
+                        #[cfg(feature = "multiplex")]
+                        tunnels,
+                        retry_backoff_max: raw
+                            .retry_backoff_max
+                            .or(client.control.retry_backoff_max),
+                        heartbeat_timeout: raw
+                            .heartbeat_timeout
+                            .or(client.control.default_heartbeat_timeout),
+                        carrier: raw.carrier,
+                        noise: NoiseConfig {
+                            public_key,
+                            private_key,
+                        },
+                        data_enable: raw
+                            .noise
+                            .data_enable
+                            .or(client.noise.data_enable)
+                            .unwrap_or(true),
+                    }
+                }
+                None => {
+                    let control = service
+                        .endpoint_with(&client.control.default_addr)
+                        .to_owned();
+                    if control.rfind(':').is_none() {
+                        bail!("{entry} {name}: control endpoint is missing the port: {control}");
+                    }
+                    let data = service.endpoint_with(client.data_addr()).to_owned();
+                    if data.rfind(':').is_none() {
+                        bail!("{entry} {name}: data endpoint is missing the port: {data}");
+                    }
+                    let token = service
+                        .token
+                        .clone()
+                        .unwrap_or_else(|| client.default_token.clone());
+                    if token.is_empty() {
+                        bail!("{entry} {name}: no token: set `token` or [client].default_token");
+                    }
+                    let public_key = service
+                        .noise
+                        .as_ref()
+                        .and_then(|noise| noise.public_key.clone())
+                        .filter(|key| !key.is_empty())
+                        .unwrap_or_else(|| client.noise.keys.public_key.clone());
+                    let private_key = service
+                        .noise
+                        .as_ref()
+                        .and_then(|noise| noise.private_key.clone())
+                        .filter(|key| !key.is_empty())
+                        .or_else(|| sole_identity_private.clone())
+                        .or_else(|| legacy_private.clone())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{entry} {name}: no private key: set [client.identities.<name>], \
+                                 [client.noise].private_key, or a service Noise override"
+                            )
+                        })?;
+                    if public_key.is_empty() {
+                        bail!(
+                            "{entry} {name}: no server public key: set [client.noise].public_key \
+                             or give the service a `server` profile"
+                        );
+                    }
+                    #[cfg(feature = "multiplex")]
+                    let tunnels = client.tunnels();
+                    ResolvedProfile {
+                        name: "default".to_owned(),
+                        control_addr: control,
+                        data_addr: data,
+                        token,
+                        #[cfg(feature = "multiplex")]
+                        tunnels,
+                        retry_backoff_max: service
+                            .retry_backoff_max
+                            .or(client.control.retry_backoff_max),
+                        heartbeat_timeout: client.control.default_heartbeat_timeout,
+                        carrier: CarrierPreference::Auto,
+                        noise: NoiseConfig {
+                            public_key,
+                            private_key,
+                        },
+                        data_enable: client.noise.data_enable.unwrap_or(true),
+                    }
+                }
+            };
+            if let Some(service) = client.services.get_mut(&name) {
+                service.resolved_server = Some(Box::new(profile));
+            }
+        }
+        if version >= 2 {
+            let mut seen: HashMap<String, SessionIdentitySeen> = HashMap::new();
+            for (name, service) in &client.services {
+                let Some(profile) = service.profile() else {
+                    continue;
+                };
+                let identity = format!(
+                    "{}\u{0}{}\u{0}{}\u{0}{}",
+                    profile.control_addr,
+                    &*profile.token,
+                    profile.noise.public_key,
+                    &*profile.noise.private_key
+                );
+                #[cfg(feature = "multiplex")]
+                let tunnels = profile.tunnels;
+                #[cfg(not(feature = "multiplex"))]
+                let tunnels = 0usize;
+                let settings = (
+                    profile.retry_backoff_max,
+                    profile.heartbeat_timeout,
+                    profile.carrier,
+                    tunnels,
+                );
+                if let Some((other_name, other_service, retry, heartbeat, carrier, other_tunnels)) =
+                    seen.get(&identity)
+                {
+                    if (*retry, *heartbeat, *carrier, *other_tunnels) != settings {
+                        bail!(
+                            "service {name} (profile `{}`) and service {other_service} (profile \
+                             `{other_name}`) share one control session but disagree on \
+                             session-scoped settings; put both on one profile",
+                            profile.name
+                        );
+                    }
+                } else {
+                    seen.insert(
+                        identity,
+                        (
+                            profile.name.clone(),
+                            name.clone(),
+                            profile.retry_backoff_max,
+                            profile.heartbeat_timeout,
+                            profile.carrier,
+                            tunnels,
+                        ),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2120,7 +2974,7 @@ tun = "molehill0"
             default_token: "".into(),
             ..Default::default()
         };
-        assert!(Config::validate_server_config(&mut cfg).is_err());
+        assert!(Config::validate_server_config(&mut cfg, 1).is_err());
 
         // Empty token is rejected too
         let mut cfg = ServerConfig {
@@ -2129,9 +2983,13 @@ tun = "molehill0"
                 ..Default::default()
             },
             default_token: "123".into(),
+            noise: NoiseConfig {
+                public_key: TEST_CLIENT_PUBLIC.into(),
+                private_key: TEST_SERVER_PRIVATE.into(),
+            },
             ..Default::default()
         };
-        assert!(Config::validate_server_config(&mut cfg).is_ok());
+        assert!(Config::validate_server_config(&mut cfg, 1).is_ok());
     }
 
     #[test]
@@ -2161,6 +3019,13 @@ tun = "molehill0"
                 ..Default::default()
             },
             default_token: "123".into(),
+            noise: ClientNoiseConfig {
+                keys: NoiseConfig {
+                    public_key: TEST_SERVER_PUBLIC.into(),
+                    private_key: TEST_CLIENT_PRIVATE.into(),
+                },
+                data_enable: None,
+            },
             ..Default::default()
         };
 
@@ -2174,19 +3039,19 @@ tun = "molehill0"
 
         // Missing remote_bind_addr (empty string does not parse)
         cfg.services.insert("foo1".into(), svc(""));
-        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding).is_err());
+        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding, 1).is_err());
 
         // Invalid remote_bind_addr (missing port)
         cfg.services.insert("foo1".into(), svc("0.0.0.0"));
-        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding).is_err());
+        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding, 1).is_err());
 
         // Port 0 is rejected
         cfg.services.insert("foo1".into(), svc("0.0.0.0:0"));
-        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding).is_err());
+        assert!(Config::validate_client_config(&mut cfg, ClientModel::Forwarding, 1).is_err());
 
         // A valid config passes and gets its runtime defaults filled in
         cfg.services.insert("foo1".into(), svc("0.0.0.0:6081"));
-        Config::validate_client_config(&mut cfg, ClientModel::Forwarding)?;
+        Config::validate_client_config(&mut cfg, ClientModel::Forwarding, 1)?;
         let s = cfg.services.get("foo1").unwrap();
         assert_eq!(s.max_udp_workers, Some(DEFAULT_MAX_UDP_WORKERS));
         assert_eq!(
@@ -2194,6 +3059,286 @@ tun = "molehill0"
             Some(u16::try_from(DEFAULT_UDP_BUFFER_SIZE).unwrap())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_server_profiles_resolve_session_settings() -> Result<()> {
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+data_addr = "203.0.113.10:2343"
+token = "edge-token"
+tunnels = 6
+retry_backoff_max = 12
+heartbeat_timeout = 45
+carrier = "tcp"
+
+[client.servers.edge.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+data_enable = false
+
+[client.services.ssh]
+server = "edge"
+protocol = "tcp"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        let parsed = Config::from_str(&config)?;
+        let client = parsed.client.as_ref().expect("a client block");
+        let service = client.services.get("ssh").expect("the ssh service");
+        let profile = service.profile().expect("a resolved profile");
+        assert_eq!(profile.name, "edge");
+        assert_eq!(profile.control_addr, "203.0.113.10:2333");
+        assert_eq!(profile.data_addr, "203.0.113.10:2343");
+        assert_eq!(&*profile.token, "edge-token");
+        #[cfg(feature = "multiplex")]
+        assert_eq!(profile.tunnels, 6);
+        assert_eq!(profile.retry_backoff_max, Some(12));
+        assert_eq!(profile.heartbeat_timeout, Some(45));
+        assert_eq!(profile.carrier, CarrierPreference::Tcp);
+        assert!(!profile.data_enable);
+        assert_eq!(&*profile.noise.private_key, TEST_CLIENT_PRIVATE);
+        assert_eq!(profile.noise.public_key, TEST_SERVER_PUBLIC);
+        assert!(service.is_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_profile_defaults_data_addr_to_control_and_enabled_service() -> Result<()> {
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+token = "edge-token"
+
+[client.servers.edge.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.ssh]
+server = "edge"
+enabled = false
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        let parsed = Config::from_str(&config)?;
+        let service = parsed
+            .client
+            .as_ref()
+            .and_then(|client| client.services.get("ssh"))
+            .expect("the ssh service");
+        assert!(!service.is_enabled());
+        let profile = service.profile().expect("a resolved profile");
+        assert_eq!(profile.data_addr, "203.0.113.10:2333");
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_features_require_config_version_2() {
+        let config = format!(
+            r#"
+[client]
+default_token = "t"
+
+[client.control]
+default_addr = "127.0.0.1:2333"
+
+[client.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "127.0.0.1:2334"
+token = "other"
+
+[client.servers.edge.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.ssh]
+server = "edge"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        let error = format!("{:#}", Config::from_str(&config).unwrap_err());
+        assert!(
+            error.contains("config_version = 2"),
+            "the version must be named: {error}"
+        );
+    }
+
+    #[test]
+    fn test_a_service_cannot_mix_a_server_profile_with_identity_overrides() {
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+token = "edge-token"
+
+[client.servers.edge.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.ssh]
+server = "edge"
+remote_addr = "203.0.113.11:2333"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        let error = format!("{:#}", Config::from_str(&config).unwrap_err());
+        assert!(error.contains("conflicts with `server"), "{error}");
+    }
+
+    #[test]
+    fn test_v2_server_clients_replace_the_single_legacy_identity() -> Result<()> {
+        let config = format!(
+            r#"
+config_version = 2
+
+[server]
+allow_ports = ["5202"]
+
+[server.control]
+bind_addr = "0.0.0.0:2333"
+
+[server.noise]
+private_key = "{TEST_SERVER_PRIVATE}"
+
+[server.clients.laptop]
+public_key = "{TEST_CLIENT_PUBLIC}"
+token = "new-token"
+previous_token = "old-token"
+allow_ports = ["5202"]
+"#
+        );
+        let parsed = Config::from_str(&config)?;
+        let server = parsed.server.as_ref().expect("a server block");
+        assert_eq!(server.clients.len(), 1);
+        let laptop = server.clients.get("laptop").expect("the laptop client");
+        assert_eq!(laptop.public_key, TEST_CLIENT_PUBLIC);
+        assert_eq!(&*laptop.token, "new-token");
+        assert_eq!(
+            laptop.previous_token.as_deref(),
+            Some("old-token"),
+            "a rotation keeps the previous token valid"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_server_clients_reject_duplicate_keys_and_need_v2() {
+        let config = format!(
+            r#"
+config_version = 2
+
+[server.control]
+bind_addr = "0.0.0.0:2333"
+
+[server.noise]
+private_key = "{TEST_SERVER_PRIVATE}"
+
+[server.clients.one]
+public_key = "{TEST_CLIENT_PUBLIC}"
+token = "one"
+
+[server.clients.two]
+public_key = "{TEST_CLIENT_PUBLIC}"
+token = "two"
+"#
+        );
+        let error = format!("{:#}", Config::from_str(&config).unwrap_err());
+        assert!(error.contains("repeats the public key"), "{error}");
+
+        let v1 = format!(
+            r#"
+[server]
+default_token = "t"
+
+[server.control]
+bind_addr = "0.0.0.0:2333"
+
+[server.noise]
+private_key = "{TEST_SERVER_PRIVATE}"
+public_key = "{TEST_CLIENT_PUBLIC}"
+
+[server.clients.one]
+public_key = "{TEST_CLIENT_PUBLIC}"
+token = "one"
+"#
+        );
+        let error = format!("{:#}", Config::from_str(&v1).unwrap_err());
+        assert!(error.contains("config_version = 2"), "{error}");
+    }
+
+    #[test]
+    fn test_secret_sources_resolve_env_and_file() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("molehill-secret-{}-token", std::process::id()));
+        std::fs::write(&path, "token-from-file\n")?;
+        let config = format!(
+            r#"
+[client]
+default_token = "file:{}"
+
+[client.control]
+default_addr = "example.com:2333"
+
+[client.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.services.echo]
+local_addr = "127.0.0.1:8080"
+remote_bind_addr = "0.0.0.0:2334"
+"#,
+            path.display()
+        );
+        let parsed = Config::from_str(&config)?;
+        assert_eq!(
+            &*parsed.client.expect("client").default_token,
+            "token-from-file"
+        );
+        let env = format!(
+            r#"
+[client]
+default_token = "env:PATH"
+
+[client.control]
+default_addr = "example.com:2333"
+
+[client.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.services.echo]
+local_addr = "127.0.0.1:8080"
+remote_bind_addr = "0.0.0.0:2334"
+"#
+        );
+        let parsed = Config::from_str(&env)?;
+        assert_eq!(
+            &*parsed.client.expect("client").default_token,
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

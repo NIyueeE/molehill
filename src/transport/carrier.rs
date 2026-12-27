@@ -124,6 +124,10 @@ pub struct CarrierChoice {
     /// fails to dial is a carrier that is not there (`HANDOFF.md` §4 I). History,
     /// not a clock: the recovery is measured within seconds of the block lifting.
     switches: AtomicU32,
+    /// A server profile's carrier preference. `Some(Tcp)` keeps this endpoint
+    /// off the datagram carrier for the session's life; `Some(Mhd)` starts
+    /// there and still falls back; `None` is the measured `auto` policy.
+    preference: Option<Carrier>,
 }
 
 /// Milliseconds since the Unix epoch, saturating at `u64::MAX`.
@@ -139,16 +143,40 @@ fn now_ms() -> u64 {
 
 impl CarrierChoice {
     /// A choice for one endpoint, starting at the first carrier to try.
+    #[cfg(test)]
     #[must_use]
     pub fn new(endpoint: impl Into<String>) -> Arc<Self> {
+        Self::with_preference(endpoint, crate::config::CarrierPreference::Auto)
+    }
+
+    /// A choice for one endpoint with a deployment preference.
+    #[must_use]
+    pub fn with_preference(
+        endpoint: impl Into<String>,
+        preference: crate::config::CarrierPreference,
+    ) -> Arc<Self> {
+        use crate::config::CarrierPreference;
+        let preference = match preference {
+            CarrierPreference::Auto => None,
+            CarrierPreference::Mhd => Some(Carrier::Mhd),
+            CarrierPreference::Tcp => Some(Carrier::Tcp),
+        };
+        let chosen = if let Some(forced) = forced_carrier() {
+            forced
+        } else if preference == Some(Carrier::Tcp) {
+            Carrier::Tcp
+        } else {
+            first_carrier()
+        };
         Arc::new(Self {
             endpoint: endpoint.into(),
-            chosen: AtomicU8::new(first_carrier() as u8),
+            chosen: AtomicU8::new(chosen as u8),
             retry_at_ms: AtomicU64::new(0),
             switch_allowed_at_ms: AtomicU64::new(0),
             fallback_notice: RepeatNotice::new(),
             switch_notice: RepeatNotice::new(),
             switches: AtomicU32::new(0),
+            preference,
         })
     }
 
@@ -179,6 +207,9 @@ impl CarrierChoice {
     pub fn try_mhd(&self) -> bool {
         if let Some(forced) = forced_carrier() {
             return forced == Carrier::Mhd;
+        }
+        if self.preference == Some(Carrier::Tcp) {
+            return false;
         }
         cfg!(feature = "mhd")
             && (self.chosen.load(Ordering::Relaxed) == Carrier::Mhd as u8
@@ -432,6 +463,20 @@ mod tests {
         let choice = CarrierChoice::new("data.example:2343");
         assert_eq!(choice.carrier(), first_carrier());
         assert_eq!(choice.try_mhd(), cfg!(feature = "mhd"));
+    }
+
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn a_tcp_profile_preference_never_tries_mhd() {
+        let choice = CarrierChoice::with_preference(
+            "data.example:2343",
+            crate::config::CarrierPreference::Tcp,
+        );
+        assert_eq!(choice.carrier(), Carrier::Tcp);
+        assert!(
+            !choice.try_mhd(),
+            "an explicit TCP preference is not a probe"
+        );
     }
 
     /// A fallback is remembered and dated: the endpoint goes straight to TCP

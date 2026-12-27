@@ -1,3 +1,4 @@
+pub mod inspect;
 pub mod parsing;
 pub mod transparent;
 pub mod watcher;
@@ -8,7 +9,9 @@ pub use parsing::{ClientConfig, ClientServiceConfig, StatusConfig};
 // (ServerControlConfig/ServerTransportConfig stay internal to parsing).
 #[cfg(feature = "server")]
 pub use parsing::ServerConfig;
-pub use parsing::{Config, MaskedString, ServiceType, TransportConfig, TransportType};
+pub use parsing::{
+    CarrierPreference, Config, MaskedString, ServiceType, TransportConfig, TransportType,
+};
 // The key material is part of the configuration schema even in a build
 // without the `noise` feature (the client still has to parse a config that
 // names a pair); only the handshake itself is feature-gated.

@@ -9,6 +9,10 @@
 //! parser's refusals live with the other config fixtures
 //! (`tests/config_test/*/status_*.toml`), which is where every other
 //! refusal is pinned.
+#![expect(
+    clippy::expect_used,
+    reason = "an integration test expects on values it just constructed"
+)]
 mod common;
 
 use anyhow::Result;
@@ -19,6 +23,46 @@ use crate::common::{PING, PONG, run_molehill_client, run_molehill_server};
 
 const STATUS_ADDR: &str = "127.0.0.1:2399";
 const STATUS_TOKEN: &str = "status-token";
+
+/// `--gen-token` is the self-contained way to make a status or shared token:
+/// 256 bits from the system CSPRNG as one lowercase hex string, safe in TOML
+/// and an HTTP header and usable straight from `$(molehill --gen-token)`.
+#[test]
+fn gen_token_prints_one_standard_256_bit_token() {
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_molehill"))
+            .arg("--gen-token")
+            .output()
+            .expect("the compiled binary must be runnable")
+    };
+    let first = run();
+    assert!(
+        first.status.success(),
+        "--gen-token must succeed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(first.stderr.is_empty(), "a token is printed on stdout only");
+    let token = String::from_utf8_lossy(&first.stdout);
+    let token = token.trim();
+    assert_eq!(
+        token.len(),
+        64,
+        "256 bits in hex is 64 characters: {token:?}"
+    );
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "the token is lowercase hex: {token:?}"
+    );
+    let second = run();
+    assert!(second.status.success());
+    assert_ne!(
+        token,
+        String::from_utf8_lossy(&second.stdout).trim(),
+        "two invocations must not print the same token"
+    );
+}
 
 /// One raw HTTP request over a fresh connection; the answer's status line,
 /// headers and body as bytes.
@@ -76,7 +120,22 @@ async fn the_status_api_answers_the_token_and_refuses_everybody_else() -> Result
     assert!(head.starts_with("HTTP/1.1 200"), "got: {head}");
     assert!(head.contains("application/json"));
     assert!(head.contains("Access-Control-Allow-Origin: *"));
+    assert!(head.contains("Cache-Control: no-store"));
+    assert!(head.contains("X-Content-Type-Options: nosniff"));
     let report: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["protocol_version"], "6.0");
+    assert!(
+        report["version"].as_str().is_some_and(|v| !v.is_empty()),
+        "the report names the binary version: {body}"
+    );
+    assert!(report["uptime_s"].as_u64().is_some());
+    let sessions = report["sessions"]
+        .as_array()
+        .expect("the report lists its control sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["endpoint"], "127.0.0.1:2333");
+    assert_eq!(sessions[0]["connected"], true);
     let services = report["services"].as_array().unwrap_or(&Vec::new()).clone();
     let names: Vec<&str> = services.iter().filter_map(|s| s["name"].as_str()).collect();
     assert!(
@@ -89,10 +148,16 @@ async fn the_status_api_answers_the_token_and_refuses_everybody_else() -> Result
     else {
         anyhow::bail!("the echo service is registered and active: {body}");
     };
+    assert_eq!(echo["configured"]["session"], "127.0.0.1:2333");
+    assert_eq!(echo["configured"]["profile"], "default");
+    assert_eq!(echo["configured"]["enabled"], true);
+    assert_eq!(echo["configured"]["data_transport"], "noise");
     assert_eq!(echo["configured"]["remote_addr"], "0.0.0.0:2334");
     assert_eq!(echo["configured"]["local_addr"], "127.0.0.1:8080");
     assert_eq!(report["summary"]["services"]["active"], 1);
     assert_eq!(report["summary"]["services"]["down"], 0);
+    assert_eq!(report["summary"]["sessions"]["configured"], 1);
+    assert_eq!(report["summary"]["sessions"]["connected"], 1);
 
     // Anything but GET, and anywhere but /status: refused with a status
     // code, not an error page worth reading.

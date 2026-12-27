@@ -14,7 +14,7 @@
 
 ## Startup and registration
 
-In client mode, molehill groups its configured services by endpoint: a service's own `remote_addr` (`[client.services.<name>]`) when it declares one, else the client-wide `[client.control].default_addr`. Every group dials **one control session**, authenticates once with the token of the service that starts it (its own `token`, else `[client].default_token`), and registers its services on it. The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against its policy before exposing anything — `allow_ports` whitelist, the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
+In client mode, molehill groups its configured services by server identity: a version-2 service's named `[client.servers.<name>]` profile, or for the legacy/default form the service's own `remote_addr` (`[client.services.<name>]`) when it declares one, else the client-wide `[client.control].default_addr`. Every group dials **one control session**, authenticates once with the token of the service that starts it (its own `token`, else `[client].default_token`), and registers its services on it. The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against the matching client identity's policy before exposing anything — that client's `allow_ports` whitelist (or the server's default), the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
 
 On success the server binds the endpoint and starts serving visitors. On failure it answers `RegisterRejected` for **that registration alone**: the client reports the exact reason once and stops that service, while the session and the services beside it keep running. A registration carries no pool size — the channel pool is the client's own concern (see "Forwarding").
 
@@ -24,9 +24,9 @@ A session reconnects on its own after a retryable failure (a dead connection, a 
 
 A session uses two credentials, both derived from one token: the session's own, and the one every registration on it repeats. A service that names a different token dials a session of its own, so a server that does not know that token refuses that service's session and nothing else.
 
-**Session credential.** The server sends a random 32-byte nonce in its hello. The client answers `sha256(token || nonce)`, derived from the session's token — the `token` of the service that started it, else `[client].default_token`. The server compares it against the digest of its own `[server].default_token` and answers `Ack::SessionOk { heartbeat_interval_secs }`; a wrong token gets the bare one-byte `Ack::AuthFailed` and the connection closes — terminal for that session, not retried, because a retry cannot change either token. The nonce is also the data plane's credential: a data channel or tunnel authenticates by sending it back.
+**Session credential.** The server sends a random 32-byte nonce in its hello. The client answers `sha256(token || nonce)`, derived from the session's token — the `token` of the service that started it, else `[client].default_token` (or its server profile's token). The server weighs it against the tokens of the authorized client identity whose Noise public key authenticated the handshake (the legacy `[server.noise].public_key` + `[server].default_token` pair, or one `[server.clients.<name>]` entry, including its `previous_token` during a rotation) and answers `Ack::SessionOk { heartbeat_interval_secs }`; a wrong token gets the bare one-byte `Ack::AuthFailed` and the connection closes — terminal for that session, not retried, because a retry cannot change either token. The nonce is also the data plane's credential: a data channel or tunnel authenticates by sending it back.
 
-**Service credential.** Every `Register` carries `sha256(service_token || nonce)`, where `service_token` is the service's own `token` when it declares one, else the client's `default_token`. The server owns no per-service token table — it compares the digest against the session key it derived above — so a registration whose token is not the session's is refused **on its own**: one denied registration costs that service, not the session, and the reason names the credential. The product's client never sends one — every service on a session carries the session's token — so the check is the server's own invariant against a peer that does.
+**Service credential.** Every `Register` carries `sha256(service_token || nonce)`, where `service_token` is the service's own `token` when it declares one, else the client's `default_token` (or its profile's token). The server owns no per-service token table — it compares the digest against the tokens of the authorized client identity that opened the session — so a registration whose token is not the session's is refused **on its own**: one denied registration costs that service, not the session, and the reason names the credential. The product's client never sends one — every service on a session carries the session's token — so the check is the server's own invariant against a peer that does.
 
 ### Protocol versions
 
@@ -155,9 +155,9 @@ A pool is the client's unit of connection management. One control session owns o
 
 A weighted score was deliberately not used: placement is a scheduling decision inside one client, and the S1 telemetry below is what would justify a smarter rule.
 
-**Size is a configuration decision; repair is the runtime one.** The pool establishes `[client.data].tunnels` connections when the session's first service activates and keeps them. It is never resized for load and idle tunnels are never reaped, so the capacity a deployment offers is a function of its configuration rather than of what it happened to be doing a minute ago — which is also what makes a run's numbers comparable: an elastic pool's size is a *result*, and a result depends on history.
+**Size is a configuration decision; repair is the runtime one.** The pool establishes the server profile's `tunnels` (legacy: `[client.data].tunnels`) connections when the session's first service activates and keeps them. It is never resized for load and idle tunnels are never reaped, so the capacity a deployment offers is a function of its configuration rather than of what it happened to be doing a minute ago — which is also what makes a run's numbers comparable: an elastic pool's size is a *result*, and a result depends on history.
 
-The count is the operator's: `[client.data].tunnels`, default 4. A UDP service's worker set no longer raises it — a worker is a stream and shares the pool's tunnels, so the fan-out costs streams rather than connections.
+The count is the operator's: the profile's `tunnels` (legacy: `[client.data].tunnels`), default 4. A UDP service's worker set no longer raises it — a worker is a stream and shares the pool's tunnels, so the fan-out costs streams rather than connections.
 
 **Repair** is the only establishment after startup: the 50 ms maintenance tick reaps dead tunnels and dials one replacement per tick while the pool is short of its count. It is deliberately not growth — a dead tunnel is replaced whether or not it was carrying streams, so a single failure cannot shrink a deployment permanently — and the number of *established* tunnels is what a reader watches: `size` below `count` in the pool-stats line is a pool whose repair is being refused. A refusal (the server's `[server.data].max_tunnels` valve, or a dial that cannot be established) holds repair back for a cooldown rather than letting a 50 ms tick become a dial storm; a tunnel's death releases that hold, because a retry is meaningful again exactly then.
 
@@ -202,8 +202,8 @@ a key: a forwarding service always multiplexes, and a
 [transparent claim](#transparent-l3-services) never does, because a claim's
 channels *are* its carrier connections. Data-channel opens
 take the least-loaded lane, and a dead lane is skipped transparently. The
-pool's width is `[client.data].tunnels` and it belongs to the session; both are
-described in "The tunnel pool" below. The
+pool's width is the server profile's `tunnels` (legacy: `[client.data].tunnels`)
+and it belongs to the session; both are described in "The tunnel pool" below. The
 tunnels dial the service's data endpoint (`[client.services.<name>].remote_addr`
 when set, else `[client.data].default_addr`, else the control endpoint) and
 are accepted by the server's data listener — the control listener itself when
@@ -634,7 +634,7 @@ side.
 
 The server **declares** its cadence: `Ack::SessionOk` carries the configured `[server.control].heartbeat_interval` seconds, or the adaptive tier when it is unset (30 s up to 8 sessions, 60 s up to 32, 120 s above), and it sends one `HeartBeat` command per session on that cadence (`0` means it sends none).
 
-The client **derives** its timeout from that number — `max(10 s, 2 × interval + 5 s)`, two missed beats plus slack — and there is one timer per session, not per service. A configured `[client.control].default_heartbeat_timeout` is an explicit constraint: a value at or above the derived floor is honored, a value below it is refused with both numbers, because it would declare a healthy server dead and reconnect on a loop. `0` disables the check; a session with neither a declared cadence nor a constraint has no timeout.
+The client **derives** its timeout from that number — `max(10 s, 2 × interval + 5 s)`, two missed beats plus slack — and there is one timer per session, not per service. A configured profile `heartbeat_timeout` (legacy: `[client.control].default_heartbeat_timeout`) is an explicit constraint: a value at or above the derived floor is honored, a value below it is refused with both numbers, because it would declare a healthy server dead and reconnect on a loop. `0` disables the check; a session with neither a declared cadence nor a constraint has no timeout.
 
 ## Hot reload
 
@@ -642,6 +642,6 @@ When the config file changes, the watcher compares the old and new configs: gene
 
 - an **added** service (or one whose service block changed) is registered on the session that owns its endpoint — the session is created if this is the first service to dial it, and a re-registration on the same session keeps the service's id so the server takes the previous endpoint over;
 - a **removed** service is deregistered (`Deregister(service_id)`): the server drops that service's listener and releases its public port, while the session and its other services are untouched;
-- a service whose **`remote_addr` changed** is deregistered from the session it left and registered on the session that owns the new endpoint.
+- a service whose **server profile or legacy `remote_addr` changed** is deregistered from the session it left and registered on the session that owns the new endpoint.
 
 A service the server reported dropped (`ServiceDropped(service_id)` — its listener could not be served any more) is re-registered on the same session, which rebuilds its channel pool.

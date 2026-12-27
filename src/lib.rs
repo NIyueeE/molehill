@@ -105,6 +105,17 @@ pub use transport::{PoolSnapshot, TunnelPool};
 
 use crate::config::{ConfigChange, ConfigWatcherHandle};
 
+/// When this process entered [`run`]; the status API reports it as uptime.
+static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Seconds since this process started serving.
+pub(crate) fn uptime_seconds() -> u64 {
+    PROCESS_STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
 #[cfg(feature = "noise")]
 const DEFAULT_CURVE: KeypairType = KeypairType::X25519;
 
@@ -150,6 +161,21 @@ fn genkey(curve: Option<KeypairType>) -> Result<()> {
     Ok(())
 }
 
+/// Generate a 256-bit random token in lowercase hex.
+///
+/// Hex is the one encoding every shell, TOML value and HTTP header accepts
+/// unchanged: 32 CSPRNG bytes become 64 characters with nothing to escape and
+/// no padding rule to get wrong.
+fn gen_token() -> Result<()> {
+    use rand::TryRng;
+    let mut token = [0u8; 32];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut token)
+        .map_err(|e| anyhow!("cannot generate a token: {e}"))?;
+    println!("{}", hex::encode(token));
+    Ok(())
+}
+
 #[cfg(not(feature = "noise"))]
 fn genkey(_curve: Option<KeypairType>) -> Result<()> {
     crate::common::helper::feature_not_compile("noise")
@@ -190,9 +216,36 @@ fn instance_ended(end: Option<InstanceEnd>) -> Result<()> {
 /// failure that arrives with a restart, both of which are this process's
 /// failure, because it has nothing serving afterwards.
 pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()> {
+    if args.gen_token {
+        return gen_token();
+    }
     if let Some(curve) = args.genkey {
         return genkey(curve);
     }
+    if args.migrate_config {
+        let path = args
+            .config_path
+            .as_ref()
+            .ok_or_else(|| anyhow!("--migrate-config needs a config path"))?;
+        print!("{}", crate::config::inspect::migrate(path)?);
+        return Ok(());
+    }
+    if args.check || args.show_config {
+        let path = args
+            .config_path
+            .as_ref()
+            .ok_or_else(|| anyhow!("--check and --show-config need a config path"))?;
+        let config = Config::from_file(path).await?;
+        let mode = match determine_run_mode(&config, &args) {
+            RunMode::Server => "server",
+            RunMode::Client => "client",
+            RunMode::Transparent => "transparent",
+            RunMode::Undetermine => return Err(anyhow!(undetermined_reason(&config))),
+        };
+        print!("{}", crate::config::inspect::describe(path, &config, mode));
+        return Ok(());
+    }
+    let _ = PROCESS_STARTED.get_or_init(std::time::Instant::now);
 
     // Raise `nofile` limit on linux and mac
     let _ = fdlimit::raise_fd_limit();
@@ -241,7 +294,7 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
         match event {
             ConfigChange::General(config) => {
                 if running {
-                    info!("General configuration change detected. Restarting...");
+                    info!("Configuration changed; restarting");
                     shutdown_tx.send(true)?;
                     // The end of the instance just asked to stop orders the
                     // restart, and a failure that arrived with the signal is
@@ -268,7 +321,7 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
             }
             #[cfg(feature = "hot-reload")]
             ev => {
-                info!("Service change detected. {:?}", ev);
+                info!("Service change: {:?}", ev);
                 if let Some(service_update_tx) = &service_update {
                     let _ = service_update_tx.send(ev).await;
                 }
@@ -443,6 +496,7 @@ mod tests {
 
         for (cfg_s, cfg_c, cfg_t, arg_s, arg_c, arg_t, run_mode) in tests {
             let config = Config {
+                config_version: None,
                 server: if cfg_s {
                     Some(ServerConfig::default())
                 } else {
@@ -475,6 +529,7 @@ mod tests {
     #[test]
     fn an_undetermined_mode_names_the_blocks_the_file_carries() {
         let empty = Config {
+            config_version: None,
             server: None,
             client: None,
             transparent: None,
@@ -483,6 +538,7 @@ mod tests {
         assert!(message.contains("none of"), "{message}");
 
         let two = Config {
+            config_version: None,
             server: Some(ServerConfig::default()),
             client: Some(ClientConfig::default()),
             transparent: Some(TransparentClientConfig::default()),

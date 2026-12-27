@@ -442,3 +442,83 @@ async fn a_mismatched_keypair_says_the_handshake_failed() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// Two authorized clients share one server on their own Noise keys, tokens
+/// and `allow_ports` scopes — the multi-client model, end to end.
+#[tokio::test]
+async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
+    init();
+    let (server_priv, server_pub) =
+        parse_genkey(&String::from_utf8_lossy(&run_genkey(None).stdout))?;
+    let (alpha_priv, alpha_pub) = parse_genkey(&String::from_utf8_lossy(&run_genkey(None).stdout))?;
+    let (beta_priv, beta_pub) = parse_genkey(&String::from_utf8_lossy(&run_genkey(None).stdout))?;
+    let ([control, exposed_a, exposed_b, backend], held) = common::ports::reserve::<4>();
+    tokio::spawn(async move {
+        if let Err(e) = common::tcp::pingpong_server(format!("127.0.0.1:{backend}")).await {
+            panic!("Failed to run the pingpong server for testing: {e:?}");
+        }
+    });
+    let dir = scratch_dir("multi-client")?;
+    let server_path = dir.join("server.toml");
+    std::fs::write(
+        &server_path,
+        format!(
+            "config_version = 2\n\
+             [server]\n\
+             allow_ports = [\"{exposed_a}\", \"{exposed_b}\"]\n\
+             \n\
+             [server.control]\n\
+             bind_addr = \"127.0.0.1:{control}\"\n\
+             \n\
+             [server.noise]\n\
+             private_key = \"{server_priv}\"\n\
+             \n\
+             [server.clients.alpha]\n\
+             public_key = \"{alpha_pub}\"\n\
+             token = \"alpha-token\"\n\
+             allow_ports = [\"{exposed_a}\"]\n\
+             \n\
+             [server.clients.beta]\n\
+             public_key = \"{beta_pub}\"\n\
+             token = \"beta-token\"\n\
+             allow_ports = [\"{exposed_b}\"]\n"
+        ),
+    )?;
+    let write_client = |name: &str, private: &str, token: &str, exposed: u16| -> Result<PathBuf> {
+        let path = dir.join(format!("client_{name}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = 2\n\
+                 [client.identities.host]\n\
+                 private_key = \"{private}\"\n\
+                 \n\
+                 [client.servers.edge]\n\
+                 control_addr = \"127.0.0.1:{control}\"\n\
+                 token = \"{token}\"\n\
+                 \n\
+                 [client.servers.edge.noise]\n\
+                 public_key = \"{server_pub}\"\n\
+                 \n\
+                 [client.services.pingpong]\n\
+                 server = \"edge\"\n\
+                 local_addr = \"127.0.0.1:{backend}\"\n\
+                 remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
+            ),
+        )?;
+        Ok(path)
+    };
+    let alpha_path = write_client("alpha", &alpha_priv, "alpha-token", exposed_a)?;
+    let beta_path = write_client("beta", &beta_priv, "beta-token", exposed_b)?;
+    drop(held);
+    let mut server = Child::spawn(&server_path, true)?;
+    let mut alpha = Child::spawn(&alpha_path, false)?;
+    let mut beta = Child::spawn(&beta_path, false)?;
+    wait_for_pong(&format!("127.0.0.1:{exposed_a}"), BUDGET).await?;
+    wait_for_pong(&format!("127.0.0.1:{exposed_b}"), BUDGET).await?;
+    alpha.stop();
+    beta.stop();
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

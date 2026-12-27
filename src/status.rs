@@ -5,7 +5,7 @@
 //! **JSON only** — a panel is someone else's program, reading this one's
 //! answer. What makes that split safe here is what the endpoint is bound to:
 //! `127.0.0.1` by default, behind a required bearer token, on a port the
-//! control protocol never touches. The v5 control session is a Noise-guarded
+//! control protocol never touches. The control session is a Noise-guarded
 //! wire of its own; teaching its accept loop to sniff HTTP would put a
 //! protocol parser on the one connection the whole data plane trusts, and the
 //! token would either bypass the session's authentication or require the
@@ -32,7 +32,7 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -49,6 +49,10 @@ use crate::transport::multiplex;
 /// The one path this API serves. A request for anything else is a 404 with
 /// no body worth reading: the surface does not grow by accident.
 const PATH: &str = "/status";
+
+/// The JSON contract's version. Bumped when an existing field changes meaning
+/// or disappears; additive fields leave it alone.
+const STATUS_SCHEMA_VERSION: u8 = 1;
 
 /// How long one request may take from accept to written response. A status
 /// answer is built from in-memory counters; anything slower than this is a
@@ -67,6 +71,13 @@ const ASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 pub(crate) struct ConfiguredService {
     pub(crate) name: String,
     pub(crate) kind: &'static str,
+    pub(crate) enabled: bool,
+    /// The server profile this service names.
+    pub(crate) profile: String,
+    /// The server endpoint this service's control session dials.
+    pub(crate) session: String,
+    /// `noise` or `plain`: the service's effective data-channel transport.
+    pub(crate) data_transport: &'static str,
     pub(crate) remote_addr: String,
     pub(crate) local_addr: String,
     /// Configured lanes for a transparent claim; `None` for a forwarding
@@ -88,10 +99,18 @@ pub(crate) fn kind_name(kind: ServiceType) -> &'static str {
 pub(crate) struct ServiceSnapshot {
     pub(crate) name: String,
     pub(crate) kind: &'static str,
+    /// The resolved server profile's name.
+    pub(crate) profile: String,
+    /// The server endpoint this session dialed.
+    pub(crate) session: String,
+    /// `noise` or `plain`.
+    pub(crate) data_transport: &'static str,
     pub(crate) remote_addr: String,
     pub(crate) local_addr: String,
     /// `active`, `registering` or `rejected`.
     pub(crate) state: &'static str,
+    /// The server's refusal reason, when `state` is `rejected`.
+    pub(crate) error: Option<String>,
 }
 
 /// One L3 lane of one claim, as the status answer states it.
@@ -116,6 +135,14 @@ pub(crate) struct ClaimSnapshot {
 #[derive(Serialize)]
 struct ServiceConfigured {
     kind: &'static str,
+    /// Configured but disabled services are listed and never started.
+    enabled: bool,
+    /// The server profile this service names.
+    profile: String,
+    /// The server endpoint the service's session dials.
+    session: String,
+    /// `noise` or `plain`.
+    data_transport: &'static str,
     remote_addr: String,
     /// A claim has no local backend, so this is omitted for `transparent`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,6 +153,9 @@ struct ServiceConfigured {
 struct ServiceActual {
     /// `active`, `registering`, `rejected` or `disconnected`.
     state: &'static str,
+    /// The server's refusal reason for a rejected service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -233,6 +263,25 @@ struct ServiceSummary {
 }
 
 #[derive(Serialize)]
+struct SessionSummary {
+    configured: usize,
+    connected: usize,
+}
+
+/// One control session as the status listener sees it.
+#[derive(Serialize)]
+struct SessionReport {
+    /// Stable per process, so a panel can follow a session across requests.
+    id: u64,
+    endpoint: String,
+    /// Whether the session answered this request's snapshot.
+    connected: bool,
+    /// Services and pools the session reported; zero when it did not answer.
+    services: usize,
+    pools: usize,
+}
+
+#[derive(Serialize)]
 struct ClaimSummary {
     configured: usize,
     active: usize,
@@ -255,11 +304,21 @@ struct Summary {
     services: ServiceSummary,
     claims: ClaimSummary,
     pools: PoolSummary,
+    sessions: SessionSummary,
 }
 
 #[derive(Serialize)]
 struct StatusReport {
+    /// `schema_version` versions the JSON contract for panels and scripts.
+    schema_version: u8,
+    version: &'static str,
+    commit: &'static str,
+    protocol_version: String,
+    /// Seconds since this process started.
+    uptime_s: u64,
     summary: Summary,
+    /// Every control session the client owns, whether or not it answered.
+    sessions: Vec<SessionReport>,
     /// Every configured service, plus any service a session reports.
     services: Vec<ServiceReport>,
     /// Every live tunnel pool, with its configured width beside its actual
@@ -284,6 +343,17 @@ pub(crate) enum SessionAsk {
     Snapshot(oneshot::Sender<SessionView>),
 }
 
+/// One live session as the status listener can reach it.
+///
+/// The listener receives a watch of these, so sessions added by hot reload are
+/// visible and two sessions on one endpoint remain two entries.
+#[derive(Clone)]
+pub(crate) struct StatusSession {
+    pub(crate) id: u64,
+    pub(crate) endpoint: String,
+    pub(crate) ask: mpsc::UnboundedSender<SessionAsk>,
+}
+
 /// One session's answer: its services, and its transparent claims.
 pub(crate) struct SessionView {
     pub(crate) services: Vec<ServiceSnapshot>,
@@ -306,13 +376,13 @@ pub(crate) struct SessionView {
 pub async fn run(
     config: StatusConfig,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<bool>,
-    asks: HashMap<String, mpsc::UnboundedSender<SessionAsk>>,
+    sessions: tokio::sync::watch::Receiver<Vec<StatusSession>>,
     configured: tokio::sync::watch::Receiver<Vec<ConfiguredService>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&config.bind_addr)
         .await
         .with_context(|| format!("status API: binding {}", config.bind_addr))?;
-    info!("status API on {} at GET {PATH}", config.bind_addr);
+    info!("status API listening on {} (GET {PATH})", config.bind_addr);
 
     let token = config.token;
     loop {
@@ -321,20 +391,20 @@ pub async fn run(
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
-                        warn!("status API: accept failed: {e}");
+                        warn!("status API accept failed: {e}");
                         continue;
                     }
                 };
-                debug!(%peer, "status API: request");
+                debug!(%peer, "status API request");
                 let token = token.clone();
-                let asks = asks.clone();
+                let sessions = sessions.clone();
                 let configured = configured.clone();
                 tokio::spawn(async move {
-                    serve(stream, &token, &asks, &configured).await;
+                    serve(stream, &token, &sessions, &configured).await;
                 });
             }
             _ = shutdown_rx.recv() => {
-                info!("status API: stopping");
+                info!("status API stopping");
                 return Ok(());
             }
         }
@@ -349,7 +419,7 @@ pub async fn run(
 async fn serve(
     mut stream: tokio::net::TcpStream,
     token: &str,
-    asks: &HashMap<String, mpsc::UnboundedSender<SessionAsk>>,
+    sessions: &tokio::sync::watch::Receiver<Vec<StatusSession>>,
     configured: &tokio::sync::watch::Receiver<Vec<ConfiguredService>>,
 ) {
     let _ = tokio::time::timeout(REQUEST_BUDGET, async {
@@ -407,9 +477,10 @@ async fn serve(
             let _ = stream
                 .write_all(
                     b"HTTP/1.1 401 Unauthorized\r\n\
-                      WWW-Authenticate: Bearer realm=\"molehill status\"\r\n\
-                      Content-Length: 0\r\n\
-                      Connection: close\r\n\r\n",
+                  WWW-Authenticate: Bearer realm=\"molehill status\"\r\n\
+                  Content-Length: 0\r\n\
+                  Cache-Control: no-store\r\n\
+                  Connection: close\r\n\r\n",
                 )
                 .await;
             return Ok(());
@@ -418,10 +489,11 @@ async fn serve(
         // Take the configured list once per request; a hot reload during the
         // snapshot is the next request's business.
         let configured = configured.borrow().clone();
-        match report(asks, &configured).await {
+        let sessions = sessions.borrow().clone();
+        match report(&sessions, &configured).await {
             Ok(body) => answer(&mut stream, 200, &body).await,
             Err(e) => {
-                debug!("status API: building the report failed: {e}");
+                debug!("status API report failed: {e}");
                 answer(&mut stream, 503, "report unavailable").await
             }
         }
@@ -437,21 +509,39 @@ async fn serve(
 /// list fills the gap with `disconnected`, the pools are a process registry
 /// that answers regardless, and a service whose session is between
 /// connections is a real state an operator needs to see, not an error.
-async fn report(
-    asks: &HashMap<String, mpsc::UnboundedSender<SessionAsk>>,
-    configured: &[ConfiguredService],
-) -> Result<String> {
+async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) -> Result<String> {
     let mut observed_services: Vec<ServiceSnapshot> = Vec::new();
     let mut observed_claims: Vec<ClaimSnapshot> = Vec::new();
     let mut answered_pools: HashSet<String> = HashSet::new();
-    for ask in asks.values() {
+    // Send every ask before waiting for any answer: one slow session adds one
+    // `ASK_BUDGET` in total, not one per session.
+    let mut session_reports: Vec<SessionReport> = sessions
+        .iter()
+        .map(|session| SessionReport {
+            id: session.id,
+            endpoint: session.endpoint.clone(),
+            connected: false,
+            services: 0,
+            pools: 0,
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + ASK_BUDGET;
+    let mut pending = Vec::with_capacity(sessions.len());
+    for (index, session) in sessions.iter().enumerate() {
         let (tx, rx) = oneshot::channel();
-        if ask.send(SessionAsk::Snapshot(tx)).is_err() {
+        if session.ask.send(SessionAsk::Snapshot(tx)).is_err() {
             continue; // the session is gone; its services are, too
         }
-        let Ok(Ok(view)) = tokio::time::timeout(ASK_BUDGET, rx).await else {
+        pending.push((index, rx));
+    }
+    for (index, rx) in pending {
+        let Ok(Ok(view)) = tokio::time::timeout_at(deadline, rx).await else {
             continue; // reconnecting: a gap in the answer, not a hung request
         };
+        let report = &mut session_reports[index];
+        report.connected = true;
+        report.services = view.services.len();
+        report.pools = view.pool_keys.len();
         answered_pools.extend(view.pool_keys);
         observed_services.extend(view.services);
         observed_claims.extend(view.claims);
@@ -460,9 +550,15 @@ async fn report(
     let pools = pool_reports(&answered_pools);
     let services = service_reports(configured, &observed_services);
     let claims = claim_reports(configured, &services, &observed_claims);
-    let summary = summarize(&services, &claims, &pools);
+    let summary = summarize(&services, &claims, &pools, &session_reports);
     let answer = StatusReport {
+        schema_version: STATUS_SCHEMA_VERSION,
+        version: env!("CARGO_PKG_VERSION"),
+        commit: option_env!("VERGEN_GIT_DESCRIBE").unwrap_or("unknown"),
+        protocol_version: crate::protocol::CURRENT_PROTO_VERSION.to_string(),
+        uptime_s: crate::uptime_seconds(),
         summary,
+        sessions: session_reports,
         services,
         pools,
         claims: (!claims.is_empty()).then_some(claims),
@@ -480,18 +576,29 @@ fn service_reports(
 ) -> Vec<ServiceReport> {
     let mut reports = Vec::with_capacity(configured.len() + observed.len());
     for service in configured {
-        let state = observed
+        let snapshot = observed
             .iter()
-            .find(|snapshot| snapshot.name == service.name)
-            .map_or("disconnected", |snapshot| snapshot.state);
+            .find(|snapshot| snapshot.name == service.name);
+        let state = if service.enabled {
+            snapshot.map_or("disconnected", |snapshot| snapshot.state)
+        } else {
+            "disabled"
+        };
         reports.push(ServiceReport {
             name: service.name.clone(),
             configured: ServiceConfigured {
                 kind: service.kind,
+                enabled: service.enabled,
+                profile: service.profile.clone(),
+                session: service.session.clone(),
+                data_transport: service.data_transport,
                 remote_addr: service.remote_addr.clone(),
                 local_addr: (service.kind != "transparent").then(|| service.local_addr.clone()),
             },
-            actual: ServiceActual { state },
+            actual: ServiceActual {
+                state,
+                error: snapshot.and_then(|snapshot| snapshot.error.clone()),
+            },
         });
     }
     for snapshot in observed {
@@ -505,11 +612,16 @@ fn service_reports(
             name: snapshot.name.clone(),
             configured: ServiceConfigured {
                 kind: snapshot.kind,
+                enabled: true,
+                profile: snapshot.profile.clone(),
+                session: snapshot.session.clone(),
+                data_transport: snapshot.data_transport,
                 remote_addr: snapshot.remote_addr.clone(),
                 local_addr: (snapshot.kind != "transparent").then(|| snapshot.local_addr.clone()),
             },
             actual: ServiceActual {
                 state: snapshot.state,
+                error: snapshot.error.clone(),
             },
         });
     }
@@ -588,7 +700,12 @@ fn claim_reports(
 /// The counts a reader needs at a glance: how many services and claims are
 /// configured, active and down; how many lanes and pool tunnels exist against
 /// how many were asked for.
-fn summarize(services: &[ServiceReport], claims: &[ClaimReport], pools: &[PoolReport]) -> Summary {
+fn summarize(
+    services: &[ServiceReport],
+    claims: &[ClaimReport],
+    pools: &[PoolReport],
+    sessions: &[SessionReport],
+) -> Summary {
     let services_active = services
         .iter()
         .filter(|service| service.actual.state == "active")
@@ -618,6 +735,10 @@ fn summarize(services: &[ServiceReport], claims: &[ClaimReport], pools: &[PoolRe
             tunnels_configured: pools.iter().map(|pool| pool.configured.size).sum(),
             tunnels_live: pools.iter().map(|pool| pool.actual.size).sum(),
             streams: pools.iter().map(|pool| pool.actual.streams).sum(),
+        },
+        sessions: SessionSummary {
+            configured: sessions.len(),
+            connected: sessions.iter().filter(|session| session.connected).count(),
         },
     }
 }
@@ -730,6 +851,8 @@ async fn answer(stream: &mut tokio::net::TcpStream, code: u16, body: &str) -> st
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n\r\n",
         if json {
@@ -754,6 +877,10 @@ mod tests {
         ConfiguredService {
             name: name.to_owned(),
             kind,
+            enabled: true,
+            profile: "default".to_owned(),
+            session: "server:2333".to_owned(),
+            data_transport: "noise",
             remote_addr: format!("{name}:8443"),
             local_addr: format!("{name}:8443"),
             lanes,
@@ -764,9 +891,13 @@ mod tests {
         ServiceSnapshot {
             name: name.to_owned(),
             kind: "tcp",
+            profile: "default".to_owned(),
+            session: "server:2333".to_owned(),
+            data_transport: "noise",
             remote_addr: format!("{name}:8443"),
             local_addr: format!("{name}:8443"),
             state,
+            error: None,
         }
     }
 
@@ -786,14 +917,27 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_service_is_listed_as_disabled() {
+        let mut service = configured("off", "tcp", None);
+        service.enabled = false;
+        let reports = service_reports(&[service], &[]);
+        assert!(!reports[0].configured.enabled);
+        assert_eq!(reports[0].actual.state, "disabled");
+    }
+
+    #[test]
     fn a_claim_shows_configured_and_live_lanes() {
         let configured = vec![configured("web", "transparent", Some(2))];
         let observed_service = ServiceSnapshot {
             name: "web".to_owned(),
             kind: "transparent",
+            profile: "default".to_owned(),
+            session: "server:2333".to_owned(),
+            data_transport: "noise",
             remote_addr: "web:8443".to_owned(),
             local_addr: "web:8443".to_owned(),
             state: "active",
+            error: None,
         };
         let services = service_reports(&configured, &[observed_service]);
         assert!(
@@ -830,20 +974,32 @@ mod tests {
                 name: "up".to_owned(),
                 configured: ServiceConfigured {
                     kind: "tcp",
+                    enabled: true,
+                    profile: "default".to_owned(),
+                    session: "server:2333".to_owned(),
+                    data_transport: "noise",
                     remote_addr: "up:8443".to_owned(),
                     local_addr: Some("up:8443".to_owned()),
                 },
-                actual: ServiceActual { state: "active" },
+                actual: ServiceActual {
+                    state: "active",
+                    error: None,
+                },
             },
             ServiceReport {
                 name: "down".to_owned(),
                 configured: ServiceConfigured {
                     kind: "tcp",
+                    enabled: true,
+                    profile: "default".to_owned(),
+                    session: "server:2333".to_owned(),
+                    data_transport: "noise",
                     remote_addr: "down:8443".to_owned(),
                     local_addr: Some("down:8443".to_owned()),
                 },
                 actual: ServiceActual {
                     state: "disconnected",
+                    error: None,
                 },
             },
         ];
@@ -875,7 +1031,14 @@ mod tests {
                 tunnels: Vec::new(),
             },
         }];
-        let summary = summarize(&services, &claims, &pools);
+        let sessions = vec![SessionReport {
+            id: 0,
+            endpoint: "server:2333".to_owned(),
+            connected: true,
+            services: 2,
+            pools: 1,
+        }];
+        let summary = summarize(&services, &claims, &pools, &sessions);
         assert_eq!(summary.services.configured, 2);
         assert_eq!(summary.services.active, 1);
         assert_eq!(summary.services.down, 1);
@@ -887,6 +1050,8 @@ mod tests {
         assert_eq!(summary.pools.tunnels_configured, 4);
         assert_eq!(summary.pools.tunnels_live, 3);
         assert_eq!(summary.pools.streams, 5);
+        assert_eq!(summary.sessions.configured, 1);
+        assert_eq!(summary.sessions.connected, 1);
     }
 
     #[test]
@@ -908,7 +1073,7 @@ mod tests {
                 tunnels: Vec::new(),
             },
         }];
-        let summary = summarize(&[], &[], &pools);
+        let summary = summarize(&[], &[], &pools, &[]);
         assert_eq!(summary.pools.live, 0);
         assert_eq!(summary.pools.tunnels_configured, 4);
         assert_eq!(summary.pools.tunnels_live, 0);

@@ -61,7 +61,8 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 ### Noise(加密传输)
 
 用 `molehill --genkey` 生成密钥对,把服务端公钥放到客户端、服务端私钥
-放到服务端(见[传输层文档](./transport.zh.md)):
+放到服务端(见[传输层文档](./transport.zh.md))。用 `molehill --gen-token`
+生成共享 token,并在两端填进 `default_token`:
 
 ```toml
 # client.toml
@@ -849,4 +850,3 @@ CPU 时,可以再往上调。
   token 在日志中被掩码显示(`MASKED`)。
 - 流量穿越不受信任的网络时使用 `data_enable = true`;`false` 会让数据通道走明文。控制通道永远是 Noise。
 - Noise 私钥同样是机密。
-

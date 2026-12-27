@@ -1,23 +1,24 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-15).** **v1.0.0 is released.** The tag points at `05d548c` (the
-> branch tip); the GitHub Release carries ten archives and `SHA256SUMS`, GHCR
-> serves `:v1.0.0` and `:latest`, and crates.io has `molehill-rathole` 1.0.0. The
+> **State (2026-12-28).** **v1.0.0 is released.** The tag points at `05d548c`;
+> the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
+> `:v1.0.0` and `:latest`, and crates.io has `molehill-rathole` 1.0.0. The
 > 2026-12-12 publication and its same-day withdrawal are §4.556: the tag, the
 > GitHub Release and ten container versions were deleted then, and this release is
 > the one that restored them. PR #9 reads **merged**: the rebuilt tree was
 > force-pushed to `main` (the §8 sanctioned history exception).
 >
-> **`main` is pushed and green.** Fourteen themed commits separate `v0.11.2` from
-> this tree — the release line's own, the state record (§4.563), the sweep's
-> publication (§3), the CI repairs and the two test-side port fixes. CI run
-> 49314046990 and Docs are green on `05d548c`; the release run is 49337798462.
-> The arm64 leg needed three retry rounds to find a runner and the x86_64 macOS
-> leg two (§4.564).
+> **Post-release work is on `main` and pushed**: the data-transport pool key
+> fix, the scheduler-stall removals (event-driven bulk checks, bounded mhd
+> drains), `--gen-token`, the `config_version = 2` client profiles and named
+> identities, per-client server authentication, secret sources, the ops status
+> view, `--check`/`--show-config`/`--migrate-config`, the dependency/action
+> refreshes and the documentation cleanup. `[Unreleased]` in `CHANGELOG.md`
+> records them; `just check` is the gate on the current tree.
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
-> `just tag-check` now reports `refs/tags/v1.0.0` as existing: that is the
+> `just tag-check` reports `refs/tags/v1.0.0` as existing: that is the
 > post-release state, not a failure.
 >
 > Acceptance and the carrier trade are §4 C's record and
@@ -30,19 +31,19 @@
 
 | fact | value |
 |---|---|
-| branch | `main` == `origin/main`, clean tree, **fourteen themed commits from `v0.11.2`**; **`v1.0.0` is tagged at `05d548c`** (the branch tip), CI run 49314046990 and Docs green on it |
+| branch | `main` == `origin/main`, clean tree; **`v1.0.0` is tagged at `05d548c`**, with the post-1.0.0 work committed on `main` after it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
 | version / dialect | `1.0.0`; wire **6.0**, released with the tag — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline, and it is the next baseline. No source has changed between that revision and this commit, so the record describes the tree the tag names |
-| release notes | **`## [1.0.0] - 2026-12-14` is the one dated section and `[Unreleased]` is empty** — the three §4.562 fixes, the bench-review corrections and the re-measured record are folded in. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
+| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline, and it is the next baseline. It describes the tagged tree; post-1.0.0 source changes are recorded in `[Unreleased]` and have not been re-measured here |
+| release notes | **`## [1.0.0] - 2026-12-14` is the one dated section; `[Unreleased]` holds the post-1.0.0 work** — the three §4.562 fixes, the bench-review corrections and the re-measured record are folded in. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0 |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
-| dependencies | **every direct dependency is at its latest stable release** — 35 manifest entries across 32 crates, re-audited 2026-12-14 on this tree: `cargo update` locks nothing, `cargo outdated --root-deps-only` reports no outdated root dependency (its one row, `embedded-io` 0.4.0, is `postcard`'s own optional dependency), `cargo audit` finds no advisory and no unmaintained crate, and `deny` and `machete` are green. The one patch the graph was missing, `autocfg` 1.5.1 -> 1.5.2 (build-time, under `memoffset` <- `nix`), is in this commit; nothing else moved. `postcard` **2.0.0-rc** is the control channel's codec, so crossing 1 -> 2 is a new dialect (AGENTS.md §5) — a release decision, never a dependency bump — and `libc` 1.0.0-alpha is not a candidate either. |
+| dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tokio 1.55, tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite (1 180 checks) left `cli.py`, the results-file schema left `runner.py` — which killed the package's only import cycle — and `utils/` split into `harnesses/` plus the page-cache guard. `engine_hash` is `069a1e63aa592b03` over 23 files: a method change, so the record this tree publishes had to be measured on it, and it was (§3). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
-| open | **nothing blocking; the release is out.** What is open in the product is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F |
+| open | **nothing blocking; the release is out.** What is open in the product is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F; the post-release follow-ups are recorded in `[Unreleased]` |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -58,15 +59,15 @@ tunnel costs. Today it does not — see §3 and `HANDOFF-archive.md` §4.1.
 
 Binding constraints, all still in force:
 
-- **The configuration model is final for this release**: no key added and no
-  default or semantic change. `src/config/` takes wording fixes only, and the one
-  rename that landed — `[client.control].default_remote_addr` and
-  `[client.data].default_data_addr` losing the word that repeated their table —
-  is a user-facing decision with its migration table on the configuration page,
-  not a licence for the next one.
-- **Wire changes go only into dialect 6.0**, which is unreleased; `just interop`
-  proves a 6.0 peer and an older dialect refuse each other in both directions.
-  No two tags are compatible; a dialect is `major.minor`.
+- **The configuration schema is versioned**: version 1 remains accepted with
+  its existing keys and meaning; `config_version = 2` adds peer-level
+  `[client.identities.<name>]` and `[client.servers.<name>]` profiles, per-client
+  `[server.clients.<name>]` authorization, session-scoped profile settings,
+  `enabled = false` and secret source references. Any incompatible key change
+  needs a version bump and a `--migrate-config` path. The wire is unchanged.
+- **Wire changes require the next dialect**; dialect 6.0 is released and fixed.
+  `just interop` proves a 6.0 peer and an older dialect refuse each other in both
+  directions. No two tags are compatible; a dialect is `major.minor`.
 - `Carrier::{Tcp, Mhd}`, the `"mhd"` wire tag, the `unsafe` rules, the permission
   boundary, TCP fallback, the L3/UDP forwarding semantics, the log budget
   (`tests/log_budget_test.rs`) and the serial test convention are all fixed.

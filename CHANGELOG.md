@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`molehill --gen-token`** prints one cryptographically random 256-bit token
+  as 64 lowercase hex characters — safe as `default_token`, a service token or
+  a status bearer token. Utility commands no longer print the startup banner,
+  so the output is directly usable in a command substitution.
+
+- **`config_version = 2`: server profiles and peer-level host identities.**
+  A forwarding client can now declare `[client.identities.<name>]` and
+  `[client.servers.<name>]` side by side under `[client]`; a service picks one
+  with `server = "<name>"`. A profile owns its independent `control_addr` and
+  `data_addr`, token, pool width (`tunnels`), reconnect cap, heartbeat timeout
+  and carrier preference (`auto`/`mhd`/`tcp`). Version-1 configurations keep
+  working unchanged, and `molehill --check` now prints the effective mapping
+  while `molehill --show-config` shows it with secrets masked.
+
+- **Multiple authorized clients on one server.** `[server.clients.<name>]`
+  gives each client its own Noise public key, `token` (plus `previous_token`
+  during a rotation) and optional `allow_ports` scope. The wire still carries
+  one Noise KK handshake; the server tries the authorized keys and applies the
+  matched client's policy to its session.
+
+- **`molehill --migrate-config old.toml`** rewrites a version-1 config into
+  the version-2 profile model on stdout.
+
+- **Secrets can be read from files or the environment.** Any token or private
+  key accepts `env:NAME` or `file:PATH`; the value is resolved at load/reload
+  and errors name the key.
+
+- **Per-service `enabled = false`** keeps a service in the configuration
+  without starting it; the status API reports it as `disabled`.
+
+- **The status API is now an ops view:** top-level `schema_version`, binary
+  `version`/`commit`, `protocol_version`, `uptime_s`, a live `sessions` list,
+  service `profile`/`session`/`data_transport`/`enabled` and rejection
+  `error`, plus bounded concurrent session queries and `Cache-Control:
+  no-store` / `X-Content-Type-Options: nosniff` headers.
+
 ### Changed
 
 - **The carrier-move bulk check is event-driven, not polled.** Every forwarded
@@ -26,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other lanes on a saturated host. It now consumes one budget unit per batch,
   yielding at the runtime's normal fairness interval.
 
+- **Dependencies and GitHub Actions refreshed.** `cargo update` moved 27
+  packages to the newest stable versions (including tokio 1.55, tracing
+  0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), and the CI action pins
+  were rechecked against their latest releases.
+
 ### Fixed
 
 - **A service's `data_enable` is honoured when services share a control
@@ -38,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`session:<endpoint>:<noise|plain>`), so each transport gets its own pool in
   either service name order, and the status report tracks every pool key of a
   session.
+
+- **The status answer no longer loses a pool under load or waits forever for
+  a slow session.** Pool snapshots now wait for the pool lock instead of
+  omitting the pool when the lock is momentarily busy; every session is asked
+  concurrently under one shared 100 ms budget; and the answer remains complete
+  with the TCP carrier, where the mhd-only counters are explicitly `null`.
 
 ## [1.0.0] - 2026-12-14
 

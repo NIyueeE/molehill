@@ -81,11 +81,57 @@ impl NoiseKeys {
     }
 
     /// Run the responder's side of the KK handshake over any byte stream.
+    #[cfg(test)]
     pub(crate) async fn wrap_responder<S>(&self, stream: S) -> Result<NoiseStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
     {
         NoiseStream::handshake(stream, self.builder()?.build_responder()?, Role::Responder)
+            .await
+            .with_context(|| "Failed to do noise handshake")
+    }
+
+    /// Run the responder side against the first candidate whose public key
+    /// authenticates the initiator, answering `(stream, candidate index)`.
+    pub(crate) async fn wrap_responder_candidates<S>(
+        candidates: &[Self],
+        stream: S,
+    ) -> Result<(NoiseStream<S>, usize)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
+    {
+        let states = candidates
+            .iter()
+            .map(|candidate| -> Result<snow::HandshakeState> {
+                Ok(candidate.builder()?.build_responder()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (stream, _payload, index) =
+            NoiseStream::handshake_carrying_candidates(stream, states, Role::Responder, |_| {
+                Vec::new()
+            })
+            .await
+            .with_context(|| "Failed to do noise handshake")?;
+        Ok((stream, index))
+    }
+
+    /// The carrying variant of [`Self::wrap_responder_candidates`].
+    pub(crate) async fn wrap_responder_carrying_candidates<S, F>(
+        candidates: &[Self],
+        stream: S,
+        produce: F,
+    ) -> Result<(NoiseStream<S>, Vec<u8>, usize)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
+        let states = candidates
+            .iter()
+            .map(|candidate| -> Result<snow::HandshakeState> {
+                Ok(candidate.builder()?.build_responder()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        NoiseStream::handshake_carrying_candidates(stream, states, Role::Responder, produce)
             .await
             .with_context(|| "Failed to do noise handshake")
     }
@@ -111,30 +157,6 @@ impl NoiseKeys {
             self.builder()?.build_initiator()?,
             Role::Initiator,
             move |_| payload,
-        )
-        .await
-        .with_context(|| "Failed to do noise handshake")
-    }
-
-    /// The responder's handshake, whose reply payload `produce` computes from
-    /// the payload the peer's opening message carried.
-    ///
-    /// One round trip instead of two: see
-    /// [`NoiseStream::handshake_carrying`].
-    pub(crate) async fn wrap_responder_carrying<S, F>(
-        &self,
-        stream: S,
-        produce: F,
-    ) -> Result<(NoiseStream<S>, Vec<u8>)>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + AsyncWriteOwned,
-        F: FnOnce(&[u8]) -> Vec<u8>,
-    {
-        NoiseStream::handshake_carrying(
-            stream,
-            self.builder()?.build_responder()?,
-            Role::Responder,
-            produce,
         )
         .await
         .with_context(|| "Failed to do noise handshake")
@@ -275,6 +297,63 @@ mod tests {
         })
         .await;
         result.expect("the KK round trip timed out");
+        timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server task timed out")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_responder_selects_the_matching_authorized_client_key() {
+        let (server_private, server_public) = keypair();
+        let (_first_private, first_public) = keypair();
+        let (second_private, second_public) = keypair();
+        let candidates = vec![
+            NoiseKeys::from_config(&NoiseConfig {
+                public_key: first_public,
+                private_key: MaskedString::from(server_private.as_str()),
+            })
+            .unwrap(),
+            NoiseKeys::from_config(&NoiseConfig {
+                public_key: second_public,
+                private_key: MaskedString::from(server_private.as_str()),
+            })
+            .unwrap(),
+        ];
+        let client_transport: NoiseTransport = Transport::new(&TransportConfig {
+            noise: Some(NoiseConfig {
+                public_key: server_public,
+                private_key: MaskedString::from(second_private.as_str()),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut selector = [0u8; 1];
+            stream.read_exact(&mut selector).await.unwrap();
+            assert_eq!(selector[0], crate::protocol::NOISE_SELECTOR);
+            let (mut stream, selected) = NoiseKeys::wrap_responder_candidates(&candidates, stream)
+                .await
+                .unwrap();
+            assert_eq!(selected, 1, "the second authorized client key must match");
+            let mut ping = [0u8; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            stream.write_all(b"pong").await.unwrap();
+        });
+        let target = AddrMaybeCached::new(&addr.to_string());
+        timeout(Duration::from_secs(10), async move {
+            let mut stream = client_transport.connect(&target).await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut pong = [0u8; 4];
+            stream.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"pong");
+        })
+        .await
+        .expect("the KK round trip timed out");
         timeout(Duration::from_secs(10), server)
             .await
             .expect("the server task timed out")

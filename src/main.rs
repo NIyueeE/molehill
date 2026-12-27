@@ -55,34 +55,42 @@ async fn entry() -> Result<()> {
     let args = Cli::parse();
 
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<bool>(1);
-    tokio::spawn(async move {
-        if let Err(e) = signal::ctrl_c().await {
-            // Something really weird happened. So just panic
-            eprintln!("Failed to listen for the ctrl-c signal: {e:?}");
-            std::process::exit(1);
-        }
+    // Generators print one machine-readable answer and exit; they must not
+    // emit a startup banner or install a signal task.
+    let utility = args.genkey.is_some()
+        || args.gen_token
+        || args.check
+        || args.show_config
+        || args.migrate_config;
+    if !utility {
+        tokio::spawn(async move {
+            if let Err(e) = signal::ctrl_c().await {
+                eprintln!("failed to listen for Ctrl-C: {e:?}");
+                std::process::exit(1);
+            }
 
-        if let Err(e) = shutdown_tx.send(true) {
-            // shutdown signal must be catched and handle properly
-            // `rx` must not be dropped
-            eprintln!("Failed to send shutdown signal: {e:?}");
-            std::process::exit(1);
-        }
-    });
+            if let Err(e) = shutdown_tx.send(true) {
+                // shutdown signal must be caught and handled properly
+                // `rx` must not be dropped
+                eprintln!("failed to send the shutdown signal: {e:?}");
+                std::process::exit(1);
+            }
+        });
 
-    // Colored levels + span context; ANSI only on a TTY (respects NO_COLOR)
-    logging::init("info");
+        // Colored levels + span context; ANSI only on a TTY (respects NO_COLOR)
+        logging::init("info");
 
-    info!(
-        "molehill v{} ({}, {})",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("VERGEN_GIT_DESCRIBE").unwrap_or("no-git-info"),
-        option_env!("VERGEN_CARGO_TARGET_TRIPLE").unwrap_or("unknown-target"),
-    );
-    debug!(
-        "Built with features: {}",
-        option_env!("VERGEN_CARGO_FEATURES").unwrap_or("none")
-    );
+        info!(
+            "molehill v{} ({}, {})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("VERGEN_GIT_DESCRIBE").unwrap_or("no-git-info"),
+            option_env!("VERGEN_CARGO_TARGET_TRIPLE").unwrap_or("unknown-target"),
+        );
+        debug!(
+            "Built with features: {}",
+            option_env!("VERGEN_CARGO_FEATURES").unwrap_or("none")
+        );
+    }
 
     run(args, shutdown_rx).await
 }

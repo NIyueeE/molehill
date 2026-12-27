@@ -81,6 +81,7 @@ pub struct TransparentClaimConfig {
     /// Required. The server binds nothing for it; its port must still be
     /// covered by the server's `allow_ports`, because a claim is a
     /// registration like any other.
+    #[serde(alias = "public_bind_addr")]
     pub remote_bind_addr: String,
     /// Override `[transparent].default_token` for this claim only — e.g. to
     /// authenticate against a server that has its own token.
@@ -269,6 +270,8 @@ impl TransparentClientConfig {
                 keys: self.noise.keys.clone(),
                 data_enable: Some(data_enable),
             },
+            identities: HashMap::new(),
+            servers: HashMap::new(),
         }
     }
 

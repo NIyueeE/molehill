@@ -1,9 +1,10 @@
 use crate::common::constants::{UDP_QUEUE_SIZE, UDP_ROUTE_TTL_SECS};
 use crate::common::helper::write_and_flush;
 use crate::config::ConfigChange;
+use crate::config::parsing::PortRange;
 #[cfg(mh_l3_server)]
 use crate::config::parsing::TransparentConfig;
-use crate::config::{Config, ServerConfig, ServiceType};
+use crate::config::{Config, MaskedString, ServerConfig, ServiceType};
 use crate::logging::RepeatNotice;
 use crate::protocol::Hello::{ControlChannelHello, DataChannelHello};
 // Read only where multiplexed tunnels exist (the mux stream path).
@@ -500,20 +501,19 @@ impl AsyncWrite for ServerStream {
 /// rejected.
 async fn upgrade_conn(
     mut conn: TcpStream,
-    #[cfg(feature = "noise")] noise_keys: Option<&NoiseKeys>,
-) -> Result<ServerStream> {
+    #[cfg(feature = "noise")] noise_keys: Option<&[NoiseKeys]>,
+) -> Result<(ServerStream, Option<usize>)> {
     let selector = conn.read_u8().await?;
     match selector {
-        PLAIN_SELECTOR => Ok(ServerStream::Plain(conn)),
+        PLAIN_SELECTOR => Ok((ServerStream::Plain(conn), None)),
         NOISE_SELECTOR => {
             #[cfg(feature = "noise")]
             {
                 let keys = noise_keys.ok_or_else(|| {
                     anyhow!("Client requested Noise, but the server has no Noise keys")
                 })?;
-                Ok(ServerStream::Noise(Box::new(
-                    keys.wrap_responder(conn).await?,
-                )))
+                let (stream, index) = NoiseKeys::wrap_responder_candidates(keys, conn).await?;
+                Ok((ServerStream::Noise(Box::new(stream)), Some(index)))
             }
             #[cfg(not(feature = "noise"))]
             {
@@ -539,11 +539,59 @@ struct ServerShared {
     /// backpressure, never shrinks.
     stripes: Arc<crate::stripe::StripePlan>,
     #[cfg(feature = "noise")]
-    noise_keys: Option<NoiseKeys>,
+    noise_keys: Option<Vec<NoiseKeys>>,
+    /// Every authorized client identity, in the same order as `noise_keys`.
+    clients: Vec<Arc<AuthorizedClient>>,
     #[cfg(feature = "mhd")]
     mhd: Arc<MhdListenerState>,
     #[cfg(feature = "mhd")]
     shutdown_tx: broadcast::Sender<bool>,
+}
+
+/// One client identity authorized to control this server.
+#[derive(Debug)]
+struct AuthorizedClient {
+    /// The operator's name for this client (`default` for the legacy pair).
+    name: String,
+    #[cfg(feature = "noise")]
+    public_key: String,
+    /// The current token and, during a rotation, the previous one.
+    tokens: Vec<MaskedString>,
+    /// The ports this client may claim: its override or the server's list.
+    allow_ports: Vec<PortRange>,
+}
+
+fn authorized_clients(config: &ServerConfig) -> Vec<AuthorizedClient> {
+    let mut clients = Vec::new();
+    if !config.noise.public_key.is_empty() {
+        clients.push(AuthorizedClient {
+            name: "default".to_owned(),
+            #[cfg(feature = "noise")]
+            public_key: config.noise.public_key.clone(),
+            tokens: vec![config.default_token.clone()],
+            allow_ports: config.allow_ports.clone(),
+        });
+    }
+    let mut names: Vec<&String> = config.clients.keys().collect();
+    names.sort();
+    for name in names {
+        let client = &config.clients[name];
+        let mut tokens = vec![client.token.clone()];
+        if let Some(previous) = &client.previous_token {
+            tokens.push(previous.clone());
+        }
+        clients.push(AuthorizedClient {
+            name: name.clone(),
+            #[cfg(feature = "noise")]
+            public_key: client.public_key.clone(),
+            tokens,
+            allow_ports: client
+                .allow_ports
+                .clone()
+                .unwrap_or_else(|| config.allow_ports.clone()),
+        });
+    }
+    clients
 }
 
 /// Shared state for the lazily-bound mhd listener: bound on the first
@@ -638,8 +686,25 @@ impl Server {
         )?);
         #[cfg(feature = "mhd")]
         let mhd = Arc::new(MhdListenerState::default());
+        let clients: Vec<Arc<AuthorizedClient>> = authorized_clients(&config)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         #[cfg(feature = "noise")]
-        let noise_keys = Some(NoiseKeys::from_config(&config.noise)?);
+        let noise_keys = if clients.is_empty() {
+            None
+        } else {
+            let keys = clients
+                .iter()
+                .map(|client| {
+                    NoiseKeys::from_config(&crate::config::NoiseConfig {
+                        public_key: client.public_key.clone(),
+                        private_key: config.noise.private_key.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(keys)
+        };
         let max_tunnels = config.max_tunnels();
         let shared = Arc::new(ServerShared {
             tcp,
@@ -649,6 +714,7 @@ impl Server {
             )),
             #[cfg(feature = "noise")]
             noise_keys,
+            clients,
             #[cfg(feature = "mhd")]
             mhd,
             #[cfg(feature = "mhd")]
@@ -796,14 +862,14 @@ async fn run_accept_loop(
                         // Transport selector + optional Noise handshake,
                         // under the handshake timeout.
                         #[cfg(feature = "noise")]
-                        let upgrade = upgrade_conn(conn, shared.noise_keys.as_ref());
+                        let upgrade = upgrade_conn(conn, shared.noise_keys.as_deref());
                         #[cfg(not(feature = "noise"))]
                         let upgrade = upgrade_conn(conn);
                         match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), upgrade).await
                         {
                             Ok(conn) => {
                                 match conn.with_context(|| "Failed to do transport handshake") {
-                                    Ok(conn) => {
+                                    Ok((conn, client)) => {
                                         let registry = registry.clone();
                                         let server_config = server_config.clone();
                                         let shared = Arc::clone(&shared);
@@ -813,6 +879,7 @@ async fn run_accept_loop(
                                                 registry,
                                                 server_config,
                                                 shared,
+                                                client,
                                             )
                                             .await
                                             {
@@ -847,6 +914,7 @@ async fn handle_connection(
     registry: Arc<Registry>,
     server_config: Arc<ServerConfig>,
     shared: Arc<ServerShared>,
+    client: Option<usize>,
 ) -> Result<()> {
     // Read hello. `read_hello` has already refused every dialect this server
     // does not serve (protocol v4, and nothing else), so what the hello
@@ -867,7 +935,7 @@ async fn handle_connection(
             }
             // The v4 hello's digest is a client-chosen session tag; the
             // session's identity is the nonce *this* end issues below.
-            do_session_handshake(conn, registry, server_config, shared).await?;
+            do_session_handshake(conn, registry, server_config, shared, client).await?;
         }
         DataChannelHello(_, nonce) => {
             // A direct data channel names its service right after the hello;
@@ -948,6 +1016,13 @@ fn transparent_for(server_config: &ServerConfig) -> Result<&TransparentConfig, S
 )]
 async fn register_service(
     reg: &ServiceRegistration,
+    #[cfg_attr(
+        not(any(feature = "mhd", mh_l3_server)),
+        expect(
+            unused_variables,
+            reason = "only the mhd carrier arm and transparent registration read the server config"
+        )
+    )]
     server_config: &Arc<ServerConfig>,
     #[cfg_attr(
         not(feature = "mhd"),
@@ -959,6 +1034,7 @@ async fn register_service(
         expect(unused_variables, reason = "only read by the mhd carrier-check arm")
     )]
     registry: &Arc<Registry>,
+    allow_ports: &[PortRange],
 ) -> Result<Registration> {
     info!(service = %reg.name, "Registering service at {}", reg.bind_addr);
 
@@ -974,8 +1050,8 @@ async fn register_service(
     // Policy check: `allow_ports` is the master switch for dynamic
     // registration. An empty whitelist rejects everything.
     let port = reg.bind_addr.port();
-    if !server_config.allow_ports.iter().any(|r| r.contains(port)) {
-        let reason = if server_config.allow_ports.is_empty() {
+    if !allow_ports.iter().any(|r| r.contains(port)) {
+        let reason = if allow_ports.is_empty() {
             format!(
                 "Port {port} rejected: dynamic registration is disabled on this server (`allow_ports` is not configured)"
             )
@@ -1174,6 +1250,7 @@ async fn do_session_handshake(
     registry: Arc<Registry>,
     server_config: Arc<ServerConfig>,
     shared: Arc<ServerShared>,
+    client_index: Option<usize>,
 ) -> Result<()> {
     debug!("Handshaking a control session");
 
@@ -1189,19 +1266,26 @@ async fn do_session_handshake(
     conn.write_all(&postcard::to_stdvec(&hello)?).await?;
     conn.flush().await?;
 
-    // Session credential: the endpoint's default token, exactly as v3.
-    let mut concat = Vec::from(server_config.default_token.as_bytes());
-    concat.extend_from_slice(&nonce);
-    let session_key = protocol::digest(&concat);
-
     let protocol::Auth(d) = read_auth(&mut conn).await?;
-    if d != session_key {
+    let client = client_index
+        .and_then(|index| shared.clients.get(index))
+        .cloned()
+        .or_else(|| {
+            shared
+                .clients
+                .iter()
+                .find(|client| client.name == "default")
+                .cloned()
+        })
+        .ok_or_else(|| anyhow!("Authentication failed: no authorized client identity"))?;
+    let authenticated = client.tokens.iter().any(|token| {
+        let mut concat = Vec::from(token.as_bytes());
+        concat.extend_from_slice(&nonce);
+        protocol::digest(&concat) == d
+    });
+    if !authenticated {
         write_and_flush(&mut conn, &postcard::to_stdvec(&Ack::AuthFailed)?).await?;
-        debug!(
-            "Expect {}, but got {}",
-            hex::encode(session_key),
-            hex::encode(d)
-        );
+        debug!(client = %client.name, "The session credential did not match any authorized token");
         report_auth_failure();
         bail!("Authentication failed");
     }
@@ -1252,7 +1336,7 @@ async fn do_session_handshake(
 
     let ctx = SessionCtx {
         nonce,
-        session_key,
+        client,
         registry: Arc::clone(&registry),
         server_config: Arc::clone(&server_config),
         shared: Arc::clone(&shared),
@@ -1382,10 +1466,8 @@ struct SessionCtx {
     /// reach the pairing waiting on that group (§4.460).
     queues: std::sync::Mutex<HashMap<ServiceId, std::sync::Arc<ChannelQueue<DataChannel>>>>,
     nonce: Nonce,
-    /// The session credential — the server's default token bound to the nonce.
-    /// The server owns no per-service token table, so this is also the only
-    /// per-service credential it can check.
-    session_key: Nonce,
+    /// The authorized client identity this session authenticated as.
+    client: Arc<AuthorizedClient>,
     registry: Arc<Registry>,
     server_config: Arc<ServerConfig>,
     shared: Arc<ServerShared>,
@@ -1500,7 +1582,12 @@ impl SessionCtx {
     async fn register(&self, reg: &SessionRegistration) -> Result<()> {
         let service_id = reg.service_id;
 
-        if reg.auth != self.session_key {
+        let authenticated = self.client.tokens.iter().any(|token| {
+            let mut concat = Vec::from(token.as_bytes());
+            concat.extend_from_slice(&self.nonce);
+            protocol::digest(&concat) == reg.auth
+        });
+        if !authenticated {
             let reason = "Incorrect token for this service".to_owned();
             debug!(service = %reg.reg.name, "Service {service_id} rejected: {reason}");
             return self.send_ack(&Ack::RegisterRejected(reason)).await;
@@ -1521,15 +1608,20 @@ impl SessionCtx {
             previous.shutdown();
         }
 
-        let registered =
-            match register_service(&reg.reg, &self.server_config, &self.shared, &self.registry)
-                .await?
-            {
-                Registration::Rejected(reason) => {
-                    return self.send_ack(&Ack::RegisterRejected(reason)).await;
-                }
-                Registration::Accepted(registered) => registered,
-            };
+        let registered = match register_service(
+            &reg.reg,
+            &self.server_config,
+            &self.shared,
+            &self.registry,
+            &self.client.allow_ports,
+        )
+        .await?
+        {
+            Registration::Rejected(reason) => {
+                return self.send_ack(&Ack::RegisterRejected(reason)).await;
+            }
+            Registration::Accepted(registered) => registered,
+        };
         let Registered {
             service,
             bound,
@@ -2598,9 +2690,9 @@ async fn wrap_mhd_stream(
                 };
                 let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let sent = std::sync::Arc::clone(&answered);
-                let (wrapped, theirs) = tokio::time::timeout(
+                let (wrapped, theirs, _client) = tokio::time::timeout(
                     deadline,
-                    keys.wrap_responder_carrying(stream, |payload| {
+                    NoiseKeys::wrap_responder_carrying_candidates(keys, stream, |payload| {
                         // A hello in the opening message, on a lane whose slot is
                         // held: answer it in the reply. Anything else — an empty
                         // payload, or a first stream that still has to reserve —

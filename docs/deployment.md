@@ -65,7 +65,8 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 Generate a keypair with `molehill --genkey`, put the client's copy of the
 server's public key on the client and the server's private key on the
-server (see [Transport](./transport.md)):
+server (see [Transport](./transport.md)). Generate the shared token with
+`molehill --gen-token` and use it as `default_token` on both sides:
 
 ```toml
 # client.toml
@@ -914,4 +915,3 @@ are the limit.
 - The config file contains tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Tokens are masked (`MASKED`) in logs.
 - Use `data_enable = true` when traffic traverses untrusted networks; `false` leaves data channels plain. The control channel is always Noise.
 - Noise private keys are secrets too.
-

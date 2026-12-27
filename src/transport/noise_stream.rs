@@ -409,20 +409,78 @@ where
     /// or the pattern asks for a second payload (KK writes exactly once each
     /// way, so this is a guard rather than a reachable case).
     pub(crate) async fn handshake_carrying<F>(
-        mut inner: T,
-        mut state: HandshakeState,
+        inner: T,
+        state: HandshakeState,
         role: Role,
         produce: F,
     ) -> Result<(Self, Vec<u8>), NoiseStreamError>
     where
         F: FnOnce(&[u8]) -> Vec<u8>,
     {
+        let bufs = RecordBuffers::take();
+        Self::finish_handshake(inner, state, role, produce, Vec::new(), bufs).await
+    }
+
+    /// Run the responder's side of the handshake against a list of authorized
+    /// client keys, answering which candidate matched.
+    ///
+    /// Noise KK needs the initiator's static public key before the responder
+    /// can read its first message. A server with several authorized client
+    /// identities therefore reads that first message once and tries each
+    /// candidate state on the buffered bytes; the one that authenticates is
+    /// the client, and the rest of the handshake proceeds on the same stream.
+    /// The wire format is unchanged — this is still one KK handshake.
+    pub(crate) async fn handshake_carrying_candidates<F>(
+        mut inner: T,
+        states: Vec<HandshakeState>,
+        role: Role,
+        produce: F,
+    ) -> Result<(Self, Vec<u8>, usize), NoiseStreamError>
+    where
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
         let mut message = [0u8; MAX_HANDSHAKE_MESSAGE];
         let mut payload = [0u8; MAX_HANDSHAKE_MESSAGE];
-        // Taken before the loop so a failed handshake returns the set to the
-        // pool through its Drop.
+        let len = inner.read_u16_le().await? as usize;
+        if len > MAX_HANDSHAKE_MESSAGE {
+            return Err(NoiseStreamError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "handshake message too long",
+            )));
+        }
+        inner.read_exact(&mut message[..len]).await?;
+        let mut chosen = None;
+        for (index, mut state) in states.into_iter().enumerate() {
+            if let Ok(n) = state.read_message(&message[..len], &mut payload) {
+                chosen = Some((index, state, payload[..n].to_vec()));
+                break;
+            }
+        }
+        let Some((index, state, theirs)) = chosen else {
+            return Err(NoiseStreamError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "no authorized client key accepted the Noise handshake",
+            )));
+        };
         let bufs = RecordBuffers::take();
-        let mut theirs: Vec<u8> = Vec::new();
+        let (stream, payload) =
+            Self::finish_handshake(inner, state, role, produce, theirs, bufs).await?;
+        Ok((stream, payload, index))
+    }
+
+    async fn finish_handshake<F>(
+        mut inner: T,
+        mut state: HandshakeState,
+        role: Role,
+        produce: F,
+        mut theirs: Vec<u8>,
+        bufs: RecordBuffers,
+    ) -> Result<(Self, Vec<u8>), NoiseStreamError>
+    where
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
+        let mut message = [0u8; MAX_HANDSHAKE_MESSAGE];
+        let mut payload = [0u8; MAX_HANDSHAKE_MESSAGE];
         // The payload this end sends, produced once: the initiator produces it
         // before its first write (nothing has been read yet), the responder
         // after its first read. `Option` because the closure is `FnOnce` and

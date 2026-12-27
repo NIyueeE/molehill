@@ -3,8 +3,10 @@
 Adds to [../AGENTS.md](../AGENTS.md); where they disagree, the root file wins.
 
 What is here: one binary per contract (`integration_test`, `session_test`,
-`pool_test`, `log_budget_test`, `interop_test`, `primitives_test`), the
-shared helpers in `common/`, and the TOML fixtures under `for_tcp/`.
+`pool_test`, `log_budget_test`, `interop_test`, `primitives_test`,
+`noise_keys_test`, `startup_failure_test`, `status_api_test`,
+`status_tcp_carrier_test`, `hot_reload_test`), the shared helpers in `common/`,
+and the TOML fixtures under `for_tcp/` and `for_udp/`.
 
 The rules that bite:
 
