@@ -147,13 +147,40 @@ impl StreamCipher {
         Some(out)
     }
 
-    /// Open `cipher` against `tag`, answering the plaintext it authenticated.
+    /// Open `cipher` against `tag` into `out`, answering its plaintext length.
     ///
     /// The tag is a slice of its own on this end — the header carries it, not
     /// the payload — and the backend wants it appended, so the two are joined
-    /// once into the buffer this returns. That is the same single allocation
-    /// the caller used to make with `to_vec`, moved here so the join and the
-    /// open are one pass rather than two.
+    /// in `out`. The caller keeps `out` across packets: the plaintext is copied
+    /// once into a reusable buffer instead of allocating one per received
+    /// datagram on the sealed data path.
+    pub(super) fn open_into(
+        &self,
+        packet: u64,
+        ad: &[u8],
+        cipher: &[u8],
+        tag: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        if tag.len() != TAG {
+            return None;
+        }
+        out.clear();
+        out.reserve(cipher.len() + TAG);
+        out.extend_from_slice(cipher);
+        out.extend_from_slice(tag);
+        let len = self
+            .aead
+            .open_in_place(Self::nonce(packet), Aad::from(ad), out)
+            .ok()?
+            .len();
+        out.truncate(len);
+        Some(len)
+    }
+
+    /// Open `cipher` into a fresh buffer. Tests only; the data path passes a
+    /// reusable buffer to [`Self::open_into`].
+    #[cfg(test)]
     pub(super) fn open(
         &self,
         packet: u64,
@@ -161,19 +188,9 @@ impl StreamCipher {
         cipher: &[u8],
         tag: &[u8],
     ) -> Option<Vec<u8>> {
-        if tag.len() != TAG {
-            return None;
-        }
-        let mut opened = Vec::with_capacity(cipher.len() + TAG);
-        opened.extend_from_slice(cipher);
-        opened.extend_from_slice(tag);
-        let len = self
-            .aead
-            .open_in_place(Self::nonce(packet), Aad::from(ad), &mut opened)
-            .ok()?
-            .len();
-        opened.truncate(len);
-        Some(opened)
+        let mut out = Vec::new();
+        self.open_into(packet, ad, cipher, tag, &mut out)?;
+        Some(out)
     }
 }
 
@@ -276,6 +293,44 @@ mod tests {
             recv.open(42, ad, &buf, &tag).as_deref(),
             Some(&b"the quick brown fox"[..]),
             "own tag opens and the plaintext comes back"
+        );
+    }
+
+    /// The receive path keeps one plaintext buffer per connection: after the
+    /// first open, another packet of the same size must reuse it instead of
+    /// asking the allocator again.
+    #[test]
+    fn opening_into_a_reused_buffer_keeps_its_capacity() {
+        let Some(send) = StreamCipher::derive(&root(1), Direction::ToServer, 7) else {
+            unreachable!("a 32-byte derivation cannot fail")
+        };
+        let Some(recv) = StreamCipher::derive(&root(1), Direction::ToServer, 7) else {
+            unreachable!("a 32-byte derivation cannot fail")
+        };
+        let ad = b"header";
+        let mut plain = Vec::new();
+        let mut first = *b"the quick brown fox";
+        let Some(tag) = send.seal(42, ad, &mut first) else {
+            unreachable!("sealing into a sized buffer cannot fail")
+        };
+        assert!(
+            recv.open_into(42, ad, &first, &tag, &mut plain).is_some(),
+            "the first packet opens"
+        );
+        let capacity = plain.capacity();
+        let mut second = *b"the quick brown cat";
+        let Some(tag) = send.seal(43, ad, &mut second) else {
+            unreachable!("sealing into a sized buffer cannot fail")
+        };
+        assert!(
+            recv.open_into(43, ad, &second, &tag, &mut plain).is_some(),
+            "the second packet opens"
+        );
+        assert_eq!(plain.as_slice(), b"the quick brown cat");
+        assert_eq!(
+            plain.capacity(),
+            capacity,
+            "the second packet reused the buffer"
         );
     }
 

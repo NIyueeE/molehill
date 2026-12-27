@@ -12,9 +12,11 @@
 //! is reported as the range it carried, and the stream that owns those bytes
 //! still has them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
+use super::flight::FlightTable;
 use super::wire::Ack;
 
 /// How many later packets must be acknowledged before a gap is read as loss.
@@ -209,6 +211,27 @@ pub(crate) struct Sent {
     pub(crate) repair: bool,
 }
 
+#[cfg(test)]
+impl Sent {
+    /// A minimal record for the table's own tests.
+    pub(crate) fn test(number: u32, offset: u64) -> Self {
+        Self {
+            number,
+            time: Instant::now(),
+            range: Some(SentRange {
+                stream: 1,
+                offset,
+                len: 100,
+                fin: false,
+            }),
+            lost_at: None,
+            small: false,
+            opening: false,
+            repair: false,
+        }
+    }
+}
+
 impl Recovery {
     #[cfg(test)]
     /// Seed the estimate, so a test can put a lane on a path of its choosing.
@@ -383,7 +406,17 @@ pub(crate) struct Recovery {
     next: u32,
     /// The number the most recent tracked packet took.
     last: u32,
-    in_flight: BTreeMap<u32, Sent>,
+    in_flight: FlightTable,
+    /// The in-flight records of each stream, ordered by the end of their byte
+    /// range.
+    ///
+    /// `confirm_prefix` used to walk the whole in-flight table for every
+    /// acknowledgement: on a bulk sender that is thousands of records even
+    /// when the number block has already retired all of them. The heap lets
+    /// the prefix path touch only the records its prefix covers. Records a
+    /// number acknowledgement removes stay here as stale entries until their
+    /// end passes the prefix; compaction keeps that bounded.
+    stream_ranges: HashMap<u32, StreamRanges>,
     /// Packets that are off the wire but still remembered, keyed by when they
     /// were declared lost, so the reaper is a prefix walk.
     lost: BTreeSet<(Instant, u32)>,
@@ -417,13 +450,46 @@ pub(crate) struct Recovery {
     backoff: u32,
 }
 
+/// One stream's in-flight records, ordered by the end of their byte range.
+#[derive(Debug, Default)]
+struct StreamRanges {
+    ends: BinaryHeap<Reverse<(u64, u32)>>,
+    /// How many of `ends` still have a record in `Recovery::in_flight`.
+    live: usize,
+}
+
+impl StreamRanges {
+    fn push(&mut self, end: u64, number: u32) {
+        self.ends.push(Reverse((end, number)));
+        self.live += 1;
+    }
+
+    fn stale(&self) -> bool {
+        self.ends.len() > self.live.saturating_mul(2).saturating_add(64)
+    }
+
+    fn compact(&mut self, in_flight: &FlightTable, stream: u32) {
+        let kept: Vec<Reverse<(u64, u32)>> = std::mem::take(&mut self.ends)
+            .into_iter()
+            .filter(|Reverse((_, number))| {
+                in_flight.get(*number).is_some_and(|sent| {
+                    sent.range
+                        .is_some_and(|range| range.stream == stream && range.len > 0)
+                })
+            })
+            .collect();
+        self.ends = kept.into();
+    }
+}
+
 impl Recovery {
     /// An empty table.
     pub(crate) fn new() -> Self {
         Self {
             next: 0,
             last: 0,
-            in_flight: BTreeMap::new(),
+            in_flight: FlightTable::new(),
+            stream_ranges: HashMap::new(),
             lost: BTreeSet::new(),
             live: 0,
             small_live: 0,
@@ -496,8 +562,8 @@ impl Recovery {
     /// can still name at all (`HANDOFF-archive.md` §4.107).
     pub(crate) fn number_range(&self) -> Option<(u32, u32)> {
         Some((
-            *self.in_flight.keys().next()?,
-            *self.in_flight.keys().next_back()?,
+            *self.in_flight.first_key_value()?.0,
+            *self.in_flight.last_key_value()?.0,
         ))
     }
 
@@ -545,32 +611,46 @@ impl Recovery {
     /// larger than it is. Those bytes are confirmed all the same: the peer has them,
     /// by the *other* path, after this end had already decided it did not.
     pub(crate) fn confirm_prefix(&mut self, stream: u32, prefix: u64) -> (u64, u64) {
-        let confirmed: Vec<u32> = self
-            .in_flight
-            .iter()
-            .filter(|(_, sent)| {
-                sent.range.is_some_and(|range| {
-                    range.stream == stream
-                        && range.len > 0
-                        && range.offset.saturating_add(u64::from(range.len)) <= prefix
-                })
-            })
-            .map(|(number, _)| *number)
-            .collect();
+        // Detached while the table is borrowed for each removal; putting the
+        // index back at the end also drops an entry whose records all left.
+        let Some(mut index) = self.stream_ranges.remove(&stream) else {
+            return (0, 0);
+        };
         let before = self.flight_bytes;
         let mut late = 0u64;
-        for number in confirmed {
-            // Read the record before `take` removes it: `lost_at` is what separates
-            // "this end was still waiting for the number" from "it had given up".
-            if let Some(sent) = self.in_flight.get(&number)
-                && sent.lost_at.is_some()
-            {
-                late = late.saturating_add(sent.range.map_or(0, |range| u64::from(range.len)));
+        while let Some(Reverse((end, number))) = index.ends.peek().copied() {
+            if end > prefix {
+                break;
             }
-            // `take` is the one place that knows how to remove a record without
-            // double-retiring a declared loss, so the accounting stays in one pair
-            // of hands.
-            let _ = self.take(number);
+            index.ends.pop();
+            let Some(sent) = self.in_flight.get(number).copied() else {
+                continue;
+            };
+            let Some(range) = sent.range else {
+                continue;
+            };
+            if range.stream != stream
+                || range.len == 0
+                || range.offset.saturating_add(u64::from(range.len)) != end
+            {
+                continue;
+            }
+            // Read the record before it is removed: `lost_at` is what separates
+            // "this end was still waiting for the number" from "it had given up".
+            if sent.lost_at.is_some() {
+                late = late.saturating_add(u64::from(range.len));
+            }
+            // The record removal itself stays in one pair of hands; this path
+            // only adjusts the detached index's count instead of looking it up
+            // while the table is borrowed.
+            let _ = self.take_record(number);
+            index.live = index.live.saturating_sub(1);
+        }
+        if index.live > 0 {
+            if index.stale() {
+                index.compact(&self.in_flight, stream);
+            }
+            self.stream_ranges.insert(stream, index);
         }
         (before.saturating_sub(self.flight_bytes), late)
     }
@@ -591,8 +671,8 @@ impl Recovery {
     }
 
     /// Remove one packet's record, keeping the counters exact.
-    fn take(&mut self, number: u32) -> Option<Sent> {
-        let sent = self.in_flight.remove(&number)?;
+    fn take_record(&mut self, number: u32) -> Option<Sent> {
+        let sent = self.in_flight.remove(number)?;
         if let Some(at) = sent.lost_at {
             self.lost.remove(&(at, number));
         } else {
@@ -605,6 +685,45 @@ impl Recovery {
         Some(sent)
     }
 
+    /// Remove one packet's record and its byte-prefix index entry.
+    fn take(&mut self, number: u32) -> Option<Sent> {
+        let sent = self.take_record(number)?;
+        self.note_index_removed(&sent);
+        Some(sent)
+    }
+
+    /// Add one tracked range to its stream's byte-prefix index.
+    fn note_index_added(&mut self, sent: &Sent) {
+        let Some(range) = sent.range else { return };
+        if range.len == 0 {
+            return;
+        }
+        let end = range.offset.saturating_add(u64::from(range.len));
+        self.stream_ranges
+            .entry(range.stream)
+            .or_default()
+            .push(end, sent.number);
+    }
+
+    /// Drop one record from its stream's byte-prefix index.
+    fn note_index_removed(&mut self, sent: &Sent) {
+        let Some(range) = sent.range else { return };
+        if range.len == 0 {
+            return;
+        }
+        let Some(mut index) = self.stream_ranges.remove(&range.stream) else {
+            return;
+        };
+        index.live = index.live.saturating_sub(1);
+        if index.live == 0 {
+            return;
+        }
+        if index.stale() {
+            index.compact(&self.in_flight, range.stream);
+        }
+        self.stream_ranges.insert(range.stream, index);
+    }
+
     /// Declare one packet lost: it leaves the wire, but its record stays.
     ///
     /// The record is what a late acknowledgement lands on. Answering `None`
@@ -614,7 +733,7 @@ impl Recovery {
         if self.lost.len() >= MAX_LOST {
             self.reap(now);
         }
-        let entry = self.in_flight.get_mut(&number)?;
+        let entry = self.in_flight.get_mut(number)?;
         if entry.lost_at.is_some() {
             return None;
         }
@@ -671,7 +790,9 @@ impl Recovery {
                 break;
             }
             self.lost.remove(&(at, number));
-            self.in_flight.remove(&number);
+            if let Some(sent) = self.in_flight.remove(number) {
+                self.note_index_removed(&sent);
+            }
         }
     }
 
@@ -704,6 +825,7 @@ impl Recovery {
                 self.repair_flight_bytes += u64::from(range.len);
             }
             self.in_flight.insert(number, sent);
+            self.note_index_added(&sent);
             self.live += 1;
             if small {
                 self.small_live += 1;
@@ -833,7 +955,7 @@ impl Recovery {
         // (`HANDOFF-archive.md` §4.284).
         let mut acked: Vec<u32> = self
             .in_flight
-            .range(oldest..=ack.largest)
+            .range(oldest, ack.largest)
             .filter(|(number, _)| ack.contains(**number))
             .map(|(number, _)| *number)
             .collect();
@@ -848,7 +970,7 @@ impl Recovery {
             let low = high.saturating_sub(u32::from(run.len).saturating_sub(1));
             from_runs.extend(
                 self.in_flight
-                    .range(low..high.saturating_add(1))
+                    .range(low, high)
                     .filter(|(number, _)| ack.contains(**number))
                     .map(|(number, _)| *number),
             );
@@ -899,7 +1021,7 @@ impl Recovery {
     fn declare_window_lost(&mut self, now: Instant, ack: Ack, oldest: u32, result: &mut Acked) {
         let lost: Vec<u32> = self
             .in_flight
-            .range(oldest..=ack.largest)
+            .range(oldest, ack.largest)
             .filter(|(number, sent)| {
                 sent.lost_at.is_none()
                     && **number >= ack.below
@@ -951,6 +1073,7 @@ impl Recovery {
         if self.silent >= DEAD_LINK && now.saturating_duration_since(since) >= DEAD_FLOOR {
             let all: Vec<Sent> = self.in_flight.values().copied().collect();
             self.in_flight.clear();
+            self.stream_ranges.clear();
             self.lost.clear();
             self.live = 0;
             self.flight_bytes = 0;
@@ -1472,6 +1595,88 @@ mod tests {
             0,
             "and its lost record goes with it"
         );
+    }
+
+    /// The prefix index must mirror the live records, drop stale heap entries in
+    /// bounded batches, and disappear with the last record of its stream.
+    #[test]
+    fn the_prefix_index_tracks_the_live_records() {
+        fn check(recovery: &Recovery) {
+            let mut expected: HashMap<u32, Vec<u32>> = HashMap::new();
+            for sent in recovery.in_flight.values() {
+                if let Some(range) = sent.range
+                    && range.len > 0
+                {
+                    expected.entry(range.stream).or_default().push(sent.number);
+                }
+            }
+            assert_eq!(recovery.stream_ranges.len(), expected.len());
+            for (stream, numbers) in expected {
+                let index = &recovery.stream_ranges[&stream];
+                assert_eq!(index.live, numbers.len(), "live count for {stream}");
+                for number in numbers {
+                    assert!(
+                        index
+                            .ends
+                            .iter()
+                            .any(|Reverse((_, indexed))| *indexed == number),
+                        "record {number} of stream {stream} is indexed"
+                    );
+                }
+            }
+        }
+
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        let mut numbers = Vec::new();
+        for offset in (0..20_000u64).step_by(100) {
+            numbers.push(send_one(&mut recovery, start, offset));
+        }
+        for offset in (0..500u64).step_by(100) {
+            let number = recovery.next_number();
+            recovery.on_sent(
+                start,
+                number,
+                Some(SentRange {
+                    stream: 2,
+                    ..range(offset)
+                }),
+                false,
+                false,
+                false,
+            );
+        }
+        check(&recovery);
+        assert_eq!(recovery.stream_ranges[&1].live, 200);
+        assert_eq!(recovery.stream_ranges[&2].live, 5);
+
+        for number in numbers.iter().take(190) {
+            assert!(recovery.take(*number).is_some());
+        }
+        check(&recovery);
+        assert_eq!(recovery.stream_ranges[&1].live, 10);
+        assert!(
+            recovery.stream_ranges[&1].ends.len() <= 2 * 10 + 64,
+            "stale heap entries are compacted"
+        );
+
+        assert_eq!(
+            recovery.confirm_prefix(1, 15_000),
+            (0, 0),
+            "the number path already retired everything below this prefix"
+        );
+        check(&recovery);
+        assert_eq!(
+            recovery.confirm_prefix(1, u64::MAX),
+            (1000, 0),
+            "the remaining records of stream 1 are confirmed"
+        );
+        assert!(!recovery.stream_ranges.contains_key(&1));
+        check(&recovery);
+        assert_eq!(recovery.confirm_prefix(1, u64::MAX), (0, 0));
+        assert_eq!(recovery.confirm_prefix(2, u64::MAX), (500, 0));
+        assert!(!recovery.stream_ranges.contains_key(&2));
+        check(&recovery);
     }
 
     /// A record nobody can still acknowledge is forgotten, so the table cannot

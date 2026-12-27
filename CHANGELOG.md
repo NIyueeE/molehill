@@ -64,10 +64,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other lanes on a saturated host. It now consumes one budget unit per batch,
   yielding at the runtime's normal fairness interval.
 
+- **The mhd data path carries less per-packet bookkeeping.** Stream readers and
+  writers park on lock-free per-stream atomic wakers; a write takes the
+  connection lock once for its open/closed check and queue admission; sealed
+  frames decrypt into one reusable per-connection plaintext buffer; and the
+  in-flight recovery table is a sorted slab with tombstones and a moving head
+  instead of a tree node allocated and freed for each sent and acknowledged
+  packet. A per-stream end-offset heap makes byte-prefix confirmation local
+  rather than a scan of the whole in-flight table. The wire, acknowledgement
+  and loss rules are unchanged. 8-round smoke A/B runs in clean `bulk-1` and
+  lossy `bulk-n` showed no regression; the readings are recorded in
+  `HANDOFF.md`.
+
 - **Dependencies and GitHub Actions refreshed.** `cargo update` moved 27
-  packages to the newest stable versions (including tokio 1.55, tracing
-  0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), and the CI action pins
-  were rechecked against their latest releases.
+  packages to the newest stable versions (including tracing 0.1.45,
+  tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to
+  1.55.1, and the CI action pins were rechecked against their latest releases.
+  The structural pass adds `atomic-waker` 1.1.2, a dependency with no
+  transitive crates.
 
 ### Fixed
 

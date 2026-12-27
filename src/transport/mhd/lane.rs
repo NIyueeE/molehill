@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
+use atomic_waker::AtomicWaker;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -19,28 +20,28 @@ use super::conn::Conn;
 use super::wire::ResetCode;
 use crate::transport::health::SessionHealth;
 
-/// Whoever is waiting on this connection, by reason.
+/// The two tasks that wait on one stream: its reader and its writer.
+///
+/// One per stream, registered without the connection's waker map lock. The
+/// read/write calls are the hot path of every stream byte; before this, each
+/// one locked a shared `Vec<Waker>` just to park, even when a wake-up was
+/// already pending.
 #[derive(Debug, Default)]
-struct Wakers {
-    /// Readers with nothing to read yet, **by stream**.
-    ///
-    /// Per stream rather than one list for the lane, because a pass usually
-    /// delivers bytes for one stream of the five a lane carries: waking them all
-    /// scheduled four readers to find nothing, and the wake-to-poll latency that
-    /// costs is exactly what an arrival pays for its handshake (measured: the
-    /// reader park p99 is 46 ms with a 2 s tail, while the send path is
-    /// microseconds). A reader parks under its own id and is woken when that id
-    /// receives bytes or ends.
-    readers: HashMap<u32, Vec<Waker>>,
-    /// Writers the peer's credit is holding back.
-    writers: Vec<Waker>,
+struct StreamWakers {
+    read: AtomicWaker,
+    write: AtomicWaker,
 }
 
 /// One connection, shared by its streams and its pump.
 #[derive(Debug)]
 pub(crate) struct Shared {
     conn: Mutex<Conn>,
-    wakers: Mutex<Wakers>,
+    /// The wakers of every live stream, by stream id.
+    ///
+    /// The map is the producer's half of the wake-up (a pump wakes one stream,
+    /// or all of them on a connection-wide event); the consumer's half lives
+    /// in the stream's own [`StreamWakers`] and needs no lock.
+    wakers: Mutex<HashMap<u32, Arc<StreamWakers>>>,
     /// Tells the pump there is something new to send.
     ///
     /// A notification rather than a stored waker: the pump waits on a select
@@ -90,7 +91,7 @@ impl Shared {
         let conn = conn.with_health(std::sync::Arc::clone(&health));
         Arc::new(Self {
             conn: Mutex::new(conn),
-            wakers: Mutex::new(Wakers::default()),
+            wakers: Mutex::new(HashMap::new()),
             signal: tokio::sync::Notify::new(),
             streams: tokio::sync::Notify::new(),
             ended: tokio::sync::Notify::new(),
@@ -259,11 +260,9 @@ impl Shared {
     pub(crate) fn wake_readers(&self) {
         self.wakes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let wakers = std::mem::take(&mut self.wakers.lock().readers);
-        for (_, parked) in wakers {
-            for waker in parked {
-                waker.wake();
-            }
+        let streams: Vec<Arc<StreamWakers>> = self.wakers.lock().values().cloned().collect();
+        for stream in streams {
+            stream.read.wake();
         }
     }
 
@@ -278,32 +277,17 @@ impl Shared {
             crate::transport::stats::epoch_us(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let parked = self.wakers.lock().readers.remove(&stream);
-        for waker in parked.unwrap_or_default() {
-            waker.wake();
+        let parked = self.wakers.lock().get(&stream).map(Arc::clone);
+        if let Some(parked) = parked {
+            parked.read.wake();
         }
     }
 
     /// Wake writers: the peer's credit moved.
     pub(crate) fn wake_writers(&self) {
-        let wakers = std::mem::take(&mut self.wakers.lock().writers);
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    fn park_reader(&self, stream: u32, waker: &Waker) {
-        let mut wakers = self.wakers.lock();
-        let parked = wakers.readers.entry(stream).or_default();
-        if !parked.iter().any(|w| w.will_wake(waker)) {
-            parked.push(waker.clone());
-        }
-    }
-
-    fn park_writer(&self, waker: &Waker) {
-        let mut wakers = self.wakers.lock();
-        if !wakers.writers.iter().any(|w| w.will_wake(waker)) {
-            wakers.writers.push(waker.clone());
+        let streams: Vec<Arc<StreamWakers>> = self.wakers.lock().values().cloned().collect();
+        for stream in streams {
+            stream.write.wake();
         }
     }
 }
@@ -352,6 +336,8 @@ impl Drop for Parked<'_> {
 pub(crate) struct StreamIo {
     shared: Arc<Shared>,
     id: u32,
+    /// This stream's reader/writer waiters, shared with its wakes.
+    wakers: Arc<StreamWakers>,
     /// When this handle's writer last found nothing to write.
     ///
     /// The one wait no per-stage timer can see: every stage of a slow stream
@@ -393,9 +379,12 @@ impl StreamIo {
 
     /// Wrap one stream of a connection.
     pub(crate) fn new(shared: Arc<Shared>, id: u32) -> Self {
+        let wakers = Arc::new(StreamWakers::default());
+        shared.wakers.lock().insert(id, Arc::clone(&wakers));
         Self {
             shared,
             id,
+            wakers,
             parked_at: None,
             read_parked_at: None,
             read_wakes_at_park: 0,
@@ -417,7 +406,7 @@ impl AsyncRead for StreamIo {
         // Register before reading: a datagram that arrives between the read and
         // the park would otherwise find no waker and be lost, and the reader
         // would wait for the pump's next timer instead of the bytes.
-        this.shared.park_reader(this.id, cx.waker());
+        this.wakers.read.register(cx.waker());
         // The caller's own buffer is the destination: a staging buffer here
         // would be one copy per byte into it and another out, and the second
         // copy only exists to keep a shape the reader does not have.
@@ -536,25 +525,34 @@ impl AsyncWrite for StreamIo {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if this.shared.is_closed() {
-            return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
-        }
-        if !this.shared.with(|conn| conn.write_open(this.id)) {
-            return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
-        }
         if buf.is_empty() {
-            return Poll::Ready(Ok(0));
+            let open = !this
+                .shared
+                .with(|conn| conn.closed().is_some() || !conn.write_open(this.id));
+            return if open {
+                Poll::Ready(Ok(0))
+            } else {
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            };
         }
         // Same rule as the read side: parked before the credit is re-read, so a
         // credit update between the two cannot be missed.
-        this.shared.park_writer(cx.waker());
-        let written = this.shared.with(|conn| {
-            crate::transport::stats::around(
+        this.wakers.write.register(cx.waker());
+        // One lock for both the close/removed checks and the write. With the
+        // waker registered through its own atomic, this is the whole hot path:
+        // it used to take the connection lock three times per write.
+        let Some(written) = this.shared.with(|conn| {
+            if conn.closed().is_some() || !conn.write_open(this.id) {
+                return None;
+            }
+            Some(crate::transport::stats::around(
                 crate::transport::stats::enabled(),
                 &crate::transport::stats::PHASES.io_write,
                 || conn.write(this.id, buf),
-            )
-        });
+            ))
+        }) else {
+            return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+        };
         if written > 0 {
             // The park, if there was one, ends here: that interval is what a
             // slow open is actually made of (see `parked_at`).
@@ -613,10 +611,17 @@ impl AsyncWrite for StreamIo {
 /// life.
 impl Drop for StreamIo {
     fn drop(&mut self) {
-        if !self.shared.is_closed() {
-            self.shared.with(|conn| conn.close_stream(self.id));
+        let closed = self.shared.with(|conn| {
+            if conn.closed().is_some() {
+                return true;
+            }
+            conn.close_stream(self.id);
+            false
+        });
+        if !closed {
             self.shared.wake_pump();
         }
+        self.shared.wakers.lock().remove(&self.id);
     }
 }
 
@@ -768,5 +773,21 @@ mod tests {
         writer.await.unwrap();
         pump.abort();
         assert_eq!(got, b"the quick brown fox");
+    }
+
+    /// A stream registers its own waker slot when it exists and removes it when
+    /// the handle goes; an idle stream must not leave an entry in the lane's
+    /// map for the life of the connection.
+    #[test]
+    fn a_stream_handle_registers_and_removes_its_wakers() {
+        let shared = Shared::new(
+            Conn::new(11, true),
+            crate::transport::health::SessionHealth::new(),
+        );
+        let id = shared.with(|conn| conn.open().id);
+        let stream = StreamIo::new(Arc::clone(&shared), id);
+        assert!(shared.wakers.lock().contains_key(&id));
+        drop(stream);
+        assert!(!shared.wakers.lock().contains_key(&id));
     }
 }

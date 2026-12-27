@@ -218,6 +218,16 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   acknowledgement the plain path had already stopped waiting for — one round trip per channel, measured at
   200 213 µs against 24 µs once the claim is made. A claim the server cannot honour refuses that stream, not the
   lane, which is the same trade the plain selector takes.
+- An `mhd` stream's reader and writer use lock-free per-stream atomic wakers, so
+  parking neither takes the connection lock nor joins a shared list with the
+  other streams. A write takes the connection lock once for both its
+  open/closed check and queue admission; a sealed frame opens into one reusable
+  per-connection plaintext buffer. The in-flight recovery records are a sorted
+  slab with tombstones and a moving head rather than a tree node per packet:
+  lookup and range scans binary-search it, cumulative acknowledgement retires
+  from the head, and compaction runs when tombstones outnumber the live records.
+  A per-stream end-offset heap keeps byte-prefix confirmation local to the
+  ranges that prefix reaches instead of walking the table.
 - A small stream has its own room and its own timer, and both are keyed on the flight rather than on the
   lane. The peer's credit is one number for the whole connection, so a bulk stream whose visitor stopped
   reading freezes it and every other stream's room goes to zero; the lane keeps eight payloads of a bulk

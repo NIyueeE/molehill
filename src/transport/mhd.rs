@@ -52,6 +52,7 @@
 
 pub(crate) mod cipher;
 pub(crate) mod conn;
+pub(crate) mod flight;
 pub(crate) mod lane;
 pub(crate) mod pump;
 pub(crate) mod recovery;

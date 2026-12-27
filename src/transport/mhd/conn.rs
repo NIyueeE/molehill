@@ -1111,6 +1111,13 @@ pub(crate) struct Conn {
     /// burst reuses the blocks the last one released rather than asking the
     /// allocator once per datagram.
     blocks: Blocks,
+    /// Reused buffer for the plaintext of a sealed stream frame.
+    ///
+    /// Unsealing needs the ciphertext with the tag appended, and the packet
+    /// buffer itself cannot be mutated. Keeping one plaintext buffer per
+    /// connection turns the receive path's per-datagram allocation into a
+    /// reserve that is amortised across the lane's whole life.
+    recv_plain: Vec<u8>,
     acks: AckSet,
     ack_pending: bool,
     /// Bytes the peer allows this end to have in flight, absolute.
@@ -1497,6 +1504,7 @@ impl Conn {
             none_snapshot: None,
             recovery: Recovery::new(),
             blocks: Blocks::default(),
+            recv_plain: Vec::new(),
             acks: AckSet::default(),
             ack_pending: false,
             send_credit: WINDOW / 2,
@@ -3006,10 +3014,8 @@ impl Conn {
 
     /// Open a sealed payload, or answer it unchanged when it is not sealed.
     ///
-    /// Borrowed when there is nothing to undo (the common case on a plain lane)
-    /// and owned when the bytes had to be unsealed in place, so the caller pays a
-    /// copy only for a stream that is actually sealed.
-    /// Open a sealed payload, or answer it unchanged when it is not sealed.
+    /// Borrowed from the datagram on a plain lane, or from the connection's
+    /// reusable plaintext buffer when the bytes had to be unsealed.
     ///
     /// It deliberately does **not** create the stream: announcing a new stream to
     /// the accept loop is the caller's job (`inbound.push_back`), and a version
@@ -3017,10 +3023,11 @@ impl Conn {
     /// stream existed but nothing was ever told to accept it — a silent stall
     /// that looked exactly like a peer which never sent anything.
     fn open_stream_payload<'a>(
-        &mut self,
+        &self,
         packet: &wire::Packet<'_>,
         id: u32,
         data: &'a [u8],
+        plain: &'a mut Vec<u8>,
     ) -> Result<Opened<'a>, Rejected> {
         if !packet.sealed {
             return Ok((std::borrow::Cow::Borrowed(data), None));
@@ -3066,11 +3073,58 @@ impl Conn {
             stats::note_rejected("unsealed_no_key");
             return Err(Rejected::Unsealed);
         };
-        let Some(opened) = cipher.open(u64::from(packet.number), packet.ad, data, tag) else {
+        let Some(opened) = cipher.open_into(u64::from(packet.number), packet.ad, data, tag, plain)
+        else {
             stats::note_unsealed();
             return Err(Rejected::Unsealed);
         };
-        Ok((std::borrow::Cow::Owned(opened), fresh))
+        Ok((std::borrow::Cow::Borrowed(&plain[..opened]), fresh))
+    }
+
+    /// Accept one stream frame with the connection's reusable plaintext buffer
+    /// in hand; the caller puts the buffer back even when the frame is refused.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the frame's fields and the detached buffer are one parser result; a struct \
+                  here would only move the same names into it"
+    )]
+    fn apply_stream_payload(
+        &mut self,
+        now: Instant,
+        packet: &wire::Packet<'_>,
+        id: u32,
+        offset: u64,
+        fin: bool,
+        data: &[u8],
+        sampled: bool,
+        plain: &mut Vec<u8>,
+    ) -> Result<(), Rejected> {
+        let (data, fresh) = self.open_stream_payload(packet, id, data, plain)?;
+        if fresh.is_some() && !self.streams.contains_key(&id) {
+            // **What created the stream, before anything reads it.** A pairing
+            // whose channel never arrives and one whose channel arrives
+            // carrying the wrong bytes look identical from the pairing's side
+            // -- both expire with `gathered=0` -- and the ten-second selector
+            // timeout is the only line either leaves. This says which packet
+            // opened the stream, with its offset and length, so the two can be
+            // told apart (`HANDOFF-archive.md` §4.338).
+            tracing::debug!(
+                stream = id,
+                number = packet.number,
+                offset,
+                len = data.len(),
+                "mhd first packet for an unknown stream"
+            );
+        }
+        let range = Incoming {
+            id,
+            offset,
+            data: data.as_ref(),
+            fin,
+        };
+        self.accept_stream(now, &range, fresh, sampled)?;
+        self.ack_pending = true;
+        Ok(())
     }
 
     /// One stream's abort, if one is queued.
@@ -4543,31 +4597,14 @@ impl Conn {
                 fin,
                 data,
             } => {
-                let (data, fresh) = self.open_stream_payload(&packet, id, data)?;
-                if fresh.is_some() && !self.streams.contains_key(&id) {
-                    // **What created the stream, before anything reads it.** A pairing
-                    // whose channel never arrives and one whose channel arrives
-                    // carrying the wrong bytes look identical from the pairing's side
-                    // -- both expire with `gathered=0` -- and the ten-second selector
-                    // timeout is the only line either leaves. This says which packet
-                    // opened the stream, with its offset and length, so the two can be
-                    // told apart (`HANDOFF-archive.md` §4.338).
-                    tracing::debug!(
-                        stream = id,
-                        number = packet.number,
-                        offset,
-                        len = data.len(),
-                        "mhd first packet for an unknown stream"
-                    );
-                }
-                let range = Incoming {
-                    id,
-                    offset,
-                    data: data.as_ref(),
-                    fin,
-                };
-                self.accept_stream(now, &range, fresh, sampled)?;
-                self.ack_pending = true;
+                // The plaintext buffer cannot be borrowed from `self` while the
+                // frame's accept path mutates the connection, so the caller
+                // detaches it and always puts it back.
+                let mut plain = std::mem::take(&mut self.recv_plain);
+                let result = self
+                    .apply_stream_payload(now, &packet, id, offset, fin, data, sampled, &mut plain);
+                self.recv_plain = plain;
+                result?;
             }
             Frame::Credit { connection } => {
                 self.send_credit = connection;

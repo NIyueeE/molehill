@@ -100,10 +100,37 @@ impl SendBuf {
             return 0;
         }
         let before = self.base;
-        self.absorb(start, end);
-        while let Some(end) = self.acked.remove(&self.base) {
+        if start == self.base {
+            // The in-order case: the range starts exactly at the frontier.
+            // Inserting it into `acked` only to remove it again was a BTreeMap
+            // node allocated and freed for every acknowledged packet on a clean
+            // lane. Advance the frontier first, then consume any previously
+            // out-of-order ranges the new frontier reaches.
             self.base = end;
             self.sent = self.sent.max(self.base);
+            let mut next = self
+                .acked
+                .range(..=self.base)
+                .next_back()
+                .map(|(&at, &until)| (at, until));
+            while let Some((at, until)) = next {
+                self.acked.remove(&at);
+                if until > self.base {
+                    self.base = until;
+                    self.sent = self.sent.max(self.base);
+                }
+                next = self
+                    .acked
+                    .range(..=self.base)
+                    .next_back()
+                    .map(|(&at, &until)| (at, until));
+            }
+        } else {
+            self.absorb(start, end);
+            while let Some(end) = self.acked.remove(&self.base) {
+                self.base = end;
+                self.sent = self.sent.max(self.base);
+            }
         }
         self.trim();
         self.base - before
@@ -1219,6 +1246,32 @@ mod tests {
         assert_eq!(send.next_offset(), 11, "an ack past the end is clamped");
         assert_eq!(send.unacked(), 0);
         assert!(send.range(0, 4).is_none(), "acknowledged bytes are gone");
+    }
+
+    /// An in-order acknowledgement is the common case and must not leave a
+    /// range in the map: it used to insert one and remove it again, allocating
+    /// and freeing a `BTreeMap` node per acknowledged packet.
+    #[test]
+    fn an_in_order_acknowledgement_never_enters_the_out_of_order_map() {
+        let mut send = SendBuf::default();
+        send.write(&[0u8; 4096]);
+        assert_eq!(send.ack(0, 1024), 1024);
+        assert!(send.acked.is_empty());
+        assert_eq!(send.ack(1024, 1024), 1024);
+        assert!(send.acked.is_empty());
+    }
+
+    /// The fast path must still merge a range that arrived out of order once
+    /// the frontier reaches it.
+    #[test]
+    fn an_in_order_acknowledgement_consumes_the_held_ranges_it_meets() {
+        let mut send = SendBuf::default();
+        send.write(&[0u8; 4096]);
+        assert_eq!(send.ack(1024, 1024), 0, "ahead of the frontier");
+        assert_eq!(send.acked.len(), 1);
+        assert_eq!(send.ack(0, 1500), 2048);
+        assert!(send.acked.is_empty());
+        assert_eq!(send.next_offset(), 2048);
     }
 
     /// The range that ends a stream carries the fin, and only that one.

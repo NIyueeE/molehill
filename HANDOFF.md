@@ -13,8 +13,11 @@
 > drains), `--gen-token`, the `config_version = 2` client profiles and named
 > identities, per-client server authentication, secret sources, the ops status
 > view, `--check`/`--show-config`/`--migrate-config`, the dependency/action
-> refreshes and the documentation cleanup. `[Unreleased]` in `CHANGELOG.md`
-> records them; `just check` is the gate on the current tree.
+> refreshes, the documentation cleanup, and the structural pass over the mhd
+> stream path (lock-free stream wakers, one-lock writes, a reused decrypt
+> buffer, a sorted-slab in-flight table and a local byte-prefix index).
+> `[Unreleased]` in `CHANGELOG.md` records them; `just check` is the gate on
+> the current tree.
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
@@ -40,7 +43,7 @@
 | release notes | **`## [1.0.0] - 2026-12-14` is the one dated section; `[Unreleased]` holds the post-1.0.0 work** — the three §4.562 fixes, the bench-review corrections and the re-measured record are folded in. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0 |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
-| dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tokio 1.55, tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
+| dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite (1 180 checks) left `cli.py`, the results-file schema left `runner.py` — which killed the package's only import cycle — and `utils/` split into `harnesses/` plus the page-cache guard. `engine_hash` is `069a1e63aa592b03` over 23 files: a method change, so the record this tree publishes had to be measured on it, and it was (§3). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
 | open | **nothing blocking; the release is out.** What is open in the product is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F; the post-release follow-ups are recorded in `[Unreleased]` |
@@ -323,6 +326,22 @@ neither carries — the decisions that were *made* and are not visible in the co
   facts; a difference claim belongs to `compare` (rounds plus an A/A twin). The
   schedule covers each deployment class on the leg where it happens, and a reading
   from one leg is never compared with one from the other.
+- **The mhd stream hot path is lock- and allocation-light by construction.**
+  Readers and writers park on per-stream `AtomicWaker`s; a write takes the
+  connection lock once; sealed frames open into one reusable per-connection
+  buffer; in-flight records live in a sorted slab rather than one `BTreeMap`
+  node per packet; and a per-stream end-offset heap makes byte-prefix
+  confirmation local. The slab build's 8-round smoke A/B against the previous
+  binary read **5.920 against 5.968 Gbit/s** and **0.470 against 0.476 s/Gbit**
+  in clean `bulk-1`, **11.002 against 10.873 Gbit/s** and **0.620 against
+  0.633 s/Gbit** in `bulk-n` at 1% loss. An isolated 8-round A/B of the
+  prefix-index build against that slab build read **5.975 against 5.984
+  Gbit/s** and **0.461 against 0.470 s/Gbit** clean, **10.931 against 10.967
+  Gbit/s** and **0.631 against 0.625 s/Gbit** at 1% loss. None of these
+  differences cleared the bench model's floors, so they are not claims; they
+  are the no-regression readings behind the changes. An earlier 10-round loss
+  test read the index at 10.82 against 10.95 Gbit/s and led to a conservative
+  revert; the isolated re-test is what restored it.
 
 ## 6. Negative results: do not retry these blind
 
