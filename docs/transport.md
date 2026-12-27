@@ -111,7 +111,10 @@ public_key = "region-b's public key"
 
 The pair is the session's identity: services with the same endpoint and the
 same pair share one control connection, and a different pair gets a session of
-its own. `data_enable` alone never splits a session.
+its own. `data_enable` alone never splits a session. It does split the data
+plane: services of one session that ask for different data transports each
+get their own tunnel pool, so a service's `data_enable` is honoured whichever
+of them starts first.
 
 ### Transparent (L3) clients
 

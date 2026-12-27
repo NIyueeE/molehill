@@ -4877,13 +4877,12 @@ const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(1)
 /// Returns when both the byte threshold and the minimum age are met; never returns
 /// if they are not, which is why the caller races it against the group ending.
 async fn wait_for_bulk(frames: std::sync::Arc<crate::stripe::Frames>, started: std::time::Instant) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        if frames.moved() >= MIGRATION_BULK_BYTES && started.elapsed() >= MIGRATION_MIN_AGE {
-            return;
-        }
+    frames.wait_for_bytes(MIGRATION_BULK_BYTES).await;
+    let age = started.elapsed();
+    if let Some(remaining) = MIGRATION_MIN_AGE.checked_sub(age)
+        && !remaining.is_zero()
+    {
+        tokio::time::sleep(remaining).await;
     }
 }
 

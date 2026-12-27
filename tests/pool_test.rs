@@ -194,9 +194,9 @@ async fn one_pool_serves_two_services_of_one_session() -> Result<()> {
     );
     let pool = &pools[0];
     assert_eq!(
-        pool.key, "session:127.0.0.1:2380",
-        "the pool is keyed by the session and its data endpoint (the carrier is a\
-         property of the pool, not of its name)"
+        pool.key, "session:127.0.0.1:2380:noise",
+        "the pool is keyed by the session's data endpoint and data transport (the\
+         carrier is a property of the pool, not of its name)"
     );
     assert!(
         pool.size >= 1 && pool.streams() > 0,
@@ -1137,7 +1137,7 @@ async fn run_binary_pair(
     let ([control_port, exposed_port], held) = common::ports::reserve::<2>();
     let control = format!("127.0.0.1:{control_port}");
     let exposed = format!("127.0.0.1:{exposed_port}");
-    let pool_key = format!("session:{control}");
+    let pool_key = format!("session:{control}:noise");
     let valve_block = valve.map_or_else(String::new, |n| {
         format!("\n[server.data]\nmax_tunnels = {n}\n")
     });
@@ -1526,7 +1526,7 @@ async fn a_live_pool_hands_a_tunnel_over_without_dropping_its_flows() -> Result<
     let this_pool = || {
         molehill_rathole::live_pools()
             .into_iter()
-            .find(|pool| pool.key.ends_with(&control) && pool.count == 2)
+            .find(|pool| pool.key.starts_with(&format!("session:{control}:")) && pool.count == 2)
     };
     let this = this_pool;
     let pool = wait_for_pool(this).await;

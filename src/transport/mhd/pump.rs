@@ -1025,6 +1025,14 @@ async fn receive(
                     u64::try_from(datagrams).unwrap_or(u64::MAX),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                // A socket that never empties would otherwise hold this task
+                // and its runtime worker until the peer stops: `try_io` is
+                // synchronous and does not touch the cooperative budget.
+                // One unit per batch lets the scheduler reclaim the worker at
+                // Tokio's normal fairness interval (once per 128 batches)
+                // instead of letting one lane's receive loop starve timers and
+                // small control traffic on a saturated host.
+                tokio::task::consume_budget().await;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e),

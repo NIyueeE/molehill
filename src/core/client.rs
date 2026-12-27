@@ -297,6 +297,21 @@ enum ClientTransport {
 }
 
 impl ClientTransport {
+    /// The tag that separates one session's tunnel pools: services that share
+    /// a control session but not their data transport cannot share a pool.
+    ///
+    /// A pool's encryption is fixed when it is built, while `data_enable` is
+    /// resolved per service, so a plain and a Noise service of one session
+    /// must each establish (and find) their own pool.
+    #[cfg(feature = "multiplex")]
+    fn pool_tag(&self) -> &'static str {
+        match self {
+            ClientTransport::Plain(_) => "plain",
+            #[cfg(feature = "noise")]
+            ClientTransport::Noise(_) => "noise",
+        }
+    }
+
     /// The KK pair one service's session authenticates with: the client-wide
     /// pair with the service's own key overrides applied.
     ///
@@ -1252,14 +1267,6 @@ const CONTINUATION_WAIT: std::time::Duration = std::time::Duration::from_millis(
 #[cfg(feature = "multiplex")]
 const MOVE_MAX_PATH_RESENT_PCT: f64 = 1.0;
 
-/// How often a running group's bytes are read to decide what its service is.
-///
-/// Ten times a second: the pool's own maintenance tick is twenty times a second,
-/// so this adds no latency to the carrier it feeds, and a bulk group spends one
-/// atomic read per tick until it has proved itself.
-#[cfg(feature = "multiplex")]
-const GROUP_CLASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
 /// How many megabytes the server's own move offer proves a service carried.
 ///
 /// It offers only after one connection passed the server's bulk threshold
@@ -1273,18 +1280,24 @@ const MOVE_PROOF_UNITS: u64 = 4;
 /// continuation and never will, so it must not wait for one: waiting there delays
 /// every ordinary visitor by the whole budget (measured: raising it to two seconds
 /// made the exposed service fail to come up inside fifteen).
-/// One running group's controls: its id, the stop its send direction watches, and
-/// the flag that keeps its socket from being half-closed (see
+/// One running group's controls: the stop its send direction watches, and the
+/// flag that keeps its socket from being half-closed (see
 /// [`crate::stripe::GroupControl::hand_back`]).
-type RunningGroup = (
-    u32,
-    tokio::sync::watch::Sender<bool>,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-);
+struct RunningGroup {
+    stop: tokio::sync::watch::Sender<bool>,
+    hand_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
-/// Groups this service is currently forwarding, so a prepare-to-move can stop the
-/// right one. Keyed by the group id the server named.
-static RUNNING_GROUPS: std::sync::Mutex<Vec<RunningGroup>> = std::sync::Mutex::new(Vec::new());
+/// Groups this process is currently forwarding, so a prepare-to-move can stop
+/// the right one. Keyed by the group id the server named.
+///
+/// A map, not a vector: every visitor's group registers when it starts and
+/// unregisters when it ends, so a linear scan here made opening and closing a
+/// connection O(active visitors) under one process-wide lock — the cost that
+/// grows quadratically under connection churn. The ids are the lookup key; the
+/// old vector only existed to carry them.
+static RUNNING_GROUPS: std::sync::LazyLock<std::sync::Mutex<HashMap<u32, RunningGroup>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Record a running group's stop handle.
 fn register_running_group(
@@ -1295,8 +1308,7 @@ fn register_running_group(
     let mut running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running.retain(|(id, _, _)| *id != group);
-    running.push((group, stop, hand_back));
+    running.insert(group, RunningGroup { stop, hand_back });
 }
 
 /// Forget a group that has ended.
@@ -1304,7 +1316,7 @@ fn unregister_running_group(group: u32) {
     let mut running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running.retain(|(id, _, _)| *id != group);
+    running.remove(&group);
 }
 
 /// Groups a prepare-to-move has been accepted for.
@@ -1342,35 +1354,30 @@ fn was_moved(group: u32) -> bool {
 
 /// Stop a running group so both ends can drain: the server asked to move it.
 fn stop_running_group(group: u32) -> bool {
-    let stopped = RUNNING_GROUPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|(id, _, _)| *id == group);
-    debug!(
-        group,
-        running = stopped,
-        "carrier move: prepare-to-move arrived"
-    );
-    let _ = stopped;
     let running = RUNNING_GROUPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running
-        .iter()
-        .find(|(id, _, _)| *id == group)
-        // **The backend connection must survive the drain.** The server closes
-        // its channels first, so this end's receive direction can end before the
-        // stop below is even read; the flag is what keeps that end from writing
-        // the FIN that would end the local connection the visitor is using.
-        .is_some_and(|(_, stop, hand_back)| {
-            // Recorded before the stop: the re-pair that follows this move has to
-            // be able to tell "continue the connection this end is parking" from
-            // "this group is new to me" (see `was_moved`).
-            note_moved(group);
-            hand_back.store(true, std::sync::atomic::Ordering::Release);
-            stop.send(true).is_ok()
-        })
+    let present = running.contains_key(&group);
+    debug!(
+        group,
+        running = present,
+        "carrier move: prepare-to-move arrived"
+    );
+    let Some(entry) = running.get(&group) else {
+        return false;
+    };
+    // **The backend connection must survive the drain.** The server closes its
+    // channels first, so this end's receive direction can end before the stop
+    // below is even read; the flag is what keeps that end from writing the FIN
+    // that would end the local connection the visitor is using.
+    // Recorded before the stop: the re-pair that follows this move has to be
+    // able to tell "continue the connection this end is parking" from "this
+    // group is new to me" (see `was_moved`).
+    note_moved(group);
+    entry
+        .hand_back
+        .store(true, std::sync::atomic::Ordering::Release);
+    entry.stop.send(true).is_ok()
 }
 
 /// Watch one running group: park its socket when the move hands it back, and prove
@@ -1405,6 +1412,7 @@ fn spawn_group_keeper(
     let mut src_back = control.src_back;
     let dest_back = control.dest_back;
     tokio::spawn(async move {
+        let mut bulk = std::pin::pin!(frames.wait_for_bytes(crate::transport::pool::BULK_BYTES));
         let mut proved = false;
         loop {
             tokio::select! {
@@ -1435,10 +1443,7 @@ fn spawn_group_keeper(
                     }
                     return;
                 }
-                () = tokio::time::sleep(GROUP_CLASS_POLL) => {
-                    if proved || frames.moved() < crate::transport::pool::BULK_BYTES {
-                        continue;
-                    }
+                () = bulk.as_mut(), if !proved => {
                     proved = true;
                     if let Some(tunnel) = pool.as_ref() {
                         tunnel.pool().note_proven_bulk(service_id, 1);
@@ -5385,11 +5390,12 @@ struct ClientSession {
     #[cfg(feature = "multiplex")]
     refuse_tx: mpsc::UnboundedSender<(ServiceId, [u8; 4])>,
     refuse_rx: mpsc::UnboundedReceiver<(ServiceId, [u8; 4])>,
-    /// The session's one tunnel pool, by key (`session:<data endpoint>`).
+    /// The session's tunnel pools, by key
+    /// (`session:<data endpoint>:<data transport>`).
     ///
-    /// The session owns it, not a service: every service of the session draws
-    /// on the same connections, and dropping one service must not tear them
-    /// down.
+    /// The session owns it, not a service: every service of the session on
+    /// that data transport draws on the same connections, and dropping one
+    /// service must not tear them down.
     #[cfg(feature = "multiplex")]
     pools: HashMap<String, Tunnels>,
     /// The client's UDP pin accounting, shared by every hub of this session's
@@ -5852,15 +5858,15 @@ impl ClientSession {
         }
     }
 
-    /// This session's own answer to a status ask: its services and its
-    /// transparent claims.
+    /// This session's own answer to a status ask: its services, its
+    /// transparent claims and the keys of the pools it owns.
     ///
     /// Built from the same maps the session loop mutates, under no lock that
     /// matters — the ask arrives on the session's own select branch, so the
-    /// read cannot race the write. The tunnel pools are *not* answered here:
-    /// they are a process registry (`live_pools`) the status task reads
-    /// directly, and one pool per session key means a session-keyed answer
-    /// would only duplicate it.
+    /// read cannot race the write. The pools' counters are *not* answered
+    /// here: they are a process registry (`live_pools`) the status task reads
+    /// directly. The keys are, so the report can tell the pools this session
+    /// owns from a registry entry whose session has stopped answering.
     fn status_view(&self) -> crate::status::SessionView {
         let services = self
             .services
@@ -5927,14 +5933,14 @@ impl ClientSession {
         let claims = Vec::new();
 
         #[cfg(feature = "multiplex")]
-        let pool_key = self.pools.keys().next().cloned();
+        let pool_keys: Vec<String> = self.pools.keys().cloned().collect();
         #[cfg(not(feature = "multiplex"))]
-        let pool_key = None;
+        let pool_keys = Vec::new();
 
         crate::status::SessionView {
             services,
             claims,
-            pool_key,
+            pool_keys,
         }
     }
 
@@ -6295,13 +6301,16 @@ impl ClientSession {
         Ok(())
     }
 
-    /// The session's one tunnel pool, created when its first service becomes
-    /// active.
+    /// The session's tunnel pool for one data transport, created when its
+    /// first service on that transport becomes active.
     ///
-    /// The key is always `session:<data endpoint>`: one control session holds
-    /// one pool, so the *second* service of the session finds it here and does
-    /// not dial a second one. The key carries the data endpoint because two
-    /// services cannot share a physical tunnel to different endpoints.
+    /// The key is `session:<data endpoint>:<data transport>`: the *second*
+    /// service of the session with the same transport finds the pool here and
+    /// does not dial a second one. The data endpoint is in the key because
+    /// two services cannot share a physical tunnel to different endpoints;
+    /// the transport is in it because a pool's encryption is fixed when it is
+    /// built while `data_enable` is per service, so the two transports of one
+    /// session cannot share a pool either.
     #[cfg(feature = "multiplex")]
     async fn service_pool(
         &mut self,
@@ -6311,12 +6320,14 @@ impl ClientSession {
         slot: &ServiceSlot,
         nonce: &Nonce,
     ) -> Result<(Tunnels, String)> {
-        // The key carries the data endpoint: two services cannot share a
-        // physical tunnel to different endpoints. The carrier is *not* part of
-        // it — a pool has one carrier for its lifetime, chosen when it is
-        // established, so there is never a second pool on the same key to tell
-        // apart.
-        let key = format!("session:{data_addr}");
+        // The key carries the data endpoint and the data transport: services
+        // cannot share a physical tunnel to different endpoints, and a plain
+        // and a Noise service of one session cannot share a pool whose
+        // encryption was fixed by whichever of them established it first. The
+        // carrier is *not* part of it — a pool has one carrier for its
+        // lifetime, chosen when it is established, so there is never a second
+        // pool on the same key to tell apart.
+        let key = format!("session:{data_addr}:{}", slot.transport.pool_tag());
         if let Some(pool) = self.pools.get(&key) {
             debug!(service = %name, pool = %key, "Reusing the session's tunnel pool");
             return Ok((pool.clone(), key));

@@ -218,7 +218,8 @@ struct PoolActual {
 
 #[derive(Serialize)]
 struct PoolReport {
-    /// The pool's key in its session (`session:<data endpoint>`).
+    /// The pool's key in its session
+    /// (`session:<data endpoint>:<data transport>`).
     key: String,
     configured: PoolConfigured,
     actual: PoolActual,
@@ -289,10 +290,11 @@ pub(crate) struct SessionView {
     /// Empty on a build without the transparent client; the report then has
     /// no claims to show.
     pub(crate) claims: Vec<ClaimSnapshot>,
-    /// The session's one tunnel pool key (`session:<data endpoint>`), when it
-    /// has a pool. The status task uses it to tell a live pool from a registry
-    /// entry whose session has stopped answering.
-    pub(crate) pool_key: Option<String>,
+    /// The keys of the tunnel pools the session owns
+    /// (`session:<data endpoint>:<data transport>`). The status task uses them
+    /// to tell a live pool from a registry entry whose session has stopped
+    /// answering.
+    pub(crate) pool_keys: Vec<String>,
 }
 
 /// Run the status API until the process shuts down.
@@ -450,9 +452,7 @@ async fn report(
         let Ok(Ok(view)) = tokio::time::timeout(ASK_BUDGET, rx).await else {
             continue; // reconnecting: a gap in the answer, not a hung request
         };
-        if let Some(key) = view.pool_key {
-            answered_pools.insert(key);
-        }
+        answered_pools.extend(view.pool_keys);
         observed_services.extend(view.services);
         observed_claims.extend(view.claims);
     }
@@ -628,10 +628,11 @@ fn pool_reports(answered_pools: &HashSet<String>) -> Vec<PoolReport> {
     let mut pools: Vec<PoolReport> = multiplex::live_pools()
         .into_iter()
         .map(|snapshot| {
-            // A `session:<data endpoint>` pool belongs to the session that
-            // answered with this key. If that session did not answer, the
-            // registry may still hold its last counters; report the pool as
-            // down rather than as a healthy pool that happens to be idle.
+            // A `session:<data endpoint>:<data transport>` pool belongs to the
+            // session that answered with this key. If that session did not
+            // answer, the registry may still hold its last counters; report
+            // the pool as down rather than as a healthy pool that happens to
+            // be idle.
             let session_up = if snapshot.key.starts_with("session:") {
                 answered_pools.contains(&snapshot.key)
             } else {

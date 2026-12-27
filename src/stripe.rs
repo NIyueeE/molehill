@@ -485,8 +485,54 @@ impl Frames {
     /// This is the number a caller reads to decide whether a connection is
     /// bulk — the one property of a visitor that is visible on the server's side
     /// of the carrier, where the service class is not.
+    #[cfg(test)]
     pub(crate) fn moved(&self) -> u64 {
         self.carried.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count bytes this connection carried, waking the one waiter whose
+    /// threshold they crossed.
+    ///
+    /// The waiter is the bulk-class reader: the client's group keeper and the
+    /// server's move offer. It used to poll `moved()` every 100 ms for the
+    /// whole life of the connection, so an idle long-lived connection held two
+    /// ten-hertz timers for a threshold it might never reach. The counter now
+    /// wakes that reader exactly when it reaches the target.
+    ///
+    /// **Order matters.** The counter is incremented before the target is
+    /// loaded: a reader stores its target first and then re-checks the
+    /// counter, so an increment that lands after the check must load the new
+    /// target here (both are sequentially consistent). Looking at the target
+    /// before the increment would leave a window in which neither side sees
+    /// the other's write, and the reader would sleep forever.
+    fn note_carried(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let before = self
+            .carried
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        let after = before.saturating_add(bytes);
+        let target = self.bulk_at.load(std::sync::atomic::Ordering::SeqCst);
+        if target != 0 && before < target && after >= target {
+            self.bulk.notify_one();
+        }
+    }
+
+    /// Wait until this connection has carried at least `target` bytes.
+    ///
+    /// Event-driven rather than polled: a connection that stays below the
+    /// threshold (an idle SSH session, a long-lived control connection) costs
+    /// no timer wake-ups at all.
+    pub(crate) async fn wait_for_bytes(&self, target: u64) {
+        self.bulk_at
+            .store(target, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if self.carried.load(std::sync::atomic::Ordering::SeqCst) >= target {
+                return;
+            }
+            self.bulk.notified().await;
+        }
     }
 }
 
@@ -644,10 +690,7 @@ async fn send_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // The other half of what this connection carried: a trigger that read only
         // the receive direction was blind to every workload whose bytes arrive on
         // this one (see [`Frames::carried`]).
-        frames.carried.fetch_add(
-            u64::try_from(n).unwrap_or(0),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        frames.note_carried(u64::try_from(n).unwrap_or(u64::MAX));
         anchor_turnaround(&frames, n);
         note_first_source(
             &frames,
@@ -844,6 +887,10 @@ pub(crate) struct Frames {
     /// does not count, 2 569 managed groups crossed a megabyte and the trigger
     /// never saw it (0 `proved this service bulk`, 0 offers, 0 moves).
     carried: std::sync::atomic::AtomicU64,
+    /// Bytes at which the bulk waiter asked to be woken; zero when none asked.
+    bulk_at: std::sync::atomic::AtomicU64,
+    /// Wakes the waiter when `carried` reaches `bulk_at`.
+    bulk: tokio::sync::Notify,
     /// Epoch milliseconds when this group first read a byte from its source, and
     /// whether the first byte has been written back since — together they are the
     /// visitor's first round trip, which is what the churn cell prices.
@@ -1168,9 +1215,7 @@ fn note_delivered(frames: &Frames, bytes: usize) {
     frames
         .written
         .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-    frames
-        .carried
-        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    frames.note_carried(bytes);
 }
 
 /// One line per receive direction that ended, with what it delivered.
@@ -2554,7 +2599,7 @@ mod tests {
         );
         let waker = noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut fut = Box::pin(sender.send_owned(frame_bytes(0, b"hi")));
+        let mut fut = std::pin::pin!(sender.send_owned(frame_bytes(0, b"hi")));
         assert!(
             fut.as_mut().poll(&mut cx).is_pending(),
             "the gated stripe accepted a frame"
@@ -2741,5 +2786,34 @@ mod tests {
             dropped1.load(std::sync::atomic::Ordering::Relaxed),
             "stripe 1 survived the group"
         );
+    }
+
+    /// The bulk-class threshold is event-driven: waiting for it costs no timer,
+    /// and crossing it wakes the waiter exactly once.
+    #[tokio::test]
+    async fn a_bulk_threshold_wakes_its_waiter() {
+        let frames = std::sync::Arc::new(Frames::default());
+        let waiter = {
+            let frames = std::sync::Arc::clone(&frames);
+            tokio::spawn(async move { frames.wait_for_bytes(1024).await })
+        };
+        // Below the threshold the waiter stays parked.
+        frames.note_carried(1023);
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "the waiter woke below its threshold");
+        frames.note_carried(1);
+        timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("crossing the threshold must wake the waiter")
+            .expect("the waiter task must not panic");
+    }
+
+    #[tokio::test]
+    async fn a_threshold_already_crossed_returns_without_waiting() {
+        let frames = Frames::default();
+        frames.note_carried(2048);
+        timeout(Duration::from_secs(1), frames.wait_for_bytes(1024))
+            .await
+            .expect("an already-crossed threshold must return at once");
     }
 }

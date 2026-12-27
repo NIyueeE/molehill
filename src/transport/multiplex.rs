@@ -753,7 +753,8 @@ struct PoolEvent {
 /// what the integration suite asserts on.
 #[derive(Debug, Clone)]
 pub struct PoolSnapshot {
-    /// The pool's key in its session: `session:<data endpoint>`.
+    /// The pool's key in its session:
+    /// `session:<data endpoint>:<data transport>`.
     pub key: String,
     /// Stream slots returned since the last read, their mean and worst lifetime
     /// in milliseconds.
@@ -1069,7 +1070,8 @@ struct PoolShared {
     /// several pools would hand the hatch to the first one only.)
     hatch_at: Option<std::time::Duration>,
 
-    /// The pool's key within its session: `session:<data endpoint>`.
+    /// The pool's key within its session:
+    /// `session:<data endpoint>:<data transport>`.
     key: String,
     /// Streams per tunnel (`DEFAULT_MUX_MAX_STREAMS`): the engine cap the
     /// placement ceiling leaves headroom below.
@@ -2558,7 +2560,8 @@ impl TunnelPool {
         }
     }
 
-    /// The pool's key within its session (`session`, or `service:<name>`).
+    /// The pool's key within its session
+    /// (`session:<data endpoint>:<data transport>`, or `service:<name>`).
     #[must_use]
     pub fn key(&self) -> &str {
         &self.inner.shared.key

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The carrier-move bulk check is event-driven, not polled.** Every forwarded
+  connection held a 100 ms timer on the server and another on the client to
+  discover whether it had carried four megabytes (client: one megabyte); a
+  long-lived or idle connection never reached the threshold and kept both
+  timers, and every connection open/close scanned a process-wide list under one
+  lock. The byte counter now wakes the carrier policy when the threshold is
+  crossed — the same threshold, reached sooner — and the client's running-group
+  registry is a map keyed by group id, so connection churn is O(1) rather than
+  O(active visitors).
+
+- **A saturated mhd receive loop cooperates with the async runtime.** The
+  kernel read loop drained the socket until it was empty without touching
+  Tokio's cooperative budget, so one busy dispatcher could hold a worker
+  through an arbitrarily long burst and starve timers, control traffic and
+  other lanes on a saturated host. It now consumes one budget unit per batch,
+  yielding at the runtime's normal fairness interval.
+
+### Fixed
+
+- **A service's `data_enable` is honoured when services share a control
+  session.** A tunnel pool's encryption is fixed when it is built, while
+  `data_enable` is resolved per service; the pool was keyed only by the
+  session's data endpoint, so whichever service established it first decided
+  the transport of every service on that session — a plain service that
+  started first could send a Noise-requested service's data channels in the
+  clear. Pools are now keyed by the data endpoint **and** the data transport
+  (`session:<endpoint>:<noise|plain>`), so each transport gets its own pool in
+  either service name order, and the status report tracks every pool key of a
+  session.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

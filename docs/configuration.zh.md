@@ -127,7 +127,7 @@
 
 ### 迁移到 0.10:已移除的键
 
-隧道池现在是每条会话一个池,并**固定**在配置写明的条数上——因此
+隧道池现在是每条会话的每种数据加密方式一个池,并**固定**在配置写明的条数上——因此
 那些描述「池的初始大小」「按服务的池」或 0.8 后期健康检查的键都已移除。仍带着这些键的
 配置不会启动：拒绝信息会列出它找到的每一个键以及该改写成什么。请改写为：
 
@@ -168,18 +168,18 @@
 |---|---|
 | `[client.data].default_carrier` | 什么都不写:数据面先拨 mhd,会话建立不起来时回退 TCP。需要把两条路径分开做测量或测试时用 `MOLEHILL_DATA_CARRIER=tcp\|mhd` 强制其一 |
 | `[client.services.<name>].carrier` | 什么都不写 —— 理由同上:carrier 在运行时决定,服务自己没有数据面宽度,宽度是 `[client.data].tunnels` |
-| `[client.data.tcp]` | `[client.data].tunnels`:无论跑在哪个 carrier 上,都是一个池、一个宽度 |
+| `[client.data.tcp]` | `[client.data].tunnels`:无论跑在哪个 carrier 上,每种数据加密方式都是一个池、一个宽度 |
 | `[client.data.kcp]` | `[client.data].tunnels` —— 同上 |
 | `[client.data].idle_timeout` | 什么都不写:固定池不会因空闲被回收,没有超时可设 |
 
 ### 迁移到 0.11.2:每条会话一个池
 
-转发客户端现在为整条控制会话只保留一个隧道池,所以描述单服务宽度或池归属开关的键已经移除:
+转发客户端现在为每条控制会话的每种数据加密方式只保留一个隧道池,所以描述单服务宽度或池归属开关的键已经移除:
 
 | 已移除的键 | 改成写 |
 |---|---|
 | `[client.services.<name>].tunnels` | `[client.data].tunnels`:它是会话的总宽度,会话中的所有服务共用它 |
-| `[client.data].shared_pool` | 无需填写:每条会话一个池是唯一形态。它的宽度是 `[client.data].tunnels` |
+| `[client.data].shared_pool` | 无需填写:每条会话的每种数据加密方式一个池是唯一形态。它的宽度是 `[client.data].tunnels` |
 | `[client.services.<name>].nodelay` | 无需填写:所有转发连接都启用 TCP_NODELAY |
 | `[client.services.<name>].udp_workers` | `[client.services.<name>].max_udp_workers`:worker 集合的上限,不是启动时的数量 |
 | `[client.services.<name>].udp_send_queue_size` | 无需填写:队列是内部的,由 CoDel 管理 |
@@ -447,7 +447,7 @@ remote_bind_addr = "0.0.0.0:5202"
 
 **按服务覆盖。** `[client.data]` 存放会话级默认值。服务可以覆盖 `token`、
 `remote_addr`、`retry_backoff_max` 与自己的 `noise` 块;不能覆盖 `tunnels`,
-因为会话中的所有服务共用同一个池。`[client.data].default_addr` 也不能按服务设置——
+因为会话中采用相同数据加密方式的服务共用同一个池。`[client.data].default_addr` 也不能按服务设置——
 数据面端点会跟随该服务自己的服务端(见下)。心跳不是按服务的旋钮:一条
 会话只有一个计时器,由服务端声明的节奏推导(见
 `[client.control].default_heartbeat_timeout`)。

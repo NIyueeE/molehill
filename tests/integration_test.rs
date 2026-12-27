@@ -87,6 +87,15 @@ const SESSION_HEARTBEAT_EXPOSED: &str = "127.0.0.1:2379";
 const TOKEN_SERVER_A_EXPOSED: &str = "127.0.0.1:2392";
 const TOKEN_SERVER_B_EXPOSED: &str = "127.0.0.1:2393";
 
+// Ports for the plain-first per-service-transport scenario
+// (`per_service_transport_plain_first`): control 2355, exposed 2356/2357, in
+// the same free block above the session fixtures. The plain service sorts
+// before the Noise one, so its pool is established first.
+#[cfg(feature = "multiplex")]
+const PER_SERVICE_PLAIN_FIRST_CONTROL: &str = "127.0.0.1:2355";
+const PER_SERVICE_PLAIN_FIRST_ECHO: &str = "127.0.0.1:2356";
+const PER_SERVICE_PLAIN_FIRST_PINGPONG: &str = "127.0.0.1:2357";
+
 #[cfg(feature = "multiplex")]
 static MUX_CONFIG_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -866,10 +875,33 @@ async fn separate_data_plane() -> Result<()> {
     Ok(())
 }
 
-/// Per-service transport: one client with a plain client-wide transport
-/// runs a plain service AND a Noise service (per-service `enable` + own
-/// keys) against one keyed server — the multi-server encryption scenario.
-/// Both services must work side by side and survive a client restart.
+/// Assert that one session's plain and Noise services each own a pool, keyed
+/// by the transport that established it.
+#[cfg(feature = "multiplex")]
+fn assert_data_transport_pools(control: &str) {
+    let prefix = format!("session:{control}:");
+    let mut keys: Vec<String> = molehill_rathole::live_pools()
+        .into_iter()
+        .map(|pool| pool.key)
+        .filter(|key| key.starts_with(&prefix))
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [format!("{prefix}noise"), format!("{prefix}plain")],
+        "one plain and one Noise service of a session must each own a pool keyed\
+         by its transport"
+    );
+}
+
+/// Per-service transport: one client whose data default is Noise runs a Noise
+/// service AND a plain one (per-service `data_enable = false`) against one
+/// keyed server — the mixed-encryption scenario. Both services must work side
+/// by side and survive a client restart.
+///
+/// The two services share one session and one data endpoint, so each must get
+/// a tunnel pool of its own transport: the first service (echo, Noise) must
+/// not decide the encryption of the second.
 #[tokio::test]
 async fn per_service_transport() -> Result<()> {
     if cfg!(not(all(feature = "client", feature = "server"))) {
@@ -901,13 +933,15 @@ async fn per_service_transport() -> Result<()> {
     });
     wait_for_echo(exposed_addrs(Type::Tcp).0, Type::Tcp).await?;
     wait_for_echo(exposed_addrs(Type::Tcp).1, Type::Tcp).await?;
+    #[cfg(feature = "multiplex")]
+    assert_data_transport_pools("127.0.0.1:2349");
 
-    // Plain service and Noise service through the SAME client.
-    info!("echo via plain service");
+    // Noise service and plain service through the SAME client.
+    info!("echo via Noise service");
     echo_hitter(exposed_addrs(Type::Tcp).0, Type::Tcp)
         .await
         .unwrap();
-    info!("pingpong via noise-enabled service");
+    info!("pingpong via plain service");
     pingpong_hitter(exposed_addrs(Type::Tcp).1, Type::Tcp)
         .await
         .unwrap();
@@ -928,16 +962,70 @@ async fn per_service_transport() -> Result<()> {
     });
     settle(1.0).await;
 
-    info!("echo via plain service after restart");
+    info!("echo via Noise service after restart");
     echo_hitter(exposed_addrs(Type::Tcp).0, Type::Tcp)
         .await
         .unwrap();
-    info!("pingpong via noise-enabled service after restart");
+    info!("pingpong via plain service after restart");
     pingpong_hitter(exposed_addrs(Type::Tcp).1, Type::Tcp)
         .await
         .unwrap();
 
     // Shutdown
+    info!("shutdown everything");
+    server_shutdown_tx.send(true)?;
+    client_shutdown_tx.send(true)?;
+    let _ = tokio::join!(server, client);
+
+    Ok(())
+}
+
+/// The same mixed-`data_enable` split in the other startup order: the plain
+/// service sorts first, so it establishes its pool before the Noise service
+/// asks for one. Each service must still get a pool of its own transport.
+#[tokio::test]
+async fn per_service_transport_plain_first() -> Result<()> {
+    if cfg!(not(all(feature = "client", feature = "server"))) {
+        return Ok(());
+    }
+    init();
+
+    spawn_tcp_backends();
+
+    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
+    let (server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
+
+    let client = tokio::spawn(async move {
+        run_molehill_client(
+            "tests/for_tcp/per_service_transport_plain_first.toml",
+            client_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    settle(1.0).await;
+    let server = tokio::spawn(async move {
+        run_molehill_server(
+            "tests/for_tcp/per_service_transport_plain_first.toml",
+            server_shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    wait_for_echo(PER_SERVICE_PLAIN_FIRST_ECHO, Type::Tcp).await?;
+    wait_for_echo(PER_SERVICE_PLAIN_FIRST_PINGPONG, Type::Tcp).await?;
+    #[cfg(feature = "multiplex")]
+    assert_data_transport_pools(PER_SERVICE_PLAIN_FIRST_CONTROL);
+
+    info!("echo via plain service");
+    echo_hitter(PER_SERVICE_PLAIN_FIRST_ECHO, Type::Tcp)
+        .await
+        .unwrap();
+    info!("pingpong via Noise service");
+    pingpong_hitter(PER_SERVICE_PLAIN_FIRST_PINGPONG, Type::Tcp)
+        .await
+        .unwrap();
+
     info!("shutdown everything");
     server_shutdown_tx.send(true)?;
     client_shutdown_tx.send(true)?;

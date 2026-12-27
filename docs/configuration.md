@@ -134,8 +134,8 @@ A typical setup:
 
 ### Migrating to 0.10: removed keys
 
-The tunnel pool is one per session, pinned at the count its configuration
-names — so the keys that described a pool's *initial* size, a
+The tunnel pool is one per session and data transport, pinned at the count its
+configuration names — so the keys that described a pool's *initial* size, a
 per-service pool, or a late-0.8 health check are gone. A config that still carries one does not
 start: the refusal names every key it found and what to write instead. Use
 these replacements:
@@ -181,20 +181,20 @@ there is no shrink clock to configure:
 |---|---|
 | `[client.data].default_carrier` | Nothing: the data plane dials mhd and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
 | `[client.services.<name>].carrier` | Nothing — the same reason: the carrier is chosen at runtime, and a service has no width of its own. The width is `[client.data].tunnels` |
-| `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width, whichever carrier it rides |
+| `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width per data transport, whichever carrier it rides |
 | `[client.data.kcp]` | `[client.data].tunnels` — the same |
 | `[client.data].idle_timeout` | Nothing: a pinned pool is never reaped for idleness, so there is no timeout to set |
 
 ### Migrating to 0.11.2: one pool per session
 
-A forwarding client holds one tunnel pool for its whole control session now, so
-the keys that described a per-service width or a pool-ownership switch are
-gone:
+A forwarding client holds one tunnel pool per data transport of its control
+session now, so the keys that described a per-service width or a pool-ownership
+switch are gone:
 
 | Removed key | Write instead |
 |---|---|
 | `[client.services.<name>].tunnels` | `[client.data].tunnels`: it is the session's total width, and every service of the session draws on it |
-| `[client.data].shared_pool` | Nothing: one pool per session is the only shape. Its width is `[client.data].tunnels` |
+| `[client.data].shared_pool` | Nothing: one pool per session and data transport is the only shape. Its width is `[client.data].tunnels` |
 | `[client.services.<name>].nodelay` | Nothing: every forwarded connection has TCP_NODELAY on |
 | `[client.services.<name>].udp_workers` | `[client.services.<name>].max_udp_workers`: the ceiling on the worker set, not the count it starts with |
 | `[client.services.<name>].udp_send_queue_size` | Nothing: the queue is internal and uses CoDel |
@@ -501,8 +501,9 @@ both planes, so the client-wide `[client.data].default_addr` does not apply to i
 
 **Per-service overrides.** `[client.data]` holds the session-wide defaults.
 A service may override `token`, `remote_addr`, `retry_backoff_max` and its
-`noise` block; it cannot override `tunnels`, because every service of the
-session draws on the same pool. `[client.data].default_addr` cannot be overridden per
+`noise` block; it cannot override `tunnels`, because services of the session
+that speak the same data transport draw on the same pool.
+`[client.data].default_addr` cannot be overridden per
 service either — the data-plane endpoint follows the service's own server
 when it has one (see below). A service's heartbeat is not a per-service knob:
 one session carries one timer, derived from the cadence the server declares

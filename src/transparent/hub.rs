@@ -2665,10 +2665,11 @@ mod tests {
         };
         let mut wait = std::pin::pin!(guard.retired_owned());
         // Parked, because nothing has asked yet.
-        tokio::select! {
-            () = wait.as_mut() => panic!("the wait ended before any ask"),
-            () = tokio::task::yield_now() => {}
-        }
+        let parked = tokio::select! {
+            () = wait.as_mut() => false,
+            () = tokio::task::yield_now() => true,
+        };
+        assert!(parked, "the wait ended before any ask");
         // The ask, made without its notification: the state the waiter has to
         // survive.
         {

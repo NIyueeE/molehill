@@ -398,9 +398,9 @@ pub struct ClientControlConfig {
 
 /// Data-plane defaults (`[client.data]`).
 ///
-/// Every service of one control session shares one tunnel pool; `addr` itself
-/// cannot be overridden per service, but a service with its own `remote_addr`
-/// dials that server's data endpoint instead.
+/// Every service of one control session on the same data transport shares one
+/// tunnel pool; `addr` itself cannot be overridden per service, but a service
+/// with its own `remote_addr` dials that server's data endpoint instead.
 ///
 /// Neither the *shape* of the data plane nor its *carrier* is a key: a
 /// forwarding service always multiplexes ([`ClientServiceConfig::uses_pool`]), a
@@ -850,14 +850,14 @@ const REMOVED_KEYS: &[(&str, &str, &str)] = &[
     (
         "client.services.*.tunnels",
         "v0.11.2",
-        "one control session holds one tunnel pool now: write `[client.data].tunnels` for the \
-         session's total width, and remove this key",
+        "one control session holds one tunnel pool per data transport now: write \
+         `[client.data].tunnels` for the session's total width, and remove this key",
     ),
     (
         "client.data.shared_pool",
         "v0.11.2",
-        "a session always has one tunnel pool now; remove the key (its width is \
-         `[client.data].tunnels`)",
+        "a session always has one tunnel pool per data transport now; remove the key (its \
+         width is `[client.data].tunnels`)",
     ),
     (
         "transparent.claims.*.tunnels",
@@ -2676,9 +2676,10 @@ remote_bind_addr = "0.0.0.0:6080"
         assert!(Config::from_str(&with_noise(config)).is_ok());
     }
 
-    /// One control session holds one tunnel pool: `[client.data].tunnels` is
-    /// its total width, there is no per-service width, and `shared_pool` is
-    /// gone because a session is the only pool key.
+    /// One control session holds one tunnel pool per data transport:
+    /// `[client.data].tunnels` is its total width, there is no per-service
+    /// width, and `shared_pool` is gone because the session and the data
+    /// transport are the only pool key components.
     #[cfg(feature = "multiplex")]
     #[test]
     fn test_data_tunnels_is_one_session_pool() {
@@ -2734,8 +2735,8 @@ remote_bind_addr = "0.0.0.0:6081"
             "the refusal must name the removed key and its replacement: {err}"
         );
 
-        // `shared_pool` is gone the same way: one pool per session is the only
-        // shape.
+        // `shared_pool` is gone the same way: one pool per session and data
+        // transport is the only shape.
         let shared = config.replace(
             "[client.data]\ntunnels = 6",
             "[client.data]\ntunnels = 6\nshared_pool = true",
