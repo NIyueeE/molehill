@@ -232,8 +232,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
 identity = "nas"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # The server's public key, from `molehill --genkey` # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # The server's public key, from `molehill --genkey` # security-scan:allow documentation example key
 
 [client.services.my_nas_ssh]
 server = "edge"

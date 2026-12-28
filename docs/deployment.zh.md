@@ -38,8 +38,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "localhost:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 server = "edge"
@@ -68,8 +67,8 @@ public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # secu
 
 ### Noise(加密传输)
 
-用 `molehill --genkey` 生成密钥对,把服务端公钥写进客户端的
-`[client.servers.<name>.noise]`、服务端私钥写进 `[server.noise]`
+用 `molehill --genkey` 生成密钥对,把服务端公钥写进客户端 profile 的
+`noise.public_key`、服务端私钥写进 `[server.noise]`
 (见[传输层文档](./transport.zh.md)),再把客户端公钥写进
 `[server.clients.<name>]`。这两对密钥就是全部认证——`[server.clients.<name>]`
 条目是一个客户端的身份,上面没有 token:
@@ -85,8 +84,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "localhost:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 server = "edge"
@@ -126,8 +124,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "localhost:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 protocol = "udp"
@@ -171,8 +168,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "localhost:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 server = "edge"
@@ -207,8 +203,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "127.0.0.1:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 server = "edge"
@@ -231,8 +226,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "localhost:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.iperf3-udp]
 protocol = "udp"

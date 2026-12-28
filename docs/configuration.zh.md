@@ -73,9 +73,8 @@ control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343" # 可选;默认等于 control_addr
 identity = "office"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
-data_enable = true              # 该 profile 下服务的默认值
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
+noise.data_enable = true # 该 profile 下服务的默认值
 
 [client.services.ssh]
 server = "edge"
@@ -85,7 +84,7 @@ remote_bind_addr = "0.0.0.0:5202"
 
 - `[client.identities.<name>]` 必须有 `private_key`:一个主机的 Noise 私钥,base64 32 字节。
 - `[client.servers.<name>]` 必须有 `control_addr`、`identity`(引用
-  `[client.identities]` 下的条目)与 `[client.servers.<name>.noise].public_key`(服务端公钥)。
+  `[client.identities]` 下的条目)与 `noise.public_key`(服务端公钥)。
   还可以设 `data_addr`(默认等于 `control_addr`)、`tunnels`(池宽度,默认 4)、
   `retry_backoff_max`、`heartbeat_timeout`、`carrier`(`auto` 保持实测策略;`mhd`
   从数据报载体起步并仍可回退;`tcp` 对该服务端永不拨 `mhd`)与 `noise.data_enable`。
@@ -154,7 +153,7 @@ v1.0 的配置 schema 在 v1.1 中移除:没有 `config_version = 2` 的配置�
 - **客户端**:加上 `config_version = 2`;加一个 `[client.identities.<name>]` 写入你的私钥;
   加一个 `[client.servers.<name>]`,原 `[client.control].default_addr` 写进 `control_addr`,
   写 `identity`,可选的 `data_addr` 取自 `[client.data].default_addr`,`public_key` 取自
-  `[client.noise].public_key` 写进 `[client.servers.<name>.noise].public_key`;每个服务写
+  `[client.noise].public_key` 写进 profile 的 `noise.public_key`;每个服务写
   `server = "<名称>"`。客户端级的 `[client.control]`、`[client.data]` 与 `[client.noise]`
   表以及客户端级的 `[client].default_token` 已移除,服务级的 `remote_addr`、`token`、
   `retry_backoff_max` 与 `noise` 覆盖也已移除——把它们挪到所属的服务端 profile。
@@ -162,7 +161,7 @@ v1.0 的配置 schema 在 v1.1 中移除:没有 `config_version = 2` 的配置�
 - **不存在控制 token。** 控制面没有共享 token:两对 Noise 密钥(客户端的
   `private_key` ↔ 服务端的 `[server.clients.<name>].public_key`,以及服务端的
   `[server.noise].private_key` ↔ 客户端的
-  `[client.servers.<name>.noise].public_key`)就是全部身份,
+  profile `noise.public_key`)就是全部身份,
   `[server.clients.<name>].allow_ports` 就是授权。仍写
   `[client.servers.<name>].token`、`[server.clients.<name>].token` 或
   `previous_token`、`[transparent].default_token` 或
@@ -181,8 +180,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:all
 control_addr = "203.0.113.10:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
 
 [client.services.ssh]
 server = "edge"
@@ -274,9 +272,8 @@ identity = "host" # 必填。该 profile 用作拨号身份的那个 `[client.id
 # heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,作为该会话的致命错误;设为 0 禁用检测
 # carrier = "auto" # 可选。"auto"(默认)保持实测策略,"mhd" 从数据报载体起步并仍可回退,"tcp" 对该服务端永不拨 mhd
 
-[client.servers.edge.noise] # 必填:KK 握手是固定的
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # 必填。服务端公钥,base64 32 字节
-data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # 必填:KK 握手是固定的。服务端公钥,base64 32 字节
+noise.data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
 
 [client.services.service1] # 转发服务,属于 "edge" profile
 protocol = "tcp" # 可选。需要转发的协议。可选值:["tcp", "udp"]。默认:"tcp"。必须自己拥有公网 ip:port 的服务根本不是转发服务:它属于 `[transparent]` 表,那是一种独立的运行模式——见下方「透明(L3)服务」
@@ -423,9 +420,8 @@ control_addr = "server.example.com:2333"
 data_addr = "server.example.com:2343"
 identity = "host"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
-data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
 
 [client.services.echo]
 server = "edge"
@@ -758,9 +754,8 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "server.example.com:2333"
 identity = "host"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
-data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+noise.data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)。默认:true;控制通道恒为 Noise
 
 [client.status]
 bind_addr = "127.0.0.1:9090"   # 建议默认:回环地址
@@ -965,8 +960,8 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 传输层配置——KK 密钥对与 `data_enable`——在[传输层文档](./transport.zh.md)
 中逐步说明:每台主机生成一对密钥,把自己的私钥与对方的公钥写在一起。
 
-- **数据加密**是唯一的传输层开关:服务端 profile 上的 `data_enable`
-  (`[client.servers.<name>.noise]`;转发客户端默认 true,透明客户端默认 false)。
+- **数据加密**是唯一的传输层开关:服务端 profile 上的 `noise.data_enable`
+  (转发客户端默认 true,透明客户端默认 false)。
   控制通道永远是 KK,没有开关。
 - **没有代理。** 拨号器不再有代理实现;仍写代理键的配置会在启动时被拒绝。
 

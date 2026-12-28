@@ -182,8 +182,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 control_addr = "myserver.com:2333" # 服务器的地址，端口必须和 `server.control.bind_addr` 中的端口一致
 identity = "nas"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # 服务端的公钥，来自 `molehill --genkey` # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # 服务端的公钥，来自 `molehill --genkey` # security-scan:allow documentation example key
 
 [client.services.my_nas_ssh]
 server = "edge"

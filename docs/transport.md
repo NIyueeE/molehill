@@ -48,14 +48,14 @@ public_key = "the client's public key"
 [client.identities.host]
 private_key = "the client's private key"
 
-[client.servers.edge.noise]
-public_key = "the server's public key"
+[client.servers.edge]
+noise.public_key = "the server's public key"
 ```
 
 Both keys are required and must decode to 32 bytes, or the daemon refuses to
 start and names the block and the key. On the client the private key lives in
 `[client.identities.<name>]` and the server's public key in the server profile's
-`[client.servers.<name>.noise]`. The same pair also seeds the data plane, so one
+`noise.public_key`. The same pair also seeds the data plane, so one
 keypair per host is the normal deployment.
 
 ### The fixed pattern
@@ -87,9 +87,9 @@ The **data channels** follow `data_enable` on the server profile:
   second encryption. The control channel stays encrypted either way.
 
 ```toml
-[client.servers.edge.noise]
-public_key = "the server's public key"
-data_enable = false # this profile's data channels are plain; the control channel is still KK
+[client.servers.edge]
+noise.public_key = "the server's public key"
+noise.data_enable = false # this profile's data channels are plain; the control channel is still KK
 ```
 
 The server needs no switch: it accepts a plain data channel from a client that
@@ -108,15 +108,13 @@ profile:
 [client.servers.flat]
 control_addr = "example.com:2333"
 identity = "host"
-[client.servers.flat.noise]
-public_key = "example.com's public key"
-data_enable = false # this profile's data channels are plain
+noise.public_key = "example.com's public key"
+noise.data_enable = false # this profile's data channels are plain
 
 [client.servers.region-b]
 control_addr = "region-b.example.com:2333"
 identity = "region-b-host"
-[client.servers.region-b.noise]
-public_key = "region-b's public key"
+noise.public_key = "region-b's public key"
 ```
 
 The pair is the session's identity: services on profiles that name the same

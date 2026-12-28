@@ -42,13 +42,13 @@ public_key = "客户端的公钥"
 [client.identities.host]
 private_key = "客户端的私钥"
 
-[client.servers.edge.noise]
-public_key = "服务端的公钥"
+[client.servers.edge]
+noise.public_key = "服务端的公钥"
 ```
 
 两把密钥都必填,且都必须解码为 32 字节,否则守护进程拒绝启动并点名该块与该键。
 客户端把私钥放在 `[client.identities.<name>]`,把服务端公钥放在服务端 profile 的
-`[client.servers.<name>.noise]`。同一对密钥也用于数据面,所以通常每台主机一对密钥。
+`noise.public_key`。同一对密钥也用于数据面,所以通常每台主机一对密钥。
 
 ### 固定握手
 
@@ -72,9 +72,9 @@ BLAKE2s;仍写这些键的配置会被拒绝,并给出替代写法(或说明没�
   这一跳不再为第二次加密花 CPU。控制通道无论如何都是加密的。
 
 ```toml
-[client.servers.edge.noise]
-public_key = "服务端的公钥"
-data_enable = false # 该 profile 的数据通道走明文;控制通道仍为 KK
+[client.servers.edge]
+noise.public_key = "服务端的公钥"
+noise.data_enable = false # 该 profile 的数据通道走明文;控制通道仍为 KK
 ```
 
 服务端不需要开关:它在同一个监听器上接受选择 `data_enable = false` 的客户端的
@@ -90,15 +90,13 @@ profile。要让某个服务用另一套密钥或开关,就给它另一个 profi
 [client.servers.flat]
 control_addr = "example.com:2333"
 identity = "host"
-[client.servers.flat.noise]
-public_key = "example.com 的公钥"
-data_enable = false # 该 profile 的数据通道走明文
+noise.public_key = "example.com 的公钥"
+noise.data_enable = false # 该 profile 的数据通道走明文
 
 [client.servers.region-b]
 control_addr = "region-b.example.com:2333"
 identity = "region-b-host"
-[client.servers.region-b.noise]
-public_key = "region-b 的公钥"
+noise.public_key = "region-b 的公钥"
 ```
 
 密钥对是会话的身份:指名同一主机身份与同一服务端的 profile 上的服务共用一条

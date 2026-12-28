@@ -75,9 +75,8 @@ control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343" # optional; defaults to control_addr
 identity = "office"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
-data_enable = true              # default for services on this profile
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
+noise.data_enable = true # default for services on this profile
 
 [client.services.ssh]
 server = "edge"
@@ -88,8 +87,8 @@ remote_bind_addr = "0.0.0.0:5202"
 - `[client.identities.<name>]` requires `private_key`: one host Noise private
   key, base64 32 bytes.
 - `[client.servers.<name>]` requires `control_addr`, `identity` (naming an
-  entry under `[client.identities]`) and
-  `[client.servers.<name>.noise].public_key` (the server's key). It may also
+  entry under `[client.identities]`) and `noise.public_key` (the server's
+  key). It may also
   set `data_addr` (defaults to `control_addr`), `tunnels` (pool width, default
   4), `retry_backoff_max`, `heartbeat_timeout`, `carrier` (`auto` keeps the
   measured policy; `mhd` starts on the datagram carrier and still falls back;
@@ -172,8 +171,8 @@ a v1.0 file:
 - For a **client**: add `config_version = 2`; add a `[client.identities.<name>]`
   with your private key; add a `[client.servers.<name>]` carrying the old
   `[client.control].default_addr` (`control_addr`), `identity`, optional
-  `data_addr` from `[client.data].default_addr`, and
-  `[client.servers.<name>.noise].public_key` from `[client.noise].public_key`;
+  `data_addr` from `[client.data].default_addr`, and the profile's
+  `noise.public_key` from `[client.noise].public_key`;
   give every service `server = "<name>"`. The client-wide `[client.control]`,
   `[client.data]` and `[client.noise]` tables and the client-wide
   `[client].default_token` are gone, as are the service-level `remote_addr`,
@@ -183,8 +182,8 @@ a v1.0 file:
 - **No control token exists.** The control plane has no shared token: the two
   Noise key pairs (the client's `private_key` ↔ the server's
   `[server.clients.<name>].public_key`, and the server's
-  `[server.noise].private_key` ↔ the client's
-  `[client.servers.<name>.noise].public_key`) are the whole identity, and
+  `[server.noise].private_key` ↔ the client profile's `noise.public_key`) are
+  the whole identity, and
   `[server.clients.<name>].allow_ports` is the authorization. A file that
   writes `[client.servers.<name>].token`,
   `[server.clients.<name>].token` or `previous_token`,
@@ -204,8 +203,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:all
 control_addr = "203.0.113.10:2333"
 identity = "home"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
 
 [client.services.ssh]
 server = "edge"
@@ -302,9 +300,8 @@ identity = "host" # Necessary. The `[client.identities.<name>]` entry this profi
 # heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session; 0 disables the check
 # carrier = "auto" # Optional. "auto" (default) keeps the measured policy, "mhd" starts on the datagram carrier and still falls back, "tcp" never dials mhd for this server
 
-[client.servers.edge.noise] # Necessary: the KK handshake is fixed
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes
-data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary: the KK handshake is fixed. The server public key, base64 32 bytes
+noise.data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.services.service1] # A forwarding service, on the "edge" profile
 protocol = "tcp" # Optional. The protocol that needs forwarding. Possible values: ["tcp", "udp"]. Default: "tcp". A service that must own its public ip:port instead is not a forwarding service at all: it belongs to a `[transparent]` block, which is its own run mode — see "Transparent (L3) services" below
@@ -481,9 +478,8 @@ control_addr = "server.example.com:2333"
 data_addr = "server.example.com:2343"
 identity = "host"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
-data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
+noise.data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.services.echo]
 server = "edge"
@@ -863,9 +859,8 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # Necessary. The cl
 control_addr = "server.example.com:2333"
 identity = "host"
 
-[client.servers.edge.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
-data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
+noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
+noise.data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.status]
 bind_addr = "127.0.0.1:9090"   # default suggestion: the loopback
@@ -1064,8 +1059,8 @@ Transport setup — the KK keypairs and `data_enable` — is documented step by
 step in [Transport](./transport.md): generate one keypair per host and write
 the peer's public key beside your private key.
 
-- **Data encryption** is the only transport switch: `data_enable` on the server
-  profile (`[client.servers.<name>.noise]`; default true for a forwarding
+- **Data encryption** is the only transport switch: `noise.data_enable` on the
+  server profile (default true for a forwarding
   client, false for a transparent one). The control channel is always KK and
   has no switch.
 - **No proxy.** The dialer has no proxy implementation; a config that still
