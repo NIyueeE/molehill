@@ -1010,7 +1010,8 @@ TCP keepalive is also enabled by default on these sockets (20s idle time, 8s pro
 ## Status API
 
 An optional, read-only view of what a running **client** is carrying: its
-services, their tunnel pools with per-tunnel bytes and mhd ARQ health, and a
+profiles, services, sessions (with their connection and failure state), their
+tunnel pools with per-tunnel bytes and mhd ARQ health, and a
 transparent client's claims and lanes. JSON over one HTTP endpoint. The
 frontend is a separate program, following the split used by mihomo's
 external-controller: point a panel or a script at the endpoint. This daemon
@@ -1039,25 +1040,52 @@ local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
 ```
 
-**The answer has three layers.** Top-level metadata identifies the contract and
-process: `schema_version` (bump on an incompatible shape), `version`, `commit`,
-`protocol_version` and `uptime_s`. `summary` counts services, claims, pools and
-sessions. `sessions` lists every control session (`id`, `endpoint`,
-`connected`, `services`, `pools`) whether or not it answered this request; a
+**The answer is layered.** Top-level metadata identifies the contract and
+process: `schema_version` (bump on an incompatible shape; additive fields leave
+it alone), `version`, `commit`, `protocol_version` and `uptime_s`. `summary`
+counts services, claims, pools and sessions.
+
+**Profiles.** `profiles[]` lists every server profile the client runs on — each
+configured `[client.servers.<name>]` entry, including disabled and unused
+ones, or for a transparent client one lowered profile per claim — with `name`,
+`enabled`, `identity` (the `[client.identities.<name>]` it dials with),
+`control_addr`, resolved `data_addr`, `carrier` (`auto`, `mhd` or `tcp`: the
+configured preference, never what a live tunnel happens to use), `tunnels`
+(resolved pool width; `null` on a build without `multiplex`; an L3 claim's
+traffic uses its lane budget, not this field), `data_enable`, and `session_id`
+(the live session carrying the profile's enabled services, or `null`). A
+disabled profile, or one with no enabled service, has `session_id: null`.
+
+**Sessions.** `sessions[]` lists every control session (`id`, `endpoint`,
+`profiles`, `connected`, `state`, `failures`, optional `last_error` and
+`retry_in_ms`, `services`, `pools`) whether or not it answered this request; a
 session added by hot reload is visible, and two sessions on one endpoint are
-two entries. A session that does not answer inside the shared 100 ms budget is
-`connected: false` while the rest of the report is still returned — the wait is
-bounded once for all sessions, not once per session.
+two entries. `profiles` names the configured profiles whose enabled services
+use that session (several when profiles share one). `connected` says whether
+the session answered this request's snapshot inside the shared 100 ms budget.
+`state` is what the session's own reconnect loop last knew: `connecting`
+(resolving, dialing or handshaking), `connected`, `backoff` (waiting to retry)
+or `failed` (a fatal protocol or heartbeat error ended the task and needs a
+human). `failures` counts consecutive failed attempts in the
+current outage, `last_error` is the last failure sentence while it lasts, and
+`retry_in_ms` is present in `backoff`. A busy session can therefore read
+`connected: false` with `state: "connected"` if it missed the 100 ms probe; a
+reconnecting one reads `state: "backoff"` with the reason; a fresh one reads
+`state: "connecting"`.
 
 **Services.** `services[].configured` is the resolved shape: `kind`, `enabled`
-(`false` when the service itself or its server profile is disabled, and then
-the actual state is `disabled`), `profile` (the `[client.servers.<name>]` name
-it uses), `session` (the server endpoint it dials), `data_transport`
-(`noise` or `plain`), `remote_addr` and `local_addr` (omitted for a transparent
-claim). `services[].actual.state` is `active`, `registering`, `rejected`,
-`disabled` or `disconnected` when no session answered; a rejected service also
-carries the server's `error` sentence. Additions and removals at runtime follow
-hot reloads.
+(effective: `false` when the service itself or its server profile is disabled,
+and then the actual state is `disabled`), `profile_enabled` (the profile's own
+switch; with `enabled` this tells which layer turned it off), `profile` (the
+`[client.servers.<name>]` name it uses), `session` (the server endpoint it
+dials), `session_id` (the `sessions[].id` carrying the profile's enabled
+services, or `null`), `data_transport` (`noise` or `plain`), `remote_addr` and
+`local_addr` (omitted for a transparent claim). `services[].actual.state` is
+`active`, `registering`, `rejected`, `disabled` or `disconnected` when no
+session answered; a rejected service also carries the server's `error`
+sentence, while a `disconnected` service is where an unreachable session shows
+up: read its session's `state` and `last_error`. Additions and removals at
+runtime follow hot reloads.
 
 **Pools.** `pools[].configured.size` is the width asked for; `actual.size` is
 what is live (up to two over the configured width while a carrier mix holds
@@ -1086,18 +1114,21 @@ still present.
     "pools": { "live": 1, "tunnels_configured": 4, "tunnels_live": 4, "streams": 2 },
     "sessions": { "configured": 1, "connected": 1 }
   },
+  "profiles": [
+    { "name": "edge", "enabled": true, "identity": "host", "control_addr": "server.example.com:2333", "data_addr": "server.example.com:2333", "carrier": "auto", "tunnels": 4, "data_enable": true, "session_id": 0 }
+  ],
   "sessions": [
-    { "id": 0, "endpoint": "server.example.com:2333", "connected": true, "services": 1, "pools": 1 }
+    { "id": 0, "endpoint": "server.example.com:2333", "profiles": ["edge"], "connected": true, "state": "connected", "failures": 0, "services": 1, "pools": 1 }
   ],
   "services": [
     {
       "name": "db",
-      "configured": { "kind": "tcp", "enabled": true, "profile": "edge", "session": "server.example.com:2333", "data_transport": "noise", "remote_addr": "127.0.0.1:8080", "local_addr": "127.0.0.1:8081" },
+      "configured": { "kind": "tcp", "enabled": true, "profile_enabled": true, "profile": "edge", "session": "server.example.com:2333", "session_id": 0, "data_transport": "noise", "remote_addr": "127.0.0.1:8080", "local_addr": "127.0.0.1:8081" },
       "actual": { "state": "disconnected" }
     },
     {
       "name": "web",
-      "configured": { "kind": "transparent", "enabled": true, "profile": "edge", "session": "server.example.com:2333", "data_transport": "noise", "remote_addr": "10.99.0.1:8443" },
+      "configured": { "kind": "transparent", "enabled": true, "profile_enabled": true, "profile": "edge", "session": "server.example.com:2333", "session_id": 0, "data_transport": "noise", "remote_addr": "10.99.0.1:8443" },
       "actual": { "state": "active" }
     }
   ],

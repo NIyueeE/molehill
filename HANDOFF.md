@@ -34,14 +34,18 @@
 > The docs alignment pass found and fixed two configuration bugs: a transparent
 > claim's `remote_addr` now routes its data plane too, and a profile pinned to
 > `carrier = "tcp"` keeps the class policy from dialing mhd spares.
+> The `/status` ops view now lists every configured profile, joins
+> profiles/sessions/services by `session_id`, and reports each session's
+> `state`/`last_error`/`failures`/`retry_in_ms`; it remains client-only and
+> pull-only.
 > `[Unreleased]` in `CHANGELOG.md` records the work; a single-owner mhd actor
 > was re-evaluated and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F
-> — plus the `/status` diagnostic gaps and the bench-only Pillow alert recorded
-> in Open threads. `just tag-check` reports `refs/tags/v1.0.0` as existing:
-> that is the post-release state, not a failure.
+> — plus the `/status` client-only/pull-only limit and the bench-only Pillow
+> alert recorded in Open threads. `just tag-check` reports `refs/tags/v1.0.0`
+> as existing: that is the post-release state, not a failure.
 >
 > Acceptance and the carrier trade are §4 C's record and
 > [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
@@ -65,7 +69,7 @@
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 has the v1.1 tree's evidence and §4.565 the v1.0.0 release's |
-| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads list the remaining experiments, the `/status` diagnostic gaps and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs: a transparent claim's data plane now follows its `remote_addr`, and a `carrier = "tcp"` profile no longer lets the class policy dial mhd spares. `[Unreleased]` records the v1.1 work |
+| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state. `[Unreleased]` records the v1.1 work |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -257,7 +261,7 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Seven experiments are open, plus a `/status` diagnostic gap and one external
+Seven experiments are open, plus a `/status` scope limit and one external
 dependency alert. Each experiment is the next step for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
@@ -290,17 +294,15 @@ dependency alert. Each experiment is the next step for whoever takes it on.
   optional plotting extra. The upstream fix is merged for the 13.1.0 milestone
   (release issue due 2027-01-02), but as of 2026-12-28 PyPI's latest is 13.0.0,
   so there is no update to take. Product binaries do not ship Pillow.
-- **The `/status` view is enough for inventory and traffic, not for diagnosing a
-  failure.** It lists configured services with profile, endpoint and enabled
-  state, live sessions with connected/counts, and pools with carrier, tunnels
-  and bytes; but a session reports only `connected: false` (no transport error,
-  reconnect state or last attempt), and a service carries the endpoint string
-  rather than a session id, so multi-identity sessions on one endpoint cannot be
-  joined precisely. `configured.enabled` merges the service's own switch with
-  its profile's, and a carrier preference is only inferable from live pools. No
-  schema change was made; a follow-up would need `sessions[].profile` (or a
-  session id on the service), a profile list, per-session state/last error and a
-  separate profile-enabled reason.
+- **`/status` now maps profiles, sessions and services and explains failing
+  sessions, but remains client-only and pull-only.** `profiles[]` lists every
+  configured profile with its enabled/identity/endpoints/carrier/tunnels and
+  live `session_id`; `sessions[]` names its profiles and reports `state`
+  (`connecting`/`connected`/`backoff`/`failed`), `failures`, `last_error` and
+  `retry_in_ms`; configured services add `profile_enabled` and `session_id`.
+  There is still no server-side status endpoint and no history or Prometheus
+  surface: a panel polls this client, and an N-server deployment still needs
+  each server's logs for its half of the state.
 - **The scheduler gaps** are §4 B, C and F: a move needs volume and duration, so
   a slow-and-small cell never triggers one; there is no continuous path-quality
   estimate (two rules ship off, each refuted by its own A/B); and the pool's width
@@ -453,7 +455,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just check` | **green** on this tree, 2026-12-28 — the whole chain: 502 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
+| `just check` | **green** on this tree, 2026-12-28 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-28 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
 | v1.1.0 release gates | not yet run on this tree: the sweep (the method hash changed; see §1 bench tree), `just interop`, and `just tag-check`. The v1.0.0 record and its gate evidence are §3 and §4.565 |
 

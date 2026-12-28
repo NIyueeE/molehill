@@ -55,6 +55,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error`, plus bounded concurrent session queries and `Cache-Control:
   no-store` / `X-Content-Type-Options: nosniff` headers.
 
+- **`/status` maps profiles and sessions and explains failing sessions.**
+  Additive to `schema_version` 1: `profiles[]` lists every configured server
+  profile (enabled, identity, endpoints, carrier preference, configured
+  `tunnels`, data encryption and the live `session_id`); `sessions[]` names
+  the profiles using it and carries `state` (`connecting`/`connected`/
+  `backoff`/`failed`), `failures`, `last_error` and `retry_in_ms`; service
+  configuration adds `profile_enabled` and `session_id`. A reconnecting
+  session now says why it is down even though it cannot answer the snapshot,
+  and a disabled profile/service shows which layer switched it off.
+
 ### Changed
 
 - **The carrier-move bulk check is event-driven, not polled.** Every forwarded

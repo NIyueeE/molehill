@@ -32,7 +32,9 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -71,7 +73,11 @@ const ASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 pub(crate) struct ConfiguredService {
     pub(crate) name: String,
     pub(crate) kind: &'static str,
+    /// Effective switch: the service's own `enabled` and its profile's.
     pub(crate) enabled: bool,
+    /// The server profile's own `enabled` switch, so a reader can tell which
+    /// layer turned an effective-disabled service off.
+    pub(crate) profile_enabled: bool,
     /// The server profile this service names.
     pub(crate) profile: String,
     /// The server endpoint this service's control session dials.
@@ -83,6 +89,23 @@ pub(crate) struct ConfiguredService {
     /// Configured lanes for a transparent claim; `None` for a forwarding
     /// service.
     pub(crate) lanes: Option<u16>,
+}
+
+/// One configured server profile, including profiles that are disabled or
+/// have no enabled service and therefore no live session.
+#[derive(Clone)]
+pub(crate) struct ConfiguredProfile {
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) identity: String,
+    pub(crate) control_addr: String,
+    pub(crate) data_addr: String,
+    /// `"auto"`, `"mhd"` or `"tcp"`: the configured preference, never the
+    /// carrier a live tunnel happens to use.
+    pub(crate) carrier: &'static str,
+    /// Configured pool width; `None` on a build without `multiplex`.
+    pub(crate) tunnels: Option<u16>,
+    pub(crate) data_enable: bool,
 }
 
 /// The configuration's name for a service kind, used by both the configured
@@ -135,12 +158,17 @@ pub(crate) struct ClaimSnapshot {
 #[derive(Serialize)]
 struct ServiceConfigured {
     kind: &'static str,
-    /// Configured but disabled services are listed and never started.
+    /// Effective switch: the service's own `enabled` and its profile's.
     enabled: bool,
+    /// The server profile's own `enabled` switch.
+    profile_enabled: bool,
     /// The server profile this service names.
     profile: String,
     /// The server endpoint the service's session dials.
     session: String,
+    /// Stable id of the session currently carrying the profile, when one is
+    /// live; the join key into `sessions[].id`.
+    session_id: Option<u64>,
     /// `noise` or `plain`.
     data_transport: &'static str,
     remote_addr: String,
@@ -274,11 +302,44 @@ struct SessionReport {
     /// Stable per process, so a panel can follow a session across requests.
     id: u64,
     endpoint: String,
+    /// Profiles whose enabled services use this session; several when
+    /// profiles share one control session.
+    profiles: Vec<String>,
     /// Whether the session answered this request's snapshot.
     connected: bool,
+    /// The session task's own connection state: `connecting`, `connected`,
+    /// `backoff` or `failed`.
+    state: &'static str,
+    /// Consecutive failed attempts in the current outage; zero after a
+    /// successful handshake.
+    failures: u32,
+    /// The last attempt's failure while the outage lasts; cleared on a
+    /// successful handshake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    /// Time left before the next attempt while in `backoff`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_in_ms: Option<u64>,
     /// Services and pools the session reported; zero when it did not answer.
     services: usize,
     pools: usize,
+}
+
+/// One configured server profile, with the live session carrying it when one
+/// exists.
+#[derive(Serialize)]
+struct ProfileReport {
+    name: String,
+    enabled: bool,
+    identity: String,
+    control_addr: String,
+    data_addr: String,
+    carrier: &'static str,
+    /// Configured pool width; `null` on a build without `multiplex`.
+    tunnels: Option<u16>,
+    data_enable: bool,
+    /// The live session carrying this profile's enabled services, if any.
+    session_id: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -317,6 +378,10 @@ struct StatusReport {
     /// Seconds since this process started.
     uptime_s: u64,
     summary: Summary,
+    /// Every configured server profile, including disabled and unused ones.
+    /// Profiles come before sessions so a reader can resolve every profile
+    /// name and session id in one pass.
+    profiles: Vec<ProfileReport>,
     /// Every control session the client owns, whether or not it answered.
     sessions: Vec<SessionReport>,
     /// Every configured service, plus any service a session reports.
@@ -343,6 +408,149 @@ pub(crate) enum SessionAsk {
     Snapshot(oneshot::Sender<SessionView>),
 }
 
+/// What the session task itself last knew about its connection.
+///
+/// This is deliberately separate from `connected` in the report: `connected`
+/// says whether the session answered this status request's snapshot within
+/// the shared budget, while this state is written by the session's own
+/// reconnect loop and is readable even while that loop is between attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionState {
+    /// Resolving, dialing or handshaking.
+    Connecting,
+    /// Handshake complete; the session is serving.
+    Connected,
+    /// A retryable failure happened and the session is waiting to retry.
+    Backoff,
+    /// A fatal error (an unanswered hello, a protocol dialect mismatch, or a
+    /// heartbeat timeout the server's declared cadence cannot satisfy) ended
+    /// the session task; a human must act.
+    Failed,
+}
+
+impl SessionState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Backoff => "backoff",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HealthState {
+    state: SessionState,
+    last_error: Option<String>,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionHealthSnapshot {
+    pub(crate) state: &'static str,
+    pub(crate) last_error: Option<String>,
+    pub(crate) failures: u32,
+    pub(crate) retry_in_ms: Option<u64>,
+}
+
+/// The shared, lock-brief session health a session task writes and the status
+/// listener reads without asking the session itself.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionHealth {
+    inner: Arc<Mutex<HealthState>>,
+}
+
+impl Default for SessionHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionHealth {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HealthState {
+                state: SessionState::Connecting,
+                last_error: None,
+                failures: 0,
+                retry_at: None,
+            })),
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut HealthState)) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut state);
+    }
+
+    /// A new attempt is in progress. The last error and failure count stay
+    /// visible so a reader can see what the retry is about.
+    pub(crate) fn attempting(&self) {
+        self.update(|state| {
+            state.state = SessionState::Connecting;
+            state.retry_at = None;
+        });
+    }
+
+    /// Handshake complete: clear the current outage's error and count.
+    pub(crate) fn connected(&self) {
+        self.update(|state| {
+            *state = HealthState {
+                state: SessionState::Connected,
+                last_error: None,
+                failures: 0,
+                retry_at: None,
+            };
+        });
+    }
+
+    /// A retryable failure: record what failed and when the next attempt is
+    /// due.
+    pub(crate) fn backoff(&self, error: String, failures: u32, retry_at: Instant) {
+        self.update(|state| {
+            state.state = SessionState::Backoff;
+            state.last_error = Some(error);
+            state.failures = failures;
+            state.retry_at = Some(retry_at);
+        });
+    }
+
+    /// A fatal error: the session task stopped and will not retry.
+    pub(crate) fn failed(&self, error: String, failures: u32) {
+        self.update(|state| {
+            state.state = SessionState::Failed;
+            state.last_error = Some(error);
+            state.failures = failures;
+            state.retry_at = None;
+        });
+    }
+
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> SessionHealthSnapshot {
+        let now = Instant::now();
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retry_in_ms = state.retry_at.map(|at| {
+            let millis = at.saturating_duration_since(now).as_millis();
+            u64::try_from(millis).unwrap_or(u64::MAX)
+        });
+        SessionHealthSnapshot {
+            state: state.state.as_str(),
+            last_error: state.last_error.clone(),
+            failures: state.failures,
+            retry_in_ms,
+        }
+    }
+}
+
 /// One live session as the status listener can reach it.
 ///
 /// The listener receives a watch of these, so sessions added by hot reload are
@@ -351,7 +559,10 @@ pub(crate) enum SessionAsk {
 pub(crate) struct StatusSession {
     pub(crate) id: u64,
     pub(crate) endpoint: String,
+    /// Profiles of the enabled services this session currently carries.
+    pub(crate) profiles: Vec<String>,
     pub(crate) ask: mpsc::UnboundedSender<SessionAsk>,
+    pub(crate) health: SessionHealth,
 }
 
 /// One session's answer: its services, and its transparent claims.
@@ -378,6 +589,7 @@ pub async fn run(
     mut shutdown_rx: tokio::sync::broadcast::Receiver<bool>,
     sessions: tokio::sync::watch::Receiver<Vec<StatusSession>>,
     configured: tokio::sync::watch::Receiver<Vec<ConfiguredService>>,
+    profiles: tokio::sync::watch::Receiver<Vec<ConfiguredProfile>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&config.bind_addr)
         .await
@@ -399,8 +611,9 @@ pub async fn run(
                 let token = token.clone();
                 let sessions = sessions.clone();
                 let configured = configured.clone();
+                let profiles = profiles.clone();
                 tokio::spawn(async move {
-                    serve(stream, &token, &sessions, &configured).await;
+                    serve(stream, &token, &sessions, &configured, &profiles).await;
                 });
             }
             _ = shutdown_rx.recv() => {
@@ -421,6 +634,7 @@ async fn serve(
     token: &str,
     sessions: &tokio::sync::watch::Receiver<Vec<StatusSession>>,
     configured: &tokio::sync::watch::Receiver<Vec<ConfiguredService>>,
+    profiles: &tokio::sync::watch::Receiver<Vec<ConfiguredProfile>>,
 ) {
     let _ = tokio::time::timeout(REQUEST_BUDGET, async {
         // The request line plus its headers: a status request is small, and
@@ -490,7 +704,8 @@ async fn serve(
         // snapshot is the next request's business.
         let configured = configured.borrow().clone();
         let sessions = sessions.borrow().clone();
-        match report(&sessions, &configured).await {
+        let profiles = profiles.borrow().clone();
+        match report(&sessions, &configured, &profiles).await {
             Ok(body) => answer(&mut stream, 200, &body).await,
             Err(e) => {
                 debug!("status API report failed: {e}");
@@ -509,7 +724,11 @@ async fn serve(
 /// list fills the gap with `disconnected`, the pools are a process registry
 /// that answers regardless, and a service whose session is between
 /// connections is a real state an operator needs to see, not an error.
-async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) -> Result<String> {
+async fn report(
+    sessions: &[StatusSession],
+    configured: &[ConfiguredService],
+    profiles: &[ConfiguredProfile],
+) -> Result<String> {
     let mut observed_services: Vec<ServiceSnapshot> = Vec::new();
     let mut observed_claims: Vec<ClaimSnapshot> = Vec::new();
     let mut answered_pools: HashSet<String> = HashSet::new();
@@ -517,12 +736,20 @@ async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) ->
     // `ASK_BUDGET` in total, not one per session.
     let mut session_reports: Vec<SessionReport> = sessions
         .iter()
-        .map(|session| SessionReport {
-            id: session.id,
-            endpoint: session.endpoint.clone(),
-            connected: false,
-            services: 0,
-            pools: 0,
+        .map(|session| {
+            let health = session.health.snapshot();
+            SessionReport {
+                id: session.id,
+                endpoint: session.endpoint.clone(),
+                profiles: session.profiles.clone(),
+                connected: false,
+                state: health.state,
+                failures: health.failures,
+                last_error: health.last_error,
+                retry_in_ms: health.retry_in_ms,
+                services: 0,
+                pools: 0,
+            }
         })
         .collect();
     let deadline = tokio::time::Instant::now() + ASK_BUDGET;
@@ -547,8 +774,17 @@ async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) ->
         observed_claims.extend(view.claims);
     }
 
+    let mut session_by_profile: HashMap<String, u64> = HashMap::new();
+    for session in &session_reports {
+        for profile in &session.profiles {
+            session_by_profile
+                .entry(profile.clone())
+                .or_insert(session.id);
+        }
+    }
     let pools = pool_reports(&answered_pools);
-    let services = service_reports(configured, &observed_services);
+    let services = service_reports(configured, &observed_services, &session_by_profile);
+    let profiles = profile_reports(profiles, &session_by_profile);
     let claims = claim_reports(configured, &services, &observed_claims);
     let summary = summarize(&services, &claims, &pools, &session_reports);
     let answer = StatusReport {
@@ -558,6 +794,7 @@ async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) ->
         protocol_version: crate::protocol::CURRENT_PROTO_VERSION.to_string(),
         uptime_s: crate::uptime_seconds(),
         summary,
+        profiles,
         sessions: session_reports,
         services,
         pools,
@@ -573,6 +810,7 @@ async fn report(sessions: &[StatusSession], configured: &[ConfiguredService]) ->
 fn service_reports(
     configured: &[ConfiguredService],
     observed: &[ServiceSnapshot],
+    session_by_profile: &HashMap<String, u64>,
 ) -> Vec<ServiceReport> {
     let mut reports = Vec::with_capacity(configured.len() + observed.len());
     for service in configured {
@@ -589,8 +827,10 @@ fn service_reports(
             configured: ServiceConfigured {
                 kind: service.kind,
                 enabled: service.enabled,
+                profile_enabled: service.profile_enabled,
                 profile: service.profile.clone(),
                 session: service.session.clone(),
+                session_id: session_by_profile.get(&service.profile).copied(),
                 data_transport: service.data_transport,
                 remote_addr: service.remote_addr.clone(),
                 local_addr: (service.kind != "transparent").then(|| service.local_addr.clone()),
@@ -613,8 +853,10 @@ fn service_reports(
             configured: ServiceConfigured {
                 kind: snapshot.kind,
                 enabled: true,
+                profile_enabled: true,
                 profile: snapshot.profile.clone(),
                 session: snapshot.session.clone(),
+                session_id: session_by_profile.get(&snapshot.profile).copied(),
                 data_transport: snapshot.data_transport,
                 remote_addr: snapshot.remote_addr.clone(),
                 local_addr: (snapshot.kind != "transparent").then(|| snapshot.local_addr.clone()),
@@ -625,6 +867,32 @@ fn service_reports(
             },
         });
     }
+    reports.sort_by(|a, b| a.name.cmp(&b.name));
+    reports
+}
+
+/// Resolve the configured profiles against the sessions that are actually
+/// carrying them. A profile with no enabled service (or one whose session has
+/// not been created) has `session_id: null`; that is the state a disabled
+/// profile is in.
+fn profile_reports(
+    profiles: &[ConfiguredProfile],
+    session_by_profile: &HashMap<String, u64>,
+) -> Vec<ProfileReport> {
+    let mut reports: Vec<ProfileReport> = profiles
+        .iter()
+        .map(|profile| ProfileReport {
+            name: profile.name.clone(),
+            enabled: profile.enabled,
+            identity: profile.identity.clone(),
+            control_addr: profile.control_addr.clone(),
+            data_addr: profile.data_addr.clone(),
+            carrier: profile.carrier,
+            tunnels: profile.tunnels,
+            data_enable: profile.data_enable,
+            session_id: session_by_profile.get(&profile.name).copied(),
+        })
+        .collect();
     reports.sort_by(|a, b| a.name.cmp(&b.name));
     reports
 }
@@ -878,6 +1146,7 @@ mod tests {
             name: name.to_owned(),
             kind,
             enabled: true,
+            profile_enabled: true,
             profile: "default".to_owned(),
             session: "server:2333".to_owned(),
             data_transport: "noise",
@@ -901,6 +1170,108 @@ mod tests {
         }
     }
 
+    /// The health a reconnecting session writes is readable without asking the
+    /// session itself, and the error/failures survive an attempt while the
+    /// retry countdown is only present in backoff.
+    #[test]
+    fn a_session_health_records_the_current_outage() {
+        let health = SessionHealth::new();
+        let initial = health.snapshot();
+        assert_eq!(initial.state, "connecting");
+        assert_eq!(initial.failures, 0);
+        assert!(initial.last_error.is_none());
+        assert!(initial.retry_in_ms.is_none());
+
+        health.backoff(
+            "Failed to connect to eu:2333".to_owned(),
+            3,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        let backoff = health.snapshot();
+        assert_eq!(backoff.state, "backoff");
+        assert_eq!(backoff.failures, 3);
+        assert_eq!(
+            backoff.last_error.as_deref(),
+            Some("Failed to connect to eu:2333")
+        );
+        assert!(backoff.retry_in_ms.is_some());
+
+        health.attempting();
+        let retrying = health.snapshot();
+        assert_eq!(retrying.state, "connecting");
+        assert!(
+            retrying.last_error.is_some(),
+            "the last error stays visible while the retry runs"
+        );
+        assert!(retrying.retry_in_ms.is_none());
+
+        health.connected();
+        let connected = health.snapshot();
+        assert_eq!(connected.state, "connected");
+        assert_eq!(connected.failures, 0);
+        assert!(connected.last_error.is_none());
+        assert!(connected.retry_in_ms.is_none());
+
+        health.failed("Protocol version mismatched".to_owned(), 1);
+        let failed = health.snapshot();
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.failures, 1);
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("Protocol version mismatched")
+        );
+        assert!(failed.retry_in_ms.is_none());
+    }
+
+    #[test]
+    fn profiles_and_services_join_on_the_session_id() {
+        let profiles = vec![
+            ConfiguredProfile {
+                name: "down".to_owned(),
+                enabled: true,
+                identity: "host".to_owned(),
+                control_addr: "127.0.0.1:2394".to_owned(),
+                data_addr: "127.0.0.1:2394".to_owned(),
+                carrier: "mhd",
+                tunnels: Some(4),
+                data_enable: true,
+            },
+            ConfiguredProfile {
+                name: "off".to_owned(),
+                enabled: false,
+                identity: "host".to_owned(),
+                control_addr: "127.0.0.1:2397".to_owned(),
+                data_addr: "127.0.0.1:2397".to_owned(),
+                carrier: "tcp",
+                tunnels: Some(6),
+                data_enable: false,
+            },
+        ];
+        let mut session_by_profile = HashMap::new();
+        session_by_profile.insert("down".to_owned(), 7_u64);
+        let reports = profile_reports(&profiles, &session_by_profile);
+        assert_eq!(reports[0].name, "down");
+        assert_eq!(reports[0].carrier, "mhd");
+        assert_eq!(reports[0].session_id, Some(7));
+        assert_eq!(reports[1].name, "off");
+        assert!(!reports[1].enabled);
+        assert_eq!(reports[1].carrier, "tcp");
+        assert_eq!(reports[1].session_id, None);
+
+        let mut echo = configured("echo", "tcp", None);
+        echo.profile = "down".to_owned();
+        let mut off = configured("off-service", "tcp", None);
+        off.profile = "off".to_owned();
+        off.enabled = false;
+        off.profile_enabled = false;
+        let services = service_reports(&[echo, off], &[], &session_by_profile);
+        assert_eq!(services[0].configured.session_id, Some(7));
+        assert!(services[0].configured.profile_enabled);
+        assert_eq!(services[1].configured.session_id, None);
+        assert!(!services[1].configured.profile_enabled);
+        assert_eq!(services[1].actual.state, "disabled");
+    }
+
     #[test]
     fn a_configured_service_no_session_answers_for_is_disconnected() {
         let configured = vec![
@@ -908,7 +1279,7 @@ mod tests {
             configured("web", "tcp", None),
         ];
         let observed = vec![snapshot("web", "active")];
-        let reports = service_reports(&configured, &observed);
+        let reports = service_reports(&configured, &observed, &HashMap::new());
         assert_eq!(reports.len(), 2);
         assert_eq!(reports[0].name, "db");
         assert_eq!(reports[0].actual.state, "disconnected");
@@ -920,8 +1291,12 @@ mod tests {
     fn a_disabled_service_is_listed_as_disabled() {
         let mut service = configured("off", "tcp", None);
         service.enabled = false;
-        let reports = service_reports(&[service], &[]);
+        let reports = service_reports(&[service], &[], &HashMap::new());
         assert!(!reports[0].configured.enabled);
+        assert!(
+            reports[0].configured.profile_enabled,
+            "the service's own switch is the one that is off"
+        );
         assert_eq!(reports[0].actual.state, "disabled");
     }
 
@@ -939,7 +1314,7 @@ mod tests {
             state: "active",
             error: None,
         };
-        let services = service_reports(&configured, &[observed_service]);
+        let services = service_reports(&configured, &[observed_service], &HashMap::new());
         assert!(
             services[0].configured.local_addr.is_none(),
             "a claim has no local backend to state"
@@ -975,8 +1350,10 @@ mod tests {
                 configured: ServiceConfigured {
                     kind: "tcp",
                     enabled: true,
+                    profile_enabled: true,
                     profile: "default".to_owned(),
                     session: "server:2333".to_owned(),
+                    session_id: Some(0),
                     data_transport: "noise",
                     remote_addr: "up:8443".to_owned(),
                     local_addr: Some("up:8443".to_owned()),
@@ -991,8 +1368,10 @@ mod tests {
                 configured: ServiceConfigured {
                     kind: "tcp",
                     enabled: true,
+                    profile_enabled: true,
                     profile: "default".to_owned(),
                     session: "server:2333".to_owned(),
+                    session_id: Some(0),
                     data_transport: "noise",
                     remote_addr: "down:8443".to_owned(),
                     local_addr: Some("down:8443".to_owned()),
@@ -1034,7 +1413,12 @@ mod tests {
         let sessions = vec![SessionReport {
             id: 0,
             endpoint: "server:2333".to_owned(),
+            profiles: vec!["default".to_owned()],
             connected: true,
+            state: "connected",
+            failures: 0,
+            last_error: None,
+            retry_in_ms: None,
             services: 2,
             pools: 1,
         }];

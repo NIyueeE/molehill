@@ -872,8 +872,9 @@ TRACE)和当前 span 上下文,例如 `handle{service=ssh}:`——繁忙服务�
 
 ## 状态 API
 
-一个可选的只读接口，显示正在运行的**客户端**承载了什么：它的服务、
-各隧道池(含每隧道字节数与 mhd ARQ 健康),以及透明客户端的 claim 与 lane。
+一个可选的只读接口，显示正在运行的**客户端**承载了什么：它的 profile、
+服务、会话(含健康与失败状态)、各隧道池(含每隧道字节数与 mhd ARQ 健康),
+以及透明客户端的 claim 与 lane。
 单个 HTTP 端点上的 JSON。前端是另一个程序，沿用 mihomo external-controller
 的那种分离：把面板或脚本指向这个端点即可，本守护进程不带 UI。
 
@@ -900,19 +901,43 @@ local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
 ```
 
-**应答分三层。** 顶层元数据标明契约与进程:`schema_version`(形状不兼容时递增)、
-`version`、`commit`、`protocol_version` 与 `uptime_s`。`summary` 统计服务、claim、
-池与会话。`sessions` 列出每条控制会话(`id`、`endpoint`、`connected`、`services`、
-`pools`),无论它是否回答本次请求;热重载新增的会话可见,同一端点上的两个会话是
-两条记录。在共享的 100 ms 预算内未应答的会话显示 `connected: false`,其余报告仍
-照常返回——等待只对所有会话发生一次,不是每个会话一次。
+**应答是分层的。** 顶层元数据标明契约与进程:`schema_version`(形状不兼容时递增;
+增量字段不改变它)、`version`、`commit`、`protocol_version` 与 `uptime_s`。
+`summary` 统计服务、claim、池与会话。
 
-**服务。** `services[].configured` 是解析后的形状:`kind`、`enabled`(服务自身或
-所属 server profile 被禁用时为 `false`，此时实际状态为 `disabled`)、`profile`(它所用的 `[client.servers.<name>]` 名称)、`session`(它拨的
-服务端端点)、`data_transport`(`noise` 或 `plain`)、`remote_addr` 与
-`local_addr`(透明 claim 省略 `local_addr`)。`services[].actual.state` 为
-`active`、`registering`、`rejected`、`disabled`,或没有会话应答时的
-`disconnected`;被拒绝的服务还带服务端给它的 `error` 句子。运行时的增删跟随热重载。
+**Profile。** `profiles[]` 列出客户端运行的每个 server profile——每个配置的
+`[client.servers.<name>]` 条目(包括被禁用或没有启用服务的),或者透明客户端为每个
+claim 生成的 profile——含 `name`、`enabled`、`identity`(它拨号用的
+`[client.identities.<name>]`)、`control_addr`、解析后的 `data_addr`、`carrier`
+(`auto`、`mhd` 或 `tcp`:配置的偏好,而不是某条存活隧道当前实际用的载体)、
+`tunnels`(解析后的 pool 宽度;不支持 `multiplex` 的构建上为 `null`;L3 claim 的流量
+用的是它的 lane 预算,不是这个字段)、`data_enable`,以及 `session_id`(承载该
+profile 已启用服务的存活会话;没有则 `null`)。被禁用的 profile,或没有启用服务的
+profile,`session_id` 为 `null`。
+
+**会话。** `sessions[]` 列出每条控制会话(`id`、`endpoint`、`profiles`、
+`connected`、`state`、`failures`、可选的 `last_error` 与 `retry_in_ms`、
+`services`、`pools`),无论它是否回答本次请求;热重载新增的会话可见,同一端点上
+的两个会话是两条记录。`profiles` 是使用这条会话的已启用服务所属的 profile 名称
+(多个 profile 共享一条会话时会有多个)。`connected` 表示该会话是否在共享的
+100 ms 预算内回答了本次快照。`state` 是会话自身重连循环最后知道的状态:
+`connecting`(解析、拨号或握手)、`connected`、`backoff`(等待重试)或 `failed`
+(致命的协议或心跳错误结束了任务,需要人处理)。`failures` 是当前故障中连续
+失败的尝试次数;`last_error` 是故障期间最后一次失败的句子;`retry_in_ms` 只在
+`backoff` 时出现。因此繁忙会话可能显示 `connected: false` 且
+`state: "connected"`(它错过了 100 ms 探测);重连中的会话显示
+`state: "backoff"` 并带原因;新会话显示 `state: "connecting"`。
+
+**服务。** `services[].configured` 是解析后的形状:`kind`、`enabled`(生效开关:
+服务自身或所属 server profile 被禁用时为 `false`,此时实际状态为 `disabled`)、
+`profile_enabled`(profile 自己的开关;与 `enabled` 一起能看出是哪一层关闭)、
+`profile`(它所用的 `[client.servers.<name>]` 名称)、`session`(它拨的服务端
+端点)、`session_id`(承载该 profile 已启用服务的 `sessions[].id`,没有则
+`null`)、`data_transport`(`noise` 或 `plain`)、`remote_addr` 与 `local_addr`
+(透明 claim 省略 `local_addr`)。`services[].actual.state` 为 `active`、
+`registering`、`rejected`、`disabled`,或没有会话应答时的 `disconnected`;被拒绝
+的服务还带服务端给它的 `error` 句子;而 `disconnected` 是会话不可达时服务
+呈现的状态,原因看其会话的 `state` 与 `last_error`。运行时的增删跟随热重载。
 
 **池。** `pools[].configured.size` 是要求的宽度;`actual.size` 是存活数
 (carrier 混比持有备用隧道时最多比配置宽度多两条);
@@ -938,18 +963,21 @@ remote_bind_addr = "0.0.0.0:2334"
     "pools": { "live": 1, "tunnels_configured": 4, "tunnels_live": 4, "streams": 2 },
     "sessions": { "configured": 1, "connected": 1 }
   },
+  "profiles": [
+    { "name": "edge", "enabled": true, "identity": "host", "control_addr": "server.example.com:2333", "data_addr": "server.example.com:2333", "carrier": "auto", "tunnels": 4, "data_enable": true, "session_id": 0 }
+  ],
   "sessions": [
-    { "id": 0, "endpoint": "server.example.com:2333", "connected": true, "services": 1, "pools": 1 }
+    { "id": 0, "endpoint": "server.example.com:2333", "profiles": ["edge"], "connected": true, "state": "connected", "failures": 0, "services": 1, "pools": 1 }
   ],
   "services": [
     {
       "name": "db",
-      "configured": { "kind": "tcp", "enabled": true, "profile": "edge", "session": "server.example.com:2333", "data_transport": "noise", "remote_addr": "127.0.0.1:8080", "local_addr": "127.0.0.1:8081" },
+      "configured": { "kind": "tcp", "enabled": true, "profile_enabled": true, "profile": "edge", "session": "server.example.com:2333", "session_id": 0, "data_transport": "noise", "remote_addr": "127.0.0.1:8080", "local_addr": "127.0.0.1:8081" },
       "actual": { "state": "disconnected" }
     },
     {
       "name": "web",
-      "configured": { "kind": "transparent", "enabled": true, "profile": "edge", "session": "server.example.com:2333", "data_transport": "noise", "remote_addr": "10.99.0.1:8443" },
+      "configured": { "kind": "transparent", "enabled": true, "profile_enabled": true, "profile": "edge", "session": "server.example.com:2333", "session_id": 0, "data_transport": "noise", "remote_addr": "10.99.0.1:8443" },
       "actual": { "state": "active" }
     }
   ],

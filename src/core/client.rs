@@ -633,6 +633,9 @@ struct SessionEntry {
     /// lists it under.
     status_id: u64,
     ask_tx: mpsc::UnboundedSender<crate::status::SessionAsk>,
+    /// Shared with the session task, so the status answer can state why a
+    /// session is not answering even while it is between attempts.
+    health: crate::status::SessionHealth,
 }
 
 /// Where one service was placed, so hot reload can deregister it.
@@ -658,6 +661,8 @@ struct Client {
     /// reloads. The listener clones a receiver per request; a receiver that
     /// subscribes after a reload still sees the latest list.
     status_configured: tokio::sync::watch::Sender<Vec<crate::status::ConfiguredService>>,
+    /// The configured server profiles, including disabled and unused ones.
+    status_profiles: tokio::sync::watch::Sender<Vec<crate::status::ConfiguredProfile>>,
 }
 
 /// The order the client's services start in: by name.
@@ -673,12 +678,22 @@ fn startup_order(services: &HashMap<String, ClientServiceConfig>) -> Vec<ClientS
     ordered
 }
 
+/// The status answer's spelling of a profile's carrier preference.
+fn carrier_preference_name(preference: CarrierPreference) -> &'static str {
+    match preference {
+        CarrierPreference::Auto => "auto",
+        CarrierPreference::Mhd => "mhd",
+        CarrierPreference::Tcp => "tcp",
+    }
+}
+
 impl Client {
     // Create a Client from `[client]` config block. The transport is
     // resolved per service (see `ClientTransport`), so there is nothing
     // to build here.
     fn from(config: ClientConfig) -> Client {
         let (status_configured, _) = tokio::sync::watch::channel(Vec::new());
+        let (status_profiles, _) = tokio::sync::watch::channel(Vec::new());
         let (status_sessions, _) = tokio::sync::watch::channel(Vec::new());
         Client {
             config,
@@ -687,6 +702,7 @@ impl Client {
             status_sessions,
             next_status_session_id: 0,
             status_configured,
+            status_profiles,
         }
     }
 
@@ -708,6 +724,7 @@ impl Client {
                     name: service.name.clone(),
                     kind: crate::status::kind_name(service.service_type),
                     enabled: service.is_enabled(),
+                    profile_enabled: service.profile().enabled,
                     profile: service.profile().name.clone(),
                     session: service.control_endpoint().to_owned(),
                     data_transport,
@@ -719,6 +736,73 @@ impl Client {
             })
             .collect();
         self.status_configured.send_replace(configured);
+        self.sync_status_profiles();
+        self.sync_status_sessions();
+    }
+
+    /// Publish every configured server profile to the status listener,
+    /// including disabled and unused ones. A profile's live session is the
+    /// session its enabled services use; the status report resolves that join.
+    fn sync_status_profiles(&self) {
+        let mut names: Vec<&String> = self.config.servers.keys().collect();
+        names.sort();
+        let profiles: Vec<crate::status::ConfiguredProfile> = names
+            .into_iter()
+            .filter_map(|name| {
+                let raw = self.config.servers.get(name)?;
+                let resolved = self
+                    .config
+                    .services
+                    .values()
+                    .find(|service| service.profile().name == *name)
+                    .map(ClientServiceConfig::profile);
+                let (enabled, control_addr, data_addr, carrier, data_enable) =
+                    if let Some(profile) = resolved {
+                        (
+                            profile.enabled,
+                            profile.control_addr.clone(),
+                            profile.data_addr.clone(),
+                            profile.carrier,
+                            profile.data_enable,
+                        )
+                    } else {
+                        let data_addr = raw
+                            .data_addr
+                            .clone()
+                            .filter(|addr| !addr.is_empty())
+                            .unwrap_or_else(|| raw.control_addr.clone());
+                        (
+                            raw.enabled.unwrap_or(true),
+                            raw.control_addr.clone(),
+                            data_addr,
+                            raw.carrier,
+                            raw.noise.data_enable.unwrap_or(true),
+                        )
+                    };
+                #[cfg(feature = "multiplex")]
+                let tunnels = match resolved {
+                    Some(profile) => u16::try_from(profile.tunnels).ok(),
+                    None => Some(
+                        raw.tunnels
+                            .unwrap_or(crate::common::constants::DEFAULT_MUX_TUNNELS)
+                            .clamp(1, crate::common::constants::MAX_MUX_TUNNELS_CAP),
+                    ),
+                };
+                #[cfg(not(feature = "multiplex"))]
+                let tunnels = None;
+                Some(crate::status::ConfiguredProfile {
+                    name: (*name).clone(),
+                    enabled,
+                    identity: raw.identity.clone(),
+                    control_addr,
+                    data_addr,
+                    carrier: carrier_preference_name(carrier),
+                    tunnels,
+                    data_enable,
+                })
+            })
+            .collect();
+        self.status_profiles.send_replace(profiles);
     }
 
     /// Publish the live session table to the status listener: one entry per
@@ -727,10 +811,23 @@ impl Client {
         let sessions: Vec<crate::status::StatusSession> = self
             .sessions
             .iter()
-            .map(|entry| crate::status::StatusSession {
-                id: entry.status_id,
-                endpoint: entry.key.addr.clone(),
-                ask: entry.ask_tx.clone(),
+            .map(|entry| {
+                let mut profiles: Vec<String> = self
+                    .services
+                    .iter()
+                    .filter(|(_, location)| location.session == entry.key)
+                    .filter_map(|(name, _)| self.config.services.get(name))
+                    .map(|service| service.profile().name.clone())
+                    .collect();
+                profiles.sort();
+                profiles.dedup();
+                crate::status::StatusSession {
+                    id: entry.status_id,
+                    endpoint: entry.key.addr.clone(),
+                    profiles,
+                    ask: entry.ask_tx.clone(),
+                    health: entry.health.clone(),
+                }
             })
             .collect();
         self.status_sessions.send_replace(sessions);
@@ -762,8 +859,11 @@ impl Client {
             let sessions = self.status_sessions.subscribe();
             let shutdown = shutdown_rx.resubscribe();
             let configured = self.status_configured.subscribe();
+            let profiles = self.status_profiles.subscribe();
             tokio::spawn(async move {
-                if let Err(e) = crate::status::run(status, shutdown, sessions, configured).await {
+                if let Err(e) =
+                    crate::status::run(status, shutdown, sessions, configured, profiles).await
+                {
                     error!("status API stopped: {e:#}");
                 }
             })
@@ -969,6 +1069,7 @@ impl Client {
         let (refuse_tx, refuse_rx) = mpsc::unbounded_channel();
         #[cfg(not(feature = "multiplex"))]
         let (_refuse_tx, refuse_rx) = mpsc::unbounded_channel();
+        let health = crate::status::SessionHealth::new();
         let session = ClientSession {
             remote_addr: key.addr.clone(),
             transport,
@@ -977,6 +1078,7 @@ impl Client {
             carrier_preference,
             req_rx,
             ask_rx,
+            health: health.clone(),
             shutdown_rx,
             services: HashMap::new(),
             pending_drops: Vec::new(),
@@ -1014,6 +1116,7 @@ impl Client {
             next_id: 0,
             status_id,
             ask_tx,
+            health,
         });
         // The status task asks every live session for its view; a session
         // that never answers (reconnecting) is a gap in one report, not an
@@ -3662,8 +3765,9 @@ impl ClientSessionHandle {
     }
 }
 
-/// An error no retry can fix: the two ends speak different dialects, or the
-/// server refused the Noise handshake. Retrying would only hide it, so the
+/// An error no retry can fix: the two ends speak different dialects, the
+/// server never answered the hello, or its declared heartbeat cadence makes
+/// the configured timeout unsatisfiable. Retrying would only hide it, so the
 /// session stops and says so instead (a human has to act).
 #[derive(Debug)]
 struct SessionFatal(String);
@@ -5419,6 +5523,9 @@ struct ClientSession {
     /// session without a status listener still holds the receiver: an ask
     /// channel nobody closes is one fewer conditional in the session loop.
     ask_rx: mpsc::UnboundedReceiver<crate::status::SessionAsk>,
+    /// The session's own connection state, shared with the status answer so a
+    /// reconnecting session can state why it is not answering.
+    health: crate::status::SessionHealth,
     /// The client's shutdown signal.
     shutdown_rx: oneshot::Receiver<u8>,
     /// Services this session carries, by the id the client allocated.
@@ -5491,6 +5598,7 @@ impl ClientSession {
         let retry_notice = RepeatNotice::new();
 
         loop {
+            self.health.attempting();
             match self
                 .run()
                 .await
@@ -5506,10 +5614,16 @@ impl ClientSession {
                         return;
                     }
 
+                    let reason = format!("{err:#}");
                     // A dialect mismatch or a refused Noise handshake: a human
                     // must act, and a retry loop would only hide the reason.
                     if err.downcast_ref::<SessionFatal>().is_some() {
-                        error!("{:#}", err);
+                        if start.elapsed() > Duration::from_secs(3) {
+                            failures = 0;
+                        }
+                        failures = failures.saturating_add(1);
+                        error!("{reason}");
+                        self.health.failed(reason, failures);
                         return;
                     }
 
@@ -5535,16 +5649,21 @@ impl ClientSession {
                     let mut retry_backoff = run_control_chan_backoff(cap).build();
                     if let Some(duration) = retry_backoff.next() {
                         retry_notice.report(
-                            || info!("{:#}. Retry in {:?}...", err, duration),
-                            || debug!("{:#}. Retry in {:?}...", err, duration),
+                            || info!("{reason}. Retry in {:?}...", duration),
+                            || debug!("{reason}. Retry in {:?}...", duration),
                         );
+                        self.health
+                            .backoff(reason, failures, std::time::Instant::now() + duration);
                         time::sleep(duration).await;
                     } else {
                         // Should never be reached with the current backoff
                         // policy, but keep the session alive instead of
                         // panicking.
-                        warn!("{:#}. Backoff exhausted, retrying in 1s", err);
-                        time::sleep(Duration::from_secs(1)).await;
+                        let duration = Duration::from_secs(1);
+                        warn!("{reason}. Backoff exhausted, retrying in 1s");
+                        self.health
+                            .backoff(reason, failures, std::time::Instant::now() + duration);
+                        time::sleep(duration).await;
                     }
 
                     start = Instant::now();
@@ -5576,6 +5695,7 @@ impl ClientSession {
 
         let (nonce, interval) = self.handshake(&mut conn).await?;
         let heartbeat_timeout = self.heartbeat_timeout(interval)?;
+        self.health.connected();
 
         // One split, two jobs: this task reads the server's commands from `rd`
         // and writes registrations to `wr`. Nothing else writes on a control
