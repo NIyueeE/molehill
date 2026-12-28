@@ -144,8 +144,8 @@ remote_bind_addr = "10.99.0.1:8443"
 data_enable = true                 # only this claim's lanes are encrypted
 ```
 
-A claim may also override the keypair to reach a second server; unset fields
-inherit `[transparent.noise]`.
+A claim may also dial a second server by setting its own `remote_addr` and
+overriding the keypair; unset fields inherit `[transparent.noise]`.
 
 ### Migrating
 

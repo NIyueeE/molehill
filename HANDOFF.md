@@ -3,7 +3,8 @@
 > **State (2026-12-28).** **v1.0.0 is released.** The tag points at `05d548c`;
 > the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
 > `:v1.0.0` and `:latest`, and crates.io has `molehill-rathole` 1.0.0. The
-> 2026-12-12 publication and its same-day withdrawal are §4.556: the tag, the
+> 2026-12-12 publication and its same-day withdrawal are
+> [`HANDOFF-archive.md`](HANDOFF-archive.md) §4.556: the tag, the
 > GitHub Release and ten container versions were deleted then, and this release is
 > the one that restored them. PR #9 reads **merged**: the rebuilt tree was
 > force-pushed to `main` (the §8 sanctioned history exception).
@@ -30,13 +31,17 @@
 > configuration guide has a 1-N runbook with brief N-1 and N-N topologies. A
 > profile's `carrier` preference now also reaches its service registration, so
 > primary and secondary profiles choose mhd or TCP independently.
+> The docs alignment pass found and fixed two configuration bugs: a transparent
+> claim's `remote_addr` now routes its data plane too, and a profile pinned to
+> `carrier = "tcp"` keeps the class policy from dialing mhd spares.
 > `[Unreleased]` in `CHANGELOG.md` records the work; a single-owner mhd actor
 > was re-evaluated and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
-> drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
-> `just tag-check` reports `refs/tags/v1.0.0` as existing: that is the
-> post-release state, not a failure.
+> drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F
+> — plus the `/status` diagnostic gaps and the bench-only Pillow alert recorded
+> in Open threads. `just tag-check` reports `refs/tags/v1.0.0` as existing:
+> that is the post-release state, not a failure.
 >
 > Acceptance and the carrier trade are §4 C's record and
 > [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
@@ -59,8 +64,8 @@
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
-| gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
-| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. A `/status` review found it sufficient for inventory and traffic but not for failure diagnosis: a session reports `connected: false` without the transport error and without an explicit profile label, while a service carries the endpoint string rather than a session id; no schema change was made. `[Unreleased]` records the v1.1 work; the open list also carries a bench-only Pillow alert with no patched release (2026-12-28) |
+| gates | `just check`, `just bench gate`, `just tag-check`; §7 has the v1.1 tree's evidence and §4.565 the v1.0.0 release's |
+| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads list the remaining experiments, the `/status` diagnostic gaps and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs: a transparent claim's data plane now follows its `remote_addr`, and a `carrier = "tcp"` profile no longer lets the class policy dial mhd spares. `[Unreleased]` records the v1.1 work |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -115,11 +120,13 @@ Binding constraints, all still in force:
 - **Merging and tagging are the human's acts.** A pull request is merged from
   the PR view by the human, never by a merge pushed around it: a push that
   carries a PR's head into its base marks that PR merged, which is how PR #8
-  was consumed on 2026-12-11 without anyone clicking it (§4.556). A release tag
+  was consumed on 2026-12-11 without anyone clicking it
+  (`HANDOFF-archive.md` §4.556). A release tag
   is created only on an explicit human request, and a published release is
   withdrawn only on one too.
 - **Never create or push a release tag.** Only a human asks for that; a release
-  record is written only when every gate in §7 passes.
+  record is written only when every gate in §7 and the
+  [release ritual](docs/release.md) passes.
 - **The bench is 定型 from v1.0.0 and is the product's only feedback channel.** Its
   standard is written in `docs/benchmarks.md`, "The standard": a **release record**
   (one round) may claim only per-cell facts — SLO held, wedges, capacity, a
@@ -143,7 +150,7 @@ The current release baseline is `benches/records/results-bench-v1.0.0.json`,
 measured on **2026-12-14 at `93bb859`**: six arms, one round, **172 measured
 arm/scenario/cell triples**, clean tree, fingerprint `9e0c642f6b29cf1e`, 4 h 42 m
 (16 937 s against an 18 500 s budget). `just bench gate` passes it without a
-baseline and it becomes the next one; the gate's own lines are §7. Capacity is 8
+baseline and it becomes the next one; the gate's own lines are §4.565. Capacity is 8
 of 8 for control, `molehill`, `l3` and rathole, **7 of 8** for frp and **5 of 8**
 for nps; half-close is 65 536 bytes for control, both product architectures and
 rathole, zero for frp and nps. The two cells nps could not carry
@@ -181,15 +188,15 @@ Three questions are live: **B**, **C** and **F** below. C is the carrier
 scheduler's record: what it decides, what that decision cost, and the two policy
 questions still open on it.
 
-**The numbered records §4.546-§4.562 closed, and on 2026-12-13 they moved to
+**The numbered records §4.546-§4.565 are in
 [`HANDOFF-archive.md`](HANDOFF-archive.md), numbers unchanged** — the scheduler's
 pinned-carrier rotation, the fixed-on-the-way list, the two truncation cycles
 (§4.558, §4.559, §4.562), the L3 claim's silence (§4.552, §4.553) and the two
-verification rounds (§4.560, §4.561). §4.556 stays here: one rollback item is
-still open. What each of them left behind is collected once below, in **Open
-threads**, so nothing closed is mistaken for live work. A reference to `§4.NNN`
-with no page named is in the archive once NNN is above §4.545, and in this file
-otherwise.
+verification rounds (§4.560, §4.561), all moved on 2026-12-13; then §4.563-§4.565
+for the tree landing, the release and the rollback's closure. What each of them
+left behind is collected once below, in **Open threads**, so nothing closed is
+mistaken for live work. A reference to `§4.NNN` with no page named is in the
+archive once NNN is above §4.545, and in this file otherwise.
 
 The record of every question closed before this cycle (§4.1-§4.382, the mhd
 engine's development, the L3 cycle, the mux and carrier work) is in the archive
@@ -250,7 +257,8 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Seven experiments are open, plus one external dependency alert. Each experiment is the next step for whoever takes it on.
+Seven experiments are open, plus a `/status` diagnostic gap and one external
+dependency alert. Each experiment is the next step for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
   mechanisms are closed with tests that fail on the code before them (a retire
@@ -272,8 +280,6 @@ Seven experiments are open, plus one external dependency alert. Each experiment 
   ten seconds after its last frame, the move survived it, and what the delay
   costs is latency, not correctness. Why is unmeasured
   ([archive](HANDOFF-archive.md) §4.562, end of cause 3).
-- **GHCR `:latest` is still missing** from the withdrawn release's rollback; the
-  next real release restores it (§4.556 below).
 - **Three bench leftovers**, none in the release's path: the four `analysis.py`
   verdict bugs (they affect `compare` and a baseline comparison, not the
   single-round gate), the `udp-blast` probe's own ceiling (not in the `sweep`
@@ -281,8 +287,20 @@ Seven experiments are open, plus one external dependency alert. Each experiment 
   benchmarks page rather than reconfigured ([archive](HANDOFF-archive.md) §4.561).
 - **A bench-only dependency alert has no patched release yet.** GitHub reports a
   moderate Pillow advisory covering 13.0.0, the version locked for the bench's
-  optional plotting extra; as of 2026-12-28 PyPI's latest is 13.0.0, so there
-  is no update to take. Product binaries do not ship Pillow.
+  optional plotting extra. The upstream fix is merged for the 13.1.0 milestone
+  (release issue due 2027-01-02), but as of 2026-12-28 PyPI's latest is 13.0.0,
+  so there is no update to take. Product binaries do not ship Pillow.
+- **The `/status` view is enough for inventory and traffic, not for diagnosing a
+  failure.** It lists configured services with profile, endpoint and enabled
+  state, live sessions with connected/counts, and pools with carrier, tunnels
+  and bytes; but a session reports only `connected: false` (no transport error,
+  reconnect state or last attempt), and a service carries the endpoint string
+  rather than a session id, so multi-identity sessions on one endpoint cannot be
+  joined precisely. `configured.enabled` merges the service's own switch with
+  its profile's, and a carrier preference is only inferable from live pools. No
+  schema change was made; a follow-up would need `sessions[].profile` (or a
+  session id on the service), a profile list, per-session state/last error and a
+  separate profile-enabled reason.
 - **The scheduler gaps** are §4 B, C and F: a move needs volume and duration, so
   a slow-and-small cell never triggers one; there is no continuous path-quality
   estimate (two rules ship off, each refuted by its own A/B); and the pool's width
@@ -297,37 +315,19 @@ Seven experiments are open, plus one external dependency alert. Each experiment 
   (84 % of CPU in the kernel) and per-connection serialization (one yamux driver
   per tunnel; the lane's blocking lock, where sixteen workers expired four
   pairing budgets against one at four). §3 and the archive hold the numbers.
-- **The sweep moved the peer line, and it is done.** The 2026-12-14 run fetched
-  frp 0.72.1 beside rathole 0.5.0 and nps 0.26.10, and `README*.md` and
-  `docs/benchmarks*.md` name 0.72.1 in both languages from the same commit as the
-  numbers (§3). A future peer fetch moves all four together or not at all.
 
-### §4.556 The 1.0.0 release was withdrawn the same day, and two pieces of the rollback are still open (2026-12-12)
-
-`v1.0.0` was tagged and published at 05:47 UTC on 2026-12-12 and withdrawn within
-hours at the human's request. What is **done**: the GitHub Release, the tag (locally
-and on the remote) and all ten GHCR versions are deleted, and the pre-delete backup
-exists as `backup/v1.0.0-released-2026-12-12`, a 130 MB `--all` bundle and a refs
-snapshot under `~/tmp/`. The full account, including why `main`'s rewind is a
-human's choice rather than a hook to bypass, is in `HANDOFF-archive.md` §4.556, and
-the procedure it produced is now the "Withdrawing a published release" section of
-[`docs/release.md`](docs/release.md).
-
-What is still open, both operational and both the human's:
-
-| item | state |
-|---|---|
-| `CRATES_IO_API_TOKEN` | **renewed and configured (2026-12-12).** The owner registered a new token; it is now the repository secret (updated 13:33 UTC) and it authenticates against this crate — an authorised call that cannot change state answers `404` ("no version 0.0.0") rather than `403`, which is how `docs/release.md` says a replaced token is checked without publishing. crates.io still has only 0.11.2, so the first real publish of 1.0.0 is the proof that its `publish-new` scope is there |
-| GHCR `:latest` | **unset** — it rode the deleted 1.0.0 version, `v0.11.2`'s version never carried it, and the packages API cannot re-point a tag; it returns with the next real release |
 ### Archive pointers
 
 The numbered records this page has moved — the closed questions A, D, E, G, H,
-I, the 1.0.0 exploration, the dependency pass, the release-tooling entries, and
-on 2026-12-13 the truncation and L3 cycle (§4.546-§4.562, §4.556 excepted) —
-are in [`HANDOFF-archive.md`](HANDOFF-archive.md) with their numbers unchanged:
-§4.1-§4.545 under the topics in §8, §4.546-§4.562 under "The truncation cycle
-and the L3 claim: closed records". Each moved record says what it settled; none
-of them is open work. Read the archive's Contents before re-deriving anything: a
+I, the 1.0.0 exploration, the dependency pass, the release-tooling entries, the
+truncation and L3 cycle on 2026-12-13 (§4.546-§4.562), the tree landing and
+release on 2026-12-14 (§4.563-§4.564), and on 2026-12-28 the rollback's closure
+and the v1.0.0 gate evidence (§4.565; the full withdrawal account is §4.556 in
+the archive) — are in [`HANDOFF-archive.md`](HANDOFF-archive.md) with their
+numbers unchanged: §4.1-§4.545 under the topics in §8, and §4.546-§4.565 under
+the later part sections ("The truncation cycle and the L3 claim", then the tree
+landing, release and closure). Each moved record says what it settled; none of
+them is open work. Read the archive's Contents before re-deriving anything: a
 question that looks new is very likely one that closed with a measurement
 already in it.
 
@@ -449,16 +449,13 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   than configuration. On 2026-12-14 that is frp 0.72.1, rathole 0.5.0 and nps
   0.26.10; rathole's releases follow the project's move to `rathole-org/rathole`.
 
-**Current gate evidence**
+**Current gate evidence (v1.1 tree)**
 
 | gate | result |
 |---|---|
-| `just bench gate benches/records/results-bench-v1.0.0.json` | **PASS** without a baseline, 2026-12-14: 172 triples, 108 staged cells with none missing a throughput sample, the endpoint invariant on 106 samples, four clean-stage SLO cells, no drowned cell; capacity 8/8 for control, `molehill`, `l3` and rathole, 7/8 for frp, 5/8 for nps. The `l3` arm was silent only between stages (65.1 s, the harness changing the path), so the wedge axis reports it without judging it, and the two empty nps cells come back as peer findings. Measured at `93bb859`, a commit this history contains; the method change of §4.563 moved the fingerprint, so the allowed form is a run without a baseline, and this record becomes the next one |
-| `just bench run` product-only rehearsal (scale 0.2, 2026-12-13) | **green for the product arms**: capacity climbed to the declared 8 streams on control, `molehill` and `l3` (the `l3` arm failed to leave L3 earlier the same day, before the lease fix), half-close 65 536 bytes on all three, and the timeline's clean-stage p99 stayed in the 1.7–3.1 ms family; 87 samples. The peers are absent by design — the sweep that the record needs includes them, and this rehearsal is not a record |
-| `just check` | **green** on this tree — the whole chain, pre-commit and pre-push: 482 lib tests (the five rule tests now build their switches as a value), all ten test binaries, `integration_test` 24 of 24, clippy three times, ruff 0.17.7 and pyright clean, bench selfcheck 1 180 checks |
-| `just tag-check` | **passed before the tag existed**; after the release it reports `refs/tags/v1.0.0 already exists` — the review refuses to re-tag without deleting first, which is the point. Its checklist was the human's sign-off (§5, §7) |
-| `just interop` | **3 of 3** on this tree (archive §4.560) |
-| `just powerset`, `cargo publish --dry-run --locked` | **green**; the packaged crate is 132 files and compiles (archive §4.560) |
+| `just check` | **green** on this tree, 2026-12-28 — the whole chain: 502 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
+| `just powerset` | **green** on this tree, 2026-12-28 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
+| v1.1.0 release gates | not yet run on this tree: the sweep (the method hash changed; see §1 bench tree), `just interop`, and `just tag-check`. The v1.0.0 record and its gate evidence are §3 and §4.565 |
 
 **Host and harness traps (each cost real time)**
 
@@ -503,6 +500,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 |---|---|
 | **The truncation cycle and the L3 claim** (moved 2026-12-13) | §4.546-§4.562 with their numbers unchanged: the scheduler's pinned-carrier rotation, the three truncation fixes of §4.558/§4.559/§4.562, the L3 claim's silence and the two mechanisms behind it (§4.552/§4.553), the two verification rounds (§4.560/§4.561) and the fixed-on-the-way list (§4.547-§4.551) |
 | **The tree lands on `main`, and the pre-tag round** (moved 2026-12-14) | §4.563: the account the live §0 carried until 2026-12-14, verbatim — the withdrawal and the history rebuild, the truncation closures, the review round's pins and page repairs, UPX 5.3.1 and the action pins — and then the seven commits that followed it, each with the evidence that closed it |
+| **The 1.0.0 release, and the closure of its rollback** (appended 2026-12-15 and 2026-12-28) | §4.564: the release is out; the macOS runner fleet and two test-port fixes. §4.565: the last two rollback items close, and the v1.0.0 release's gate evidence |
 | **The 1.0.0 line's closed exploration** (2026-12-12) | the superseded `c8b8e6f` baseline; **§4 C** in full (the carrier choice and the move at a drain point); **§4.546** in full (the three-arm pinned-carrier run and the pool's windows); **§4.547-§4.551** (the interop fix, the two l3 fixes, the instrument and page-cache incidents); **§4.555** in full (the four release-tooling defects); and **§5's** plan history — D0-D5, the 2026-11-06 order and the reading list |
 | The transparent-L3 cycle | closed records from the L3 work, including the three fixes measurement refused |
 | Carrier evolution | the mhd carrier's design history: lanes, pool, striping, sealing, the stride metric |
@@ -520,4 +518,4 @@ read — beside the eleven verbatim parts and what each holds. A citation is
 looked up by number, never by reading a part whole; `just archive-index` regenerates
 the index from the parts, and `just check` fails a hand-edited record or a
 citation that resolves to nothing. When a question has no number yet,
-`just mem-query <words>` ranks the same corpus on this machine..
+`just mem-query <words>` ranks the same corpus on this machine.

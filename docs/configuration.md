@@ -15,12 +15,14 @@ See [Transport](./transport.md) for the Noise keypairs and the data-encryption s
 Page index:
 
 - [How to configure](#how-to-configure)
+- [Deployment topologies: 1-N, N-1 and N-N](#deployment-topologies-1-n-n-1-and-n-n)
 - [Choosing your configuration (decision tree)](#choosing-your-configuration-decision-tree)
 - [Dynamic service registration](#dynamic-service-registration)
 - [Multiplexing (`multiplex` feature)](#multiplexing-multiplex-feature)
 - [Transparent (L3) services](#transparent-l3-services)
 - [Logging](#logging)
 - [Tuning](#tuning)
+- [Status API](#status-api)
 - [Examples & deployment](#examples--deployment)
 - [Usage notes](#usage-notes)
 - [Troubleshooting](#troubleshooting)
@@ -89,10 +91,11 @@ remote_bind_addr = "0.0.0.0:5202"
 - `[client.servers.<name>]` requires `control_addr`, `identity` (naming an
   entry under `[client.identities]`) and `noise.public_key` (the server's
   key). It may also
-  set `data_addr` (defaults to `control_addr`), `tunnels` (pool width, default
-  4), `retry_backoff_max`, `heartbeat_timeout`, `carrier` (`auto` keeps the
-  measured policy; `mhd` starts on the datagram carrier and still falls back;
-  `tcp` never dials `mhd` for that server) and `noise.data_enable`.
+  set `data_addr` (defaults to `control_addr`), `enabled` (default `true`),
+  `tunnels` (pool width, default 4), `retry_backoff_max`,
+  `heartbeat_timeout`, `carrier` (`auto` keeps the measured policy; `mhd`
+  starts on the datagram carrier and still falls back; `tcp` never dials
+  `mhd` for that server) and `noise.data_enable`.
 - The profile owns every session-scoped setting: endpoints, identity, pool
   width, retry cap, heartbeat timeout, carrier and data encryption. A service
   cannot override them — a service block is only its protocol, `local_addr`,
@@ -103,8 +106,8 @@ remote_bind_addr = "0.0.0.0:5202"
   sessions; the services stay listed as `disabled`. Unset or `true` starts
   them. With hot reload, changing only this switch is applied as those
   services stop or start — it does not restart the client instance; any other
-  profile key change still does. It is the drain switch for one server in a
-  1-N deployment.
+  profile key change still does. It is the off switch for one server in a 1-N
+  deployment.
 - `enabled = false` on a service keeps that service declared without starting
   it even when its profile is enabled; the status API reports it as
   `disabled`.
@@ -158,9 +161,11 @@ newline from the file is removed. This works for status tokens
 ### Checking a configuration
 
 `molehill --check <config>` validates through the same resolution the daemon
-runs and prints the effective mapping: identities, server profiles, endpoints,
-data transport, pool width, and service ↔ profile assignment. Secrets are
-masked. It exits non-zero on any refusal, and honors `--server`, `--client` and
+runs and prints the effective mapping: identities, server profiles (including
+each profile's `enabled` state), endpoints, data transport, pool width, and the
+service ↔ profile assignment (including each service's effective `enabled`
+state). Secrets are masked. It exits non-zero on any refusal, and honors
+`--server`, `--client` and
 `--transparent` when a file carries more than one mode block.
 `molehill --show-config <config>` prints the same effective view for
 inspection. A `[transparent]` config lowers to explicit identities, profiles
@@ -246,6 +251,13 @@ public key. The three common shapes differ only in how many such edges share an
 end. This section concentrates on 1-N, the shape for one client process that
 must reach several servers; N-1 and N-N are summarized at the end.
 
+The edges below are forwarding profiles (`[client]`). A transparent (L3)
+client has no `[client.servers]` table: a claim dials the client-wide server
+unless `[transparent.claims.<name>].remote_addr` (with an optional per-claim
+`[transparent.claims.<name>.noise]`) selects another. The same key, upgrade
+and per-edge rules apply there; its connection count is the lane budget
+described under [Transparent (L3) services](#transparent-l3-services).
+
 ### 1-N: one client, N servers
 
 One client process carries N server profiles:
@@ -282,14 +294,15 @@ failed server leaves its own services `disconnected`; services on the other
 profiles keep running. For one public address across several servers, put DNS,
 a load balancer or another availability layer in front of them.
 
-**Draining a server.** Set that profile's `enabled = false`. Its services stay
-declared, so the configuration still documents them, but the client opens no
-session for the profile and releases its registered public endpoints. With hot
-reload, changing only `enabled` is applied as those services stop and start
-without restarting the client instance; setting it back to `true` or removing
-the key resumes them. Every other profile edit remains a general change and
-restarts the client, so use `enabled` for maintenance rather than deleting
-service blocks.
+**Disabling a server profile.** Set that profile's `enabled = false`. Its
+services stay declared, so the configuration still documents them, but the
+client opens no session for the profile and releases its registered public
+endpoints. With hot reload, changing only `enabled` is applied as those
+services stop and start without restarting the client instance; setting it
+back to `true` or removing the key resumes the services whose own `enabled`
+is not false. Every other profile edit remains a general change and restarts
+the client, so use `enabled` for maintenance rather than deleting service
+blocks.
 
 **Key rotation.** There is no control token: only public keys are distributed.
 For the client key, generate a new pair with `molehill --genkey`, add the new
@@ -299,32 +312,41 @@ the old entry still works, switch the client identity (a new
 the shared identity), verify the new sessions, then remove the old entries. For
 a server key, generate a new pair, replace that server's
 `[server.noise].private_key`, and replace `noise.public_key` in every client
-profile that dials it. Changing an identity or a profile key restarts the
-client instance, so plan a window; per-server client identities let you roll
-one server edge at a time and keep the other edges unchanged.
+profile that dials it; the server and client cannot overlap two Noise keys, so
+sessions to that server fail between the two edits. Every `[server]` edit
+restarts the server instance, and any client identity or profile-key edit
+restarts the client instance: all profiles reconnect, so plan a window rather
+than relying on `enabled` for a key change. Per-server client identities let
+you rotate one server's authorization entries at a time and keep the other
+edges' keys valid, but they do not avoid the client restart.
 
 **Protocol upgrades.** A client speaks one dialect at a time. In a 1-N
 deployment the client and all N servers must run the same dialect (currently
 v6.1; v6.0, including v1.0.0, is refused in both directions). There is no
 mixed-version serving path: upgrade the servers and the client in one window,
-check `--version`, then verify that the profiles reconnect.
+check that every binary reports the same build (`molehill --version`) and,
+where the client's status API is enabled, that `/status` reports
+`protocol_version` `6.1`; then verify that the profiles reconnect.
 
-**Resources.** Each distinct profile/session establishes its own pinned tunnel
-pool. With the default `tunnels = 4`, N active forwarding profiles that do not
-share a session mean N control connections and up to 4N carrier connections on
-the client, plus their file descriptors and NAT mappings. Ten servers at the
-defaults is ten sessions and up to forty carrier connections. Lower `tunnels`
-per profile for small services, or share one profile only when the services
-really belong to the same server and session. On each server,
-`[server.data].max_tunnels` counts every multiplexed tunnel and every
-transparent lane that server holds across all its clients.
+**Resources.** Each active session establishes its own pinned tunnel pool.
+With the default `tunnels = 4`, N active forwarding profiles that do not share
+a session mean N control connections and 4N configured carrier connections on
+the client, plus their file descriptors and NAT mappings. A carrier handover
+can hold up to two spare tunnels per pool while its carrier mix converges, so
+budget for up to 6N live carrier connections in the worst case. Ten servers at
+the defaults is ten sessions and forty configured carrier connections, with up
+to twenty temporary spares. Lower `tunnels` per profile for small services, or
+share one profile only when the services really belong to the same server and
+session. On each server, `[server.data].max_tunnels` counts every multiplexed
+tunnel and every transparent lane that server holds across all its clients,
+including handover spares.
 
 **Validation and visibility.** Run `molehill --check` on the client and on
 every server: it validates local syntax and references, but it cannot know
 whether a remote server lists the client's public key, allows the port, or
 speaks the same dialect; those appear on the first connection. Server INFO logs
-name the matched authorization entry (`client=<server.clients name>`) on the
-session and service lifecycle lines. The client's `/status` lists each
+name the matched authorization entry (`client=<server.clients name>`);
+[Logging](#logging) lists the lines that carry it. The client's `/status` lists each
 configured service's profile, session endpoint and enabled state, each
 session's connected state and counts, and every pool's carrier, tunnels and
 bytes. A `connected: false` session means it did not answer that probe; the
@@ -346,7 +368,7 @@ Each client can contain profiles for any subset of the servers, and each
 server lists the public keys of whichever clients dial it. Pairing is still
 per edge: there is no global registry or automatic service discovery, and both
 sides of every edge must be configured. The same key ownership, replication,
-`enabled` drain, rotation, upgrade and resource rules apply per edge; the cost
+`enabled` switch, rotation, upgrade and resource rules apply per edge; the cost
 and the number of keys to rotate grow with the number of edges. For large
 meshes, use external configuration management and inventory tooling for the
 server lists and public keys.
@@ -387,7 +409,9 @@ flowchart TD
 | `tunnels` | `1` | one tunnel for everything: no aggregation across flows, and every stream shares the tunnel's loss and backpressure |
 | `tunnels` | `4` (default) | aggregates beyond a single flow and isolates head-of-line blocking between tunnels |
 | `tunnels` | `8+` | more parallel tunnels (more NAT mappings) and a proportionally higher connection ceiling |
-| carrier | (no key) | the data plane dials mhd and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement. The fallback is a statement about *establishment*, not about *which is faster*: on the carrier's own leg, mhd lowers the interactive tail under loss, while TCP wins the clean-path and bulk comparisons. A session whose services are all bulk ends up on TCP entirely, with one datagram tunnel kept warm for whatever appears later ([Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19), which states each row's leg). **The choice is made per session, and a connection can leave it later**: a stream keeps the tunnel it opened on, but a visitor connection that has proved itself bulk is **moved at a frame boundary** to the other carrier once it has carried four megabytes for a second — both ends stop, the group drains exactly, and the same visitor connection is paired again, with the backend connection kept. That is on by default and is worth 44 % throughput and 29 % CPU per carried bit on a clean path ([Benchmarks](benchmarks.md#moving-a-live-stream-to-the-other-carrier-2026-12-08-this-model)); `MOLEHILL_STREAM_MIGRATION=0` on both ends turns it off, which is the answer for a path whose loss is on the **visitor** side rather than the carrier's, the one condition it does not win. So on a path that eats most of the datagrams — 5 % loss on the carrier's own leg carries 0.0002 Gbit/s and breaks the SLO, against 0.401 for the kernel carrier — a session that established on mhd stays there, and the fix is to pin `MOLEHILL_DATA_CARRIER=tcp` for that deployment rather than to wait for an automatic move |
+| `carrier` | `"auto"` (default) | the data plane dials mhd and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. `MOLEHILL_DATA_CARRIER` forces one apart for a measurement and stands the class policy down. The fallback is about *establishment*, not about *which is faster*; which carrier wins depends on the path ([Benchmarks](benchmarks.md#the-same-comparison-on-this-tree-2026-12-07)). A session whose services are all bulk moves its pool to the kernel carrier, keeping one datagram tunnel warm; a session carrying both kinds rebalances the pool by what each kind carried ([Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19), which states each row's leg). The class policy places new streams and never removes a tunnel that carries traffic. Separately, a visitor connection that has proved itself bulk is **moved at a frame boundary** to the other carrier once it has carried four megabytes for a second — both ends stop, the group drains exactly, and the same visitor connection is paired again, with the backend connection kept. That move is on by default and is worth 44 % throughput and 29 % CPU per carried bit on a clean path ([Benchmarks](benchmarks.md#moving-a-live-stream-to-the-other-carrier-2026-12-08-this-model)); `MOLEHILL_STREAM_MIGRATION=0` on both ends turns off the per-connection move (the pool's carrier mix still follows the class policy), which is the answer for a path whose loss is on the **visitor** side rather than the carrier's, the one condition it does not win. On a path that eats most of the datagrams, pinning `MOLEHILL_DATA_CARRIER=tcp` is the explicit answer; the automatic path is for deployments that carry both kinds |
+| `carrier` | `"mhd"` | starts on the datagram carrier and still falls back to TCP when a session cannot be established; the class policy and the drain-point move still apply, so bulk traffic can move to the kernel carrier. A forced `MOLEHILL_DATA_CARRIER` still wins |
+| `carrier` | `"tcp"` | never dials mhd for that server: sessions start on TCP, the class policy does not grow datagram spares, and a move to mhd is refused. A forced `MOLEHILL_DATA_CARRIER` still wins |
 | `data_enable` | `false` | data channels are plain; lowest per-byte cost. The control channel stays KK |
 | `data_enable` | `true` (forwarding default) | every data and lane channel is protected: a TCP tunnel by a KK handshake of its own, an `mhd` stream by a key derived from its lane's handshake, so only a lane's first stream pays that handshake. The CPU cost is the AEAD per byte; after the lane's first stream, a new stream adds no extra round trip |
 | pool establishment | (no key) | the pool's `tunnels` connections are dialed at service start, not on the first visitor: pool establishment is not paid at request time, and the cost is `tunnels` idle connections |
@@ -417,7 +441,7 @@ control_addr = "example.com:2333" # Necessary. The server's control endpoint
 # data_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to control_addr. The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
 identity = "host" # Necessary. The `[client.identities.<name>]` entry this profile dials with; its `private_key` is the client identity the server authorizes by its `public_key`
 # enabled = true # Optional. `false` keeps the profile's services declared but starts neither them nor its sessions. Changing only this switch is applied live on hot reload
-# tunnels = 4 # Optional. This session's single pool width: how many carrier connections the client holds for every service on this profile. Default: 4. Must be `>= 1`; values above 64 are clamped
+# tunnels = 4 # Optional. This session's single pool width: the configured number of carrier connections for every service on this profile. A carrier handover can hold up to two spares. Default: 4. Must be `>= 1`; values above 64 are clamped
 # retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow
 # heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session; 0 disables the check
 # carrier = "auto" # Optional. "auto" (default) keeps the measured policy, "mhd" starts on the datagram carrier and still falls back, "tcp" never dials mhd for this server
@@ -428,6 +452,7 @@ noise.data_enable = true # Optional. Encrypt this profile's data channels (tunne
 [client.services.service1] # A forwarding service, on the "edge" profile
 protocol = "tcp" # Optional. The protocol that needs forwarding. Possible values: ["tcp", "udp"]. Default: "tcp". A service that must own its public ip:port instead is not a forwarding service at all: it belongs to a `[transparent]` block, which is its own run mode — see "Transparent (L3) services" below
 server = "edge" # Necessary. The `[client.servers.<name>]` profile this service belongs to
+# enabled = true # Optional. `false` keeps this service declared without starting it, even when its profile is enabled
 local_addr = "127.0.0.1:1081" # Necessary. The address of the local service that needs to be forwarded; it is dialed, so it must be host:port, and a value without a usable port is refused when the config loads
 remote_bind_addr = "0.0.0.0:8081" # Necessary. The public address this service is exposed at on the server. Must be covered by the server's `allow_ports`
 
@@ -516,12 +541,15 @@ service always multiplexes (there is no `mode` to write), and a
   connections are dialed when the service activates, so the first visitor does
   not pay the pool-establishment cost (it is paid before the visitor arrives),
   and the capacity a deployment offers does not depend on what it happened to be
-  doing a minute ago. The pool is never resized for load, and idle tunnels are never reaped.
+  doing a minute ago. The pool is never resized for load, and idle tunnels are
+  never reaped. A carrier handover can hold up to two spare tunnels while the
+  mix converges; they are returned as over-represented tunnels become idle, so
+  a pool's live size can be up to two over its configured width.
 - **Repair is the one exception**, and it is not growth: a tunnel that dies is
   replaced until the count is met again, so a single failure cannot shrink a
-  deployment permanently. What is *not* repaired is the count itself — a pool
-  that needs to be wider needs `tunnels` raised and the client restarted, which
-  is the point: capacity is a configuration decision, not a runtime one.
+  deployment permanently. What is *not* repaired is the configured width
+  itself — raising capacity needs `tunnels` raised and the client restarted,
+  which is the point: capacity is a configuration decision, not a runtime one.
 - `tunnels = N` is how many carrier connections the session's pool holds.
   Independent TCP flows isolate head-of-line blocking (a lost segment stalls
   only its own tunnel) and aggregate beyond a single flow's congestion window.
@@ -540,8 +568,11 @@ service always multiplexes (there is no `mode` to write), and a
   (feature `mhd`, in the default set) and falls back to TCP when a session
   cannot be established, because which of the two works is a property of the
   network between the two ends: UDP may be blocked, shaped, or fine today and
-  blocked tomorrow. A fallback is announced once at `INFO`, is re-probed every
-  60 s, and never changes how packets are carried once a pool or a lane is up.
+  blocked tomorrow. A fallback is announced once at `INFO`; it is remembered
+  for 60 s, and the first channel or pool dialed after that offers mhd again.
+  The fallback decides what a new channel dials; an established connection
+  stays on its tunnel while the class mix changes, and only the separate
+  drain-point move changes its carrier (see [Internals](./internals.md)).
   To *measure* the two paths apart — or to reproduce a test that needs TCP —
   `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one and disables the fallback; the
   comparison itself is in
@@ -637,7 +668,7 @@ server declares, so servers with different cadences coexist. Each profile's
 `identity` names a `[client.identities.<name>]` entry carrying its private key.
 
 The operational recipe for one client talking to N servers — replication,
-draining, key rotation, upgrades and sizing — is under
+disabling a profile, key rotation, upgrades and sizing — is under
 [Deployment topologies](#deployment-topologies-1-n-n-1-and-n-n).
 
 The wire-level design — tunnel upgrade, per-stream framing and windows, and
@@ -754,6 +785,11 @@ lane per claim; writing `tunnels` equal to the claim count keeps that behaviour.
 Per-claim keys mirror a forwarding service's: `remote_addr`,
 `retry_backoff_max`, and `noise`. `[transparent.noise]` carries the KK key
 pair (the client's whole identity on the wire) and the lanes' switch:
+
+`remote_addr` overrides `[transparent.control].default_addr` for that claim's
+control channel and data plane; a claim without one sends its lanes to
+`[transparent.data].default_addr` when that is set, else to its control
+endpoint.
 
 - **The control channel is KK, always.** The session nonce it publishes is the
   credential every lane authenticates with, so a plain control leg would hand
@@ -900,6 +936,11 @@ banner, so their stdout can be redirected or captured directly.
 
 Log lines carry colored levels (red ERROR, yellow WARN, green INFO, cyan DEBUG, purple TRACE) and the active span context, e.g. `handle{service=ssh}:`, so every line of a busy server tells you which service produced it. Colors are enabled only on terminals; redirected output stays plain (also honoring `NO_COLOR`). At `debug`/`trace` level the source module is appended to each line.
 
+On the server, the control-session, service-registration and control-channel
+`INFO` lines carry `client=<name>` — the matched `[server.clients.<name>]`
+entry — and the registration/control-channel lines also carry `service=<name>`.
+The per-service `Listening at` lines carry only `service=`.
+
 ### What each level means
 
 The level says who has to act, not how alarming the event sounds:
@@ -932,7 +973,7 @@ Enabling a reporting switch opts into lines that would otherwise require raising
 | `MOLEHILL_MHD_STATS=1` | one line per second per process; the arrival and channel windows are one line per second per forwarding service while it carries traffic | the carrier's cumulative counters and phase timings: runs, datagrams and payload bytes in each direction (`rx_runs`/`rx_datagrams`/`rx_bytes` and `tx_*`), and the microseconds spent in `tx_build` (the state machine filling a run), `tx_send` (the syscall that posts it), `rx_total` (one received datagram, entry to return) and its three parts — `decode`, `ack`, and `append`, the payload copy into the stream's buffer. `tx_build` and `tx_send` are timed on every pass; the receive phases are sampled one datagram in sixteen, so a reader divides by their `_n`. **`lane_seal` is the lane cipher's own seal** — once per datagram — and it is printed beside the record layer's `seal` and `open`, so the lane cipher's per-datagram cost can be read separately from the record layer's per-record cost. [Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19) owns the measured carrier comparison. The per-second **visitor arrival** line is the split — one line a second, because a five-second cell printed nothing against a ten-second window. `paired_*` is accept to channel pairing and `first_*` is pairing to the visitor's first byte, each as p50, p99 and max over the window — the numbers that say whether a slow arrival is a pool with no channel or a forwarding loop that did not answer. Its client-side counterpart, **`client data channel, open to prologue`**, reports the same window from the other end — `open_*` for the pool's placement plus the lane's open, `ready_*` through the tunnel prologue — because a pairing wait read on one end alone cannot say which end spent it. Six slow-wait lines are printed beside it, at `info` while this switch is on: four at the same **five-millisecond** scale, so that one wait can be read as a whole and split between the two ends: a slow mhd stream **opening** with its own split (`sel_us` selector, `hs_us` handshake, `hello_us` hello and acknowledgement), a slow **pairing** (`wait_us` until a channel exists, `write_us` for the command written on it, `paired_us` for the two), a slow **client-side open** (`us` with `hs_us` and `ack_us`), and a slow **client-side data channel** (`started_us` from spawn to first poll, `open_us` for the pool's placement plus that open, `ready_us` through the prologue) — and two at **one millisecond** on the sealed opening's own path, `mhd opening write waited for room` (`wait_us`: the selector byte waiting for the connection's admission) and `mhd tunnel open_stream took a millisecond or more` (`open_us`: the lane open that contains it, which carried a whole round trip until `DERIVED_REGISTERED_SELECTOR`). Both lines name the group the request asked for, but that is a label of intent and not an identity: a channel is handed to the pairing that takes it from a queue, so the two ends' windows are compared as distributions rather than matched event for event. One scale is the point — an instrument set four times coarser than the wait it is looking for reports a healthy system. **Collected only while this switch is set**, so a default run does not read the clock for them |
 | `MOLEHILL_TUNNEL_STATS=1` | one line per second per process | the bytes each multiplexed tunnel has carried, as `index:delivered/written` in the pool's tunnel order (the pool-stats line beside it names the tunnels) — the L4 analogue of the lane counters, and the reading that says whether tunnels on different carriers carry materially different rates. The counters themselves are two relaxed per-poll adds on each tunnel; this switch only starts the reporter |
 | `MOLEHILL_MHD_SEAL=0` | nothing (it changes behaviour) | turns **lane-root sealing off** for one process. Sealing is on by default and is where an `mhd` lane's confidentiality comes from: a stream's key is derived from its lane's handshake, so a later stream starts without a handshake of its own. The hatch exists so the sealing cost can be A/B'd in one variable, and it is **not a deployment knob**: with it set, every `mhd` lane payload crosses the network readable, and only the control channel and any TCP tunnel stay sealed. `MOLEHILL_MHD_SEAL=1` (or unset) is the shipping behaviour |
-| `MOLEHILL_STREAM_MIGRATION=0` | nothing (it changes behaviour) | turns the drain-point carrier move **off** for both processes. A bulk visitor connection is stopped at a frame boundary, drained exactly, and paired again on the other carrier, so the class policy can place a connection that opened before any evidence existed. It wins on a clean path and on both lossy **carrier** cells; it does not win when the loss is on the **visitor** side, which is what this switch is for. Set it on the server **and** the client: both ends have to agree. It wins on a clean path and on both lossy **carrier** cells; it does not win when the loss is on the **visitor** side, where the moved connection sat on the kernel carrier's ceiling in two runs, and that is what this switch is for. Set it on the server **and** the client: both ends have to agree, and one variable is what makes the answer true of both |
+| `MOLEHILL_STREAM_MIGRATION=0` | nothing (it changes behaviour) | turns the drain-point carrier move **off** for both processes. A bulk visitor connection is stopped at a frame boundary, drained exactly, and paired again on the other carrier, so the class policy can place a connection that opened before any evidence existed. It wins on a clean path and on both lossy **carrier** cells; it does not win when the loss is on the **visitor** side, where the moved connection sat on the kernel carrier's ceiling in two runs, and that is what this switch is for. Set it on the server **and** the client: both ends have to agree, and one variable is what makes the answer true of both |
 | `MOLEHILL_POOL_STATS=1` | one line per second per live pool | the pool's key, carrier, size, configured count, UDP floor, live streams, pinned peers, the per-tunnel `streams/pending/pinned/carrier/phase` entry, any handover in flight (`id/target:phase`), the per-tunnel cumulative mhd `datagrams_out/retransmits` pair the carrier rule judges (`-` where the tunnel does not ride mhd), and the timeline of size changes with the reason for each (`+repair:1->2`, `-dead:2->1`, `-handover:2->1`) — in a healthy run there are none, and a pool whose `size` sits below its `count` is a pool whose repair is being refused |
 | `MOLEHILL_PLACEMENT_STATS=1` | one line per second per process | that interval's placements: how many, how many fell back to another tunnel, the candidate and chosen load sums, `mean_spread` — the average gap in stream slots between the best and the worst candidate at the instant of a placement, i.e. what a smarter rule could have won — and the open latency's mean and maximum |
 | `MOLEHILL_UDP_STATS=1` | one line per second per process | the UDP affinity table's size, its evictions, and each worker's pinned peers |
@@ -1019,7 +1060,8 @@ carries the server's `error` sentence. Additions and removals at runtime follow
 hot reloads.
 
 **Pools.** `pools[].configured.size` is the width asked for; `actual.size` is
-what is live, `session_up` is false when the owning session did not answer (the
+what is live (up to two over the configured width while a carrier mix holds
+spares), `session_up` is false when the owning session did not answer (the
 registry's stale counters are suppressed), and `actual.streams`, `pending`,
 `idle_tunnels`, `busiest_streams` and `accepting_tunnels` are the utilization
 view. `grows`, `shrinks`, `handover` and the per-tunnel counters are actual.

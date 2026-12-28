@@ -123,8 +123,8 @@ remote_bind_addr = "10.99.0.1:8443"
 data_enable = true                 # 只加密这个 claim 的 lane
 ```
 
-claim 也可以覆盖密钥对去连第二台服务器;未设置的字段继承
-`[transparent.noise]`。
+claim 也可以通过设置自己的 `remote_addr` 并覆盖密钥对去连第二台服务器;
+未设置的字段继承 `[transparent.noise]`。
 
 ### 迁移
 
