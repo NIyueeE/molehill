@@ -102,7 +102,6 @@ fn a_server_whose_control_port_is_taken_exits_with_the_reason() {
              \n\
              [server.clients.default]\n\
              public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
-             token = \"startup_failure_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{addr}\"\n\
@@ -171,10 +170,13 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343"
 identity = "host"
-token = "edge-secret-token" # security-scan:allow test fixture token
 
 [client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.status]
+bind_addr = "127.0.0.1:9090"
+token = "edge-secret-token" # security-scan:allow test fixture token
 
 [client.services.ssh]
 server = "edge"
@@ -217,7 +219,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
 identity = "host"
-token = "edge-secret-token" # security-scan:allow test fixture token
 
 [client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

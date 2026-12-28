@@ -36,7 +36,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -65,7 +64,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Noise(加密传输)
@@ -73,8 +71,8 @@ token = "123" # security-scan:allow documentation placeholder
 用 `molehill --genkey` 生成密钥对,把服务端公钥写进客户端的
 `[client.servers.<name>.noise]`、服务端私钥写进 `[server.noise]`
 (见[传输层文档](./transport.zh.md)),再把客户端公钥写进
-`[server.clients.<name>]`。用 `molehill --gen-token` 生成共享 token,同时填进
-profile 的 `token` 与该 `[server.clients.<name>]` 条目的 `token`:
+`[server.clients.<name>]`。这两对密钥就是全部认证——`[server.clients.<name>]`
+条目是一个客户端的身份,上面没有 token:
 
 ```toml
 # client.toml
@@ -85,7 +83,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -114,7 +111,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### UDP 服务
@@ -128,7 +124,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -158,7 +153,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### 服务端与客户端合并到一个文件
@@ -175,7 +169,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -199,7 +192,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### 通过代理连接
@@ -213,7 +205,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "127.0.0.1:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -238,7 +229,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -274,7 +264,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ## 透明(L3)服务
@@ -346,7 +335,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -357,7 +345,6 @@ tun = "molehill0"
 config_version = 2
 
 [transparent]
-default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
@@ -552,7 +539,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "utun7"
@@ -563,7 +549,6 @@ tun = "utun7"
 config_version = 2
 
 [transparent]
-default_token = "change-me"
 tun = "utun7"
 
 [transparent.control]
@@ -626,7 +611,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -691,7 +675,7 @@ WSL2 实例需要与上面 Linux 配方相同的前置条件。
 把 molehill 作为 systemd 服务运行,支持 root 与 rootless,以及多实例。
 单元名中 `molehills` 代表 `molehill --server`,`molehillc` 代表
 `molehill --client`,`molehill` 是自动判断模式。单元名里的 `@` 表示按
-配置文件实例化。配置文件建议权限 `600`(内含共享 token)。提供透明服务的服务端
+配置文件实例化。配置文件建议权限 `600`(内含 Noise 私钥)。提供透明服务的服务端
 需要 `CAP_NET_ADMIN` 才能打开自己的 TUN 设备——也只有这种 Linux 服务端需要:这项能力是
 由 `[server.transparent]` 这张表索取的,所以配置里没有它的 `molehill --server`
 不需要该能力运行,并按策略拒绝 L3 注册。root 隐含具备;以其他用户运行的
@@ -906,10 +890,11 @@ CPU 时,可以再往上调。
 
 ## 安全
 
-- 共享 token 是强制的。使用长随机值。
+- Noise 密钥对就是客户端身份:只有静态公钥出现在服务端某个 `[server.clients.<name>].public_key` 上的客户端才能连接。没有需要设置或轮换的共享控制 token;要撤销一个客户端,删掉它的条目,并给那台主机换一对新密钥。
 - `allow_ports` 是你的授权边界:只列出客户端真正需要的端口。没有它,无论
   客户端请求什么,服务端都不会暴露任何东西。
-- 配置文件以明文包含 token,请限制其权限(如 `chmod 600 config.toml`)。
-  token 在日志中被掩码显示(`MASKED`)。
+- 状态 API 的 bearer token(`[client.status].token`、`[transparent.status].token`)才是 token;要长而随机(用 `molehill --gen-token` 生成)。日志中它们被掩码显示(`MASKED`)。
+- 配置文件以明文包含私钥与状态 token,请限制其权限(如 `chmod 600 config.toml`)。
+  密钥与 token 在日志中被掩码显示(`MASKED`)。
 - 流量穿越不受信任的网络时使用 `data_enable = true`;`false` 会让数据通道走明文。控制通道永远是 Noise。
 - Noise 私钥同样是机密。

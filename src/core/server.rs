@@ -4,7 +4,7 @@ use crate::config::ConfigChange;
 use crate::config::parsing::PortRange;
 #[cfg(mh_l3_server)]
 use crate::config::parsing::TransparentConfig;
-use crate::config::{Config, MaskedString, ServerConfig, ServiceType};
+use crate::config::{Config, ServerConfig, ServiceType};
 use crate::logging::RepeatNotice;
 use crate::protocol::Hello::{ControlChannelHello, DataChannelHello};
 // Read only where multiplexed tunnels exist (the mux stream path).
@@ -13,8 +13,8 @@ use crate::protocol::read_tunnel_prologue;
 use crate::protocol::{
     self, Ack, CURRENT_PROTO_VERSION, Carrier, ControlChannelCmd, DataChannelCmd, FrameFormat,
     HASH_WIDTH_IN_BYTES, Hello, MAX_UDP_HEADER_LEN, NOISE_SELECTOR, PLAIN_SELECTOR, ServiceId,
-    ServiceRegistration, SessionCmd, SessionRegistration, UdpTraffic, read_auth, read_hello,
-    read_session_cmd, read_stream_prologue, write_register_result,
+    ServiceRegistration, SessionCmd, SessionRegistration, UdpTraffic, read_hello, read_session_cmd,
+    read_stream_prologue, write_register_result,
 };
 #[cfg(feature = "noise")]
 #[cfg(feature = "noise")]
@@ -45,10 +45,6 @@ use crate::transport::mhd::MhdListener;
 
 type Nonce = protocol::Digest; // Also called `session_key`
 
-/// Process-wide rate limit for token rejections: a client that keeps retrying
-/// with the wrong token must not be able to fill the log (see `RepeatNotice`).
-static AUTH_FAILURES: RepeatNotice = RepeatNotice::new();
-
 /// Control sessions this process has authenticated (v4 only: a v3 connection
 /// is one service, not a session).
 ///
@@ -63,25 +59,11 @@ static CONTROL_SESSIONS_ACCEPTED: AtomicU64 = AtomicU64::new(0);
 ///
 /// Monotone for the life of the process: a caller that wants "how many did
 /// *this* scenario open" takes a reading before it starts and subtracts. Only
-/// authenticated sessions count, so a refused token or a failed handshake does
-/// not move the number.
+/// authenticated sessions count, so a failed Noise handshake does not move the
+/// number.
 #[must_use]
 pub fn control_sessions_accepted() -> u64 {
     CONTROL_SESSIONS_ACCEPTED.load(Ordering::Relaxed)
-}
-
-/// Report a rejected token: once per process at `warn`, then at `debug`.
-fn report_auth_failure() {
-    AUTH_FAILURES.report(
-        || {
-            warn!(
-                "Rejected a control channel: the token did not match the \
-                 authorized client for that Noise key. Further rejections are \
-                 logged at debug level."
-            );
-        },
-        || debug!("Rejected a control channel with a wrong token"),
-    );
 }
 
 const CHAN_SIZE: usize = 2048; // The capacity of various chans
@@ -555,8 +537,6 @@ struct AuthorizedClient {
     name: String,
     #[cfg(feature = "noise")]
     public_key: String,
-    /// The current token and, during a rotation, the previous one.
-    tokens: Vec<MaskedString>,
     /// The ports this client may claim: its override or the server's list.
     allow_ports: Vec<PortRange>,
 }
@@ -567,15 +547,10 @@ fn authorized_clients(config: &ServerConfig) -> Vec<AuthorizedClient> {
     names.sort();
     for name in names {
         let client = &config.clients[name];
-        let mut tokens = vec![client.token.clone()];
-        if let Some(previous) = &client.previous_token {
-            tokens.push(previous.clone());
-        }
         clients.push(AuthorizedClient {
             name: name.clone(),
             #[cfg(feature = "noise")]
             public_key: client.public_key.clone(),
-            tokens,
             allow_ports: client
                 .allow_ports
                 .clone()
@@ -1227,8 +1202,9 @@ where
     )
 }
 
-/// The v4 control session: authenticate once for the endpoint, then serve N
-/// service registrations over the one connection.
+/// The v4 control session: the Noise handshake identifies the client once for
+/// the endpoint, then the session serves N service registrations over the one
+/// connection.
 ///
 /// The session owns the connection — a reader loop (this task) consumes
 /// `SessionCmd`s and a writer task drains the session's queue — so a service
@@ -1254,29 +1230,11 @@ async fn do_session_handshake(
     conn.write_all(&postcard::to_stdvec(&hello)?).await?;
     conn.flush().await?;
 
-    let protocol::Auth(d) = read_auth(&mut conn).await?;
     let client = client_index
         .and_then(|index| shared.clients.get(index))
         .cloned()
-        .or_else(|| {
-            shared
-                .clients
-                .iter()
-                .find(|client| client.name == "default")
-                .cloned()
-        })
-        .ok_or_else(|| anyhow!("Authentication failed: no authorized client identity"))?;
-    let authenticated = client.tokens.iter().any(|token| {
-        let mut concat = Vec::from(token.as_bytes());
-        concat.extend_from_slice(&nonce);
-        protocol::digest(&concat) == d
-    });
-    if !authenticated {
-        write_and_flush(&mut conn, &postcard::to_stdvec(&Ack::AuthFailed)?).await?;
-        debug!(client = %client.name, "The session credential did not match any authorized token");
-        report_auth_failure();
-        bail!("Authentication failed");
-    }
+        .ok_or_else(|| anyhow!("no authorized client identity for this Noise key"))?;
+    debug!(client = %client.name, "Noise handshake identified the control session");
 
     // The server *declares* its cadence here (0 = none). `SessionOk` carries a
     // payload, so it travels through the framed helper — never through the
@@ -1565,21 +1523,11 @@ impl SessionCtx {
 
     /// One `SessionCmd::Register`.
     ///
-    /// The service's own credential is checked first; a rejection answers that
-    /// service alone and leaves the session and its siblings running.
+    /// The service is already authorized by the Noise-authenticated session; a
+    /// rejected registration answers that service alone and leaves the session
+    /// and its siblings running.
     async fn register(&self, reg: &SessionRegistration) -> Result<()> {
         let service_id = reg.service_id;
-
-        let authenticated = self.client.tokens.iter().any(|token| {
-            let mut concat = Vec::from(token.as_bytes());
-            concat.extend_from_slice(&self.nonce);
-            protocol::digest(&concat) == reg.auth
-        });
-        if !authenticated {
-            let reason = "Incorrect token for this service".to_owned();
-            debug!(service = %reg.reg.name, "Service {service_id} rejected: {reason}");
-            return self.send_ack(&Ack::RegisterRejected(reason)).await;
-        }
 
         // Re-registering the same id replaces the endpoint. The takeover
         // happens before binding, so `bind_with_retry` absorbs the

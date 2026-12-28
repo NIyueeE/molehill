@@ -44,11 +44,12 @@ from bench.targets.base import (
     Ports,
 )
 
-#: The token every peer's own handshake uses. It is not a secret: it is a
-#: bench-local value written into every config the way the L4 arms write
-#: `[server.clients.bench].token = "bench"` and
-#: `[client.servers.bench].token = "bench"`, so no peer is accidentally left
-#: open to whatever else shares the namespace.
+#: The token every peer's own handshake uses (frp's `auth.token`, rathole's
+#: `token`, nps's `vkey`). It is not a secret: it is a bench-local value
+#: written into every peer config so no peer is accidentally left open to
+#: whatever else shares the namespace. molehill's own control plane has no
+#: shared token — its Noise key pair is the whole identity — so this value
+#: never appears in a molehill config.
 TOKEN = "bench"  # noqa: S105 — a bench-local constant, not a credential
 
 #: The exposed address — the *server* namespace's own — and the loopback every

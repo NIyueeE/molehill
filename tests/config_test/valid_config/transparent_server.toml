@@ -6,7 +6,6 @@ allow_ports = ["8443"]
 
 [server.clients.default]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "t"
 
 [server.control]
 bind_addr = "0.0.0.0:2333"

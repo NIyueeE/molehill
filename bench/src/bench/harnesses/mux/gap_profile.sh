@@ -130,7 +130,6 @@ bind_addr = "127.0.0.1:$CONTROL_PORT"
 
 [server.clients.bench]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "profile-only" # security-scan:allow loopback profiling fixture
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
@@ -144,7 +143,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
 [client.servers.bench]
 control_addr = "127.0.0.1:$CONTROL_PORT"
-token = "profile-only" # security-scan:allow loopback profiling fixture
 identity = "bench"
 tunnels = $TUNNELS
 

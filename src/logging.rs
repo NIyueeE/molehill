@@ -57,7 +57,7 @@ fn level_style(level: Level) -> ansi::Style {
 
 /// Reports a repeating condition loudly once, then quietly.
 ///
-/// A condition that can repeat on every connection — a rejected token, a
+/// A condition that can repeat on every connection — a refused handshake, a
 /// retry, a listener that ran out of file descriptors — must not produce a
 /// line per occurrence: at a thousand connections a minute the log *is* the
 /// outage, and the operator stops reading it. The first occurrence is reported

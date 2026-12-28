@@ -13,7 +13,7 @@ after this one. If this file contradicts the actual code, the code wins — and
 A secure, stable, high-performance reverse proxy for NAT traversal: a server on
 a public host, a client behind NAT, one control channel for commands, and a
 data plane that carries the forwarded traffic. Crate `molehill-rathole`, binary
-`molehill`, wire dialect 6.0 (§11 has the feature set).
+`molehill`, wire dialect 6.1 (§11 has the feature set).
 
 **Read in this order.** This file, then [HANDOFF.md](HANDOFF.md) (what is true
 now and what is open), then the page that owns your topic — the routing table
@@ -245,15 +245,18 @@ is the voice contract for writing it.
   dialect's release is still in development its commands may be extended **in
   place** under that number; once the tag exists, the next change is the next
   number. The line so far: 0.6 v1, 0.7 v2, 0.8–0.9 v3, 0.10 v4, 0.11.0 v5.0,
-  0.11.1 v5.1, 0.11.2 v5.2 — each read off its tag's
-  `CURRENT_PROTO_VERSION` — and 1.0.0 v6.0, whose tag does not exist yet, so
+  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0 — each read off its tag's
+  `CURRENT_PROTO_VERSION` — and 1.1.0 v6.1, whose tag does not exist yet, so
   its commands are still extended in place. v5.0 is tagged, so its commands are
   fixed. v5.1 deliberately breaks the v5.0 wire in a patch release (the two-byte
   version and the transparent frame-format negotiation); `5.1` is a dialect
   label, not a SemVer-compatible minor. v6.0 is the carrier's own dialect: the
   data plane is this repository's `mhd` engine, a lane carries its own streams
   under a per-lane root, and the registration carries the carrier's name —
-  which is why renaming it was a wire change rather than a cosmetic one.
+  which is why renaming it was a wire change rather than a cosmetic one. v6.1
+  removes the control-plane shared token: the handshake has no `Auth` message,
+  `Ack::AuthFailed` is gone and a registration carries no `auth` digest, so the
+  wire changed in place before the 1.1.0 tag.
 - `CHANGELOG.md` is the **single source of release notes**, maintained in
   [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and
   following [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -526,8 +529,9 @@ pointers, not copies:
 - **Tests are serial** (`--test-threads=1`): integration tests spawn real
   server/client pairs on fixed ports. `cargo run -- server.toml|client.toml`;
   `cargo run -- --genkey` (noise keypair).
-- **Protocol**: v6.0, one control session per endpoint; the rule and the
-  release line are §5, the wire and the forwarding design are
+- **Protocol**: v6.1, one control session per endpoint; the Noise static key
+  match is the client's whole identity (no control-plane token). The rule and
+  the release line are §5, the wire and the forwarding design are
   [docs/internals.md](docs/internals.md).
 - **Build profiles** (`release` with lto/strip/panic=abort, `minimal` at
   `opt-level = "z"`, `bench`) and the scratch container image are

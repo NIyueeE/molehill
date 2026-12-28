@@ -30,8 +30,8 @@
   (`remote_bind_addr`)。
 - 服务端**没有**任何按服务的配置。客户端连接时在运行时注册服务;服务端
   在暴露任何端口前,都会用 `allow_ports` 白名单校验每次注册。
-- 客户端与服务端用一个 token 鉴权;服务端按客户端的 Noise 密钥为每个客户端身份
-  授权自己的 token 与端口范围,客户端则把要拨的每个服务端声明成一个命名 profile。
+- 客户端与服务端用各自的 Noise 密钥鉴权:服务端按客户端身份的静态公钥与端口范围
+  授权每个客户端身份,客户端则把要拨的每个服务端声明成一个命名 profile。
 - 每个配置文件都以 `config_version = 2` 开头。版本 1 的配置不再被读取;见
   [从 v1.0 迁移到 v1.1](#从-v10-迁移到-v11)。
 
@@ -44,13 +44,13 @@
 典型配置步骤:
 
 1. 为每台主机生成一对 X25519 密钥(见
-   [传输层文档](./transport.zh.md)),并用 `molehill --gen-token` 生成共享
-   token(32 字节随机数,小写十六进制)。
+   [传输层文档](./transport.zh.md));密钥就是客户端的身份。要用状态 API 时,再用
+   `molehill --gen-token` 生成它的 bearer token(32 字节随机数,小写十六进制)。
 2. 编写 `server.toml`:`[server]` 里的 `allow_ports` 白名单、`[server.control].bind_addr`、
    `[server.noise].private_key`,以及每个客户端一个 `[server.clients.<name>]`(它的
-   `public_key` 与 `token`)。
+   `public_key`,可选它自己的 `allow_ports`)。
 3. 编写 `client.toml`:`[client.identities.<name>]`(你的私钥)、
-   `[client.servers.<name>]`(服务端地址、token、identity 与服务端公钥),每个服务一个
+   `[client.servers.<name>]`(服务端地址、identity 与服务端公钥),每个服务一个
    `[client.services.<name>]` 块:`local_addr`(你的服务监听的地址)、`remote_bind_addr`
    (公网端点)与 `server = "<profile>"`。
 4. 先启动服务端,再启动客户端。两端都会持续运行;服务端不可达时客户端
@@ -71,7 +71,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:all
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343" # 可选;默认等于 control_addr
-token = "edge 服务端的 token" # security-scan:allow documentation placeholder
 identity = "office"
 
 [client.servers.edge.noise]
@@ -85,19 +84,19 @@ remote_bind_addr = "0.0.0.0:5202"
 ```
 
 - `[client.identities.<name>]` 必须有 `private_key`:一个主机的 Noise 私钥,base64 32 字节。
-- `[client.servers.<name>]` 必须有 `control_addr`、`token`、`identity`(引用
+- `[client.servers.<name>]` 必须有 `control_addr`、`identity`(引用
   `[client.identities]` 下的条目)与 `[client.servers.<name>.noise].public_key`(服务端公钥)。
   还可以设 `data_addr`(默认等于 `control_addr`)、`tunnels`(池宽度,默认 4)、
   `retry_backoff_max`、`heartbeat_timeout`、`carrier`(`auto` 保持实测策略;`mhd`
   从数据报载体起步并仍可回退;`tcp` 对该服务端永不拨 `mhd`)与 `noise.data_enable`。
-- profile 拥有全部会话级设置:端点、token、池宽度、重连上限、心跳超时、carrier 与数据加密。
+- profile 拥有全部会话级设置:端点、身份、池宽度、重连上限、心跳超时、carrier 与数据加密。
   服务不能覆盖它们——服务块只有自己的协议、`local_addr`、`remote_bind_addr`、`server`、
   `enabled` 与 UDP 键。共用同一个服务端 profile 的服务共用一条控制会话及其数据池。
 - `enabled = false` 让服务保持声明但不启动;状态 API 将它报告为 `disabled`。
 
 ### 一个服务端承载多个客户端
 
-服务端可以授权多个客户端,每个都有自己的 Noise 公钥、token 与端口白名单:
+服务端可以授权多个客户端,每个都有自己的 Noise 公钥与端口白名单:
 
 ```toml
 config_version = 2
@@ -113,31 +112,26 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # security-scan:all
 
 [server.clients.laptop]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # security-scan:allow documentation example key
-token = "current-token" # security-scan:allow documentation placeholder
-previous_token = "retiring-token" # security-scan:allow documentation placeholder
 allow_ports = ["5202"] # 可选;默认继承 [server].allow_ports
 
 [server.clients.nas]
 public_key = "6Dubgx25MX0g3d4dfpQ46wgNL7wu+ekWxQnv3yuJzWc=" # security-scan:allow documentation example key
-token = "another-token" # security-scan:allow documentation placeholder
 allow_ports = ["5210"]
 ```
 
 `[server.clients.<name>]` 是必填的——服务端没有任何默认客户端身份。每个条目必须有
-`public_key` 与 `token`;`previous_token` 与 `token` 同时被接受,客户端可在旧 token 仍有效时
-滚动到新值;`allow_ports` 收窄该客户端的范围。客户端的 Noise 私钥必须是某个被授权
+`public_key`,并可用 `allow_ports` 收窄该客户端的范围。客户端的 Noise 私钥必须是某个被授权
 `public_key` 的另一半;一个公钥只能对应一个条目。
 
-线路上的握手仍是一次 Noise KK:服务端只读取发起方的第一条消息一次,依次尝试
-已授权的公钥直到认证成功;命中的条目决定这个会话可用的 token 与端口白名单。
+线路上的握手是一次 Noise KK:服务端只读取发起方的第一条消息一次,依次尝试
+已授权的公钥直到认证成功;命中的条目就是客户端的全部身份,并决定这个会话的端口白名单。
 
 ### 从文件或环境变量读取密钥
 
 token 或私钥可以写成 `env:NAME` 或 `file:PATH`,而不是字面值。加载配置(包括
 重载)时会解析它;失败信息会点名无法解析的键。相对 `file:` 路径相对于进程
-工作目录,文件末尾的一个换行会被去掉。这适用于服务端 profile 的 token、
-`[server.clients.<name>]` 的 token、`[transparent].default_token`、状态 token,
-以及每一个 `private_key`。
+工作目录,文件末尾的一个换行会被去掉。这适用于状态 token
+(`[client.status].token`、`[transparent.status].token`)以及每一个 `private_key`。
 
 ### 校验配置
 
@@ -155,16 +149,25 @@ v1.0 的配置 schema 在 v1.1 中移除:没有 `config_version = 2` 的配置�
 
 - **服务端**:加上 `config_version = 2`;删除 `[server].default_token` 与
   `[server.noise].public_key`;每个客户端加一个 `[server.clients.<name>]` 条目,
-  带 `public_key`(原 `[server.noise].public_key`)与 `token`(原 `default_token`)。
+  带 `public_key`(原 `[server.noise].public_key`)。
   `[server.noise]` 只保留 `private_key`。
 - **客户端**:加上 `config_version = 2`;加一个 `[client.identities.<name>]` 写入你的私钥;
   加一个 `[client.servers.<name>]`,原 `[client.control].default_addr` 写进 `control_addr`,
-  原 `[client].default_token` 写进 `token`,写 `identity`,可选的 `data_addr` 取自
-  `[client.data].default_addr`,`public_key` 取自 `[client.noise].public_key` 写进
-  `[client.servers.<name>.noise].public_key`;每个服务写 `server = "<名称>"`。
-  客户端级的 `[client.control]`、`[client.data]` 与 `[client.noise]` 已移除,服务级的
-  `remote_addr`、`token`、`retry_backoff_max` 与 `noise` 覆盖也已移除——把它们挪到
-  所属的服务端 profile。`[transparent]` 保持形状,但需要 `config_version = 2`。
+  写 `identity`,可选的 `data_addr` 取自 `[client.data].default_addr`,`public_key` 取自
+  `[client.noise].public_key` 写进 `[client.servers.<name>.noise].public_key`;每个服务写
+  `server = "<名称>"`。客户端级的 `[client.control]`、`[client.data]` 与 `[client.noise]`
+  表以及客户端级的 `[client].default_token` 已移除,服务级的 `remote_addr`、`token`、
+  `retry_backoff_max` 与 `noise` 覆盖也已移除——把它们挪到所属的服务端 profile。
+  `[transparent]` 同样需要 `config_version = 2`,并遵循下面的 token 移除。
+- **不存在控制 token。** 控制面没有共享 token:两对 Noise 密钥(客户端的
+  `private_key` ↔ 服务端的 `[server.clients.<name>].public_key`,以及服务端的
+  `[server.noise].private_key` ↔ 客户端的
+  `[client.servers.<name>.noise].public_key`)就是全部身份,
+  `[server.clients.<name>].allow_ports` 就是授权。仍写
+  `[client.servers.<name>].token`、`[server.clients.<name>].token` 或
+  `previous_token`、`[transparent].default_token` 或
+  `[transparent.claims.<name>].token` 的文件会按未知字段被拒绝。
+  token 只留给状态 API(`[client.status].token` / `[transparent.status].token`)。
 
 改写后的 v1.1 客户端配置:
 
@@ -176,7 +179,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:all
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
-token = "change-me" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -204,7 +206,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # security-scan:all
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 ```
 
 ## 选择配置(决策树)
@@ -267,8 +268,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # 必填。客户�
 [client.servers.edge] # 命名的服务端 profile:一条控制会话与一个数据池
 control_addr = "example.com:2333" # 必填。服务端的控制端点
 # data_addr = "example.com:2343" # 可选。数据面端点;默认等于 control_addr。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
-token = "change-me" # 必填。服务端 `[server.clients.<name>]` 为本客户端接受的 token
-identity = "host" # 必填。该 profile 用作拨号身份的那个 `[client.identities.<name>]` 条目
+identity = "host" # 必填。该 profile 用作拨号身份的那个 `[client.identities.<name>]` 条目;它的 `private_key` 就是服务端按 `public_key` 授权的客户端身份
 # tunnels = 4 # 可选。该会话唯一隧道池的宽度:客户端为本 profile 上每个服务持有多少条载体连接。默认:4。必须 `>= 1`;大于 64 的值会被收敛到 64
 # retry_backoff_max = 30 # 可选。重连退避的上限,而非固定间隔:延迟按 3 倍增长并带抖动,最高不超过该值(抖动会让单次睡眠最长达到该上限的两倍)。不设置 = 自适应:随着连续失败次数增长依次为 1、2、4、8、16、32、60 秒
 # heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,作为该会话的致命错误;设为 0 禁用检测
@@ -306,9 +306,8 @@ heartbeat_interval = 30 # 可选。两次应用层心跳之间的间隔。不设
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
 
-[server.clients.host] # 必填:每个被授权客户端一个条目,按它的 Noise 公钥
+[server.clients.host] # 必填:每个被授权客户端一个条目,按它的 Noise 公钥。这条条目就是客户端的全部身份——没有 token
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # 必填。该客户端的 `[client.servers.<name>]` profile 必须携带的 token
 
 [server.transparent]
 tun = "molehill0" # 可选。服务端的 TUN 设备。默认:Linux 与 Windows 为 molehill0,macOS 为 auto(自动选择空闲 utunN)。Linux 上设备缺失时由守护进程创建,已存在则原样使用;macOS/Windows 上由守护进程创建,运维方负责路由/转发
@@ -318,8 +317,9 @@ tun = "molehill0" # 可选。服务端的 TUN 设备。默认:Linux 与 Windows 
 
 不再有 `[server.services.*]` 块。生命周期如下:
 
-1. 客户端用它的服务端 profile 的 token 鉴权;服务端把 Noise 密钥匹配到某个
-   `[server.clients.<name>]` 条目,并按该条目的 `token`(或 `previous_token`)校验。
+1. 客户端用它的 Noise 密钥对鉴权;服务端把客户端的静态密钥匹配到某个
+   `[server.clients.<name>]` 条目。这条条目就是全部授权:未授权的密钥会握手失败,
+   而命中的条目的 `allow_ports`(或服务端默认值)决定这个会话的范围。
 2. 对每个配置的服务,客户端发送 `RegisterService` 消息:名称、
    `protocol`(tcp/udp)、`remote_bind_addr`、将要使用的数据面
    `carrier`(tcp/mhd——`mhd` carrier 会触发服务端懒绑定 UDP 监听)与
@@ -409,7 +409,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.echo]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # 必填。客户端 profile 携带的 token # security-scan:allow documentation placeholder
 ```
 
 ```toml
@@ -422,7 +421,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 [client.servers.edge]
 control_addr = "server.example.com:2333"
 data_addr = "server.example.com:2343"
-token = "change-me" # 必填。必须匹配 `[server.clients.<name>].token` # security-scan:allow documentation placeholder
 identity = "host"
 
 [client.servers.edge.noise]
@@ -440,7 +438,7 @@ remote_bind_addr = "0.0.0.0:5202"
 `data_addr` 就是它名下服务的数据面连接地址;不写即等于 `control_addr`。
 
 **服务端 profile 拥有覆盖。** `[client.servers.<name>]` profile 是会话与池的单位:
-它的 `control_addr` 与 `data_addr`、token、`tunnels`、`retry_backoff_max`、
+它的 `control_addr` 与 `data_addr`、`identity`、`tunnels`、`retry_backoff_max`、
 `heartbeat_timeout`、`carrier` 与 `noise.data_enable` 作用于所有用
 `server = "<name>"` 指定它的服务。服务不能覆盖其中任何一项;要让某个服务用不同的
 设置,就给它另一个 profile。心跳不是按服务的旋钮:一条会话只有一个计时器,由
@@ -448,11 +446,11 @@ profile 的 `heartbeat_timeout` 或服务端声明的节奏推导。
 
 **多服务端。** 服务用 `server = "<name>"` 命名一个 `[client.servers.<name>]`
 profile;profile 拥有自己的 `control_addr`、可选的 `data_addr`(默认等于
-`control_addr`)、token、池宽度、重连/心跳策略与 carrier 偏好;因此同一个客户端可以
-把服务分散到多个服务端,也可以把某个服务端的数据监听放到独立地址。每个服务端都必须
-用 token 认证客户端:profile 的 `token` 必须匹配其 `identity` 所用 `public_key`
-对应的 `[server.clients.<name>]` 条目的 `token`;每个服务端的 `allow_ports`(或该
-客户端的覆盖)必须覆盖注册在它上面的服务;客户端按各个服务端声明的节奏分别推导
+`control_addr`)、身份、池宽度、重连/心跳策略与 carrier 偏好;因此同一个客户端可以
+把服务分散到多个服务端,也可以把某个服务端的数据监听放到独立地址。每个服务端都按
+Noise 公钥授权客户端:profile 的 `identity` 给出的静态密钥必须是该服务端某个
+`[server.clients.<name>].public_key` 的另一半,而该条目的 `allow_ports`(或服务端
+自己的白名单)必须覆盖注册在它上面的服务。客户端按各个服务端声明的节奏分别推导
 该会话的心跳超时,因此节奏不同的服务端可以共存。每个 profile 的 `identity` 引用一个
 `[client.identities.<name>]` 条目,其中携带私钥。
 
@@ -469,8 +467,8 @@ profile;profile 拥有自己的 `control_addr`、可选的 `data_addr`(默认等
 它是**独立的运行模式,有独立的配置模型**:一张 `[transparent]` 表(和所有配置一样,
 顶部要有 `config_version = 2`),用
 `molehill <配置> --transparent` 启动(也可以不带参数,因为这张表本身就说明了这个
-进程是什么)。这套模型保留用户可见的形状——`default_token`、`control`、`data`、
-`noise`、`status`、`claims`——并在内部下沉为转发客户端手写的那种显式的身份、服务端
+进程是什么)。这套模型保留用户可见的形状——`control`、`data`、`noise`、`status`、
+`claims`——并在内部下沉为转发客户端手写的那种显式的身份、服务端
 profile 与服务(这正是 `--check`/`--show-config` 对它显示的)。它的每个服务都是对一个
 公网地址的**认领**,所以没有 `protocol` 键去
 切换条目的性质,转发服务会用到的键在 schema 里根本没有位置:`local_addr`、`nodelay`
@@ -515,7 +513,7 @@ L3 车道遵循 `[transparent.noise].data_enable`,默认值为 `false`;每条认
 
 | 键 | 含义 |
 |---|---|
-| `[transparent]` | **模式本身**:这张表让进程成为 L3 客户端,客户端级的那一半也在这里(`default_token`、`tun`、`control`、`data`、`noise`);配置顶部还需要 `config_version = 2` |
+| `[transparent]` | **模式本身**:这张表让进程成为 L3 客户端,客户端级的那一半也在这里(`tun`、`control`、`data`、`noise`);配置顶部还需要 `config_version = 2` |
 | `[transparent.status]` | 可选的只读状态 API,形态与 `[client.status]` 相同:`bind_addr` 与非空 `token` |
 | `[transparent.claims.<name>]` | 一个被认领的公网地址。名称标识该认领(显示在日志中) |
 | `[transparent.claims.<name>].remote_bind_addr` | 客户端**声明拥有**的公网 `ip:port`。端口必须被服务端的 `allow_ports` 覆盖——认领和别的注册一样;地址必须是客户端本地的(配方会把它配到 TUN 设备上)。IPv4 写 `10.99.0.1:8443`,IPv6 写 `[2001:db8::1]:8443` |
@@ -524,8 +522,9 @@ L3 车道遵循 `[transparent.noise].data_enable`,默认值为 `false`;每条认
 | `[server.transparent]` | **开关**:这张表存在,服务端才会提供 L3。缺失时,每一次认领都会在看任何设备之前被策略拒绝 |
 | `[server.transparent].tun` | 服务端连接的 TUN 设备。默认:Linux 与 Windows 为 `molehill0`,macOS 为 `auto`(自动选择一个空闲 `utunN`) |
 
-按认领的键与转发服务一一对应:`token`、`remote_addr`、`retry_backoff_max` 与
-`noise`。`[transparent.noise]` 携带 KK 密钥对与 lane 的开关:
+按认领的键与转发服务一一对应:`remote_addr`、`retry_backoff_max` 与
+`noise`。`[transparent.noise]` 携带 KK 密钥对(它在线上就是客户端的全部身份)与
+lane 的开关:
 
 - **控制通道永远是 KK。** 它发布的会话 nonce 是每条 lane 认证所用的凭证,明文
   控制段等于把该凭证交给路径上的所有人。密钥写在 `[transparent.noise]`,必填。
@@ -615,7 +614,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # 必填。匹配 `[transparent].default_token` # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -627,7 +625,6 @@ tun = "molehill0"
 config_version = 2
 
 [transparent]
-default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
@@ -681,7 +678,7 @@ TRACE)和当前 span 上下文,例如 `handle{service=ssh}:`——繁忙服务�
 | 级别 | 含义 | 例子 |
 |------|------|------|
 | `ERROR` | 需要人介入,工具自己解决不了 | 服务端拒绝了注册(由客户端记录;服务端对同一事件的那条是 `WARN`)、监听器无法 accept、退避重试放弃 |
-| `WARN` | 软件已自行处理,但值得留下一行 | 热重载没能启动的服务;服务端拒绝了 token |
+| `WARN` | 软件已自行处理,但值得留下一行 | 热重载没能启动的服务;一次后台修复替换了隧道 |
 | `INFO` | 生命周期:某个东西启动、停止或改变了状态 | 服务注册成功、控制通道建立、关闭 |
 | `DEBUG` | 单条连接或单次会话自己的事 | 访客的本地服务拒绝连接、数据通道结束、首次之后的每次重试、新流被放到了哪条 lane |
 
@@ -689,8 +686,8 @@ TRACE)和当前 span 上下文,例如 `handle{service=ssh}:`——繁忙服务�
 
 - **一次失败的请求就是一条被关闭的连接。** 如果 `local_addr` 拒绝连接，该行记为 `DEBUG`；
   访客看到什么见[本地服务未运行](#本地服务未运行)。
-- **会重复出现的状况只报告一次。** 客户端先于服务端启动、或用错误的 token
-  不断重试时,只产生一条 `INFO`/`WARN`,之后直到恢复都是 `DEBUG`;一次健康
+- **会重复出现的状况只报告一次。** 客户端先于服务端不断重试时,只产生一条
+  `INFO`/`WARN`,之后直到恢复都是 `DEBUG`;一次健康
   的运行不会产生任何 `WARN` 或 `ERROR`。`tests/log_budget_test.rs` 用真实
   二进制测量这一点,所以这是被强制执行的保证,而不是意图。
 - **`RUST_LOG=debug` 是排障级别**,内容多是预期之中的:每条连接的细节都在
@@ -759,7 +756,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "server.example.com:2333"
-token = "服务端的-token" # security-scan:allow 文档占位
 identity = "host"
 
 [client.servers.edge.noise]
@@ -768,7 +764,7 @@ data_enable = true # 可选。加密该 profile 的数据通道(隧道与 lane)�
 
 [client.status]
 bind_addr = "127.0.0.1:9090"   # 建议默认:回环地址
-token = "一串足够长的随机字符串" # 必填;每个请求都需要 # security-scan:allow 文档占位
+token = "一串足够长的随机字符串" # 必填;状态 bearer token,每个请求都需要(`molehill --gen-token` 可以生成一个) # security-scan:allow 文档占位
 
 [client.services.echo]
 server = "edge"
@@ -805,7 +801,7 @@ remote_bind_addr = "0.0.0.0:2334"
   "schema_version": 1,
   "version": "1.1.0",
   "commit": "v1.1.0",
-  "protocol_version": "6.0",
+  "protocol_version": "6.1",
   "uptime_s": 1234,
   "summary": {
     "services": { "configured": 2, "active": 1, "down": 1 },
@@ -976,7 +972,7 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 
 ### 热重载
 
-- 运行中编辑客户端配置:一般性修改(Noise 密钥、地址、token、数据面设置)会重启
+- 运行中编辑客户端配置:一般性修改(Noise 密钥、地址、数据面设置)会重启
   实例;添加、删除或修改服务则无需重启即可生效(服务在现有控制通道上
   注销/重新注册)。
 - 运行中编辑服务端配置:对 `[server]` 的任何修改都会重启实例。服务端没有
@@ -999,9 +995,9 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 |---|---|
 | `Server rejected service <name>: Port N rejected ... allow_ports` | 请求的 `remote_bind_addr` 端口未在服务端白名单中,或服务端禁用了动态注册。修复 `allow_ports`。 |
 | `Port N is already in use` | 服务端上另一个服务(或程序)占用了该端口。换一个 `remote_bind_addr` 端口。 |
-| `Protocol version mismatched ... Please update` | 一端运行的是不说协议 v6.0 的 molehill(0.10 服务 v4,0.11.0 服务 v5.0,0.11.1 服务 v5.1、0.11.2 服务 v5.2),因此旧客户端或旧服务端都会得到它;请两端一起升级。 |
-| 客户端在服务端的 hello 始终不到达后以 `protocol v6.0` 停止 | 服务端早于本构建:它读到版本号、自己的版本检查失败并关闭该连接。请升级服务端。 |
-| 客户端出现 `Authentication failed` | profile 的 `token` 与该公钥对应的 `[server.clients.<name>].token`(或 `previous_token`)不一致,或客户端静态密钥根本未被授权。 |
+| `Protocol version mismatched ... Please update` | 一端运行的是不说本构建方言 **v6.1** 的 molehill(1.0.0 服务 v6.0,更早的版本各有自己的方言)。v6.0 对端——包括 v1.0.0 的一端——会在事故发生的连接上被拒绝,两个方向都一样;请两端一起升级。 |
+| 客户端在服务端的 hello 始终不到达后停止并报出自己的协议版本 | 服务端早于本构建:它读到版本号、自己的版本检查失败并关闭该连接。请先升级服务端,或运行与服务端版本相同的客户端。 |
+| 服务端记下 `Failed to do noise handshake`,其 `DEBUG` 日志写着 `no authorized client identity for this Noise key` | 客户端的 Noise 身份不是该服务端上的某个 `[server.clients.<name>].public_key`,或它的私钥不是其中之一的另一半。在 `[server.clients.<name>]` 条目中授权客户端公钥;Noise 密钥就是客户端的全部身份——没有 token 需要匹配。 |
 | `Failed to connect to <addr>: Connection refused` | 服务端未运行、`[client.servers.<name>].control_addr` 端口错误,或 `server.control.bind_addr` 不可达。 |
 | 配置能启动,但连接时报地址解析错误(`failed to lookup address information`) | 这些地址键只检查字符串里有没有 `:`,并不按 socket 地址解析:`[client.servers.<name>].control_addr`、`.data_addr`、`server.data.bind_addr`。因此裸 IPv6 字面量(如 `"::1"`)能通过启动校验,却没有端口,解析地址时才会失败。始终写 `主机:端口`,IPv6 字面量要加方括号——`"[::1]:2333"`。(服务的 `remote_bind_addr` 反而会按 `SocketAddr` 解析,启动时就会拒绝。) |
 | 反复出现 `Heartbeat timed out` | 网络路径丢弃了连接,或服务端卡住。配置值*低于*推导下限不会出现在这里——它在会话连接时就被拒绝。 |
@@ -1018,5 +1014,6 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 | 在 `[client.services.<name>]` 里写 `protocol = "transparent"` 会被拒绝,信息指向 `[transparent.claims.<name>]` | 自己拥有公网地址的客户端不是转发客户端:把该条目搬到 `[transparent]` 表,并用 `--transparent` 启动那个进程。见[透明(L3)服务](#透明l3服务)。 |
 | v1.0 配置被拒:`` `config_version = 2` is required; the version-1 configuration schema was removed in v1.1.0 `` | 加上 `config_version = 2` 并按当前 schema 改写,见[从 v1.0 迁移到 v1.1](#从-v10-迁移到-v11)。 |
 | 因未知字段被拒(`default_token`、`[client.control]`、`[client.data]`、`public_bind_addr`、服务的 `remote_addr` / `token` / `noise`) | 这些键属于 v1.0 schema,已移除。客户端声明 `[client.identities.<name>]` 与 `[client.servers.<name>]`,每个服务用 `server = "<name>"` 指明 profile;服务端声明 `[server.clients.<name>]`。见[从 v1.0 迁移到 v1.1](#从-v10-迁移到-v11)。 |
+| 因未知字段 `token`、`previous_token` 或 `default_token` 被拒(服务端 profile、`[server.clients.<name>]` 条目、`[transparent]` 或认领上) | 控制面没有共享 token:Noise 密钥对就是客户端的全部身份,`[server.clients.<name>]` 授权的是公钥与端口范围。删掉该字段;token 只留给状态 API(`[client.status].token`、`[transparent.status].token`)。见[从 v1.0 迁移到 v1.1](#从-v10-迁移到-v11)。 |
 | `[transparent]` 表在启动时被拒并给出平台原因,或指明缺少 `transparent` 特性 | 透明客户端需要 Linux 或 macOS 并启用 `transparent` 特性(默认特性集的一部分)。Windows 可以提供透明服务端,但不能做客户端;请在 WSL2(Linux)或 Linux/macOS 上跑客户端。 |
 | 透明服务的访客拿不到任何响应,`MOLEHILL_L3_STATS=1` 计入 `unclaimed` 丢弃 | 路由不完整:服务端需要一条把所声明地址送进自己设备的路由,客户端需要 `from <ip>` 规则及其表内路由(见[部署文档](./deployment.zh.md#透明l3服务))。`unclaimed` 是目标地址尚未被任何认领注册的包(重连窗口),`no_slot` 是认领已注册、但它所有成员都拒绝了新流——一次尚未结束的退役;`no_channel` 表示某个成员的队列已满,或该流所落的成员已经消失——具体是哪一个,看按槽位的那几行,其 `draining` / `peer_draining` 标志说明这是谁的退役。 |

@@ -191,7 +191,7 @@ fn calculate_events(old: &Config, new: &Config) -> Option<Vec<ConfigChange>> {
     // server owns no per-service configuration, so there is nothing inside it
     // to diff into incremental events and an edit has to restart the instance.
     // Without this an edit to `[server]` would produce no event at all — the
-    // running server would keep the old token, whitelist and listeners while
+    // running server would keep the old keys, whitelist and listeners while
     // the watcher moved on, which is the one outcome worse than a restart.
     if old.server != new.server {
         return Some(vec![ConfigChange::General(Box::new(new.clone()))]);
@@ -286,12 +286,12 @@ mod test {
 
     /// An edit *inside* `[server]` restarts the instance. The presence check
     /// above answers a block that appeared or disappeared; this one answers a
-    /// token, a whitelist or a listener address that changed while the block
+    /// key, a whitelist or a listener address that changed while the block
     /// stayed — the case that used to produce no event at all, leaving the
     /// running server on the old configuration with nothing in the log.
     #[test]
     fn a_server_block_edit_restarts_the_instance() {
-        let with_token = |addr: &str| Config {
+        let with_control = |addr: &str| Config {
             config_version: None,
             server: Some(ServerConfig {
                 control: ServerControlConfig {
@@ -303,8 +303,8 @@ mod test {
             client: None,
             transparent: None,
         };
-        let old = with_token("127.0.0.1:2333");
-        let new = with_token("127.0.0.1:2334");
+        let old = with_control("127.0.0.1:2333");
+        let new = with_control("127.0.0.1:2334");
         assert_eq!(
             calculate_events(&old, &new),
             Some(vec![ConfigChange::General(Box::new(new.clone()))]),

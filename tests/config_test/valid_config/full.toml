@@ -10,7 +10,6 @@ data_addr = "example.com:2333"
 heartbeat_timeout = 40
 identity = "host"
 retry_backoff_max = 1
-token = "test-token"
 tunnels = 6
 
 [client.servers.default.noise]
@@ -36,7 +35,6 @@ allow_ports = ["6000-6999", "8080-8090"]
 
 [server.clients.default]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "test-token"
 
 [server.control]
 bind_addr = "0.0.0.0:2333"

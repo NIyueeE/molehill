@@ -7,7 +7,6 @@
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "molehill-test0"
 
 [transparent.control]

@@ -16,9 +16,15 @@
 > documentation cleanup, and the structural pass over the mhd stream path
 > (lock-free stream wakers, one-lock writes, a reused decrypt buffer, a sorted-slab
 > in-flight table and a local byte-prefix index). The v1.0 configuration schema
-> and `--migrate-config` are removed: v1.1.0 reads schema 2 only. `[Unreleased]`
-> in `CHANGELOG.md` records the work; a single-owner mhd actor was re-evaluated
-> and is not adopted (see §5).
+> and `--migrate-config` are removed: v1.1.0 reads schema 2 only. **The
+> control-plane shared token is removed as well** — the Noise static key pair is
+> the whole client identity (`[client.servers.<name>].token`,
+> `[server.clients.<name>].token` / `previous_token`,
+> `[transparent].default_token` and a claim's `token` are gone; only the status
+> API keeps a bearer token), and the wire dialect is **6.1**: the handshake has
+> no `Auth` message, no `Ack::AuthFailed`, and a registration carries no `auth`
+> digest. `[Unreleased]` in `CHANGELOG.md` records the work; a single-owner mhd
+> actor was re-evaluated and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
@@ -37,7 +43,7 @@
 |---|---|
 | branch | `main` tracks the v1.1.0 working line; **`v1.0.0` is tagged at `05d548c`**, with the post-1.0.0 work on `main` after it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
-| version / dialect | `1.1.0` in `Cargo.toml` (v1.1.0 is the release target, not tagged yet); wire **6.0**, unchanged and shared with the released v1.0.0; `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
+| version / dialect | `1.1.0` in `Cargo.toml` (v1.1.0 is the release target, not tagged yet); wire **6.1** — the control-plane token's removal moved it off the released v1.0.0's 6.0, so a v6.0 peer is refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
 | release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline. It describes the tagged tree; the v1.1 bench config-schema revision moved `engine_hash`, so this is not a v1.1 baseline and the next release needs a fresh sweep (see "bench tree") |
@@ -69,11 +75,18 @@ Binding constraints, all still in force:
   carried forward. Client services name explicit `[client.servers.<name>]`
   profiles; profiles name explicit `[client.identities.<name>]` host identities;
   servers authorize explicit `[server.clients.<name>]` entries. Any incompatible
-  key change needs a new schema version and a migration note, not an implicit
-  fallback. The wire is unchanged.
+  key change *after* a schema is released needs a new schema version and a
+  migration note, not an implicit fallback; schema 2 is still unreleased on this
+  line, so the control-token removal lands inside it before the v1.1.0 tag. The
+  control plane carries no shared token: the Noise static key pair
+  is the client identity and `[server.clients.<name>]` authorizes a public key
+  and a port scope; the only tokens are status API bearer tokens. The wire moved
+  to 6.1 with that removal (schema 2 is unchanged).
 - **Wire changes require the next dialect**; dialect 6.0 is released and fixed.
-  `just interop` proves a 6.0 peer and an older dialect refuse each other in both
-  directions. No two tags are compatible; a dialect is `major.minor`.
+  Dialect 6.1 is the next one and is not tagged yet, so its commands are still
+  extended in place. `just interop` proves a peer of another dialect refuses on
+  the connection it happens on, in both directions. No two tags are compatible;
+  a dialect is `major.minor`.
 - `Carrier::{Tcp, Mhd}`, the `"mhd"` wire tag, the `unsafe` rules, the permission
   boundary, TCP fallback, the L3/UDP forwarding semantics, the log budget
   (`tests/log_budget_test.rs`) and the serial test convention are all fixed.

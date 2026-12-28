@@ -491,7 +491,6 @@ tun = "$TUN_SRV"
 
 [server.clients.bench]
 public_key = "$NOISE_CLIENT_PUBLIC"
-token = "bench"
 
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"
@@ -507,7 +506,6 @@ TOML
 config_version = 2
 
 [transparent]
-default_token = "bench"
 tun = "$TUN_CLI"
 
 [transparent.control]
@@ -571,7 +569,6 @@ bind_addr = "$SRV_VIS_IP:$CONTROL_PORT"
 
 [server.clients.bench]
 public_key = "$NOISE_CLIENT_PUBLIC"
-token = "bench"
 
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"

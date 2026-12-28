@@ -24,9 +24,9 @@ use crate::common::{PING, PONG, run_molehill_client, run_molehill_server};
 const STATUS_ADDR: &str = "127.0.0.1:2399";
 const STATUS_TOKEN: &str = "status-token";
 
-/// `--gen-token` is the self-contained way to make a status or shared token:
-/// 256 bits from the system CSPRNG as one lowercase hex string, safe in TOML
-/// and an HTTP header and usable straight from `$(molehill --gen-token)`.
+/// `--gen-token` is the self-contained way to make a status bearer token: 256
+/// bits from the system CSPRNG as one lowercase hex string, safe in TOML and
+/// an HTTP header and usable straight from `$(molehill --gen-token)`.
 #[test]
 fn gen_token_prints_one_standard_256_bit_token() {
     let run = || {
@@ -124,7 +124,10 @@ async fn the_status_api_answers_the_token_and_refuses_everybody_else() -> Result
     assert!(head.contains("X-Content-Type-Options: nosniff"));
     let report: serde_json::Value = serde_json::from_str(&body)?;
     assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["protocol_version"], "6.0");
+    assert_eq!(
+        report["protocol_version"],
+        molehill_rathole::CURRENT_PROTO_VERSION.to_string()
+    );
     assert!(
         report["version"].as_str().is_some_and(|v| !v.is_empty()),
         "the report names the binary version: {body}"

@@ -16,9 +16,12 @@ fixes are developed privately and released as soon as possible.
 
 ## Scope notes for molehill
 
-- The per-client token authenticates control channels; `[server.clients.<name>]`
-  binds each token to a Noise public key and its `allow_ports` whitelist bounds
-  what that client can register. Reports about bypassing either are in scope.
+- A client is authenticated by its Noise static public key: the control
+  handshake matches the client's key against a `[server.clients.<name>]`
+  entry, and that entry's `allow_ports` whitelist bounds what the client can
+  register. Reports about bypassing either are in scope. The only tokens left
+  are the status API's bearer tokens (`[client.status].token`,
+  `[transparent.status].token`), which protect a read-only local endpoint.
 - Transport-layer concerns (Noise handshake and key handling)
   are in scope. Transport docs: [docs/transport.md](docs/transport.md).
 - Supply-chain reports (a compromised dependency or CI action) also go here;

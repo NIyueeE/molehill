@@ -19,7 +19,7 @@ Every block below parses with the current binary, enforced by the config
 test suite. Every config carries `config_version = 2`; a forwarding client
 declares a named `[client.identities.<name>]` and `[client.servers.<name>]`
 profile and every service names its profile with `server = "<name>"`, and a
-server declares each authorized client as a `[server.clients.<name>]` entry.
+server authorizes each client by its Noise public key in a `[server.clients.<name>]` entry.
 `[server.data]` requires the `multiplex` feature, which is part of the default
 build. A process runs one mode (`[client]`, `[server]` or `[transparent]`); the
 data plane's shape follows the service type and its carrier is chosen at
@@ -39,7 +39,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -68,7 +67,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Noise (encrypted transport)
@@ -76,9 +74,9 @@ token = "123" # security-scan:allow documentation placeholder
 Generate a keypair with `molehill --genkey`, put the client's copy of the
 server's public key in the client's `[client.servers.<name>.noise]` and the
 server's private key in `[server.noise]` (see [Transport](./transport.md)), and
-put the client's public key in `[server.clients.<name>]`. Generate the shared
-token with `molehill --gen-token` and use it both as the profile's `token` and
-as that `[server.clients.<name>]` entry's `token`:
+put the client's public key in `[server.clients.<name>]`. Those two key pairs
+are the whole authentication — the `[server.clients.<name>]` entry is one
+client's identity and carries no token:
 
 ```toml
 # client.toml
@@ -89,7 +87,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -118,7 +115,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### UDP service
@@ -132,7 +128,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -162,7 +157,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Server and client in one file
@@ -179,7 +173,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -203,7 +196,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Connect through a proxy
@@ -217,7 +209,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "127.0.0.1:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -242,7 +233,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # sec
 
 [client.servers.edge]
 control_addr = "localhost:2333"
-token = "123" # security-scan:allow documentation placeholder
 identity = "home"
 
 [client.servers.edge.noise]
@@ -278,7 +268,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.home]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "123" # security-scan:allow documentation placeholder
 ```
 
 ## Transparent services
@@ -363,7 +352,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -375,7 +363,6 @@ tun = "molehill0"
 config_version = 2
 
 [transparent]
-default_token = "change-me"
 tun = "molehill0"
 
 [transparent.control]
@@ -592,7 +579,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "utun7"
@@ -603,7 +589,6 @@ tun = "utun7"
 config_version = 2
 
 [transparent]
-default_token = "change-me"
 tun = "utun7"
 
 [transparent.control]
@@ -666,7 +651,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 [server.clients.web]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -742,8 +726,8 @@ Run molehill as a systemd service, with root or rootless, including
 multiple instances. In the unit names, `molehills` stands for
 `molehill --server`, `molehillc` for `molehill --client`, and `molehill`
 for the auto-detect mode. The `@` in a unit name instantiates it per config
-file. Store config files with permission `600` (they contain the shared
-token). A server that serves transparent services needs `CAP_NET_ADMIN` to
+file. Store config files with permission `600` (they contain Noise private
+keys). A server that serves transparent services needs `CAP_NET_ADMIN` to
 open its TUN device — and only such a server does: the capability is asked for
 by the `[server.transparent]` table, so a `molehill --server` whose config does
 not carry it runs without it and refuses L3 registrations by policy. Root has
@@ -969,8 +953,9 @@ are the limit.
 
 ## Security
 
-- The shared token is mandatory. Use long random values.
+- The Noise key pair is the client identity: a client can connect only if its static public key is a `[server.clients.<name>].public_key` on the server. There is no shared control token to set or rotate; to revoke a client, remove its entry and give the host a new key pair.
 - `allow_ports` is your authorization boundary: only list what clients genuinely need. Without it, the server exposes nothing regardless of what clients request.
-- The config file contains tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Tokens are masked (`MASKED`) in logs.
+- Status API bearer tokens (`[client.status].token`, `[transparent.status].token`) are tokens; keep them long and random (`molehill --gen-token`). They are masked (`MASKED`) in logs.
+- The config file contains private keys and status tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Keys and tokens are masked (`MASKED`) in logs.
 - Use `data_enable = true` when traffic traverses untrusted networks; `false` leaves data channels plain. The control channel is always Noise.
 - Noise private keys are secrets too.

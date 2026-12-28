@@ -138,7 +138,7 @@ def write_configs(dirpath: Path, workers: int) -> tuple[Path, Path, int, int]:
         f'bind_addr = "127.0.0.1:{control}"\n\n'
         "[server.clients.bench]\n"
         'public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="\n'
-        'token = "udp-stress"\n\n'
+        "\n"
         "[server.noise]\n"
         'private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="\n'
     )
@@ -148,7 +148,6 @@ def write_configs(dirpath: Path, workers: int) -> tuple[Path, Path, int, int]:
         'private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="\n\n'
         "[client.servers.bench]\n"
         f'control_addr = "127.0.0.1:{control}"\n'
-        'token = "udp-stress"\n'
         'identity = "bench"\n\n'
         "[client.servers.bench.noise]\n"
         'public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="\n\n'

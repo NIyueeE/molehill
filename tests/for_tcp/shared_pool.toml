@@ -18,7 +18,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 control_addr = "127.0.0.1:2380"
 data_addr = "127.0.0.1:2380"
 identity = "host"
-token = "test-token"
 tunnels = 4
 
 [client.servers.default.noise]
@@ -40,7 +39,6 @@ allow_ports = ["2381-2382"]
 
 [server.clients.default]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2380"

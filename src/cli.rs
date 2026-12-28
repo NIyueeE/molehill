@@ -78,11 +78,12 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "CURVE")]
     pub genkey: Option<Option<KeypairType>>,
 
-    /// Generate a random 256-bit shared token
+    /// Generate a random 256-bit status-API bearer token
     ///
-    /// Prints one lowercase 64-character hex string for a server profile's
-    /// `token`, a `[server.clients.<name>]` `token`, or a status bearer token.
-    /// The token is drawn from the system CSPRNG and contains no shell- or
+    /// Prints one lowercase 64-character hex string for a status API's
+    /// `token` (`[client.status]` or `[transparent.status]`). The control
+    /// channel authenticates with Noise static keys and needs no token. The
+    /// value is drawn from the system CSPRNG and contains no shell- or
     /// TOML-special characters.
     #[arg(long)]
     pub gen_token: bool,

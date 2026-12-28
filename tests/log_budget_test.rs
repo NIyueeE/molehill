@@ -53,7 +53,6 @@ use std::{
 /// The real binary: the production formatter, the production default level.
 const NEW_BIN: &str = env!("CARGO_BIN_EXE_molehill");
 
-const TOKEN: &str = "log_budget_token";
 const PING: &[u8] = b"log-budget-ping\n";
 const STARTUP: Duration = Duration::from_secs(30);
 
@@ -169,7 +168,6 @@ impl Scenario {
                  \n\
                  [server.clients.default]\n\
                  public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
-                 token = \"{TOKEN}\"\n\
                  \n\
                  [server.control]\n\
                  bind_addr = \"127.0.0.1:{control}\"\n\
@@ -191,7 +189,6 @@ impl Scenario {
                  control_addr = \"127.0.0.1:{control}\"\n\
                  data_addr = \"127.0.0.1:{control}\"\n\
                  identity = \"host\"\n\
-                 token = \"{TOKEN}\"\n\
                  \n\
                  [client.servers.default.noise]\n\
                  data_enable = true\n\
@@ -470,7 +467,6 @@ fn an_old_schema_config_refuses_the_start() {
         format!(
             "config_version = 2\n\
              [client]\n\
-             default_token = \"{TOKEN}\"\n\
              [client.control]\n\
              default_addr = \"127.0.0.1:{control}\"\n\
              [client.noise]\n\
@@ -489,7 +485,6 @@ fn an_old_schema_config_refuses_the_start() {
         format!(
             "config_version = 2\n\
              [server]\n\
-             default_token = \"{TOKEN}\"\n\
              max_pool_size = 16\n\
              allow_ports = [\"{exposed}\"]\n\
              [server.control]\n\
@@ -502,8 +497,8 @@ fn an_old_schema_config_refuses_the_start() {
     )
     .unwrap();
 
-    assert_refused("client", &client_cfg, &["default_token", "control"]);
-    assert_refused("server", &server_cfg, &["default_token", "max_pool_size"]);
+    assert_refused("client", &client_cfg, &["control"]);
+    assert_refused("server", &server_cfg, &["max_pool_size"]);
     let _ = fs::remove_dir_all(&dir);
 }
 

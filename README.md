@@ -70,11 +70,11 @@ The client chooses how to expose a service:
   the privileges each platform needs.
 - **High throughput** — measured against frp, rathole and nps on one host with the same method; the published numbers are [below](#benchmarks).
 - **Small binary** — the `minimal` profile builds a **1.84 MiB** client binary and a **2.55 MiB** embedded one (measured 2026-10-17; see the [build guide](docs/build-guide.md)).
-- **Client-authoritative services** — the server needs no per-service configuration: clients declare what to expose (including the public port) and the server enforces an `allow_ports` whitelist. A token per client identity authenticates the client.
-- **Multiple servers, profiles and identities** — `[client.identities.<name>]` and `[client.servers.<name>]` are peer-level tables: a service names a server profile, and a profile owns its control/data endpoints, token, pool width, retry/heartbeat policy, carrier preference and data encryption. A server authorizes named `[server.clients.<name>]` entries, each with its own Noise public key, token and optional port whitelist. Every config carries `config_version = 2`; `molehill --check` shows the effective mapping.
+- **Client-authoritative services** — the server needs no per-service configuration: clients declare what to expose (including the public port) and the server enforces an `allow_ports` whitelist. The client's Noise static key is its identity: a server authorizes each client by its public key.
+- **Multiple servers, profiles and identities** — `[client.identities.<name>]` and `[client.servers.<name>]` are peer-level tables: a service names a server profile, and a profile owns its control/data endpoints, identity, pool width, retry/heartbeat policy, carrier preference and data encryption. A server authorizes named `[server.clients.<name>]` entries, each with its own Noise public key and optional port whitelist. Every config carries `config_version = 2`; `molehill --check` shows the effective mapping.
 - **Multiplexing** — every data channel of a forwarding service rides as a yamux stream over one of a fixed pool of tunnel connections (the server profile's `tunnels`, default 4) — no per-connection handshakes, fewer file descriptors, throughput beyond a single TCP flow, and head-of-line isolation (a lost segment stalls only its own tunnel). The pool is established at service start and never resized for load (a dead tunnel is repaired); the data plane itself runs over mhd (feature `mhd`)  — and falls back to TCP when an mhd session cannot be established, which is what `MOLEHILL_DATA_CARRIER` forces apart for a measurement. A transparent (L3) claim is the one shape that does not multiplex — its channels *are* its carrier connections, allotted by the lane budget and lent between claims as their flows come and go (`[transparent.data].lend`) — and the profile knobs are covered in [Configuration](./docs/configuration.md).
-- **Security** — a token per authorized client is mandatory and the `allow_ports` whitelist bounds what any client can expose. The control channel always speaks Noise with the fixed KK handshake: both ends know each other's static X25519 key, so a man in the middle can impersonate neither, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *profile's* data channels or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
-- **An optional status API** — a token-gated `GET /status` on its own listener, answering what the client is carrying as JSON, so a panel or a script can read it. See [Configuration](./docs/configuration.md).
+- **Security** — the Noise key pair is the client's identity: both ends know each other's static X25519 key, an unlisted client key gets no session, and the `allow_ports` whitelist bounds what any client can expose. The control channel always speaks Noise with the fixed KK handshake, and a plaintext control leg is refused because it would publish the credential every data channel authenticates with. Both ends refuse to start without a key pair (`molehill --genkey`). One keypair per host, no PKI and no CA. A *profile's* data channels or an L3 lane may still run plain (`data_enable = false`) where the payload carries its own crypto.
+- **An optional status API** — a bearer-token-gated `GET /status` on its own listener, answering what the client is carrying as JSON, so a panel or a script can read it. The bearer token is the only token in the config (`molehill --gen-token` prints one). See [Configuration](./docs/configuration.md).
 - **Hot reload** — services can be added or removed dynamically by hot-reloading the configuration file.
 
 ## Benchmarks
@@ -174,7 +174,7 @@ Gbit).
 
 Download a binary from the [release](https://github.com/NIyueeE/molehill/releases) page, or [build from source](docs/build-guide.md) for another platform or a smaller binary.
 
-As with frp, all service definitions live on the client side; the server only sets policy (a token and public key per authorized client, and the `allow_ports` whitelist).
+As with frp, all service definitions live on the client side; the server only sets policy (the authorized clients' public keys, and the `allow_ports` whitelist).
 
 You need a server with a public IP and a device behind NAT running the services you want to expose.
 
@@ -185,9 +185,9 @@ Assuming you have a NAS at home behind the NAT, and want to expose its ssh servi
 Create `server.toml` and adapt it to your needs. The control channel is always
 encrypted — it carries the credential every data channel authenticates with — so
 both files carry a Noise key pair. Generate one with `molehill --genkey`, keep
-the **private** key here and give the **public** one to the client. Generate
-the shared token with `molehill --gen-token` and use the same value as the
-client entry's `token` and the client profile's `token`.
+the **private** key here and give the **public** one to the client. The keys
+are the whole authentication: list the client's **public** key in a
+`[server.clients.<name>]` entry and there is nothing else to share.
 
 ```toml
 # server.toml
@@ -204,10 +204,9 @@ bind_addr = "0.0.0.0:2333" # Port that molehill listens for clients
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
 
-# Each authorized client: its Noise public key, from `molehill --genkey`, and its shared token
+# Each authorized client: its Noise public key, from `molehill --genkey`. The key is the whole identity.
 [server.clients.nas]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
-token = "use_a_secret_that_only_you_know" # Shared secret with this client # security-scan:allow documentation placeholder
 ```
 
 Then run:
@@ -228,10 +227,9 @@ config_version = 2
 [client.identities.nas]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
 
-# The profile this client dials: where the server is, the shared token and the server's public key
+# The profile this client dials: where the server is and the server's public key
 [client.servers.edge]
 control_addr = "myserver.com:2333" # The address of the server. The port must match `server.control.bind_addr`
-token = "use_a_secret_that_only_you_know" # Must match the server's `[server.clients.nas].token` # security-scan:allow documentation placeholder
 identity = "nas"
 
 [client.servers.edge.noise]

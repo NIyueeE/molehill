@@ -44,8 +44,8 @@
 //!   carries no associated data at all.
 //!
 //! The wire format is unchanged (`u16` ciphertext length, then ciphertext, then
-//! a 16-byte tag) apart from the cipher that produces it, which is a change to
-//! the dialect and rides the unreleased 6.0.
+//! a 16-byte tag) apart from the cipher that produces it, which was introduced
+//! with the v1.0.0 dialect.
 
 use std::io::{Error, ErrorKind};
 

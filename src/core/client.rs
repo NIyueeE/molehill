@@ -3,16 +3,18 @@ use crate::common::helper::{datagram_len, udp_connect};
 use crate::config::ClientServiceChange;
 use crate::config::ConfigChange;
 use crate::config::{
-    CarrierPreference, ClientConfig, ClientServiceConfig, Config, MaskedString, NoiseConfig,
-    ServiceType, TransportConfig, TransportType,
+    CarrierPreference, ClientConfig, ClientServiceConfig, Config, NoiseConfig, ServiceType,
+    TransportConfig, TransportType,
 };
 use crate::logging::RepeatNotice;
 use crate::protocol::Hello::{self, ControlChannelHello};
+#[cfg(feature = "multiplex")]
+use crate::protocol::read_ack;
 use crate::protocol::{
-    self, Ack, Auth, CURRENT_PROTO_VERSION, ControlChannelCmd, DataChannelCmd, HASH_WIDTH_IN_BYTES,
+    self, Ack, CURRENT_PROTO_VERSION, ControlChannelCmd, DataChannelCmd, HASH_WIDTH_IN_BYTES,
     LaneId, MAX_UDP_HEADER_LEN, SUPPORTED_PROTO_VERSIONS, ServiceId, ServiceRegistration,
-    SessionCmd, SessionRegistration, UdpTraffic, read_ack, read_control_cmd, read_data_cmd,
-    read_hello, read_register_result, write_session_cmd, write_stream_prologue,
+    SessionCmd, SessionRegistration, UdpTraffic, read_control_cmd, read_data_cmd, read_hello,
+    read_register_result, write_session_cmd, write_stream_prologue,
 };
 // The mux prologue is written only where multiplexed tunnels exist.
 #[cfg(feature = "multiplex")]
@@ -403,8 +405,6 @@ struct ServiceSlot {
     /// in `SessionCmd::Deregister`.
     id: ServiceId,
     service: ClientServiceConfig,
-    /// The service's credential, from its server profile.
-    token: MaskedString,
     /// The wire stack this service's data plane dials with. The control
     /// connection's stack belongs to the session (see [`SessionKey`]).
     transport: Arc<ClientTransport>,
@@ -421,14 +421,9 @@ struct ServiceSlot {
 }
 
 impl ServiceSlot {
-    /// The wire form of this service's registration: the registration the
-    /// server validates, plus the credential that authorizes it
-    /// (`digest(service token ‖ nonce)`).
-    ///
-    /// The session proved the endpoint's default token; the service proves its
-    /// own, which is what keeps one refused service from taking its siblings
-    /// down (D2).
-    fn registration(&self, nonce: Nonce) -> Result<SessionRegistration> {
+    /// The wire form of this service's registration. Its identity is the
+    /// Noise-authenticated session that carries it.
+    fn registration(&self) -> Result<SessionRegistration> {
         let bind_addr: SocketAddr = self.service.remote_bind_addr.parse().map_err(|_| {
             anyhow!(
                 "service {}: invalid `remote_bind_addr`: {:?}",
@@ -436,11 +431,8 @@ impl ServiceSlot {
                 self.service.remote_bind_addr
             )
         })?;
-        let mut concat = Vec::from(self.token.as_bytes());
-        concat.extend_from_slice(&nonce);
         Ok(SessionRegistration {
             service_id: self.id,
-            auth: protocol::digest(&concat),
             reg: ServiceRegistration {
                 name: self.service.name.clone(),
                 service_type: self.service.service_type,
@@ -607,16 +599,14 @@ impl LaneDrainState {
     }
 }
 
-/// The identity of one control session: the endpoint it dials, the KK pair it
-/// authenticates with, and the token it proves.
+/// The identity of one control session: the endpoint it dials and the KK pair
+/// it authenticates with.
 ///
-/// Two services share a session exactly when all three match, so the normal
+/// Two services share a session exactly when both match, so the normal
 /// case — every service of a client on one endpoint with the client-wide pair
-/// and token — is a single control connection for the whole client (D1). A
-/// service that overrides `noise` keeps a connection of its own (one
-/// connection cannot carry two KK identities), and so does a service that
-/// names another `token`: a server has one token, and a session that presented
-/// a different one would be refused with every service on it.
+/// and Noise identity — is a single control connection for the whole client
+/// (D1). A service whose profile changes the KK pair keeps a connection of its
+/// own: one connection cannot carry two Noise identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
     /// The server profile's control endpoint.
@@ -625,8 +615,6 @@ struct SessionKey {
     /// channel is always Noise, so the pair — not a transport type — is what
     /// distinguishes one session from another.
     noise: NoiseConfig,
-    /// The credential of the service's server profile.
-    token: MaskedString,
 }
 
 /// A live session, as the client's other code sees it.
@@ -816,14 +804,11 @@ impl Client {
         Ok(())
     }
 
-    /// The endpoint, wire stack and credential one service dials: its own
-    /// `remote_addr` and `token` when it declares them, else the client-wide
-    /// control endpoint and token.
+    /// The endpoint and wire stack one service dials.
     fn session_key(cfg: &ClientServiceConfig) -> SessionKey {
         SessionKey {
             addr: cfg.control_endpoint().to_owned(),
             noise: ClientTransport::noise_keys(cfg),
-            token: cfg.effective_token(),
         }
     }
 
@@ -848,7 +833,6 @@ impl Client {
         let transport = Arc::new(ClientTransport::from_config(
             &ClientTransport::data_config(&cfg),
         )?);
-        let token = key.token.clone();
         let data = DataOpts::for_service(&cfg);
         // The client opens its configured channels itself: a v4 registration
         // asks the server for none. A UDP service starts one worker — its
@@ -919,7 +903,6 @@ impl Client {
         entry.handle.register(Box::new(ServiceSlot {
             id,
             service: cfg,
-            token,
             transport,
             data,
             channels,
@@ -983,7 +966,6 @@ impl Client {
         let session = ClientSession {
             remote_addr: key.addr.clone(),
             transport,
-            token: key.token.clone(),
             default_heartbeat_timeout: heartbeat_timeout,
             #[cfg(any(feature = "multiplex", mh_l3_client))]
             carrier_preference,
@@ -1077,8 +1059,8 @@ impl Client {
 }
 
 struct RunDataChannelArgs {
-    /// The nonce the server issued for the control session: a v4 data channel
-    /// authenticates with it, not with the session's auth digest.
+    /// The nonce the server issued for the control session: a data channel
+    /// authenticates by presenting this session credential.
     session_nonce: Nonce,
     /// Where a failed open reports its group, so the server's gather can fail the
     /// attempt at once instead of waiting out its budget (§4.460).
@@ -3675,8 +3657,8 @@ impl ClientSessionHandle {
 }
 
 /// An error no retry can fix: the two ends speak different dialects, or the
-/// server refused a credential. Retrying would only hide it, so the session
-/// stops and says so instead (a human has to act).
+/// server refused the Noise handshake. Retrying would only hide it, so the
+/// session stops and says so instead (a human has to act).
 #[derive(Debug)]
 struct SessionFatal(String);
 
@@ -5419,9 +5401,6 @@ struct ClientSession {
     /// The wire stack the session dials with, shared with the data plane of
     /// every service that joined it.
     transport: Arc<ClientTransport>,
-    /// The session credential: the token of the server profile that started
-    /// this session, so every service on it proves the same one.
-    token: MaskedString,
     /// The profile's `heartbeat_timeout`: an explicit constraint, or `None` to
     /// derive the timeout from the server's declared cadence.
     default_heartbeat_timeout: Option<u64>,
@@ -5491,7 +5470,8 @@ impl ClientSession {
     /// usual backoff after a *retryable* failure.
     ///
     /// A [`SessionFatal`] error ends the task instead: no retry can fix a
-    /// dialect mismatch or a refused credential, and the operator has to act.
+    /// dialect mismatch or a refused Noise handshake, and the operator has to
+    /// act.
     async fn drive(mut self, retry_backoff_max: Option<u64>) {
         let mut start = Instant::now();
         // Consecutive failures in the current outage: what the adaptive cap
@@ -5520,8 +5500,8 @@ impl ClientSession {
                         return;
                     }
 
-                    // A dialect mismatch or a refused token: a human must act,
-                    // and a retry loop would only hide the reason.
+                    // A dialect mismatch or a refused Noise handshake: a human
+                    // must act, and a retry loop would only hide the reason.
                     if err.downcast_ref::<SessionFatal>().is_some() {
                         error!("{:#}", err);
                         return;
@@ -5822,8 +5802,7 @@ impl ClientSession {
     }
 
     /// The session handshake: the hello that names the session, the server's
-    /// v4 answer, the endpoint's credential, and the ack that declares the
-    /// server's heartbeat cadence.
+    /// v4 answer, and the ack that declares the server's heartbeat cadence.
     ///
     /// Returns the nonce the server issued — the data plane's credential — and
     /// the cadence it declared.
@@ -5859,54 +5838,14 @@ impl ClientSession {
             bail!("Unexpected type of hello");
         };
 
-        // Send auth: the endpoint's default token bound to the nonce.
-        debug!("Sending auth");
-        let mut concat = Vec::from(self.token.as_bytes());
-        concat.extend_from_slice(&nonce);
-        conn.write_all(&postcard::to_stdvec(&Auth(protocol::digest(&concat)))?)
-            .await?;
-        conn.flush().await?;
-
-        // The server answers success through the framed path (`Ack::SessionOk`
-        // carries the declared cadence) and a refusal as the bare one-byte
-        // `Ack::AuthFailed` — peek one byte to read the shape that arrived.
-        debug!("Reading ack");
-        let framed = match conn
-            .fill_buf()
-            .await
-            .with_context(|| "Failed to read the session ack")?
-            .first()
-        {
-            // A framed ack is u16-length-prefixed, and every payload the
-            // server sends fits in 255 bytes, so its first byte is zero.
-            Some(0) => true,
-            Some(_) => false,
-            None => {
-                return Err(SessionFatal(format!(
-                    "The server at {} closed the connection instead of answering the session \
-                     authentication. Check the server's log and the token of the service's \
-                     server profile.",
-                    self.remote_addr
-                ))
-                .into());
-            }
-        };
-        let ack = if framed {
-            read_register_result(conn).await?
-        } else {
-            read_ack(conn).await?
-        };
+        // The Noise handshake already authenticated both static keys, so the
+        // server answers with the session cadence alone.
+        debug!("Reading session ack");
+        let ack = read_register_result(conn).await?;
         match ack {
             Ack::SessionOk {
                 heartbeat_interval_secs,
             } => Ok((nonce, heartbeat_interval_secs)),
-            Ack::AuthFailed => Err(SessionFatal(format!(
-                "Authentication failed: the server at {} rejected the token of this service's \
-                 server profile. It must match the token of the server client identity that owns \
-                 the client's Noise public key.",
-                self.remote_addr
-            ))
-            .into()),
             v => bail!("Unexpected session ack: {v}"),
         }
     }
@@ -6076,7 +6015,7 @@ impl ClientSession {
             return Ok(());
         };
         let name = entry.slot.service.name.clone();
-        let reg = entry.slot.registration(*nonce)?;
+        let reg = entry.slot.registration()?;
         write_session_cmd(wr, &SessionCmd::Register(reg)).await?;
 
         debug!(service = %name, "Waiting for the registration result");
@@ -6099,9 +6038,6 @@ impl ClientSession {
                     entry.last_error = Some(reason.clone());
                 }
                 return Ok(());
-            }
-            v @ Ack::AuthFailed => {
-                bail!("Unexpected registration result: {v}");
             }
             v @ Ack::SessionOk { .. } => bail!(
                 "Protocol violation: the server answered a service registration with a session \

@@ -2918,7 +2918,8 @@ mod lane_tests {
     #[cfg(feature = "noise")]
     #[tokio::test]
     async fn a_noise_stream_carries_a_hundred_round_trips() {
-        use crate::config::{MaskedString, NoiseConfig};
+        use crate::config::NoiseConfig;
+        use crate::config::parsing::MaskedString;
 
         let client_keys = NoiseConfig {
             public_key: "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=".to_owned(),

@@ -3,7 +3,8 @@
 控制通道始终使用 Noise，而且只有一种握手：
 **Noise_KK_25519_ChaChaPoly_BLAKE2s**。KK 双向认证——客户端知道服务端的静态
 公钥,服务端也知道客户端的——所以中间人无法冒充任何一端,配置里也没有可选的
-匿名套件。会话的每一条记录——控制流量与 TCP 通道的数据都一样——随后用
+匿名套件。这次匹配就是全部授权:服务端只在客户端的静态公钥是某个
+`[server.clients.<name>]` 条目时才接受它,控制面没有共享 token。会话的每一条记录——控制流量与 TCP 通道的数据都一样——随后用
 **AES-256-GCM** 封装,密钥由该握手派生;握手负责认证,它自己的密码只在每次
 会话跑一次。本页讲密钥、唯一的数据加密开关,以及按 profile 和 L3 的覆盖。v1.0 到
 v1.1 的配置迁移见[配置](configuration.zh.md#从-v10-迁移到-v11)。
@@ -88,7 +89,6 @@ profile。要让某个服务用另一套密钥或开关,就给它另一个 profi
 ```toml
 [client.servers.flat]
 control_addr = "example.com:2333"
-token = "change-me"
 identity = "host"
 [client.servers.flat.noise]
 public_key = "example.com 的公钥"
@@ -96,7 +96,6 @@ data_enable = false # 该 profile 的数据通道走明文
 
 [client.servers.region-b]
 control_addr = "region-b.example.com:2333"
-token = "change-me"
 identity = "region-b-host"
 [client.servers.region-b.noise]
 public_key = "region-b 的公钥"
@@ -136,5 +135,8 @@ v1.0 的客户端级 `[client.noise]` 已移除。加上 `config_version = 2`,�
 `public_key`、`data_enable` 与地址挪进一个 `[client.servers.<name>]` profile,
 并给每个服务写 `server = "<名称>"`。服务端这边,`[server.noise]` 只保留
 `private_key`,每个客户端的公钥挪进它自己的 `[server.clients.<name>]` 条目。
-`[transparent]` 保持形状,只需要加上 `config_version = 2`。完整映射见
+控制面的 token 字段也已移除:服务端 profile 没有 `token`,`[server.clients.<name>]`
+条目没有 `token` 或 `previous_token`,`[transparent]` 没有 `default_token`,
+认领也没有 `token`——上面的密钥就是认证,唯一留下的 token 是状态 API 的。
+`[transparent]` 同样需要 `config_version = 2`。完整映射见
 [从 v1.0 迁移到 v1.1](configuration.zh.md#从-v10-迁移到-v11)。

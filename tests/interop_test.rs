@@ -198,9 +198,9 @@ fn spawn_echo_backend(port: u16) {
 /// `old` selects the released schema: the previous release (v1.0.0) writes a
 /// version-1 `[server]` with `default_token` and the peer's `public_key`
 /// inside `[server.noise]`; this build requires `config_version = 2` and
-/// `[server.clients.<name>]`. A release that moves a table rewrites this
-/// function, and a config error that reads as an interop failure is the
-/// signal that it did.
+/// `[server.clients.<name>]`, with no shared token. A release that moves a
+/// table rewrites this function, and a config error that reads as an interop
+/// failure is the signal that it did.
 fn server_config(control: u16, exposed: u16, old: bool) -> String {
     if old {
         format!(
@@ -224,7 +224,6 @@ fn server_config(control: u16, exposed: u16, old: bool) -> String {
              \n\
              [server.clients.default]\n\
              public_key = \"{NOISE_CLIENT_PUBLIC}\"\n\
-             token = \"{TOKEN}\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"127.0.0.1:{control}\"\n\
@@ -240,7 +239,8 @@ fn server_config(control: u16, exposed: u16, old: bool) -> String {
 /// `old` selects the released schema: v1.0.0's client is `[client]` with
 /// `default_token`, `[client.control].default_addr` and `[client.noise]`; this
 /// build requires `config_version = 2`, a host identity and a server profile,
-/// and the service names that profile.
+/// and the service names that profile. Neither side of the new schema carries
+/// a control token.
 fn client_config(control: u16, exposed: u16, backend: u16, old: bool) -> String {
     if old {
         format!(
@@ -270,7 +270,6 @@ fn client_config(control: u16, exposed: u16, backend: u16, old: bool) -> String 
              control_addr = \"127.0.0.1:{control}\"\n\
              data_addr = \"127.0.0.1:{control}\"\n\
              identity = \"host\"\n\
-             token = \"{TOKEN}\"\n\
              \n\
              [client.servers.default.noise]\n\
              data_enable = true\n\

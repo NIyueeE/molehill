@@ -69,23 +69,14 @@ const DEAD_EXPOSED: &str = "127.0.0.1:2350";
 const DEAD_NEIGHBOUR_EXPOSED: &str = "127.0.0.1:2351";
 
 // Ports for the session-scoped scenarios (`one_control_session_*`,
-// `a_rejected_service_*`, `a_foreign_service_token_*`,
-// `a_timeout_below_the_heartbeat_floor_*`). Each fixture owns a control port
-// and two exposed ones: the fixtures above own 2333-2351, `session_test` owns
-// 2360-2364, and these are the free block between them.
+// `a_rejected_service_*`, `a_timeout_below_the_heartbeat_floor_*`). Each
+// fixture owns a control port and two exposed ones: the fixtures above own
+// 2333-2351, `session_test` owns 2360-2364, and these are the free block
+// between them.
 const SESSION_REJECT_OK: &str = "127.0.0.1:2373";
 const SESSION_REJECT_BAD: &str = "127.0.0.1:2374";
-const SESSION_TOKEN_OK: &str = "127.0.0.1:2376";
-const SESSION_TOKEN_BAD: &str = "127.0.0.1:2377";
 const SESSION_HEARTBEAT_ADDR: &str = "127.0.0.1:2378";
 const SESSION_HEARTBEAT_EXPOSED: &str = "127.0.0.1:2379";
-
-// Ports for the two-token multi-server scenario
-// (`a_service_token_authenticates_its_own_session`): control 2390 (server A)
-// and 2391 (server B), exposed 2392 and 2393, in the free block above the
-// session fixtures.
-const TOKEN_SERVER_A_EXPOSED: &str = "127.0.0.1:2392";
-const TOKEN_SERVER_B_EXPOSED: &str = "127.0.0.1:2393";
 
 // Ports for the plain-first per-service-transport scenario
 // (`per_service_transport_plain_first`): control 2355, exposed 2356/2357, in
@@ -2047,111 +2038,6 @@ async fn a_rejected_service_leaves_its_session_and_siblings_running() -> Result<
     client_shutdown_tx.send(true)?;
     server_shutdown_tx.send(true)?;
     let _ = tokio::join!(client, server);
-    Ok(())
-}
-
-/// D2, the credential half: a service whose server profile carries the
-/// server's token is accepted, and one whose profile carries another token is
-/// refused **alone**.
-///
-/// The server owns no per-service token table, so the accepted service rides a
-/// profile naming the token `[server.clients.<name>]` holds. The foreign one
-/// rides a profile naming another token, so the client dials a control session
-/// of its own for it, which the server refuses at authentication; the
-/// sibling's session is untouched, and the server's own session count proves
-/// the refused one never joined it.
-#[cfg(all(feature = "client", feature = "server"))]
-#[tokio::test]
-async fn a_foreign_service_token_rejects_only_that_service() -> Result<()> {
-    init();
-    spawn_tcp_backends();
-
-    let before = molehill_rathole::control_sessions_accepted();
-    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
-    let (server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
-
-    let client = tokio::spawn(async move {
-        run_molehill_client(
-            "tests/for_tcp/session_service_token.toml",
-            client_shutdown_rx,
-        )
-        .await
-        .unwrap();
-    });
-    settle(1.0).await;
-    let server = tokio::spawn(async move {
-        run_molehill_server(
-            "tests/for_tcp/session_service_token.toml",
-            server_shutdown_rx,
-        )
-        .await
-        .unwrap();
-    });
-
-    wait_for_echo(SESSION_TOKEN_OK, Type::Tcp).await?;
-    assert_eq!(
-        molehill_rathole::control_sessions_accepted() - before,
-        1,
-        "a refused service credential must not cost the session"
-    );
-    settle(0.5).await;
-    assert_not_exposed(SESSION_TOKEN_BAD).await?;
-    wait_for_echo(SESSION_TOKEN_OK, Type::Tcp).await?;
-
-    client_shutdown_tx.send(true)?;
-    server_shutdown_tx.send(true)?;
-    let _ = tokio::join!(client, server);
-    Ok(())
-}
-
-/// A service whose profile names another server's token authenticates against
-/// it: the control session it starts carries that profile's `token`. Server B
-/// knows only its own token, so a session that presented the other server's
-/// token would be refused and the service would never register — while the
-/// sibling on server A has to keep working.
-#[cfg(all(feature = "client", feature = "server"))]
-#[tokio::test]
-async fn a_service_token_authenticates_its_own_session() -> Result<()> {
-    init();
-    spawn_tcp_backends();
-
-    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
-    let (server_a_shutdown_tx, server_a_shutdown_rx) = broadcast::channel(1);
-    let (server_b_shutdown_tx, server_b_shutdown_rx) = broadcast::channel(1);
-
-    let client = tokio::spawn(async move {
-        run_molehill_client(
-            "tests/for_tcp/multi_server_token_a.toml",
-            client_shutdown_rx,
-        )
-        .await
-        .unwrap();
-    });
-    settle(1.0).await;
-    let server_a = tokio::spawn(async move {
-        run_molehill_server(
-            "tests/for_tcp/multi_server_token_a.toml",
-            server_a_shutdown_rx,
-        )
-        .await
-        .unwrap();
-    });
-    let server_b = tokio::spawn(async move {
-        run_molehill_server(
-            "tests/for_tcp/multi_server_token_b.toml",
-            server_b_shutdown_rx,
-        )
-        .await
-        .unwrap();
-    });
-
-    wait_for_echo(TOKEN_SERVER_A_EXPOSED, Type::Tcp).await?;
-    wait_for_echo(TOKEN_SERVER_B_EXPOSED, Type::Tcp).await?;
-
-    client_shutdown_tx.send(true)?;
-    server_a_shutdown_tx.send(true)?;
-    server_b_shutdown_tx.send(true)?;
-    let _ = tokio::join!(client, server_a, server_b);
     Ok(())
 }
 

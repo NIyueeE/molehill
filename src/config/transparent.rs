@@ -22,20 +22,18 @@ use std::collections::HashMap;
 use crate::common::constants::DEFAULT_CLAIM_LANES;
 use crate::config::parsing::{
     CarrierPreference, ClientConfig, ClientControlConfig, ClientIdentityConfig, ClientNoiseConfig,
-    ClientServiceConfig, MaskedString, ProfileNoiseConfig, ServerProfile, ServiceNoiseConfig,
-    ServiceType, default_tun_name,
+    ClientServiceConfig, ProfileNoiseConfig, ServerProfile, ServiceNoiseConfig, ServiceType,
+    default_tun_name,
 };
 
 /// `[transparent]`: the whole configuration of an L3 client.
 ///
 /// Its presence is what makes a run an L3 one, so the table carries the
-/// client-wide half of the model (token, device, control and data defaults)
-/// and [`Self::claims`] carries the per-address half.
+/// client-wide half of the model (device, control and data defaults) and
+/// [`Self::claims`] carries the per-address half.
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TransparentClientConfig {
-    /// Shared secret for this L3 client's generated server profiles. Required.
-    pub default_token: MaskedString,
     /// The TUN device this client attaches to. On Linux the daemon creates a
     /// missing device and assigns each claimed address that is not already on
     /// it; an existing device is used as it is, so pre-create it to choose its
@@ -81,9 +79,6 @@ pub struct TransparentClaimConfig {
     /// covered by the server's `allow_ports`, because a claim is a
     /// registration like any other.
     pub remote_bind_addr: String,
-    /// Override `[transparent].default_token` for this claim only — e.g. to
-    /// authenticate against a server that has its own token.
-    pub token: Option<MaskedString>,
     /// Override `[transparent.control].default_addr` for this claim
     /// only: the claim's control channel (and, by default, its data plane)
     /// dials this server instead of the client-wide one.
@@ -248,10 +243,6 @@ impl TransparentClientConfig {
                 ServerProfile {
                     control_addr,
                     data_addr: Some(base_data_addr.clone()),
-                    token: claim
-                        .token
-                        .clone()
-                        .unwrap_or_else(|| self.default_token.clone()),
                     identity: name.clone(),
                     #[cfg(feature = "multiplex")]
                     tunnels: None,
@@ -329,7 +320,6 @@ mod tests {
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -341,7 +331,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
 [transparent.claims.web]
 remote_bind_addr = "10.99.0.1:8443"
-token = "claim-token"
 "#,
         )
         .unwrap();
@@ -376,7 +365,6 @@ token = "claim-token"
         let profile = service.profile();
         assert_eq!(profile.name, "web");
         assert_eq!(profile.control_addr, "example.com:2333");
-        assert_eq!(&*profile.token, "claim-token", "the claim's token wins");
         assert_eq!(profile.noise.public_key, TEST_SERVER_PUBLIC);
         assert_eq!(&*profile.noise.private_key, TEST_CLIENT_PRIVATE);
         // The lanes default to plain: the visitor's packets go as they are.
@@ -401,7 +389,6 @@ token = "claim-token"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -443,7 +430,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -520,7 +506,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -570,7 +555,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -609,7 +593,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -653,7 +636,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]
@@ -693,7 +675,6 @@ remote_bind_addr = "10.99.0.1:2222"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
@@ -721,7 +702,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -764,7 +744,6 @@ local_addr = "127.0.0.1:8080"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -792,7 +771,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -845,7 +823,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -879,7 +856,6 @@ tunnels = 2
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -912,7 +888,6 @@ retry_interval = 2
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"
@@ -944,7 +919,6 @@ remote_bind_addr = "10.99.0.1:8443"
 config_version = 2
 
 [transparent]
-default_token = "t"
 
 [transparent.control]
 default_addr = "example.com:2333"

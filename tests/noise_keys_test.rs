@@ -53,8 +53,6 @@ use tokio::{
 };
 use tracing_subscriber::EnvFilter;
 
-const TOKEN: &str = "dummy_fixture_token"; // security-scan:allow dummy fixture token
-
 /// How long a handshake or a forwarding path may take before the test calls it
 /// a failure (a loaded machine's budget, not the mechanism's).
 const BUDGET: Duration = Duration::from_secs(15);
@@ -194,7 +192,6 @@ fn write_server(
              \n\
              [server.clients.default]\n\
              public_key = \"{peer_public}\"\n\
-             token = \"{TOKEN}\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"127.0.0.1:{control}\"\n\
@@ -229,7 +226,6 @@ fn write_client(
              control_addr = \"127.0.0.1:{control}\"\n\
              data_addr = \"127.0.0.1:{control}\"\n\
              identity = \"host\"\n\
-             token = \"{TOKEN}\"\n\
              \n\
              [client.servers.default.noise]\n\
              data_enable = true\n\
@@ -453,8 +449,8 @@ async fn a_mismatched_keypair_says_the_handshake_failed() -> Result<()> {
     Ok(())
 }
 
-/// Two authorized clients share one server on their own Noise keys, tokens
-/// and `allow_ports` scopes — the multi-client model, end to end.
+/// Two authorized clients share one server on their own Noise keys and
+/// `allow_ports` scopes — the multi-client model, end to end.
 #[tokio::test]
 async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
     init();
@@ -485,16 +481,14 @@ async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
              \n\
              [server.clients.alpha]\n\
              public_key = \"{alpha_pub}\"\n\
-             token = \"alpha-token\"\n\
              allow_ports = [\"{exposed_a}\"]\n\
              \n\
              [server.clients.beta]\n\
              public_key = \"{beta_pub}\"\n\
-             token = \"beta-token\"\n\
              allow_ports = [\"{exposed_b}\"]\n"
         ),
     )?;
-    let write_client = |name: &str, private: &str, token: &str, exposed: u16| -> Result<PathBuf> {
+    let write_client = |name: &str, private: &str, exposed: u16| -> Result<PathBuf> {
         let path = dir.join(format!("client_{name}.toml"));
         std::fs::write(
             &path,
@@ -506,7 +500,6 @@ async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
                  [client.servers.edge]\n\
                  control_addr = \"127.0.0.1:{control}\"\n\
                  identity = \"host\"\n\
-                 token = \"{token}\"\n\
                  \n\
                  [client.servers.edge.noise]\n\
                  public_key = \"{server_pub}\"\n\
@@ -519,8 +512,8 @@ async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
         )?;
         Ok(path)
     };
-    let alpha_path = write_client("alpha", &alpha_priv, "alpha-token", exposed_a)?;
-    let beta_path = write_client("beta", &beta_priv, "beta-token", exposed_b)?;
+    let alpha_path = write_client("alpha", &alpha_priv, exposed_a)?;
+    let beta_path = write_client("beta", &beta_priv, exposed_b)?;
     drop(held);
     let mut server = Child::spawn(&server_path, true)?;
     let mut alpha = Child::spawn(&alpha_path, false)?;

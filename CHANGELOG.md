@@ -10,27 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`molehill --gen-token`** prints one cryptographically random 256-bit token
-  as 64 lowercase hex characters — safe as a server profile's `token`, a
-  `[server.clients.<name>]` `token` or a status bearer token. Utility commands
+  as 64 lowercase hex characters — safe as a status bearer token
+  (`[client.status].token` or `[transparent.status].token`). Utility commands
   no longer print the startup banner, so the output is directly usable in a
   command substitution.
 
-- **One token per authorized client, and one profile per server a client
-  dials.** A forwarding client declares named `[client.identities.<name>]`
-  (its Noise private keys) and `[client.servers.<name>]` (control and data
-  endpoints, token, identity, pool width `tunnels`, reconnect cap, heartbeat
-  timeout, carrier preference and data encryption); a service picks its
-  profile with `server = "<name>"`. A server authorizes each client as a
-  `[server.clients.<name>]` entry — its Noise public key, `token`, optional
-  `previous_token` during a rotation and optional `allow_ports` scope — with no
-  implicit default identity. The wire still carries one Noise KK handshake;
-  the server tries the authorized keys and applies the matched client's
-  policy to its session. `molehill --check` now prints the effective mapping
-  while `molehill --show-config` shows it with secrets masked.
-
-- **Secrets can be read from files or the environment.** Any token or private
-  key accepts `env:NAME` or `file:PATH`; the value is resolved at load/reload
-  and errors name the key.
+- **One profile per server a client dials, and one entry per authorized
+  client on the server.** A forwarding client declares named
+  `[client.identities.<name>]` (its Noise private keys) and
+  `[client.servers.<name>]` (control and data endpoints, identity, pool width
+  `tunnels`, reconnect cap, heartbeat timeout, carrier preference and data
+  encryption); a service picks its profile with `server = "<name>"`. A server
+  authorizes each client as a `[server.clients.<name>]` entry — its Noise
+  public key and optional `allow_ports` scope — with no implicit default
+  identity. The wire carries one Noise KK handshake and the server tries the
+  authorized keys until one authenticates; that match is the whole client
+  identity, and it selects the client's port whitelist for the session.
+  `molehill --check` now prints the effective mapping while
+  `molehill --show-config` shows it with secrets masked.
+- **Secrets can be read from files or the environment.** Any token (a status
+  bearer token) or private key accepts `env:NAME` or `file:PATH`; the value is
+  resolved at load/reload and errors name the key.
 
 - **Per-service `enabled = false`** keeps a service in the configuration
   without starting it; the status API reports it as `disabled`.
@@ -90,9 +90,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retry_backoff_max` and `noise` overrides are all gone — a client declares
   `[client.identities.<name>]` and `[client.servers.<name>]`, each service
   names its profile with `server = "<name>"`, and a server requires
-  `[server.clients.<name>]` entries. The `[transparent]` block keeps its
-  shape and only needs `config_version = 2`. Rewrite v1.0 configs: see
-  "Migrating from v1.0 to v1.1" in `docs/configuration.md`.
+  `[server.clients.<name>]` entries. The `[transparent]` block keeps its L3
+  model and needs `config_version = 2`; its control token is removed below.
+  Rewrite v1.0 configs: see "Migrating from v1.0 to v1.1" in
+  `docs/configuration.md`.
+
+- **The control-plane shared token is gone, and the wire dialect is 6.1.**
+  The Noise static key pair is the entire client identity: a server
+  authorizes a `[server.clients.<name>]` public key and a port scope, and
+  nothing else. Removed fields: `[client.servers.<name>].token`,
+  `[server.clients.<name>].token`, `[server.clients.<name>].previous_token`,
+  `[transparent].default_token` and `[transparent.claims.<name>].token`; a
+  config that still writes one is refused as an unknown field. The control
+  handshake has no `Auth` message, `Ack::AuthFailed` is removed, and a service
+  registration no longer carries an `auth` digest — the handshake's matched
+  Noise key authorizes the session and every service registered on it. The
+  session nonce still authenticates every data channel. Because the wire
+  changed, the dialect is **6.1**: a v6.0 peer (including v1.0.0) is refused
+  on the connection it happens on, in either direction, so both ends upgrade
+  together. The only tokens left are status API bearer tokens
+  (`[client.status].token` / `[transparent.status].token`), and
+  `--gen-token` still makes one.
 
 ### Fixed
 

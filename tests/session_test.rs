@@ -1,13 +1,14 @@
-//! Protocol v5.1 session tests: this file is the v5.1 **client half**, spoken by
+//! Protocol session tests: this file is the **client half**, spoken by
 //! hand over a KK record stream against the real in-process server.
 //!
 //! The crate's `protocol` module is private, so every frame below is mirrored
 //! here — which is the point: this is a second, independent reading of the wire
 //! contract, so a change to a variant index, a field order or a frame width has
-//! to be made twice. It covers the control plane (session auth, `Ack::SessionOk`
-//! with its declared cadence, N services on one connection, per-service
-//! rejection, `Deregister` releasing a port) and one *direct* v5.1 data channel,
-//! whose service binding is the 8-byte prologue after the hello.
+//! to be made twice. It covers the control plane (the Noise-authenticated
+//! session, `Ack::SessionOk` with its declared cadence, N services on one
+//! connection, per-service rejection, `Deregister` releasing a port) and one
+//! *direct* data channel, whose service binding is the 8-byte prologue after
+//! the hello.
 //!
 //! The multiplexed tunnel's per-stream prologue is covered by the
 //! `tunnel_streams_route_by_their_prologue` unit test in `src/core/server.rs`:
@@ -35,7 +36,6 @@ use molehill_rathole::{
     TransportConfig, TransportType,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,23 +81,27 @@ const STRIPED_EXPOSED: u16 = 2366;
 #[cfg(feature = "multiplex")]
 const STRIPE_SERVICE: u32 = 1;
 
-const DEFAULT_TOKEN: &str = "session-token";
-const WRONG_TOKEN: &str = "wrong-token";
-
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The fixed test keypair this file's hand-written client uses; the fixture's
 /// server noise table carries the matching pair.
 const CLIENT_PRIVATE: &str = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=";
 const SERVER_PUBLIC: &str = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=";
+/// A valid client key the fixture's `[server.clients]` does not authorize.
+const UNAUTHORIZED_CLIENT_PRIVATE: &str = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=";
 
 /// Open a KK-wrapped connection to a control/data listener.
 async fn connect_noise(addr: &str) -> Result<NoiseStream<TcpStream>> {
+    connect_noise_as(addr, CLIENT_PRIVATE).await
+}
+
+/// Open a KK-wrapped connection as a chosen client key.
+async fn connect_noise_as(addr: &str, client_private: &str) -> Result<NoiseStream<TcpStream>> {
     let transport = NoiseTransport::new(&TransportConfig {
         transport_type: TransportType::Noise,
         noise: Some(NoiseConfig {
             public_key: SERVER_PUBLIC.to_owned(),
-            private_key: MaskedString::from(CLIENT_PRIVATE),
+            private_key: MaskedString::from(client_private),
         }),
     })?;
     transport.connect(&AddrMaybeCached::new(addr)).await
@@ -128,14 +132,9 @@ enum Hello {
     DataChannelTunnelHello(Version, Digest),
 }
 
-/// `Auth` is a newtype, so it goes on the wire as the bare digest.
-#[derive(Serialize)]
-struct Auth(Digest);
-
 #[derive(Serialize, Deserialize, Debug)]
 enum Ack {
     Ok,
-    AuthFailed,
     RegisterRejected(String),
     SessionOk { heartbeat_interval_secs: u64 },
 }
@@ -171,7 +170,6 @@ struct ServiceRegistrationV4 {
 #[derive(Serialize, Debug, Clone)]
 struct SessionRegistration {
     service_id: [u8; 4],
-    auth: Digest,
     reg: ServiceRegistrationV4,
 }
 
@@ -247,13 +245,6 @@ async fn start_server_at(config: &str, control_addr: &str) -> Result<broadcast::
     Ok(shutdown_tx)
 }
 
-fn key_for(token: &str, nonce: &Digest) -> Digest {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    hasher.update(nonce);
-    hasher.finalize().into()
-}
-
 async fn write_frame<W: AsyncWriteExt + Unpin>(conn: &mut W, payload: &[u8]) -> Result<()> {
     let len = u16::try_from(payload.len()).context("frame longer than the u16 prefix")?;
     conn.write_u16(len).await?;
@@ -300,8 +291,8 @@ async fn read_control_cmd<R: AsyncReadExt + Unpin>(conn: &mut R) -> Result<Contr
     }
 }
 
-/// Open a connection and complete the v5.1 hello exchange up to (but not
-/// including) the auth response; the nonce is the server's session identity.
+/// Open a connection and complete the hello exchange; the nonce is the
+/// server's session identity.
 async fn open_session() -> Result<(NoiseStream<TcpStream>, Digest)> {
     let mut conn = connect_noise(CONTROL_ADDR).await?;
     let hello = Hello::ControlChannelHello(current_version(), [0x42; 32]);
@@ -325,24 +316,17 @@ async fn open_session() -> Result<(NoiseStream<TcpStream>, Digest)> {
 
 // --- the hand-written client -----------------------------------------------
 
-/// One v5.1 control session, as this test's client sees it.
+/// One control session, as this test's client sees it.
 struct Session {
     conn: NoiseStream<TcpStream>,
     nonce: Digest,
-    /// The session credential (`digest(token ‖ nonce)`), which the client
-    /// also sends with each service's registration — the server owns no
-    /// per-service token table.
-    key: Digest,
 }
 
 impl Session {
-    /// Authenticate and expect `Ack::SessionOk`.
+    /// Complete the hello exchange and expect `Ack::SessionOk`. The Noise
+    /// handshake is the whole authentication; no token frame follows.
     async fn connect() -> Result<Session> {
         let (mut conn, nonce) = open_session().await?;
-        let key = key_for(DEFAULT_TOKEN, &nonce);
-        conn.write_all(&postcard::to_stdvec(&Auth(key))?).await?;
-        conn.flush().await?;
-
         let ack: Ack = postcard::from_bytes(&read_frame(&mut conn).await?)?;
         let Ack::SessionOk {
             heartbeat_interval_secs,
@@ -355,12 +339,13 @@ impl Session {
             heartbeat_interval_secs, 5,
             "the session ack must declare the server's configured cadence"
         );
-        Ok(Session { conn, nonce, key })
+        Ok(Session { conn, nonce })
     }
 
     /// Register one TCP service on this session and return the server's
-    /// verdict. `token` is the *service's* credential.
-    async fn register(&mut self, id: u32, name: &str, port: u16, token: &str) -> Result<Ack> {
+    /// verdict. Its identity is the Noise-authenticated session that carries
+    /// it; no further credential travels.
+    async fn register(&mut self, id: u32, name: &str, port: u16) -> Result<Ack> {
         let reg = ServiceRegistrationV4 {
             name: name.to_owned(),
             service_type: ServiceType::Tcp,
@@ -372,14 +357,6 @@ impl Session {
         };
         let cmd = SessionCmd::Register(SessionRegistration {
             service_id: id.to_be_bytes(),
-            // The server owns no per-service token table, so the endpoint's own
-            // credential (the session key) is what a default-token service
-            // proves.
-            auth: if token == DEFAULT_TOKEN {
-                self.key
-            } else {
-                key_for(token, &self.nonce)
-            },
             reg,
         });
         write_frame(&mut self.conn, &postcard::to_stdvec(&cmd)?).await?;
@@ -391,7 +368,7 @@ impl Session {
         write_frame(&mut self.conn, &postcard::to_stdvec(&cmd)?).await
     }
 
-    /// Open a *direct* data channel for one service: the 35-byte v5.1 hello,
+    /// Open a *direct* data channel for one service: the 35-byte hello,
     /// then the 8-byte prologue — the service, and the stripe group that asked
     /// for the channel (`0` here, because this test dials the channel itself
     /// rather than answering a stripe request).
@@ -422,9 +399,7 @@ impl Session {
     /// The session is still usable: a registration answered `Ack::Ok` proves
     /// the control connection survived whatever happened before.
     async fn assert_alive(&mut self, id: u32, port: u16) -> Result<()> {
-        let ack = self
-            .register(id, "still-alive", port, DEFAULT_TOKEN)
-            .await?;
+        let ack = self.register(id, "still-alive", port).await?;
         assert!(
             matches!(ack, Ack::Ok),
             "the session should still register services, got {ack:?}"
@@ -546,9 +521,8 @@ async fn wait_for_free_port(port: u16) -> Result<()> {
 }
 
 /// The mirror is total over the contract, and the widths it fixes are pinned
-/// here: every v5.1 hello variant is 35 bytes (tag + two version bytes +
-/// digest), every enum tag is one byte, and the failure ack the server sends
-/// outside the framed path is exactly one byte.
+/// here: every hello variant is 35 bytes (tag + two version bytes + digest)
+/// and every enum tag is one byte.
 #[test]
 fn the_wire_mirror_is_total() {
     let tag = [0u8; 32];
@@ -565,7 +539,6 @@ fn the_wire_mirror_is_total() {
     for service_type in [ServiceType::Tcp, ServiceType::Udp] {
         assert_eq!(postcard::to_stdvec(&service_type).unwrap().len(), 1);
     }
-    assert_eq!(postcard::to_stdvec(&Ack::AuthFailed).unwrap().len(), 1);
     assert_eq!(postcard::to_stdvec(&Ack::Ok).unwrap().len(), 1);
 }
 
@@ -581,15 +554,11 @@ async fn one_session_registers_two_services_and_both_forward() -> Result<()> {
 
     let mut session = Session::connect().await?;
     assert!(matches!(
-        session
-            .register(1, "svc-a", EXPOSED_A, DEFAULT_TOKEN)
-            .await?,
+        session.register(1, "svc-a", EXPOSED_A).await?,
         Ack::Ok
     ));
     assert!(matches!(
-        session
-            .register(2, "svc-b", EXPOSED_B, DEFAULT_TOKEN)
-            .await?,
+        session.register(2, "svc-b", EXPOSED_B).await?,
         Ack::Ok
     ));
 
@@ -611,7 +580,7 @@ async fn a_rejected_port_does_not_kill_the_session() -> Result<()> {
 
     let mut session = Session::connect().await?;
     match session
-        .register(1, "outside-the-whitelist", DISALLOWED_PORT, DEFAULT_TOKEN)
+        .register(1, "outside-the-whitelist", DISALLOWED_PORT)
         .await?
     {
         Ack::RegisterRejected(reason) => {
@@ -625,9 +594,7 @@ async fn a_rejected_port_does_not_kill_the_session() -> Result<()> {
 
     // The session is alive and the valid service works.
     assert!(matches!(
-        session
-            .register(2, "svc-a", EXPOSED_A, DEFAULT_TOKEN)
-            .await?,
+        session.register(2, "svc-a", EXPOSED_A).await?,
         Ack::Ok
     ));
     direct_round_trip(&mut session, 2, EXPOSED_A, BACKEND_A).await;
@@ -662,60 +629,22 @@ async fn a_plaintext_control_channel_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// The wrong *session* token is refused with `Ack::AuthFailed` (the bare
-/// fixed-width ack) and the connection is closed.
+/// A client whose Noise key is not in `[server.clients]` cannot open a
+/// control session at all; the refusal is local to that connection and an
+/// authorized client still connects to the same listener.
 #[tokio::test]
-async fn a_wrong_session_token_is_refused_and_the_connection_closes() -> Result<()> {
+async fn an_unauthorized_noise_key_is_refused_and_the_listener_keeps_serving() -> Result<()> {
     init();
     let _server = start_server().await?;
 
-    let (mut conn, nonce) = open_session().await?;
-    let wrong = key_for(WRONG_TOKEN, &nonce);
-    conn.write_all(&postcard::to_stdvec(&Auth(wrong))?).await?;
-    conn.flush().await?;
-
-    let mut ack = [0u8; 1];
-    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut ack)).await??;
-    assert_eq!(ack[0], 1, "Ack::AuthFailed is variant index 1");
-
-    // A failed session auth ends the connection: no session, no more bytes.
-    let mut after = [0u8; 1];
-    let n = timeout(HANDSHAKE_TIMEOUT, conn.read(&mut after)).await??;
-    assert_eq!(n, 0, "the server must close after a failed session auth");
-    Ok(())
-}
-
-/// The wrong *service* token rejects that service only; its sibling keeps
-/// working on the same session.
-#[tokio::test]
-async fn a_wrong_service_token_rejects_only_that_service() -> Result<()> {
-    init();
-    spawn_backends();
-    let _server = start_server().await?;
-
-    let mut session = Session::connect().await?;
-    match session.register(1, "svc-a", EXPOSED_A, WRONG_TOKEN).await? {
-        Ack::RegisterRejected(reason) => {
-            assert!(
-                reason.contains("token"),
-                "the reason should name the credential, got {reason:?}"
-            );
-        }
-        other => panic!("expected Ack::RegisterRejected, got {other:?}"),
-    }
-    // The rejected service was never bound.
+    let refused = connect_noise_as(CONTROL_ADDR, UNAUTHORIZED_CLIENT_PRIVATE).await;
     assert!(
-        TcpListener::bind(("0.0.0.0", EXPOSED_A)).await.is_ok(),
-        "a rejected service must not hold its port"
+        refused.is_err(),
+        "the Noise handshake must fail without an authorized public key"
     );
 
-    assert!(matches!(
-        session
-            .register(2, "svc-b", EXPOSED_B, DEFAULT_TOKEN)
-            .await?,
-        Ack::Ok
-    ));
-    direct_round_trip(&mut session, 2, EXPOSED_B, BACKEND_B).await;
+    let mut session = Session::connect().await?;
+    session.assert_alive(1, EXPOSED_PROBE).await?;
     Ok(())
 }
 
@@ -728,9 +657,7 @@ async fn deregister_releases_the_port() -> Result<()> {
 
     let mut session = Session::connect().await?;
     assert!(matches!(
-        session
-            .register(1, "svc-a", EXPOSED_A, DEFAULT_TOKEN)
-            .await?,
+        session.register(1, "svc-a", EXPOSED_A).await?,
         Ack::Ok
     ));
     assert!(
@@ -774,7 +701,7 @@ async fn a_striped_gather_names_its_group_on_every_request() -> Result<()> {
     conn.flush().await?;
     let mut buf = [0u8; 35];
     timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut buf)).await??;
-    let Hello::ControlChannelHello(version, nonce) =
+    let Hello::ControlChannelHello(version, _nonce) =
         postcard::from_bytes::<Hello>(&buf).context("failed to parse the server hello")?
     else {
         bail!("the server answered a control hello with another hello variant");
@@ -785,16 +712,11 @@ async fn a_striped_gather_names_its_group_on_every_request() -> Result<()> {
         "the server speaks the dialect this build was compiled with"
     );
 
-    // Authenticate, then register one service — the same frames `Session`
-    // writes, and the same session key for a default-token service.
-    let key = key_for(DEFAULT_TOKEN, &nonce);
-    conn.write_all(&postcard::to_stdvec(&Auth(key))?).await?;
-    conn.flush().await?;
+    // Register one service — the same frame `Session` writes.
     let ack: Ack = postcard::from_bytes(&read_frame(&mut conn).await?)?;
     assert!(matches!(ack, Ack::SessionOk { .. }), "got {ack:?}");
     let cmd = SessionCmd::Register(SessionRegistration {
         service_id: STRIPE_SERVICE.to_be_bytes(),
-        auth: key,
         reg: ServiceRegistrationV4 {
             name: "striped".to_owned(),
             service_type: ServiceType::Tcp,
@@ -851,9 +773,7 @@ async fn a_data_channel_for_an_unknown_service_is_dropped() -> Result<()> {
 
     let mut session = Session::connect().await?;
     assert!(matches!(
-        session
-            .register(1, "svc-a", EXPOSED_A, DEFAULT_TOKEN)
-            .await?,
+        session.register(1, "svc-a", EXPOSED_A).await?,
         Ack::Ok
     ));
 

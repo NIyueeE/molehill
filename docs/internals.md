@@ -6,7 +6,7 @@
 - **Server**: the publicly accessible host running molehill in server mode
 - **Client**: the host behind NAT running molehill in client mode; it holds the services to be exposed
 - **Visitor**: someone who connects to a service through the server
-- **Control session**: an authenticated connection between the server and one client endpoint, carrying the control commands of *every* service the client registers there (protocol v6.0). Two services share it when they declare the same endpoint, the same KK key pair and the same token — the control channel is always Noise, so a service that overrides `noise` (for another server, or with its own keys) or names another server's `token` gets a session of its own, while `data_enable` alone never splits one
+- **Control session**: an authenticated connection between the server and one client endpoint, carrying the control commands of *every* service the client registers there (protocol v6.1). Two services share it when they declare the same endpoint and the same KK key pair — the control channel is always Noise and the matched client key is the session's identity, so a profile that names another server, or another identity (its own keys), gets a session of its own, while `data_enable` alone never splits one
 - **Data channel**: one stream of forwarded traffic between the server and the client — either a dedicated transport connection, a yamux stream inside a TCP tunnel, or one of `mhd`'s own streams inside a lane. It names what it carries with a prologue: four bytes for a direct channel (the service), eight for a transparent lane (service and lane), twelve for a stream of a multiplexed tunnel (service, tunnel and the stripe group that asked for it); see "Forwarding"
 - **Lane**: one carrier connection of the pool. A TCP lane is a yamux session; an `mhd` lane is a UDP connection with its own packet numbers, acknowledgements and streams, and no multiplexer above it
 - **Tunnel pool**: the lanes one control session keeps for its services — one pool per data endpoint and data transport, keyed by both (see "The tunnel pool")
@@ -14,33 +14,36 @@
 
 ## Startup and registration
 
-In client mode, molehill groups its configured services by the named `[client.servers.<name>]` profile each service names with `server = "<name>"`. Every group dials **one control session**, authenticates once with that profile's `token`, and registers its services on it. The profile also names the host Noise identity (`[client.identities.<name>]`) the session dials with and the server's public key (`[client.servers.<name>.noise]`). The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against the matching client identity's policy before exposing anything — that client's `allow_ports` whitelist (or the server's default), the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
+In client mode, molehill groups its configured services by the named `[client.servers.<name>]` profile each service names with `server = "<name>"`. Every group dials **one control session** — the Noise KK handshake with the profile's host identity is the authentication — and registers its services on it. The profile also names the host Noise identity (`[client.identities.<name>]`) the session dials with and the server's public key (`[client.servers.<name>.noise]`). The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against the matching client identity's policy before exposing anything — that client's `allow_ports` whitelist (or the server's default), the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
 
 On success the server binds the endpoint and starts serving visitors. On failure it answers `RegisterRejected` for **that registration alone**: the client reports the exact reason once and stops that service, while the session and the services beside it keep running. A registration carries no pool size — the channel pool is the client's own concern (see "Forwarding").
 
-A session reconnects on its own after a retryable failure (a dead connection, a timeout), drops the tunnel pools it had built on the old connection (their tunnels carry that session's nonce, so the new server refuses them as stale) and re-registers everything it carries, each service building the pool it needs. A graceful server shutdown ends the sessions it was serving — service listeners, pools and tunnels together — rather than leaving them bound until the process exits. Two failures are terminal for the session instead, because only a human can fix them: the server is older than the client's protocol version (it closes the connection without answering the hello, or answers in another dialect), or it refused the session token.
+A session reconnects on its own after a retryable failure (a dead connection, a timeout), drops the tunnel pools it had built on the old connection (their tunnels carry that session's nonce, so the new server refuses them as stale) and re-registers everything it carries, each service building the pool it needs. A graceful server shutdown ends the sessions it was serving — service listeners, pools and tunnels together — rather than leaving them bound until the process exits. One failure is terminal for the session instead, because only a human can fix it: the server is older than the client's protocol version (it closes the connection without answering the hello, or answers in another dialect). An unauthorized key fails in the handshake itself and the server logs the refusal; the client never gets a session.
 
 ## Authentication
 
-A session uses two credentials, both derived from one token: the session's own, and the one every registration on it repeats. A service that names a different token dials a session of its own, so a server that does not know that token refuses that service's session and nothing else.
+A session has one authentication: the Noise KK handshake's static key match. The server holds the public keys it authorizes (one `[server.clients.<name>]` entry each); it tries them as the client's first handshake message arrives, and the one that authenticates is the client's identity for the whole session. There is no `Auth` message, no session digest and no per-registration credential — v6.1 removed them with the control-plane token. A client whose static key is not in the table fails the handshake and gets no session; the server logs `no authorized client identity for this Noise key`. Every service the session registers is authorized by that same match, and each registration is still validated against the client's `allow_ports` scope.
 
-**Session credential.** The server sends a random 32-byte nonce in its hello. The client answers `sha256(token || nonce)`, derived from the session's token — the server profile's `token`. The server weighs it against the tokens of the authorized client identity whose Noise public key authenticated the handshake (one `[server.clients.<name>]` entry, including its `previous_token` during a rotation) and answers `Ack::SessionOk { heartbeat_interval_secs }`; a wrong token gets the bare one-byte `Ack::AuthFailed` and the connection closes — terminal for that session, not retried, because a retry cannot change either token. The nonce is also the data plane's credential: a data channel or tunnel authenticates by sending it back.
+**Session nonce.** The server sends a random 32-byte nonce in its hello, and the client answers `Ack::SessionOk { heartbeat_interval_secs }` after the handshake. The nonce is not an authentication credential for the session — the Noise key match already is — but it is the data plane's credential: a data channel or tunnel authenticates by sending it back, and the server refuses a channel whose nonce belongs to a session it no longer holds.
 
-**Service credential.** Every `Register` carries `sha256(service_token || nonce)`, where `service_token` is the session's token — the profile's `token`, since a service cannot carry a token of its own. The server owns no per-service token table — it compares the digest against the tokens of the authorized client identity that opened the session — so a registration whose token is not the session's is refused **on its own**: one denied registration costs that service, not the session, and the reason names the credential. The product's client never sends a different one, so the check is the server's own invariant against a peer that does.
+**Service registration.** Every `Register` carries the service's name, type and endpoint, and is validated against the matched client's `allow_ports` scope (or the server's default) before the endpoint is bound. A rejected registration costs that service alone — the session and its siblings keep running — and the rejection names the policy that refused it. There is no per-service token or credential digest.
 
 ### Protocol versions
 
 The protocol version rides in every hello, and this build speaks and serves one
-dialect: **v6.0**. The version is two bytes (`major.minor`), so a hello is read
+dialect: **v6.1**. The version is two bytes (`major.minor`), so a hello is read
 at the width its own dialect declares and two dialects cannot be read as each
-other. v6.0 is the carrier's dialect: the registration carries the data-plane
+other. v6.0 was the carrier's dialect: the registration carries the data-plane
 carrier's name (`"mhd"`), the carrier's packets are a different engine's — one
 UDP pool whose lanes carry their own sealed streams, instead of KCP segments
 under yamux — and the record layer's cipher changed with it (see "The record
-layer"). Everything above the carrier — the selector byte, the session
-handshake, the service prologue, the striping frames, the UDP framing — is what
-v5.2 had. (0.8–0.9 spoke v3, 0.10 v4, 0.11.0 v5.0, 0.11.1 v5.1, 0.11.2 v5.2;
-each dialect was dropped by the release that followed it.) The rule — a dialect
+layer"). v6.1 removes the control-plane shared token: no `Auth` message, no
+`Ack::AuthFailed`, and a registration with no `auth` digest — the Noise key
+match authorizes the session and every service on it. Everything above the
+carrier — the selector byte, the session handshake, the service prologue, the
+striping frames, the UDP framing — is what v5.2 had. (0.8–0.9 spoke v3, 0.10
+v4, 0.11.0 v5.0, 0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0; each dialect was dropped
+by the release that followed it.) The rule — a dialect
 is defined by a
 release, its number moves with the tag that introduces it, and no two tags are
 compatible — lives in AGENTS.md §5; what it means on the wire is here: the
@@ -648,7 +651,7 @@ The client **derives** its timeout from that number — `max(10 s, 2 × interval
 
 ## Hot reload
 
-When the config file changes, the watcher compares the old and new configs: general changes (Noise keys, addresses, tokens, data-plane settings) trigger a full restart of the instance. The server's block is process-level, like the L3 client's: any edit inside it is a general change, so a server restarts rather than diffing — it owns no per-service configuration, and an edit that produced no event would leave it running on the old token, whitelist and listeners with nothing in the log. Client service-level changes are applied without restarting the session:
+When the config file changes, the watcher compares the old and new configs: general changes (Noise keys, addresses, data-plane settings) trigger a full restart of the instance. The server's block is process-level, like the L3 client's: any edit inside it is a general change, so a server restarts rather than diffing — it owns no per-service configuration, and an edit that produced no event would leave it running on the old whitelist and listeners with nothing in the log. Client service-level changes are applied without restarting the session:
 
 - an **added** service (or one whose service block changed) is registered on the session that owns its endpoint — the session is created if this is the first service to dial it, and a re-registration on the same session keeps the service's id so the server takes the previous endpoint over;
 - a **removed** service is deregistered (`Deregister(service_id)`): the server drops that service's listener and releases its public port, while the session and its other services are untouched;

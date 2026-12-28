@@ -1,4 +1,7 @@
-# expect: token
+# expect: unknown field
+#
+# `[client.servers.<name>].token` was removed: the Noise static key is the
+# whole client identity, and only `[client.status]` keeps a bearer token.
 
 config_version = 2
 
@@ -8,7 +11,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 [client.servers.default]
 control_addr = "example.com:2333"
 identity = "host"
-token = ""
+token = "t"
 
 [client.servers.default.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

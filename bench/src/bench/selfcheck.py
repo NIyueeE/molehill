@@ -198,31 +198,47 @@ class Checker:
         return 0
 
 
-#: The forwarding tables a generated config may carry, and the keys each must
-#: no longer write. The product's loader refuses them by name, so a config that
-#: still wrote one would not load. This is the forwarding model only — the
-#: `[transparent]` block is a separate model whose user syntax is unchanged.
+#: The tables a generated config may carry, and the keys each must no longer
+#: write. The product's loader refuses them by name, so a config that still
+#: wrote one would not load. Both models are covered: the forwarding tables and
+#: the `[transparent]` block, whose user syntax is no longer unchanged — the
+#: control-plane shared token is gone from both, and the Noise key pair is the
+#: whole client identity. A table named with `<name>` is one per named entry
+#: (`client.servers.<name>`, `server.clients.<name>`, `transparent.claims.<name>`),
+#: so the key check runs on each child table rather than on the parent. Status
+#: API bearer tokens (`client.status.token` / `transparent.status.token`) are
+#: the only remaining `token` keys and are deliberately not listed.
 REMOVED_TABLE_KEYS = {
     "client": ("default_token", "control", "data", "noise"),
     "server": ("default_token",),
     "server.noise": ("public_key",),
-    "client.services": ("remote_addr", "token", "retry_backoff_max", "noise"),
+    "client.services.<name>": ("remote_addr", "token", "retry_backoff_max", "noise"),
+    "client.servers.<name>": ("token",),
+    "server.clients.<name>": ("token", "previous_token"),
+    "transparent": ("default_token",),
+    "transparent.claims.<name>": ("token",),
 }
 
 
 def _removed_config_keys(doc: dict) -> list:
-    """Removed-schema keys in one parsed config's forwarding tables."""
+    """Removed-schema keys in one parsed config's tables."""
     found: list = []
     for path, keys in REMOVED_TABLE_KEYS.items():
+        parts = path.split(".")
+        named = parts[-1] == "<name>"
+        if named:
+            parts = parts[:-1]
         node = doc
-        for part in path.split("."):
+        for part in parts:
             node = node.get(part) if isinstance(node, dict) else None
         if not isinstance(node, dict):
             continue
-        if path == "client.services":
-            for name, service in node.items():
-                if isinstance(service, dict):
-                    found.extend(f"{path}.{name}.{k}" for k in keys if k in service)
+        if named:
+            for name, child in node.items():
+                if isinstance(child, dict):
+                    found.extend(
+                        f"{'.'.join(parts)}.{name}.{k}" for k in keys if k in child
+                    )
         else:
             found.extend(f"{path}.{k}" for k in keys if k in node)
     return found

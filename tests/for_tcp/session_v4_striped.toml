@@ -12,7 +12,6 @@ allow_ports = ["2366"]
 
 [server.clients.default]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "session-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2365"

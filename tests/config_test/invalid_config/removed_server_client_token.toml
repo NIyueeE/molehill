@@ -1,0 +1,20 @@
+# expect: unknown field
+#
+# `[server.clients.<name>]` authorizes a public key and a port whitelist; its
+# token and previous_token fields were removed with the control-plane token.
+
+config_version = 2
+
+[server]
+allow_ports = ["6000-6999"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "t"
+previous_token = "old"
+
+[server.control]
+bind_addr = "0.0.0.0:2333"
+
+[server.noise]
+private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="

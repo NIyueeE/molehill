@@ -123,7 +123,6 @@ tun = "$TUN_SRV"
 
 [server.clients.bench]
 public_key = "$NOISE_CLIENT_PUBLIC"
-token = "bench"
 
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"
@@ -133,7 +132,6 @@ cat >"$LOG/client.toml" <<EOF
 config_version = 2
 
 [transparent]
-default_token = "bench"
 tun = "$TUN_CLI"
 
 [transparent.control]

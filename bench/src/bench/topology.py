@@ -85,13 +85,12 @@ NOISE_CLIENT_PUBLIC = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
 CONFIG_VERSION = 2
 
 #: The server's credential block, common to every arm. The schema authorizes
-#: every client by name under `[server.clients.<name>]` with its Noise public
-#: key and token; `[server.noise]` carries only the server's own private key.
+#: every client by name under `[server.clients.<name>]` by its Noise public
+#: key alone; `[server.noise]` carries only the server's own private key.
 #: The bench's single client is `bench` on both ends.
 NOISE_SERVER_BLOCK = f"""
 [server.clients.bench]
 public_key = "{NOISE_CLIENT_PUBLIC}"
-token = "bench"
 
 [server.noise]
 private_key = "{NOISE_SERVER_PRIVATE}"
@@ -99,8 +98,8 @@ private_key = "{NOISE_SERVER_PRIVATE}"
 
 #: The client half: one named host identity under `[client.identities.bench]`
 #: and one server profile under `[client.servers.bench]` that names that
-#: identity, the server's public key and the bench token. Services pick the
-#: profile with `server = "bench"`.
+#: identity and the server's public key. Services pick the profile with
+#: `server = "bench"`.
 #:
 #: **`data_enable` is an arm parameter, not a constant** (`HANDOFF-archive.md` §4.105).
 #: The product's default is `false` in some shapes — a plain data plane, one
@@ -116,7 +115,6 @@ private_key = "{client_private}"
 [client.servers.bench]
 control_addr = "{control_addr}"
 identity = "bench"
-token = "bench"
 data_addr = "{control_addr}"
 {tunnels}
 [client.servers.bench.noise]
@@ -837,7 +835,6 @@ tun = "{TUN_SRV}"
         cap = f"\ntunnels = {arm.pool_cap}" if arm.pool_cap else ""
         client = f"""{header}
 [transparent]
-default_token = "bench"
 tun = "{TUN_CLI}"
 
 [transparent.control]

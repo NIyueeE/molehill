@@ -52,10 +52,7 @@ pub fn describe(path: &Path, config: &Config, mode: &str) -> String {
                             .join(",")
                     },
                 );
-                let tokens = 1 + usize::from(client.previous_token.is_some());
-                out.push_str(&format!(
-                    "  client {name}: allow_ports={allow} tokens={tokens}\n"
-                ));
+                out.push_str(&format!("  client {name}: allow_ports={allow}\n"));
             }
         }
         if server.transparent.is_some() {
@@ -108,7 +105,7 @@ fn describe_client(out: &mut String, client: &ClientConfig) {
     for name in profile_names {
         let profile = profiles[name];
         out.push_str(&format!(
-            "  server_profile {name}: control={} data={} token=MASKED carrier={:?}",
+            "  server_profile {name}: control={} data={} carrier={:?}",
             profile.control_addr, profile.data_addr, profile.carrier
         ));
         #[cfg(feature = "multiplex")]

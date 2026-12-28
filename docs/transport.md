@@ -4,10 +4,12 @@ The control channel always uses Noise with one handshake:
 **Noise_KK_25519_ChaChaPoly_BLAKE2s**. KK authenticates both ends — the
 client knows the server's static key and the server knows the client's — so a
 man-in-the-middle cannot impersonate either, and a config cannot select an
-anonymous suite. Every record of the session — control traffic and a TCP lane's
-data alike — is sealed with **AES-256-GCM** under keys derived from that
-handshake, so the handshake is what authenticates and its own cipher only runs
-once per session. This page covers the keys, the one switch that controls data
+anonymous suite. That match is the whole authorization: the server accepts a
+client only when the client's static public key is one of its
+`[server.clients.<name>]` entries, and no shared token is involved. Every
+record of the session — control traffic and a TCP lane's data alike — is sealed
+with **AES-256-GCM** under keys derived from that handshake, so the handshake
+is what authenticates and its own cipher only runs once per session. This page covers the keys, the one switch that controls data
 encryption, and the per-profile and L3 overrides. The v1.0 → v1.1 config
 migration is on [Configuration](configuration.md#migrating-from-v10-to-v11).
 
@@ -105,7 +107,6 @@ profile:
 ```toml
 [client.servers.flat]
 control_addr = "example.com:2333"
-token = "change-me"
 identity = "host"
 [client.servers.flat.noise]
 public_key = "example.com's public key"
@@ -113,7 +114,6 @@ data_enable = false # this profile's data channels are plain
 
 [client.servers.region-b]
 control_addr = "region-b.example.com:2333"
-token = "change-me"
 identity = "region-b-host"
 [client.servers.region-b.noise]
 public_key = "region-b's public key"
@@ -156,6 +156,9 @@ your `private_key` into a `[client.identities.<name>]` entry and your server's
 `public_key`, `data_enable` and address into a `[client.servers.<name>]` profile,
 and give each service `server = "<name>"`. On the server, `[server.noise]` keeps
 only `private_key`, and each client's public key moves to its own
-`[server.clients.<name>]` entry. The `[transparent]` block keeps its shape and
-needs only `config_version = 2`. The full mapping is
+`[server.clients.<name>]` entry. The control-plane token fields are gone too: a
+server profile has no `token`, a `[server.clients.<name>]` entry has no `token`
+or `previous_token`, and `[transparent]` has no `default_token` or claim
+`token` — the keys above are the authentication, and the only token left is the
+status API's. `[transparent]` also needs `config_version = 2`. The full mapping is
 [Migrating from v1.0 to v1.1](configuration.md#migrating-from-v10-to-v11).

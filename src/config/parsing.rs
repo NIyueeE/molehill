@@ -77,13 +77,6 @@ fn resolve_secret_option(value: &mut Option<MaskedString>, what: &str) -> Result
 fn resolve_secret_sources(config: &mut Config) -> Result<()> {
     if let Some(server) = config.server.as_mut() {
         resolve_secret(&mut server.noise.private_key, "[server.noise].private_key")?;
-        for (name, client) in &mut server.clients {
-            resolve_secret(&mut client.token, &format!("[server.clients.{name}].token"))?;
-            resolve_secret_option(
-                &mut client.previous_token,
-                &format!("[server.clients.{name}].previous_token"),
-            )?;
-        }
     }
     if let Some(client) = config.client.as_mut() {
         for (name, identity) in &mut client.identities {
@@ -92,30 +85,16 @@ fn resolve_secret_sources(config: &mut Config) -> Result<()> {
                 &format!("[client.identities.{name}].private_key"),
             )?;
         }
-        for (name, profile) in &mut client.servers {
-            resolve_secret(
-                &mut profile.token,
-                &format!("[client.servers.{name}].token"),
-            )?;
-        }
         if let Some(status) = &mut client.status {
             resolve_secret(&mut status.token, "[client.status].token")?;
         }
     }
     if let Some(transparent) = config.transparent.as_mut() {
         resolve_secret(
-            &mut transparent.default_token,
-            "[transparent].default_token",
-        )?;
-        resolve_secret(
             &mut transparent.noise.keys.private_key,
             "[transparent.noise].private_key",
         )?;
         for (name, claim) in &mut transparent.claims {
-            resolve_secret_option(
-                &mut claim.token,
-                &format!("[transparent.claims.{name}].token"),
-            )?;
             if let Some(noise) = &mut claim.noise {
                 resolve_secret_option(
                     &mut noise.private_key,
@@ -146,8 +125,7 @@ pub enum CarrierPreference {
 
 /// One named client host Noise identity (`[client.identities.<name>]`).
 ///
-/// Server profiles are peer-level tables under `[client]`; each names one of
-/// these identities (or overrides the private key inline).
+/// A server profile names one of these identities for its Noise handshake.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClientIdentityConfig {
@@ -168,16 +146,15 @@ pub struct ProfileNoiseConfig {
 /// One server a client may dial (`[client.servers.<name>]`).
 ///
 /// The profile owns everything a session shares: where its control and data
-/// planes connect, its credential and Noise peer identity, its pool width,
-/// reconnect cap, heartbeat policy and carrier preference. A service names
-/// the profile with `server = "<name>"`.
+/// planes connect, its Noise peer identity, its pool width, reconnect cap,
+/// heartbeat policy and carrier preference. A service names the profile with
+/// `server = "<name>"`.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerProfile {
     pub control_addr: String,
     /// Data endpoint; defaults to the profile's control address.
     pub data_addr: Option<String>,
-    pub token: MaskedString,
     /// The named host identity (`[client.identities.<name>]`) this server
     /// profile dials with.
     pub identity: String,
@@ -197,7 +174,6 @@ pub(crate) struct ResolvedProfile {
     pub(crate) name: String,
     pub(crate) control_addr: String,
     pub(crate) data_addr: String,
-    pub(crate) token: MaskedString,
     #[cfg(feature = "multiplex")]
     pub(crate) tunnels: usize,
     pub(crate) retry_backoff_max: Option<u64>,
@@ -343,11 +319,6 @@ impl ClientServiceConfig {
     #[cfg(not(feature = "multiplex"))]
     pub(crate) fn data_endpoint(&self) -> &str {
         self.control_endpoint()
-    }
-
-    /// The credential this service's session authenticates with.
-    pub(crate) fn effective_token(&self) -> MaskedString {
-        self.profile().token.clone()
     }
 
     /// The pool width this service's session asks for.
@@ -724,19 +695,14 @@ pub struct ServerNoiseConfig {
 /// One authorized client identity (`[server.clients.<name>]`).
 ///
 /// The name is for the operator; the handshake and the session policy use the
-/// public key and this entry's tokens. `previous_token` keeps a rotated-out
-/// credential valid while clients roll forward.
+/// public key and this entry's port whitelist. There is no shared secret: the
+/// Noise static key is the client's whole identity.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerClientConfig {
     /// This client's Noise public key, base64 32 bytes.
     #[serde(default)]
     pub public_key: String,
-    /// The shared token that authenticates this client, bound to its key.
-    #[serde(default)]
-    pub token: MaskedString,
-    /// An older token accepted during a rotation window.
-    pub previous_token: Option<MaskedString>,
     /// This client's port whitelist; unset inherits `[server].allow_ports`.
     pub allow_ports: Option<Vec<PortRange>>,
 }
@@ -849,7 +815,7 @@ pub struct Config {
 /// Which configuration model a client block was written in.
 ///
 /// The two models share one validator because they share everything the
-/// validator checks — addresses, tokens, retries, data-plane defaults. What
+/// validator checks — addresses, identities, retries, data-plane defaults. What
 /// they do not share is which service types are *legal*: a `[client]` service
 /// forwards and may never be transparent, while every service of an L3 block
 /// is a claim. Naming the model keeps that difference in one argument instead
@@ -968,7 +934,7 @@ impl Config {
         }
 
         // An L3 block is validated in its *lowered* shape, so both models go
-        // through one set of rules about addresses, tokens, retries and data
+        // through one set of rules about addresses, identities, retries and data
         // defaults; what differs between them is which service types are
         // legal, and that is the model argument.
         if let Some(transparent) = config.transparent.as_mut() {
@@ -1122,35 +1088,13 @@ impl Config {
         if server.clients.is_empty() {
             bail!(
                 "the server has no client identities: add `[server.clients.<name>]` entries with \
-                 a `public_key` and `token`"
+                 a `public_key`"
             );
         }
         let mut seen: HashMap<String, String> = HashMap::new();
         for (name, client) in &server.clients {
             if client.public_key.is_empty() {
                 bail!("`[server.clients.{name}].public_key` must not be empty");
-            }
-            if client.token.is_empty() {
-                bail!("`[server.clients.{name}].token` must not be empty");
-            }
-            let tokens = u8::from(!client.token.is_empty())
-                + u8::from(
-                    client
-                        .previous_token
-                        .as_ref()
-                        .is_some_and(|token| !token.is_empty()),
-                );
-            if tokens == 0 {
-                bail!(
-                    "`[server.clients.{name}]` needs a `token` (or a non-empty `previous_token`)"
-                );
-            }
-            if client
-                .previous_token
-                .as_ref()
-                .is_some_and(|token| token.is_empty())
-            {
-                bail!("`[server.clients.{name}].previous_token` must not be empty");
             }
             if let Some(other) = seen.insert(client.public_key.clone(), name.clone()) {
                 bail!(
@@ -1212,9 +1156,6 @@ impl Config {
                 && addr.rfind(':').is_none()
             {
                 bail!("`[client.servers.{name}].data_addr` is missing the port: {addr}");
-            }
-            if profile.token.is_empty() {
-                bail!("`[client.servers.{name}].token` must not be empty");
             }
             #[cfg(feature = "multiplex")]
             if profile.tunnels == Some(0) {
@@ -1346,7 +1287,6 @@ impl Config {
                 name: profile_name,
                 control_addr: control,
                 data_addr: data,
-                token: raw.token.clone(),
                 #[cfg(feature = "multiplex")]
                 tunnels,
                 retry_backoff_max: raw.retry_backoff_max,
@@ -1366,11 +1306,8 @@ impl Config {
         for (name, service) in &client.services {
             let profile = service.profile();
             let identity = format!(
-                "{}\u{0}{}\u{0}{}\u{0}{}",
-                profile.control_addr,
-                &*profile.token,
-                profile.noise.public_key,
-                &*profile.noise.private_key
+                "{}\u{0}{}\u{0}{}",
+                profile.control_addr, profile.noise.public_key, &*profile.noise.private_key
             );
             #[cfg(feature = "multiplex")]
             let tunnels = profile.tunnels;
@@ -1535,9 +1472,6 @@ impl Config {
                 transparent.control.default_addr
             );
         }
-        if transparent.default_token.is_empty() {
-            bail!("`[transparent].default_token` must not be empty");
-        }
         if let Some(addr) = transparent.data.default_addr.as_deref()
             && addr.rfind(':').is_none()
         {
@@ -1595,7 +1529,7 @@ impl Config {
     /// # Errors
     ///
     /// Fails when the file cannot be read, or when the parsed TOML violates
-    /// validation rules (missing tokens, invalid addresses, ...). The error
+    /// validation rules (missing keys, invalid addresses, ...). The error
     /// message names the offending part of the file: the context line below
     /// points at the docs, and the cause is what the reader has to act on —
     /// which is why it is not replaced by a generic "invalid configuration".
@@ -1666,7 +1600,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -1677,13 +1610,12 @@ public_key = "{TEST_SERVER_PUBLIC}"
     )
 }
 
-/// The `[server.clients.<name>]` entry that authorizes [`TEST_CLIENT_PUBLIC`]
-/// with `token = "t"`, matching `client_config`/`with_noise` fixtures.
+/// The `[server.clients.<name>]` entry that authorizes [`TEST_CLIENT_PUBLIC`],
+/// matching `client_config`/`with_noise` fixtures.
 #[cfg(test)]
 pub(crate) const TEST_SERVER_CLIENT: &str = r#"
 [server.clients.laptop]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = "t"
 "#;
 
 #[cfg(test)]
@@ -2076,7 +2008,6 @@ bind_addr = "0.0.0.0:2333"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "utun0"
 
 [transparent.control]
@@ -2157,10 +2088,9 @@ tun = "molehill0"
         );
         assert!(err.contains("no client identities"), "{err}");
 
-        // A client entry with an empty token or public key is refused.
-        let entry = |public_key: &str, token: &str| ServerClientConfig {
+        // A client entry with an empty public key is refused.
+        let entry = |public_key: &str| ServerClientConfig {
             public_key: public_key.into(),
-            token: token.into(),
             ..Default::default()
         };
         let mut cfg = ServerConfig {
@@ -2171,20 +2101,12 @@ tun = "molehill0"
             noise: ServerNoiseConfig {
                 private_key: TEST_SERVER_PRIVATE.into(),
             },
-            clients: HashMap::from([("laptop".into(), entry(TEST_CLIENT_PUBLIC, "t"))]),
+            clients: HashMap::from([("laptop".into(), entry(TEST_CLIENT_PUBLIC))]),
             ..Default::default()
         };
         assert!(Config::validate_server_config(&mut cfg).is_ok());
 
-        cfg.clients
-            .insert("laptop".into(), entry(TEST_CLIENT_PUBLIC, ""));
-        let err = format!(
-            "{:#}",
-            Config::validate_server_config(&mut cfg).unwrap_err()
-        );
-        assert!(err.contains("token"), "{err}");
-
-        cfg.clients.insert("laptop".into(), entry("", "t"));
+        cfg.clients.insert("laptop".into(), entry(""));
         let err = format!(
             "{:#}",
             Config::validate_server_config(&mut cfg).unwrap_err()
@@ -2193,7 +2115,7 @@ tun = "molehill0"
 
         // The private key is required: the control channel is never plain.
         cfg.clients
-            .insert("laptop".into(), entry(TEST_CLIENT_PUBLIC, "t"));
+            .insert("laptop".into(), entry(TEST_CLIENT_PUBLIC));
         cfg.noise.private_key = "".into();
         let err = format!(
             "{:#}",
@@ -2234,7 +2156,6 @@ tun = "molehill0"
                 "edge".into(),
                 ServerProfile {
                     control_addr: "example.com:2333".into(),
-                    token: "123".into(),
                     identity: "host".into(),
                     noise: ProfileNoiseConfig {
                         public_key: TEST_SERVER_PUBLIC.into(),
@@ -2304,7 +2225,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343"
-token = "edge-token"
 identity = "host"
 {tunnels}
 retry_backoff_max = 12
@@ -2329,7 +2249,6 @@ remote_bind_addr = "0.0.0.0:5202"
         assert_eq!(profile.name, "edge");
         assert_eq!(profile.control_addr, "203.0.113.10:2333");
         assert_eq!(profile.data_addr, "203.0.113.10:2343");
-        assert_eq!(&*profile.token, "edge-token");
         #[cfg(feature = "multiplex")]
         assert_eq!(profile.tunnels, 6);
         assert_eq!(profile.retry_backoff_max, Some(12));
@@ -2353,7 +2272,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
-token = "edge-token"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2387,7 +2305,6 @@ remote_bind_addr = "0.0.0.0:5202"
         let config = format!(
             r#"
 [client]
-default_token = "t"
 
 [client.control]
 default_addr = "127.0.0.1:2333"
@@ -2398,7 +2315,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "127.0.0.1:2334"
-token = "other"
 
 [client.servers.edge.noise]
 public_key = "{TEST_SERVER_PUBLIC}"
@@ -2436,7 +2352,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
-token = "edge-token"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2458,12 +2373,11 @@ remote_bind_addr = "0.0.0.0:5202"
     #[test]
     fn a_service_cannot_override_its_server_profiles_session_keys() {
         // A service names one server profile and nothing else: the keys a
-        // session shares (`remote_addr`, `token`, `retry_backoff_max`, `noise`)
-        // live on the profile, so a service that writes them is refused as an
-        // unknown field rather than silently overridden.
+        // session shares (`remote_addr`, `retry_backoff_max`) live on the
+        // profile, so a service that writes them is refused as an unknown
+        // field rather than silently overridden.
         for (key, value) in [
             ("remote_addr", "203.0.113.11:2333"),
-            ("token", "service-token"),
             ("retry_backoff_max", "5"),
         ] {
             let config = format!(
@@ -2475,7 +2389,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
-token = "edge-token"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2504,7 +2417,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
-token = "edge-token"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2527,7 +2439,7 @@ data_enable = false
     }
 
     #[test]
-    fn test_v2_server_clients_replace_the_single_legacy_identity() -> Result<()> {
+    fn test_v2_server_clients_authorize_by_public_key() -> Result<()> {
         let config = format!(
             r#"
 config_version = 2
@@ -2543,8 +2455,6 @@ private_key = "{TEST_SERVER_PRIVATE}"
 
 [server.clients.laptop]
 public_key = "{TEST_CLIENT_PUBLIC}"
-token = "new-token"
-previous_token = "old-token"
 allow_ports = ["5202"]
 "#
         );
@@ -2553,11 +2463,12 @@ allow_ports = ["5202"]
         assert_eq!(server.clients.len(), 1);
         let laptop = server.clients.get("laptop").expect("the laptop client");
         assert_eq!(laptop.public_key, TEST_CLIENT_PUBLIC);
-        assert_eq!(&*laptop.token, "new-token");
-        assert_eq!(
-            laptop.previous_token.as_deref(),
-            Some("old-token"),
-            "a rotation keeps the previous token valid"
+        assert!(
+            laptop
+                .allow_ports
+                .as_ref()
+                .is_some_and(|ports| ports.iter().any(|range| range.contains(5202))),
+            "the matched client entry carries the port whitelist"
         );
         Ok(())
     }
@@ -2576,11 +2487,9 @@ private_key = "{TEST_SERVER_PRIVATE}"
 
 [server.clients.one]
 public_key = "{TEST_CLIENT_PUBLIC}"
-token = "one"
 
 [server.clients.two]
 public_key = "{TEST_CLIENT_PUBLIC}"
-token = "two"
 "#
         );
         let error = format!("{:#}", Config::from_str(&config).unwrap_err());
@@ -2605,12 +2514,11 @@ private_key = "{TEST_SERVER_PRIVATE}"
         let error = format!("{:#}", Config::from_str(&no_clients).unwrap_err());
         assert!(error.contains("no client identities"), "{error}");
 
-        // The v1 server shape (default_token, server-wide public_key) is
-        // refused for the missing version, and still has no home at v2.
+        // The v1 server shape (a server-wide public_key) is refused for the
+        // missing version, and still has no home at v2.
         let v1 = format!(
             r#"
 [server]
-default_token = "t"
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
@@ -2621,7 +2529,6 @@ public_key = "{TEST_CLIENT_PUBLIC}"
 
 [server.clients.one]
 public_key = "{TEST_CLIENT_PUBLIC}"
-token = "one"
 "#
         );
         let error = format!("{:#}", Config::from_str(&v1).unwrap_err());
@@ -2648,11 +2555,14 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "{token}"
 identity = "host"
 
 [client.servers.edge.noise]
 public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.status]
+bind_addr = "127.0.0.1:9090"
+token = "{token}"
 
 [client.services.echo]
 server = "edge"
@@ -2663,12 +2573,12 @@ remote_bind_addr = "0.0.0.0:2334"
         };
         let parsed = Config::from_str(&config(&format!("file:{}", path.display())))?;
         assert_eq!(
-            &*parsed.client.expect("client").servers["edge"].token,
+            &*parsed.client.expect("client").status.expect("status").token,
             "token-from-file"
         );
         let parsed = Config::from_str(&config("env:PATH"))?;
         assert_eq!(
-            &*parsed.client.expect("client").servers["edge"].token,
+            &*parsed.client.expect("client").status.expect("status").token,
             std::env::var("PATH").unwrap_or_default()
         );
         let _ = std::fs::remove_file(path);
@@ -2752,7 +2662,6 @@ remote_bind_addr = "0.0.0.0:8080"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "{tun}"
 
 [transparent.control]
@@ -2890,21 +2799,6 @@ bind_addr = "0.0.0.0:2333"
 "#
         );
         assert!(Config::from_str(&with_noise(bad)).is_err());
-
-        // A client entry with an empty token is rejected
-        let bad = r#"
-config_version = 2
-
-[server]
-
-[server.control]
-bind_addr = "0.0.0.0:2333"
-
-[server.clients.laptop]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-token = ""
-"#;
-        assert!(Config::from_str(&with_noise(bad)).is_err());
     }
 
     #[test]
@@ -2928,7 +2822,6 @@ pattern = "Noise_KKpsk0_25519_ChaChaPoly_BLAKE2s"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2960,7 +2853,6 @@ private_key = "dG9vLXNob3J0"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -2990,7 +2882,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -3022,7 +2913,6 @@ config_version = 2
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -3050,7 +2940,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.edge.noise]
@@ -3085,7 +2974,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 {tunnels}
 
@@ -3157,7 +3045,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.plain]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.plain.noise]
@@ -3166,7 +3053,6 @@ data_enable = false
 
 [client.servers.enc]
 control_addr = "example.com:2444"
-token = "t2"
 identity = "host"
 
 [client.servers.enc.noise]
@@ -3231,7 +3117,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.enc]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.enc.noise]
@@ -3264,7 +3149,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.local]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 
 [client.servers.local.noise]
@@ -3272,7 +3156,6 @@ public_key = "{TEST_SERVER_PUBLIC}"
 
 [client.servers.remote]
 control_addr = "other.example.com:2444"
-token = "t"
 identity = "host"
 
 [client.servers.remote.noise]
@@ -3334,7 +3217,6 @@ private_key = "{TEST_CLIENT_PRIVATE}"
 
 [client.servers.edge]
 control_addr = "example.com:2333"
-token = "t"
 identity = "host"
 tunnels = {tunnels}
 
@@ -3377,7 +3259,6 @@ remote_bind_addr = "0.0.0.0:6080"
 config_version = 2
 
 [transparent]
-default_token = "t"
 tun = "l3test0"
 
 [transparent.control]

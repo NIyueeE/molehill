@@ -65,7 +65,8 @@ pub use protocol::CURRENT_PROTO_VERSION;
 /// handshake the real client does.
 #[cfg(feature = "noise")]
 #[doc(hidden)]
-pub use config::{MaskedString, NoiseConfig, TransportConfig, TransportType};
+pub use config::parsing::MaskedString;
+pub use config::{NoiseConfig, TransportConfig, TransportType};
 #[cfg(any(feature = "client", feature = "server"))]
 #[doc(hidden)]
 pub use stripe::set_initial_stripes;
@@ -161,7 +162,7 @@ fn genkey(curve: Option<KeypairType>) -> Result<()> {
     Ok(())
 }
 
-/// Generate a 256-bit random token in lowercase hex.
+/// Generate a 256-bit status-API bearer token in lowercase hex.
 ///
 /// Hex is the one encoding every shell, TOML value and HTTP header accepts
 /// unchanged: 32 CSPRNG bytes become 64 characters with nothing to escape and

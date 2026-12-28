@@ -1086,7 +1086,6 @@ fn write_stats_pair(
              \n\
              [server.clients.default]\n\
              public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
-             token = \"pool_stats_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{control}\"\n\
@@ -1109,7 +1108,6 @@ fn write_stats_pair(
              control_addr = \"{control}\"\n\
              data_addr = \"{control}\"\n\
              identity = \"host\"\n\
-             token = \"pool_stats_token\"\n\
              tunnels = {tunnels}\n\
              \n\
              [client.servers.default.noise]\n\
@@ -1349,7 +1347,6 @@ fn write_handover_fixture(control_port: u16, exposed_port: u16) -> (String, Stri
              control_addr = \"{control}\"\n\
              data_addr = \"{control}\"\n\
              identity = \"host\"\n\
-             token = \"test-token\"\n\
              tunnels = 2\n\
              \n\
              [client.servers.default.noise]\n\
@@ -1366,7 +1363,6 @@ fn write_handover_fixture(control_port: u16, exposed_port: u16) -> (String, Stri
              \n\
              [server.clients.default]\n\
              public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
-             token = \"test-token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{control}\"\n\

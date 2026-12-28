@@ -169,7 +169,6 @@ fn write_server_config(dir: &Path, control: u16, allowed: [u16; 2]) -> Result<Pa
              \n\
              [server.clients.default]\n\
              public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
-             token = \"hot_reload_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"127.0.0.1:{control}\"\n\
@@ -196,7 +195,6 @@ fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)])
          control_addr = \"127.0.0.1:{control}\"\n\
          data_addr = \"127.0.0.1:{control}\"\n\
          identity = \"host\"\n\
-         token = \"hot_reload_token\"\n\
          tunnels = 4\n\
          \n\
          [client.servers.default.noise]\n\

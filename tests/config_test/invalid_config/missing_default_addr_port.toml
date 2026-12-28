@@ -8,7 +8,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 [client.servers.default]
 control_addr = "example.com"
 identity = "host"
-token = "123"
 
 [client.servers.default.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="

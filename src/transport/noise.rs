@@ -235,7 +235,7 @@ mod tests {
         reason = "tests unwrap and expect on values they just constructed"
     )]
     use super::*;
-    use crate::config::MaskedString;
+    use crate::config::parsing::MaskedString;
     use crate::transport::Transport;
     use base64::Engine;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

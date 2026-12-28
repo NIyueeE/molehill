@@ -44,8 +44,9 @@ impl std::fmt::Debug for ProtocolVersion {
 /// validates). Both ends must upgrade together.
 ///
 /// v4: one authenticated control session per `(client, remote_addr)` carries N
-/// service registrations, each with its own credential; commands carry a
-/// service id; the server declares its heartbeat cadence in the session ack.
+/// service registrations (each with its own credential until v6.1 removed the
+/// per-service token); commands carry a service id; the server declares its
+/// heartbeat cadence in the session ack.
 /// A v4 registration drops `pool_size` — the tunnel pool is a client-side,
 /// per-carrier concern by then.
 ///
@@ -78,6 +79,12 @@ impl std::fmt::Debug for ProtocolVersion {
 /// it. Both ends upgrade together; a v5.x peer is refused on the connection it
 /// happens on, with the version it actually sent.
 ///
+/// v6.1 removes the control-plane shared token. The Noise static key pair is
+/// the whole identity: the control handshake has no `Auth` message, the
+/// session ack comes straight after the hello, and a service registration no
+/// longer carries its own credential digest. The session nonce still
+/// authenticates every data channel.
+///
 /// v5.0's number, kept for the refusal tests: a v5.0 peer must be turned away
 /// with the version it actually sent.
 #[cfg(test)]
@@ -86,7 +93,7 @@ pub const PROTO_V5_0_VERSION: ProtocolVersion = ProtocolVersion::new(5, 0);
 /// The dialect this build *speaks*: the version it puts in the hellos it
 /// originates. It is deliberately separate from [`SUPPORTED_PROTO_VERSIONS`],
 /// because a server has to keep serving the dialects it no longer speaks.
-pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(6, 0);
+pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(6, 1);
 
 /// The dialect a *server* accepts, and the only one it speaks.
 ///
@@ -368,16 +375,11 @@ impl std::fmt::Display for TunnelId {
     }
 }
 
-/// One service registration inside a v4 session: the service's own credential
-/// (`digest(service_token ‖ nonce)`) plus the registration it authorizes.
-///
-/// A v4 session authenticates once with the endpoint's default token; every
-/// service then proves its own token, so one denied service never disturbs the
-/// others (D2).
+/// One service registration inside a v4 session: the registration the
+/// Noise-authenticated session authorizes.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct SessionRegistration {
     pub service_id: ServiceId,
-    pub auth: Digest,
     pub reg: ServiceRegistration,
 }
 
@@ -463,7 +465,7 @@ pub enum Hello {
     /// v5.1's two-byte version makes the hello 35 bytes; older dialects were
     /// 34.
     ControlChannelHello(ProtocolVersion, Digest),
-    DataChannelHello(ProtocolVersion, Digest), // token provided by the session
+    DataChannelHello(ProtocolVersion, Digest), // nonce provided by the session
     /// The opening half of a *multiplexed data tunnel*: after this hello the
     /// connection upgrades to yamux and every subsequent data channel is a
     /// stream inside it. See the `multiplex` feature.
@@ -471,12 +473,8 @@ pub enum Hello {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-pub struct Auth(pub Digest);
-
-#[derive(Deserialize, Serialize, Debug)]
 pub enum Ack {
     Ok,
-    AuthFailed,
     /// The client's service registration was rejected by the server policy
     /// (port not allowed, port already in use, ...). The payload is a
     /// human-readable reason for the client to log.
@@ -507,7 +505,6 @@ impl std::fmt::Display for Ack {
             "{}",
             match self {
                 Ack::Ok => "Ok",
-                Ack::AuthFailed => "Incorrect token",
                 Ack::RegisterRejected(reason) => reason,
                 Ack::SessionOk {
                     heartbeat_interval_secs,
@@ -1095,13 +1092,15 @@ impl IpTraffic {
 
 struct PacketLength {
     hello: usize,
-    /// Read by [`read_ack`], which exists for a client and for a server that
-    /// carries mhd (see that function); the gate is repeated here and in
-    /// `new` because a field, its initialiser and its reader have to agree.
-    #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
+    /// Read by [`read_ack`], which exists for a multiplexing client and for a
+    /// server that carries mhd (see that function); the gate is repeated here
+    /// and in `new` because a field, its initialiser and its reader have to
+    /// agree.
+    #[cfg(any(
+        all(feature = "client", feature = "multiplex"),
+        all(feature = "mhd", feature = "server")
+    ))]
     ack: usize,
-    #[cfg(feature = "server")]
-    auth: usize,
 }
 
 impl PacketLength {
@@ -1117,17 +1116,19 @@ impl PacketLength {
         let username = "default";
         let d = digest(username.as_bytes());
         let hello = Self::encoded_len(&Hello::ControlChannelHello(CURRENT_PROTO_VERSION, d));
-        #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
+        #[cfg(any(
+            all(feature = "client", feature = "multiplex"),
+            all(feature = "mhd", feature = "server")
+        ))]
         let ack = Self::encoded_len(&Ack::Ok);
 
-        #[cfg(feature = "server")]
-        let auth = Self::encoded_len(&Auth(d));
         PacketLength {
             hello,
-            #[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
+            #[cfg(any(
+                all(feature = "client", feature = "multiplex"),
+                all(feature = "mhd", feature = "server")
+            ))]
             ack,
-            #[cfg(feature = "server")]
-            auth,
         }
     }
 }
@@ -1185,8 +1186,9 @@ pub async fn read_hello<T: AsyncRead + Unpin>(conn: &mut T) -> Result<(ProtocolV
 /// 7.6 ms in the same second, and as a pairing *median* below the open's. Zero
 /// means "no group": a plain visitor's channel, which the shared queue serves.
 ///
-/// This rides a dialect that is not released yet (`6.0`), so it is an extension
-/// in place rather than a new number (AGENTS.md §5).
+/// The group part of the prologue is a wire field: a peer that predates it is
+/// refused by the dialect check rather than left to guess which channel the
+/// server meant.
 #[cfg(all(feature = "client", feature = "multiplex"))]
 pub async fn write_tunnel_prologue<T: AsyncWrite + Unpin>(
     conn: &mut T,
@@ -1316,23 +1318,17 @@ pub async fn read_lane_prologue<T: AsyncRead + Unpin>(conn: &mut T) -> Result<(S
     Ok((ServiceId(service), LaneId(lane)))
 }
 
-#[cfg(feature = "server")]
-pub async fn read_auth<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Result<Auth> {
-    let mut buf = vec![0u8; PACKET_LEN.auth];
-    conn.read_exact(&mut buf)
-        .await
-        .with_context(|| "Failed to read auth")?;
-    postcard::from_bytes(&buf).with_context(|| "Failed to deserialize auth")
-}
-
-/// Fixed-size acks (auth result) keep using `read_ack`; variable-size ones
+/// Fixed-size acks keep using `read_ack`; variable-size ones
 /// (`RegisterRejected` carries a reason string) are exchanged through
 /// u16-length-prefixed frames via the helpers below.
 ///
 /// The mhd pump reads a stream open's acknowledgement on **both** sides — the
 /// client's lane and the one the listener accepted — so a server that carries
 /// mhd needs this as much as a client does.
-#[cfg(any(feature = "client", all(feature = "mhd", feature = "server")))]
+#[cfg(any(
+    all(feature = "client", feature = "multiplex"),
+    all(feature = "mhd", feature = "server")
+))]
 pub async fn read_ack<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut T) -> Result<Ack> {
     let mut bytes = vec![0u8; PACKET_LEN.ack];
     conn.read_exact(&mut bytes)
@@ -1733,19 +1729,9 @@ mod tests {
     }
 
     #[test]
-    fn auth_roundtrip() {
-        let d = sample_digest(7);
-        let auth = Auth(d);
-        let bytes = postcard::to_stdvec(&auth).unwrap();
-        let back: Auth = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(back.0, d);
-    }
-
-    #[test]
     fn ack_roundtrip_all_variants() {
         for ack in [
             Ack::Ok,
-            Ack::AuthFailed,
             Ack::RegisterRejected("port not allowed".to_string()),
             Ack::SessionOk {
                 heartbeat_interval_secs: 30,
@@ -1754,7 +1740,7 @@ mod tests {
             let bytes = postcard::to_stdvec(&ack).unwrap();
             let back: Ack = postcard::from_bytes(&bytes).unwrap();
             match (&ack, &back) {
-                (Ack::Ok, Ack::Ok) | (Ack::AuthFailed, Ack::AuthFailed) => {}
+                (Ack::Ok, Ack::Ok) => {}
                 (Ack::RegisterRejected(a), Ack::RegisterRejected(b)) => assert_eq!(a, b),
                 (
                     Ack::SessionOk {
@@ -1792,7 +1778,6 @@ mod tests {
     #[test]
     fn ack_display() {
         assert_eq!(Ack::Ok.to_string(), "Ok");
-        assert_eq!(Ack::AuthFailed.to_string(), "Incorrect token");
         assert_eq!(
             Ack::RegisterRejected("Port 80 is privileged".to_string()).to_string(),
             "Port 80 is privileged"
@@ -1855,7 +1840,7 @@ mod tests {
     /// would be read as a truncated ack and the client would report a
     /// deserialize error instead of a refusal. This pins the one-byte shape
     /// and the round trip.
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", feature = "multiplex"))]
     #[tokio::test]
     async fn a_tunnel_refusal_fits_the_fixed_width_ack() {
         use tokio::io::{AsyncWriteExt, duplex};
@@ -2043,7 +2028,6 @@ mod tests {
     fn session_cmd_roundtrip() {
         let cmd = SessionCmd::Register(SessionRegistration {
             service_id: ServiceId::new(3),
-            auth: sample_digest(9),
             reg: ServiceRegistration {
                 name: "ssh".to_string(),
                 service_type: crate::config::ServiceType::Tcp,
@@ -2416,7 +2400,10 @@ mod tests {
         tx.write_all(&hello).await.unwrap();
         let err = read_hello(&mut rx).await.unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("Supported versions: [v6.0]"), "{msg}");
+        assert!(
+            msg.contains(&format!("Supported versions: [{CURRENT_PROTO_VERSION:?}]")),
+            "{msg}"
+        );
         assert!(msg.contains("got v5."), "{msg}");
     }
 
@@ -2674,8 +2661,11 @@ mod tests {
         // change cannot slip through as "still greater than zero". Anything
         // variable-length is tag-dispatched and must NOT appear here.
         assert_eq!(len.hello, 35);
+        #[cfg(any(
+            all(feature = "client", feature = "multiplex"),
+            all(feature = "mhd", feature = "server")
+        ))]
         assert_eq!(len.ack, 1);
-        assert_eq!(len.auth, 32);
     }
 
     /// The session command frame is the same u16-length-prefixed shape the
@@ -2688,7 +2678,6 @@ mod tests {
 
         let cmd = SessionCmd::Register(SessionRegistration {
             service_id: ServiceId::new(1),
-            auth: sample_digest(5),
             reg: ServiceRegistration {
                 name: "a-service-with-a-long-enough-name".to_string(),
                 service_type: crate::config::ServiceType::Tcp,
