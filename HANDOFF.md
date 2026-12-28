@@ -47,7 +47,7 @@
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
-| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. `[Unreleased]` records the v1.1 work |
+| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. `[Unreleased]` records the v1.1 work; the open list also carries a bench-only Pillow alert with no patched release (2026-12-28) |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -230,7 +230,7 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Seven things are open. Each one is the next experiment for whoever takes it on.
+Seven experiments are open, plus one external dependency alert. Each experiment is the next step for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
   mechanisms are closed with tests that fail on the code before them (a retire
@@ -259,6 +259,10 @@ Seven things are open. Each one is the next experiment for whoever takes it on.
   single-round gate), the `udp-blast` probe's own ceiling (not in the `sweep`
   profile), and the `frp` arm's default transport — decided, and documented on the
   benchmarks page rather than reconfigured ([archive](HANDOFF-archive.md) §4.561).
+- **A bench-only dependency alert has no patched release yet.** GitHub reports a
+  moderate Pillow advisory covering 13.0.0, the version locked for the bench's
+  optional plotting extra; as of 2026-12-28 PyPI's latest is 13.0.0, so there
+  is no update to take. Product binaries do not ship Pillow.
 - **The scheduler gaps** are §4 B, C and F: a move needs volume and duration, so
   a slow-and-small cell never triggers one; there is no continuous path-quality
   estimate (two rules ship off, each refuted by its own A/B); and the pool's width
