@@ -96,14 +96,18 @@ fn a_server_whose_control_port_is_taken_exits_with_the_reason() {
     fs::write(
         &cfg,
         format!(
-            "[server]\n\
-             default_token = \"startup_failure_token\"\n\
+            "config_version = 2\n\
+             \n\
+             [server]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
+             token = \"startup_failure_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{addr}\"\n\
              \n\
              [server.noise]\n\
-             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
              private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n"
         ),
     )
@@ -166,6 +170,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343"
+identity = "host"
 token = "edge-secret-token" # security-scan:allow test fixture token
 
 [client.servers.edge.noise]
@@ -194,8 +199,9 @@ remote_bind_addr = "0.0.0.0:5202"
     );
 }
 
-/// A contradiction the daemon would refuse is refused by `--check` too, with
-/// the key named.
+/// A service that overrides its profile's endpoint is refused by `--check`
+/// too: the strict parse names the key (`remote_addr`) that has no home on a
+/// service any more.
 #[test]
 fn config_check_refuses_a_service_that_mixes_profile_and_endpoint() {
     let dir = workdir("check-bad");
@@ -210,6 +216,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
 [client.servers.edge]
 control_addr = "203.0.113.10:2333"
+identity = "host"
 token = "edge-secret-token" # security-scan:allow test fixture token
 
 [client.servers.edge.noise]
@@ -229,51 +236,5 @@ remote_bind_addr = "0.0.0.0:5202"
     assert!(
         text.contains("remote_addr") && text.contains("server"),
         "{text}"
-    );
-}
-
-/// `--migrate-config` turns a v1 file into the v2 profile model, and the
-/// result passes `--check` itself.
-#[test]
-fn migrate_config_rewrites_v1_and_the_result_checks_clean() {
-    let dir = workdir("migrate");
-    let old = dir.join("old.toml");
-    let new = dir.join("new.toml");
-    fs::write(
-        &old,
-        r#"
-[client]
-default_token = "migrate-token"
-
-[client.control]
-default_addr = "203.0.113.10:2333"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
-
-[client.services.ssh]
-local_addr = "127.0.0.1:22"
-remote_bind_addr = "0.0.0.0:5202"
-"#,
-    )
-    .unwrap();
-    let out = run_cli(&["--migrate-config", old.to_str().unwrap()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let migrated = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(migrated.contains("config_version = 2"), "{migrated}");
-    assert!(migrated.contains("[client.identities.host]"), "{migrated}");
-    assert!(migrated.contains("[client.servers.default]"), "{migrated}");
-    assert!(migrated.contains("server = \"default\""), "{migrated}");
-    fs::write(&new, migrated).unwrap();
-    let check = run_cli(&["--check", new.to_str().unwrap()]);
-    assert!(
-        check.status.success(),
-        "the migrated config must pass --check: {}",
-        String::from_utf8_lossy(&check.stderr)
     );
 }

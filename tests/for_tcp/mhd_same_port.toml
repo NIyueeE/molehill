@@ -1,39 +1,45 @@
-# Same-port fixture: neither side sets a data-plane address, so the mhd
-# tunnel endpoint defaults to the control endpoint — TCP control and UDP mhd
-# data share port 2341 (different protocols, no conflict). Two mhd sessions
-# also share the one UDP listener (demuxed by peer address + conv id).
+# Same-port fixture: the profile sets no `data_addr`, so the mhd tunnel
+# endpoint defaults to the control endpoint — TCP control and UDP mhd data
+# share port 2341 (different protocols, no conflict). Two mhd sessions also
+# share the one UDP listener (demuxed by peer address + conv id).
 
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2341"
-
-[client.data]
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2341"
+data_addr = "127.0.0.1:2341"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
+server = "default"
 
 [client.services.pingpong]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2335"
+server = "default"
 
 [server]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 allow_ports = ["2334-2337"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "0.0.0.0:2341"
 
+[server.data]
+
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-
-[server.data]

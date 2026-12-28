@@ -14,11 +14,14 @@
 
 ## 完整示例
 
-以下每个代码块都能被当前二进制解析,配置测试套件会持续校验。数据面表
-(`[client.data]`、`[server.data]`)需要 `multiplex` 特性,它属于默认构建。
-一个进程只运行一种模式(`[client]`、`[server]` 或 `[transparent]`);数据面的
-形态由服务类型决定,carrier 在运行时选择,两者都不是逐服务的键
-(见[配置文档](./configuration.zh.md#迁移数据面的形态不再是键))。
+以下每个代码块都能被当前二进制解析,配置测试套件会持续校验。每份配置都带
+`config_version = 2`;转发客户端声明命名的 `[client.identities.<name>]` 与
+`[client.servers.<name>]` profile,每个服务用 `server = "<name>"` 指明 profile,
+服务端则把每个被授权客户端声明为 `[server.clients.<name>]` 条目。
+`[server.data]` 需要 `multiplex` 特性,它属于默认构建。一个进程只运行一种模式
+(`[client]`、`[server]` 或 `[transparent]`);数据面的形态由服务类型决定,
+carrier 在运行时选择,两者都不是逐服务的键
+(见[配置文档](./configuration.zh.md#选择配置决策树))。
 
 ### 最小配置
 
@@ -26,27 +29,31 @@
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
-# 动态注册的总开关:为空/缺失 = 拒绝所有注册
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["5202"]
 
 [server.control]
@@ -54,75 +61,92 @@ bind_addr = "0.0.0.0:2333"
 
 # 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Noise(加密传输)
 
-用 `molehill --genkey` 生成密钥对,把服务端公钥放到客户端、服务端私钥
-放到服务端(见[传输层文档](./transport.zh.md))。用 `molehill --gen-token`
-生成共享 token,并在两端填进 `default_token`:
+用 `molehill --genkey` 生成密钥对,把服务端公钥写进客户端的
+`[client.servers.<name>.noise]`、服务端私钥写进 `[server.noise]`
+(见[传输层文档](./transport.zh.md)),再把客户端公钥写进
+`[server.clients.<name>]`。用 `molehill --gen-token` 生成共享 token,同时填进
+profile 的 `token` 与该 `[server.clients.<name>]` 条目的 `token`:
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
-# 动态注册的总开关:为空/缺失 = 拒绝所有注册
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["5202"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
+# 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### UDP 服务
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 protocol = "udp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
-# 动态注册的总开关:为空/缺失 = 拒绝所有注册
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["5202"]
 
 [server.control]
@@ -130,8 +154,11 @@ bind_addr = "0.0.0.0:2333"
 
 # 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### 服务端与客户端合并到一个文件
@@ -140,25 +167,27 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 在时用命令行显式指定:
 
 ```toml
-# config.toml - run: molehill --server config.toml  /  molehill --client config.toml
-[client]
-default_token = "123"
+# config.toml - 运行:molehill --server config.toml  /  molehill --client config.toml
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 
 [server]
-default_token = "123"
-# 动态注册的总开关:为空/缺失 = 拒绝所有注册
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["5202"]
 
 [server.control]
@@ -166,26 +195,32 @@ bind_addr = "0.0.0.0:2333"
 
 # 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### 通过代理连接
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "127.0.0.1:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
@@ -196,33 +231,38 @@ remote_bind_addr = "0.0.0.0:5202"
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.iperf3-udp]
 protocol = "udp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 
 [client.services.iperf3-tcp]
 protocol = "tcp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
-# 动态注册的总开关:为空/缺失 = 拒绝所有注册
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["5202"]
 
 [server.control]
@@ -230,8 +270,11 @@ bind_addr = "0.0.0.0:2333"
 
 # 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ## 透明(L3)服务
@@ -287,10 +330,11 @@ unit 下(见 [systemd](#systemd))。
 两套配方最终用同一份配置:
 
 ```toml
-# server.toml - 最后一张表就是开关:没有它,本服务端会按策略拒绝透明注册,
-# 也完全不会打开 TUN 设备。
+# server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["8443"]
 
 [server.control]
@@ -298,8 +342,11 @@ bind_addr = "0.0.0.0:2333"
 
 # 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -307,6 +354,8 @@ tun = "molehill0"
 
 ```toml
 # client.toml - 整个进程就是 L3 客户端:没有转发服务,没有要拨的地址,只有一条认领。
+config_version = 2
+
 [transparent]
 default_token = "change-me"
 tun = "molehill0"
@@ -488,16 +537,22 @@ macOS 没有可由运维方创建并交给守护进程的持久 TUN 设备:守�
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["8443"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
+# 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "utun7"
@@ -505,6 +560,8 @@ tun = "utun7"
 
 ```toml
 # client.toml
+config_version = 2
+
 [transparent]
 default_token = "change-me"
 tun = "utun7"
@@ -554,16 +611,22 @@ Windows 服务端可以为 Linux/macOS 透明客户端提供服务。它需要�
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
+# 动态注册的总开关:为空或缺失 = 拒绝所有注册
 allow_ports = ["8443"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
+# 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -838,7 +901,7 @@ CPU 时,可以再往上调。
   也包括它;TCP,数据面的 mhd 还包括 UDP);NAT 后不需要任何入站端口。
 - 容器部署:镜像以 UID 1000 运行,无法绑定 1024 以下的端口——端口与配置
   文件权限的后果见[容器](#容器)。
-- `client.control.default_addr` 必须与 `server.control.bind_addr` 使用相同的
+- `[client.servers.<name>].control_addr` 必须与 `server.control.bind_addr` 使用相同的
   端口,除非服务端改动了控制监听地址。
 
 ## 安全

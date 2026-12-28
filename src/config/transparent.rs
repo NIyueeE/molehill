@@ -20,11 +20,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::common::constants::DEFAULT_CLAIM_LANES;
-#[cfg(feature = "multiplex")]
-use crate::config::parsing::ClientDataConfig;
 use crate::config::parsing::{
-    ClientConfig, ClientControlConfig, ClientNoiseConfig, ClientServiceConfig, MaskedString,
-    ServiceNoiseConfig, ServiceType, default_tun_name,
+    CarrierPreference, ClientConfig, ClientControlConfig, ClientIdentityConfig, ClientNoiseConfig,
+    ClientServiceConfig, MaskedString, ProfileNoiseConfig, ServerProfile, ServiceNoiseConfig,
+    ServiceType, default_tun_name,
 };
 
 /// `[transparent]`: the whole configuration of an L3 client.
@@ -35,7 +34,7 @@ use crate::config::parsing::{
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TransparentClientConfig {
-    /// Shared secret, must match `[server].default_token`. Required.
+    /// Shared secret for this L3 client's generated server profiles. Required.
     pub default_token: MaskedString,
     /// The TUN device this client attaches to. On Linux the daemon creates a
     /// missing device and assigns each claimed address that is not already on
@@ -81,7 +80,6 @@ pub struct TransparentClaimConfig {
     /// Required. The server binds nothing for it; its port must still be
     /// covered by the server's `allow_ports`, because a claim is a
     /// registration like any other.
-    #[serde(alias = "public_bind_addr")]
     pub remote_bind_addr: String,
     /// Override `[transparent].default_token` for this claim only — e.g. to
     /// authenticate against a server that has its own token.
@@ -99,7 +97,7 @@ pub struct TransparentClaimConfig {
 
 /// Data-plane knobs for a claim (`[transparent.data]`).
 ///
-/// The same keys as `[client.data]`, minus the pool: a claim **never**
+/// The data-plane defaults for every claim: a claim **never**
 /// multiplexes, because its channels *are* its carrier connections — its
 /// throughput is the sum of them, not of streams. A multiplexer over such a
 /// channel would be framing for nothing: on the same host and workload, a claim
@@ -215,63 +213,79 @@ impl TransparentClientConfig {
     /// default but the only value this model has.
     #[must_use]
     pub fn lower(&self) -> ClientConfig {
-        // The control channel is always Noise with this table's KK pair; a
-        // lane defaults to plain because what it carries is the visitor's own
-        // packets (the visitor's TLS is the end-to-end protection). A claim's
-        // own noise block travels as an override on its service, so the engine
-        // resolves one pair and one switch per service without knowing this
-        // model exists.
-        let data_enable = self.noise.data_enable.unwrap_or(false);
+        // Each claim becomes one explicit service, identity and server
+        // profile. The L3 block's client-wide settings are copied into those
+        // generated tables, so the runtime sees exactly the same profile
+        // model a forwarding client writes by hand.
+        let base_data_addr = self
+            .data
+            .default_addr
+            .clone()
+            .unwrap_or_else(|| self.control.default_addr.clone());
+        let mut identities = HashMap::new();
+        let mut servers = HashMap::new();
+        let mut services = HashMap::new();
+        for (name, claim) in &self.claims {
+            let noise = claim.noise.as_ref();
+            let private_key = noise
+                .and_then(|noise| noise.private_key.clone())
+                .unwrap_or_else(|| self.noise.keys.private_key.clone());
+            let public_key = noise
+                .and_then(|noise| noise.public_key.clone())
+                .unwrap_or_else(|| self.noise.keys.public_key.clone());
+            let data_enable = noise
+                .and_then(|noise| noise.data_enable)
+                .or(self.noise.data_enable)
+                .unwrap_or(false);
+            let control_addr = claim
+                .remote_addr
+                .clone()
+                .unwrap_or_else(|| self.control.default_addr.clone());
 
-        let services = self
-            .claims
-            .iter()
-            .map(|(name, claim)| {
-                let mut service = ClientServiceConfig::with_name(name);
-                service.service_type = ServiceType::Transparent;
-                service.remote_bind_addr.clone_from(&claim.remote_bind_addr);
-                service.local_addr.clone_from(&claim.remote_bind_addr);
-                service.transparent_tun.clone_from(&self.tun);
-                service.token.clone_from(&claim.token);
-                service.remote_addr.clone_from(&claim.remote_addr);
-                service.retry_backoff_max = claim.retry_backoff_max;
-                // The claim's own keys and encryption switch travel as an
-                // override; unset fields inherit the transparent client's.
-                service.noise.clone_from(&claim.noise);
-                // The claim's lane count, resolved here so the engine has one
-                // number to read: an equal share of the lane budget, never
-                // below the one connection every claim has. A claim's own
-                // `tunnels` does not divide the budget — the budget belongs to
-                // the client — so it is a refusal when written on a claim, and
-                // the schema is where that is said.
-                service.transparent_lanes = u16::try_from(self.claim_lanes()).unwrap_or(u16::MAX);
-                service.transparent_lend = self.data.lend;
-                (name.clone(), service)
-            })
-            .collect();
+            identities.insert(name.clone(), ClientIdentityConfig { private_key });
+            servers.insert(
+                name.clone(),
+                ServerProfile {
+                    control_addr,
+                    data_addr: Some(base_data_addr.clone()),
+                    token: claim
+                        .token
+                        .clone()
+                        .unwrap_or_else(|| self.default_token.clone()),
+                    identity: name.clone(),
+                    #[cfg(feature = "multiplex")]
+                    tunnels: None,
+                    retry_backoff_max: claim.retry_backoff_max.or(self.control.retry_backoff_max),
+                    heartbeat_timeout: self.control.default_heartbeat_timeout,
+                    carrier: CarrierPreference::Auto,
+                    noise: ProfileNoiseConfig {
+                        public_key,
+                        data_enable: Some(data_enable),
+                    },
+                },
+            );
+
+            let mut service = ClientServiceConfig::with_name(name);
+            service.service_type = ServiceType::Transparent;
+            service.server.clone_from(name);
+            service.remote_bind_addr.clone_from(&claim.remote_bind_addr);
+            service.local_addr.clone_from(&claim.remote_bind_addr);
+            service.transparent_tun.clone_from(&self.tun);
+            // The claim's lane count, resolved here so the engine has one
+            // number to read: an equal share of the lane budget, never below
+            // the one connection every claim has.
+            service.transparent_lanes = u16::try_from(self.claim_lanes()).unwrap_or(u16::MAX);
+            service.transparent_lend = self.data.lend;
+            services.insert(name.clone(), service);
+        }
 
         ClientConfig {
-            default_token: self.default_token.clone(),
-            control: self.control.clone(),
-            #[cfg(feature = "multiplex")]
-            data: ClientDataConfig {
-                default_addr: self.data.default_addr.clone(),
-                // A claim never draws from a pool, so pool width has nothing
-                // to select here, and the lane budget travels per claim
-                // (`transparent_lanes`): this block carries only the data
-                // endpoint.
-                tunnels: None,
-            },
             services,
             // The L3 client runs the same status listener as a forwarding one:
             // the answer already carries its claims and lanes.
             status: self.status.clone(),
-            noise: ClientNoiseConfig {
-                keys: self.noise.keys.clone(),
-                data_enable: Some(data_enable),
-            },
-            identities: HashMap::new(),
-            servers: HashMap::new(),
+            identities,
+            servers,
         }
     }
 
@@ -303,14 +317,17 @@ mod tests {
     /// The lowering is the whole of the model difference, so it is pinned key
     /// by key: a claim becomes a service whose *claimed* address stands in for
     /// `local_addr` (nothing is dialed), carrying the device the data path
-    /// attaches to. The wire stacks split here: the control channel is Noise
-    /// (its keys are this table's), the lanes are plain by default — the
-    /// visitor's TLS is the end-to-end protection — and the resolved pair
-    /// travels per service so the engine's overlay dials each with its own.
+    /// attaches to. The lowered client has no top-level defaults any more:
+    /// each claim becomes an explicit identity and server profile, and the
+    /// service names the profile after the claim. The control channel is Noise
+    /// (its keys are the table's), the lanes are plain by default — the
+    /// visitor's TLS is the end-to-end protection.
     #[test]
     fn a_claim_lowers_to_a_transparent_service() {
         let config = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -341,7 +358,10 @@ token = "claim-token"
              service would name the application to dial"
         );
         assert_eq!(service.transparent_tun, "l3test0");
-        assert_eq!(&**service.token.as_ref().unwrap(), "claim-token");
+        assert_eq!(
+            service.server, "web",
+            "the service names the profile generated for its claim"
+        );
         assert_eq!(
             service.transparent_lanes, DEFAULT_CLAIM_LANES,
             "a claim starts at the default lane count unless the budget is raised"
@@ -353,29 +373,33 @@ token = "claim-token"
         );
         // The control leg is KK, always: its keys are the table's, and the
         // session nonce it publishes is what every lane authenticates with.
-        assert_eq!(client.noise.keys.public_key, TEST_SERVER_PUBLIC);
-        assert_eq!(&*client.noise.keys.private_key, TEST_CLIENT_PRIVATE);
+        let profile = service.profile();
+        assert_eq!(profile.name, "web");
+        assert_eq!(profile.control_addr, "example.com:2333");
+        assert_eq!(&*profile.token, "claim-token", "the claim's token wins");
+        assert_eq!(profile.noise.public_key, TEST_SERVER_PUBLIC);
+        assert_eq!(&*profile.noise.private_key, TEST_CLIENT_PRIVATE);
         // The lanes default to plain: the visitor's packets go as they are.
-        assert_eq!(
-            client.noise.data_enable,
-            Some(false),
+        assert!(
+            !profile.data_enable,
             "a transparent client's lanes are plain unless asked otherwise"
         );
-        assert!(
-            service.noise.is_none(),
-            "a claim with no override inherits the client-wide pair and switch"
+        assert!(!service.data_enabled());
+        assert_eq!(
+            &*client.identities["web"].private_key, TEST_CLIENT_PRIVATE,
+            "the claim's identity is the table's private key"
         );
-        assert!(!service.data_enabled_with(false));
     }
 
-    /// `type = "noise"` on the lanes: the table's keys are the control
-    /// channel's and the lanes' at once (one pair per host), and the per-service
-    /// overlay carries the resolved pair so a lane dials Noise without the
-    /// engine knowing this model exists.
+    /// `[transparent.noise].data_enable = true` on the lanes: the table's keys
+    /// are the control channel's and the lanes' at once (one pair per host),
+    /// and the generated profile carries the resolved switch to the engine.
     #[test]
     fn noise_lanes_inherit_the_table_keys() {
         let config = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -395,13 +419,17 @@ remote_bind_addr = "10.99.0.1:8443"
         .unwrap();
 
         let client = config.into_l3_client().unwrap().client.unwrap();
-        // Control: KK with the table's keys (the same pair the lanes use).
-        assert_eq!(client.noise.keys.public_key, TEST_SERVER_PUBLIC);
-        assert_eq!(&*client.noise.keys.private_key, TEST_CLIENT_PRIVATE);
-        // Lanes: encryption is on for this client, inherited by the claim.
-        assert_eq!(client.noise.data_enable, Some(true));
         let service = client.services.get("web").unwrap();
-        assert!(service.data_enabled_with(true));
+        let profile = service.profile();
+        // Control: KK with the table's keys (the same pair the lanes use).
+        assert_eq!(profile.noise.public_key, TEST_SERVER_PUBLIC);
+        assert_eq!(&*profile.noise.private_key, TEST_CLIENT_PRIVATE);
+        // Lanes: encryption is on for this client, inherited by the claim.
+        assert!(
+            profile.data_enable,
+            "the table's data_enable reaches the claim's profile"
+        );
+        assert!(service.data_enabled());
     }
 
     /// A claim's lanes are an equal share of its lane budget: two each when
@@ -412,6 +440,8 @@ remote_bind_addr = "10.99.0.1:8443"
         let lanes = |budget: &str, claims: &str| {
             let config = Config::from_str(&format!(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -487,6 +517,8 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
     #[test]
     fn lending_is_on_unless_the_client_turns_it_off() {
         let base = r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -535,6 +567,8 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
             let entries = entries.concat();
             format!(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -567,11 +601,13 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
         );
     }
 
-    /// The L3 model's client-wide address keys were renamed with the forwarding
-    /// client's: the old names are refused with the new one.
+    /// The old client-wide address key has no home in schema 2: the strict
+    /// parse refuses it, and the block it belongs to has no alias for it.
     #[test]
     fn a_renamed_transparent_address_key_is_refused() {
         let base = r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -592,18 +628,16 @@ remote_bind_addr = "10.99.0.1:8443"
         );
         let err = format!("{:#}", Config::from_str(&control).unwrap_err());
         assert!(
-            err.contains("`transparent.control.default_remote_addr`")
-                && err.contains("[transparent.control].default_addr"),
-            "the refusal must name the old key and the new one: {err}"
+            err.contains("unknown field") && err.contains("default_remote_addr"),
+            "the old key must be refused as an unknown field: {err}"
         );
 
         let data =
             format!("{base}\n[transparent.data]\ndefault_data_addr = \"example.com:2343\"\n");
         let err = format!("{:#}", Config::from_str(&data).unwrap_err());
         assert!(
-            err.contains("`transparent.data.default_data_addr`")
-                && err.contains("[transparent.data].default_addr"),
-            "the refusal must name the old key and the new one: {err}"
+            err.contains("unknown field") && err.contains("default_data_addr"),
+            "the old key must be refused as an unknown field: {err}"
         );
     }
 
@@ -616,6 +650,8 @@ remote_bind_addr = "10.99.0.1:8443"
             "{:#}",
             Config::from_str(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 tun = "l3test0"
@@ -649,11 +685,13 @@ remote_bind_addr = "10.99.0.1:2222"
 
     /// The `[transparent.control]` block is where the server is named, so a
     /// block without one is refused — and the message names the block the
-    /// reader actually wrote, not `[client.control]`.
+    /// reader actually wrote.
     #[test]
     fn a_claim_needs_a_server_to_dial() {
         let err = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -680,6 +718,8 @@ remote_bind_addr = "10.99.0.1:8443"
     fn a_claim_has_no_home_for_forwarding_keys() {
         let err = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -721,6 +761,8 @@ local_addr = "127.0.0.1:8080"
     fn a_claim_never_multiplexes() {
         let config = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -747,6 +789,8 @@ remote_bind_addr = "10.99.0.1:8443"
     #[test]
     fn a_mhd_carrier_is_not_a_key_a_claim_can_write() {
         let config = r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -776,28 +820,30 @@ remote_bind_addr = "10.99.0.1:8443"
             "two lanes for one claim: the budget is its connection count"
         );
 
-        // The old selector is refused with the reason and the replacement, so a
-        // reader who wrote it is told what to do rather than that it is wrong.
+        // The carrier is not a key anywhere in schema 2: the strict parse
+        // refuses the old selector by name.
         let with_carrier = config.replace(
             "[transparent.data]\ntunnels = 2",
             "[transparent.data]\ndefault_carrier = \"mhd\"",
         );
         let message = format!("{:#}", Config::from_str(&with_carrier).unwrap_err());
         assert!(
-            message.contains("default_carrier"),
-            "the refusal must name the key the reader wrote, got: {message}"
+            message.contains("unknown field") && message.contains("default_carrier"),
+            "the refusal must name the unknown key, got: {message}"
         );
     }
 
     /// A claim's lane count is its share of the client's budget, never its own
-    /// key: the budget belongs to the carrier the claims share. The key is
-    /// refused with the budget key to write instead.
+    /// key: the budget belongs to the carrier the claims share, so `tunnels`
+    /// has no home on a claim and the strict parse refuses it by name.
     #[test]
     fn a_claim_cannot_size_its_own_lanes() {
         let err = format!(
             "{:#}",
             Config::from_str(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -816,21 +862,22 @@ tunnels = 2
             .unwrap_err()
         );
         assert!(
-            err.contains("transparent.claims.*.tunnels")
-                && err.contains("[transparent.data].tunnels"),
-            "the refusal must name the removed key and the budget: {err}"
+            err.contains("unknown field") && err.contains("tunnels"),
+            "a claim has no lane count of its own: {err}"
         );
     }
 
-    /// Both retry keys are named for what they are — a cap — so an old
-    /// `retry_interval` is refused with the key to write instead, at both
-    /// levels the L3 model has.
+    /// Both old retry keys have no home in schema 2: the strict parse refuses
+    /// them as unknown fields at both levels the L3 model has, and the key
+    /// that remains is `retry_backoff_max`.
     #[test]
     fn retry_caps_are_named_for_what_they_do() {
         let err = format!(
             "{:#}",
             Config::from_str(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -850,10 +897,9 @@ retry_interval = 2
             .unwrap_err()
         );
         assert!(
-            err.contains("transparent.control.default_retry_interval")
-                && err.contains("transparent.claims.*.retry_interval")
-                && err.contains("retry_backoff_max"),
-            "the refusal must name both removed keys and the replacement: {err}"
+            err.contains("unknown field")
+                && (err.contains("default_retry_interval") || err.contains("retry_interval")),
+            "the old retry key must be refused as an unknown field: {err}"
         );
     }
 
@@ -863,6 +909,8 @@ retry_interval = 2
     fn a_transparent_client_can_serve_the_status_api() {
         let config = Config::from_str(
             r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 
@@ -893,6 +941,8 @@ remote_bind_addr = "10.99.0.1:8443"
             "{:#}",
             Config::from_str(
                 r#"
+config_version = 2
+
 [transparent]
 default_token = "t"
 

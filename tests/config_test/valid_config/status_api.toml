@@ -1,18 +1,25 @@
+# requires: multiplex
+config_version = 2
 
-[client]
-default_token = "t"
-
-[client.control]
-default_addr = "127.0.0.1:2333"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.status]
-bind_addr = "127.0.0.1:9090"
-token = "status-token"
+[client.servers.default]
+control_addr = "127.0.0.1:2333"
+data_addr = "127.0.0.1:2333"
+identity = "host"
+token = "t"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
+server = "default"
+
+[client.status]
+bind_addr = "127.0.0.1:9090"
+token = "status-token"

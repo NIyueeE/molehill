@@ -46,10 +46,10 @@ molehill 通过一台有公网 IP 的服务器，把 NAT 后设备上的服务�
 - **透明（L3）客户端：NAT 后的设备拥有自己的公网 IP。** Linux 与 macOS 两端都支持；Windows 可做服务端，Windows 客户端请跑在 WSL2 里。`[transparent]` 表是一种独立的运行模式：服务端不绑定任何端口，把整个 IP 包路由进隧道，由客户端自己的内核应答访客——因此后端看到的是访客的真实源地址，TCP 保持端到端语义，服务端完全不持有该连接的 socket 与按流状态。全程不做地址转换,IPv4 与 IPv6 都承载。它下沉到转发路径所用的同一套引擎,因此协议与数据面是共用的。守护进程自己不安装路由：Linux 上它连接你创建的 TUN 设备；macOS 与 Windows 上它创建临时设备，因为这两个平台没有等价的持久设备，而路由、转发与防火墙规则仍归运维方。是否提供 L3 是**服务端运维方**的决定（`[server.transparent]`），没有它，认领会在查看任何设备之前被策略拒绝。各平台配方与所需权限见[配置文档](./docs/configuration.zh.md#透明l3服务)与[部署文档](./docs/deployment.zh.md#透明l3服务)。
 - **高吞吐** —— 与 frp、rathole、nps 在同一主机、同一方法下实测;已发布的数字见[下文](#基准测试)。
 - **小二进制** —— `minimal` profile 构建的客户端二进制为 **1.84 MiB**、嵌入式特性集为 **2.55 MiB**(2026-10-17 实测,见[构建指南](docs/build-guide.md))。
-- **客户端声明服务** —— 服务端不需要逐服务配置:客户端声明要暴露的内容(包括公网端口),服务端通过 `allow_ports` 白名单与共享 token 执行策略;`config_version = 2` 可以给多个客户端身份分别授权。
-- **多服务端、profile 与身份** —— `config_version = 2` 下,`[client.identities.<name>]` 与 `[client.servers.<name>]` 是同级表:服务命名一个服务端 profile,profile 拥有自己的控制/数据端点、token、池宽度、重连/心跳策略与 carrier 偏好。服务端可以授权多个 `[server.clients.<name>]` 身份,每个都有自己的 Noise 密钥、token 与端口白名单;`molehill --check` 显示生效映射,`--migrate-config` 转换旧配置。
-- **多路复用** —— 转发服务的每个数据通道都作为 yamux 流跑在一个固定隧道池（服务端 profile 的 `tunnels`,旧式为 `[client.data].tunnels`,默认 4）的某条隧道上——省去每条连接的握手、减少文件描述符，吞吐超越单条 TCP 流并隔离队头阻塞（丢段只停滞自己的隧道）。池在服务启动时建立、永不按负载调整大小（死亡的隧道会被修复）；数据面本身跑在 mhd 上（feature `mhd`），——mhd 会话建立不起来时回退到 TCP，想分开测两条路径时用 `MOLEHILL_DATA_CARRIER` 强制其一。透明（L3）认领是唯一不做多路复用的形态——它的通道**就是**它的载体连接,由车道预算分配,并随各认领流量的起落互相出借(`[transparent.data].lend`);`[client.data]` 选项见[配置文档](./docs/configuration.zh.md)。
-- **安全性** —— 必须使用共享 token 鉴权，`allow_ports` 白名单限制客户端可暴露的端口。控制通道始终使用固定 KK 握手的 Noise:两端都知道对方的 X25519 静态公钥,中间人无法冒充任何一端,明文控制段会被拒绝，因为它会把每条数据通道鉴权所用的凭证暴露给路径上的任何人。两端没有密钥对就拒绝启动(`molehill --genkey`)。每台主机一对密钥,没有 PKI,也没有 CA。单个*服务*或一条 L3 lane 在载荷自带加密时仍可走明文(`data_enable = false`)。
+- **客户端声明服务** —— 服务端不需要逐服务配置:客户端声明要暴露的内容(包括公网端口),服务端通过 `allow_ports` 白名单与按客户端身份区分的 token 执行策略。
+- **多服务端、profile 与身份** —— `[client.identities.<name>]` 与 `[client.servers.<name>]` 是同级表:服务命名一个服务端 profile,profile 拥有自己的控制/数据端点、token、池宽度、重连/心跳策略、carrier 偏好与数据加密。服务端授权命名的 `[server.clients.<name>]` 条目,每个都有自己的 Noise 公钥、token 与可选的端口白名单。每份配置都带 `config_version = 2`;`molehill --check` 显示生效映射。
+- **多路复用** —— 转发服务的每个数据通道都作为 yamux 流跑在一个固定隧道池（服务端 profile 的 `tunnels`,默认 4）的某条隧道上——省去每条连接的握手、减少文件描述符，吞吐超越单条 TCP 流并隔离队头阻塞（丢段只停滞自己的隧道）。池在服务启动时建立、永不按负载调整大小（死亡的隧道会被修复）；数据面本身跑在 mhd 上（feature `mhd`），——mhd 会话建立不起来时回退到 TCP，想分开测两条路径时用 `MOLEHILL_DATA_CARRIER` 强制其一。透明（L3）认领是唯一不做多路复用的形态——它的通道**就是**它的载体连接,由车道预算分配,并随各认领流量的起落互相出借(`[transparent.data].lend`);profile 选项见[配置文档](./docs/configuration.zh.md)。
+- **安全性** —— 每个被授权客户端都必须有 token，`allow_ports` 白名单限制客户端可暴露的端口。控制通道始终使用固定 KK 握手的 Noise:两端都知道对方的 X25519 静态公钥,中间人无法冒充任何一端,明文控制段会被拒绝，因为它会把每条数据通道鉴权所用的凭证暴露给路径上的任何人。两端没有密钥对就拒绝启动(`molehill --genkey`)。每台主机一对密钥,没有 PKI,也没有 CA。某个 *profile* 的数据通道或一条 L3 lane 在载荷自带加密时仍可走明文(`data_enable = false`)。
 - **可选的状态 API** —— 一个带 token 的 `GET /status`，跑在自己的监听地址上，以 JSON 回答"这个客户端正在承载什么"，供面板或脚本读取。见[配置文档](./docs/configuration.zh.md)。
 - **热重载** —— 支持配置文件热重载，动态添加或移除端口转发服务。
 
@@ -117,7 +117,7 @@ frp 与 nps 返回 **0 字节**。nps 在 `loss5@tunnel` 与 `rate100_shallow@tu
 以上是本主机上的 v1.0.0 读数:只有同模型、同方法、同主机的运行才可直接比较。阶段日程、
 这一轮自己的噪声下限、漂移与成本图,以及如何复现,见[基准测试](./docs/benchmarks.zh.md)。
 
-想要数据面明文的部署,在客户端或该服务上设 `data_enable = false`,同时保留
+想要数据面明文的部署,在服务端 profile 或该服务所属的 profile 上设 `data_enable = false`,同时保留
 加密的控制通道;这个选择的代价见
 [基准测试](./docs/benchmarks.zh.md#每个配置选择的代价逐项实测)。
 
@@ -129,7 +129,7 @@ frp 与 nps 返回 **0 字节**。nps 在 `loss5@tunnel` 与 `rate100_shallow@tu
 
 从 [release](https://github.com/NIyueeE/molehill/releases) 页面下载二进制,或者[从源码编译](docs/build-guide.md)以获得其他平台或更小的二进制。
 
-与 frp 一样,服务定义都在客户端;服务端只设置策略(共享 token 与 `allow_ports` 白名单)。
+与 frp 一样,服务定义都在客户端;服务端只设置策略(每个被授权客户端的 token 与公钥,以及 `allow_ports` 白名单)。
 
 你需要一台有公网 IP 的服务器,以及一台 NAT 后、运行着要暴露的服务的设备。
 
@@ -138,23 +138,27 @@ frp 与 nps 返回 **0 字节**。nps 在 `loss5@tunnel` 与 `rate100_shallow@tu
 1. 在有一个公网 IP 的服务器上
 
 创建 `server.toml` 并按需调整。控制通道始终加密——它携带的是每个数据通道用来鉴权的凭证——所以两个文件都要带一对 Noise 密钥。用 `molehill --genkey` 生成一对,**私钥**留在服务端,**公钥**给客户端。
-用 `molehill --gen-token` 生成共享 token,两端把同一个值填进 `default_token`。
+用 `molehill --gen-token` 生成共享 token,把它同时填进客户端条目的 `token` 与客户端 profile 的 `token`。
 
 ```toml
 # server.toml
-[server]
-default_token = "use_a_secret_that_only_you_know" # 与客户端共享的密钥 # security-scan:allow documentation placeholder
+config_version = 2
 
-# 动态注册的总开关：只有这里覆盖的端口才能被客户端占用
+[server]
+# 动态注册的总开关:只有这里覆盖的端口才能被客户端占用
 allow_ports = ["5202"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333" # molehill 监听客户端连接的端口
 
-# 必需：控制通道始终使用 Noise
+# 必需:控制通道始终使用 Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+# 每个被授权客户端:来自 `molehill --genkey` 的 Noise 公钥,以及共享 token
+[server.clients.nas]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "use_a_secret_that_only_you_know" # 与该客户端共享的密钥 # security-scan:allow documentation placeholder
 ```
 
 然后运行:
@@ -169,19 +173,23 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 
 ```toml
 # client.toml
-[client]
-default_token = "use_a_secret_that_only_you_know" # 必须和服务端的 `default_token` 一致 # security-scan:allow documentation placeholder
+config_version = 2
 
-[client.control]
-default_addr = "myserver.com:2333" # 服务器的地址，端口必须和 `server.control.bind_addr` 中的端口一致
-
-
-# 服务端的公钥，来自 `molehill --genkey`
-[client.noise]
+# 本机的 Noise 私钥,来自 `molehill --genkey`
+[client.identities.nas]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
+
+# 这个客户端要拨的 profile:服务端地址、共享 token 与服务端公钥
+[client.servers.edge]
+control_addr = "myserver.com:2333" # 服务器的地址，端口必须和 `server.control.bind_addr` 中的端口一致
+token = "use_a_secret_that_only_you_know" # 必须和服务端 `[server.clients.nas].token` 一致 # security-scan:allow documentation placeholder
+identity = "nas"
+
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # 服务端的公钥，来自 `molehill --genkey` # security-scan:allow documentation example key
 
 [client.services.my_nas_ssh]
+server = "edge"
 local_addr = "127.0.0.1:22" # 需要被转发的服务地址
 remote_bind_addr = "0.0.0.0:5202" # 在服务端暴露的公网地址
 ```

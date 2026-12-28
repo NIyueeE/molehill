@@ -8,16 +8,17 @@
 > the one that restored them. PR #9 reads **merged**: the rebuilt tree was
 > force-pushed to `main` (the §8 sanctioned history exception).
 >
-> **Post-release work is on `main` and pushed**: the data-transport pool key
-> fix, the scheduler-stall removals (event-driven bulk checks, bounded mhd
-> drains), `--gen-token`, the `config_version = 2` client profiles and named
-> identities, per-client server authentication, secret sources, the ops status
-> view, `--check`/`--show-config`/`--migrate-config`, the dependency/action
-> refreshes, the documentation cleanup, and the structural pass over the mhd
-> stream path (lock-free stream wakers, one-lock writes, a reused decrypt
-> buffer, a sorted-slab in-flight table and a local byte-prefix index).
-> `[Unreleased]` in `CHANGELOG.md` records them; `just check` is the gate on
-> the current tree.
+> **Post-release work is on `main` and targets v1.1.0**: the data-transport pool
+> key fix, the scheduler-stall removals (event-driven bulk checks, bounded mhd
+> drains), `--gen-token`, client profiles and named host identities with explicit
+> server profiles, per-client server authentication, secret sources, the ops
+> status view, `--check`/`--show-config`, the dependency/action refreshes, the
+> documentation cleanup, and the structural pass over the mhd stream path
+> (lock-free stream wakers, one-lock writes, a reused decrypt buffer, a sorted-slab
+> in-flight table and a local byte-prefix index). The v1.0 configuration schema
+> and `--migrate-config` are removed: v1.1.0 reads schema 2 only. `[Unreleased]`
+> in `CHANGELOG.md` records the work; a single-owner mhd actor was re-evaluated
+> and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
@@ -34,19 +35,19 @@
 
 | fact | value |
 |---|---|
-| branch | `main` == `origin/main`, clean tree; **`v1.0.0` is tagged at `05d548c`**, with the post-1.0.0 work committed on `main` after it |
+| branch | `main` tracks the v1.1.0 working line; **`v1.0.0` is tagged at `05d548c`**, with the post-1.0.0 work on `main` after it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
-| version / dialect | `1.0.0`; wire **6.0**, released with the tag — `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
+| version / dialect | `1.1.0` in `Cargo.toml` (v1.1.0 is the release target, not tagged yet); wire **6.0**, unchanged and shared with the released v1.0.0; `SUPPORTED_PROTO_VERSIONS` is 6.0 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline, and it is the next baseline. It describes the tagged tree; post-1.0.0 source changes are recorded in `[Unreleased]` and have not been re-measured here |
-| release notes | **`## [1.0.0] - 2026-12-14` is the one dated section; `[Unreleased]` holds the post-1.0.0 work** — the three §4.562 fixes, the bench-review corrections and the re-measured record are folded in. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
+| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline. It describes the tagged tree; the v1.1 bench config-schema revision moved `engine_hash`, so this is not a v1.1 baseline and the next release needs a fresh sweep (see "bench tree") |
+| release notes | **`## [1.0.0] - 2026-12-14` is the one dated section; `[Unreleased]` holds the v1.1.0 work**, including the config-schema break, bench-review corrections and the compatibility cleanup. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0 |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
-| bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite (1 180 checks) left `cli.py`, the results-file schema left `runner.py` — which killed the package's only import cycle — and `utils/` split into `harnesses/` plus the page-cache guard. `engine_hash` is `069a1e63aa592b03` over 23 files: a method change, so the record this tree publishes had to be measured on it, and it was (§3). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
+| bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
-| open | **nothing blocking; the release is out.** What is open in the product is §4's Open threads list: the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F; the post-release follow-ups are recorded in `[Unreleased]` |
+| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. `[Unreleased]` records the v1.1 work |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -62,12 +63,14 @@ tunnel costs. Today it does not — see §3 and `HANDOFF-archive.md` §4.1.
 
 Binding constraints, all still in force:
 
-- **The configuration schema is versioned**: version 1 remains accepted with
-  its existing keys and meaning; `config_version = 2` adds peer-level
-  `[client.identities.<name>]` and `[client.servers.<name>]` profiles, per-client
-  `[server.clients.<name>]` authorization, session-scoped profile settings,
-  `enabled = false` and secret source references. Any incompatible key change
-  needs a version bump and a `--migrate-config` path. The wire is unchanged.
+- **The configuration schema is versioned, and v1.1.0 carries schema 2 only.**
+  `config_version = 2` is required. The version-1 schema, its default client and
+  server blocks, its aliases and `--migrate-config` are removed rather than
+  carried forward. Client services name explicit `[client.servers.<name>]`
+  profiles; profiles name explicit `[client.identities.<name>]` host identities;
+  servers authorize explicit `[server.clients.<name>]` entries. Any incompatible
+  key change needs a new schema version and a migration note, not an implicit
+  fallback. The wire is unchanged.
 - **Wire changes require the next dialect**; dialect 6.0 is released and fixed.
   `just interop` proves a 6.0 peer and an older dialect refuse each other in both
   directions. No two tags are compatible; a dialect is `major.minor`.
@@ -342,6 +345,16 @@ neither carries — the decisions that were *made* and are not visible in the co
   are the no-regression readings behind the changes. An earlier 10-round loss
   test read the index at 10.82 against 10.95 Gbit/s and led to a conservative
   revert; the isolated re-test is what restored it.
+- **The mhd connection is not being rewritten as a single-owner actor on this
+  evidence.** Re-tested 2026-12-28 with `MOLEHILL_MHD_STATS=1`: in clean
+  `bulk-1` the connection-lock wait was p50 = p99 = 0 µs, max 3 µs on the
+  server and 77 µs on the client; in 1%-loss `bulk-n` it was p50 = p99 = 0 µs,
+  max 9 µs and 38 µs. `seal`, `tx_build` and the copy phases dominate, not
+  waiting for the lock. A single-owner actor would therefore have to pay for a
+  new command/wakeup layer with no measured lock time to remove; the remaining
+  copy budget is bounded (the one-owner study's 1.39x -> ~1.22x projection) and
+  the receive zero-copy variant was already measured and reverted. Revisit only
+  if a sampled cell shows non-zero lock waits.
 
 ## 6. Negative results: do not retry these blind
 

@@ -1,10 +1,17 @@
 # expect: missing field `token`
 
-[client]
-default_token = "t"
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2333"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2333"
+identity = "host"
+token = "t"
+
+[client.servers.default.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.status]
 bind_addr = "127.0.0.1:9090"
@@ -12,8 +19,4 @@ bind_addr = "127.0.0.1:9090"
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+server = "default"

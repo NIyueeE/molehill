@@ -187,16 +187,20 @@ fn write_server(
     std::fs::write(
         &path,
         format!(
-            "[server]\n\
-             default_token = \"{TOKEN}\"\n\
+            "config_version = 2\n\
+             \n\
+             [server]\n\
              allow_ports = [\"{exposed}\"]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"{peer_public}\"\n\
+             token = \"{TOKEN}\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"127.0.0.1:{control}\"\n\
              \n\
              [server.noise]\n\
-             private_key = \"{private}\"\n\
-             public_key = \"{peer_public}\"\n"
+             private_key = \"{private}\"\n"
         ),
     )?;
     Ok(path)
@@ -216,17 +220,23 @@ fn write_client(
     std::fs::write(
         &path,
         format!(
-            "[client]\n\
-             default_token = \"{TOKEN}\"\n\
+            "config_version = 2\n\
              \n\
-             [client.control]\n\
-             default_addr = \"127.0.0.1:{control}\"\n\
-             \n\
-             [client.noise]\n\
+             [client.identities.host]\n\
              private_key = \"{private}\"\n\
+             \n\
+             [client.servers.default]\n\
+             control_addr = \"127.0.0.1:{control}\"\n\
+             data_addr = \"127.0.0.1:{control}\"\n\
+             identity = \"host\"\n\
+             token = \"{TOKEN}\"\n\
+             \n\
+             [client.servers.default.noise]\n\
+             data_enable = true\n\
              public_key = \"{server_public}\"\n\
              \n\
              [client.services.pingpong]\n\
+             server = \"default\"\n\
              local_addr = \"127.0.0.1:{backend}\"\n\
              remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
         ),
@@ -495,6 +505,7 @@ async fn two_authorized_clients_reach_their_own_ports() -> Result<()> {
                  \n\
                  [client.servers.edge]\n\
                  control_addr = \"127.0.0.1:{control}\"\n\
+                 identity = \"host\"\n\
                  token = \"{token}\"\n\
                  \n\
                  [client.servers.edge.noise]\n\

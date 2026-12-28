@@ -35,9 +35,12 @@ policy:
 - The server has **no** per-service configuration. When a client connects, it
   registers its services at runtime; the server validates every registration
   against its `allow_ports` whitelist before exposing anything.
-- A client and a server authenticate with a token (`default_token` by default);
-  a server may authorize several clients with their own keys, tokens and port
-  scopes, and a client may hold several server profiles.
+- A client and a server authenticate with a token; a server authorizes each
+  client identity with its own Noise key, token and port scope, and a client
+  declares each server it dials as a named profile.
+- Every configuration file starts with `config_version = 2`. Version-1
+  configurations are not read; see
+  [Migrating from v1.0 to v1.1](#migrating-from-v10-to-v11).
 
 A process runs in exactly **one** of three modes, and the file says which:
 `[server]`, `[client]` (forwarding) or `[transparent]` (L3 — see
@@ -49,16 +52,17 @@ file says.
 
 A typical setup:
 
-1. Generate one X25519 keypair per host with `molehill --genkey` (see [Transport](./transport.md)), and generate the shared token with `molehill --gen-token` (32 random bytes, lowercase hex; use the same value as `default_token` on both sides).
-2. Write `server.toml`: `[server]` with `default_token` and the `allow_ports` whitelist, plus `[server.control].bind_addr`.
-3. Write `client.toml`: `[client]` with the same `default_token`, `[client.control].default_addr`, and one `[client.services.<name>]` block per service: `local_addr` (where your service listens) and `remote_bind_addr` (the public endpoint).
+1. Generate one X25519 keypair per host with `molehill --genkey` (see [Transport](./transport.md)), and generate the shared token with `molehill --gen-token` (32 random bytes, lowercase hex).
+2. Write `server.toml`: `[server]` with the `allow_ports` whitelist, `[server.control].bind_addr`, `[server.noise].private_key`, and one `[server.clients.<name>]` entry per client (its `public_key` and `token`).
+3. Write `client.toml`: `[client.identities.<name>]` (your private key), `[client.servers.<name>]` (the server address, token, identity and the server's public key), and one `[client.services.<name>]` block per service: `local_addr` (where your service listens), `remote_bind_addr` (the public endpoint) and `server = "<profile>"`.
 4. Start the server first, then the client. Both run indefinitely; the client retries automatically while the server is unreachable.
 
-### Server profiles and host identities (`config_version = 2`)
+### Server profiles and host identities
 
-A forwarding client can keep several servers and several host Noise identities
-as peer-level tables under `[client]`. `config_version = 2` opts into that
-model; without it every key keeps its version-1 meaning.
+Every `[client]` block is the same model: a client holds named server
+profiles (`[client.servers.<name>]`) and named host Noise identities
+(`[client.identities.<name>]`), and each service names the profile it belongs
+to with `server = "<name>"`.
 
 ```toml
 config_version = 2
@@ -70,11 +74,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:all
 control_addr = "203.0.113.10:2333"
 data_addr = "203.0.113.10:2343" # optional; defaults to control_addr
 token = "the edge server's token" # security-scan:allow documentation placeholder
-identity = "office"             # optional when exactly one identity exists
-tunnels = 4                     # optional; this session's pool width
-retry_backoff_max = 30          # optional
-heartbeat_timeout = 65          # optional
-carrier = "auto"                # auto (default), mhd or tcp
+identity = "office"
 
 [client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
@@ -86,27 +86,24 @@ local_addr = "127.0.0.1:22"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
-- `[client.identities.<name>].private_key` is one host Noise key. A server
-  profile names it with `identity = "<name>"`; a single identity may be left
-  implicit, and `[client.servers.<name>.noise].private_key` overrides it for
-  one server only. The profile's `public_key` is the server's key.
-- A profile owns the session-scoped settings: `tunnels` (pool width, default
-  4), `retry_backoff_max`, `heartbeat_timeout` and `carrier` (`auto` keeps the
+- `[client.identities.<name>]` requires `private_key`: one host Noise private
+  key, base64 32 bytes.
+- `[client.servers.<name>]` requires `control_addr`, `token`, `identity`
+  (naming an entry under `[client.identities]`) and
+  `[client.servers.<name>.noise].public_key` (the server's key). It may also
+  set `data_addr` (defaults to `control_addr`), `tunnels` (pool width, default
+  4), `retry_backoff_max`, `heartbeat_timeout`, `carrier` (`auto` keeps the
   measured policy; `mhd` starts on the datagram carrier and still falls back;
-  `tcp` never dials `mhd` for that server). The service-level `remote_addr`,
-  `token`, `noise` keys and `retry_backoff_max` conflict with `server`; the
-  refusal tells you to move them to the profile.
-- A service may still override `data_enable` in its own `noise` block. A
-  pool's encryption is fixed when it is built, so plain and Noise services of
-  one session get separate pools.
-- `public_bind_addr` is accepted as an alias for `remote_bind_addr`; both name
-  the public endpoint the service asks the server to expose.
+  `tcp` never dials `mhd` for that server) and `noise.data_enable`.
+- The profile owns every session-scoped setting: endpoints, token, pool width,
+  retry cap, heartbeat timeout, carrier and data encryption. A service cannot
+  override them — a service block is only its protocol, `local_addr`,
+  `remote_bind_addr`, `server`, `enabled` and the UDP keys. Services that share
+  a server profile share one control session and its data pool.
 - `enabled = false` keeps a service declared without starting it; the status
   API reports it as `disabled`.
-- An existing v1 client or server configuration can be rewritten with
-  `molehill --migrate-config old.toml > new.toml`.
 
-### Multiple clients on one server (`config_version = 2`)
+### Multiple clients on one server
 
 A server can authorize several clients, each with its own Noise public key,
 token and port whitelist:
@@ -135,13 +132,18 @@ token = "another-token" # security-scan:allow documentation placeholder
 allow_ports = ["5210"]
 ```
 
+`[server.clients.<name>]` is required — the server has no default client
+identity. Each entry requires `public_key` and `token`; `previous_token` is
+accepted beside `token` so clients can be rolled to a new token while the old
+one still works, and `allow_ports` narrows that client's scope. A client's
+Noise private key must be the private half of an authorized `public_key`; one
+public key may name only one entry. A client profile's `token` must match the
+token of the `[server.clients.<name>]` entry whose `public_key` it presents.
+
 The handshake is still one Noise KK handshake on the wire: the server reads
 the initiator's first message once and tries the authorized public keys until
 one authenticates. The matching entry selects that session's tokens and port
-whitelist. `previous_token` is accepted beside `token` so clients can be rolled
-to a new token while old ones still work. `[server.noise].public_key` plus
-`[server].default_token` remain the single legacy client identity and may
-coexist with `[server.clients]`; one public key may name only one identity.
+whitelist.
 
 ### Secrets from files or environment
 
@@ -149,205 +151,85 @@ A token or private key may be written as `env:NAME` or `file:PATH` instead of
 a literal. The value is resolved when the configuration is loaded, including
 on reload; the error names the key that could not be resolved. Relative
 `file:` paths are relative to the process working directory and one trailing
-newline from the file is removed. This works for `default_token`, service and
-profile tokens, status tokens, and every `private_key`.
+newline from the file is removed. This works for server-profile tokens,
+`[server.clients.<name>]` tokens, the `[transparent].default_token`, status
+tokens, and every `private_key`.
 
-### Checking and migrating a configuration
+### Checking a configuration
 
 `molehill --check <config>` validates through the same resolution the daemon
-runs and prints the effective mapping: server profiles, endpoints, data
-transport, pool width, and service ↔ profile assignment. Secrets are masked.
-It exits non-zero on any refusal, and honors `--server`, `--client` and
+runs and prints the effective mapping: identities, server profiles, endpoints,
+data transport, pool width, and service ↔ profile assignment. Secrets are
+masked. It exits non-zero on any refusal, and honors `--server`, `--client` and
 `--transparent` when a file carries more than one mode block.
 `molehill --show-config <config>` prints the same effective view for
-inspection. `molehill --migrate-config <old>` writes the version-2 profile
-form to stdout.
+inspection. A `[transparent]` config lowers to explicit identities, profiles
+and services internally, so its effective view shows those generated names.
 
-> **Migrating from ≤0.6**: delete the whole `[server.services.*]` section; move each service's `bind_addr` into the client's `remote_bind_addr`; replace per-service tokens with `default_token`; add `allow_ports` on the server. Both ends must be upgraded together (the protocol version changed).
+### Migrating from v1.0 to v1.1
 
-> **Migrating from 0.7.x**: the client keys moved into dedicated blocks and
-> the data plane gained an explicit endpoint. Old → new:
-> `[client].remote_addr` → `[client.control].default_addr`;
-> `[client].heartbeat_timeout` / `retry_interval` →
-> `[client.control].default_*`;
-> `[client].mux = false` → `[client.data].default_mode = "direct"`;
-> `[client].mux = true` → `[client.data].default_mode = "multiplex"` — and
-> `default_mode` was itself removed afterwards, because the shape is derived
-> from the service type now (see "Migrating: the data plane's shape is no
-> longer a key") (the
-> `mux_receive_window` / `mux_max_streams` knobs are gone — fixed internal
-> yamux defaults now);
-> `[client.transport].type = "tcp"` → `"plain"`;
-> `[client.transport.tcp].proxy` → `[client.transport].proxy`;
-> `[client.transport.tcp].nodelay` / `keepalive_secs` / `keepalive_interval`
-> were removed (fixed internal defaults). The per-service `nodelay` key is removed in 0.11.2: TCP_NODELAY is always on.
-> the `tls` and `websocket` transport values were removed in 0.8: only
-> `"plain"` and `"noise"` remain, and the `[client.transport.tls]` /
-> `[client.transport.websocket]` / `[server.transport.tls]` /
-> `[server.transport.websocket]` blocks are gone (migrate to `noise`);
-> `[server].bind_addr` → `[server.control].bind_addr` (a separate
-> data-plane listener is optional via `[server.data].bind_addr`, defaulting
-> to the control listener);
-> `[server].heartbeat_interval` → `[server.control].heartbeat_interval`.
-> The 0.8 client-side blocks use `default_`-prefixed names for the
-> client-wide defaults — `[client.control]` (`default_addr`,
-> `default_heartbeat_timeout`, `default_retry_interval`) and `[client.data]`
-> (`default_addr`, `tunnels`) — so they read
-> distinctly from the per-service overlay keys on
-> `[client.services.<name>]` (`protocol`, `remote_addr`, `token`,
-> `retry_interval`, `transport` (both removed in 0.11.2), `max_udp_workers`,
-> `udp_forwarder_ipv6`, `udp_send_queue_size`, ...; new in 0.8).
-> The 0.8 `[client.transport]` table was replaced in 0.11.2 by `[client.noise]` (see the 0.11.2 migration above).
-> The per-service key is `[client.services.<name>.noise]`.
-> collision at the service level (the `default_` prefix exists to
-> disambiguate exactly that).
-> Old keys are rejected (`deny_unknown_fields`), never silently ignored.
->
-> **0.8 protocol**: every connection starts with a one-byte transport
-> selector (`0x00` plain / `0x01` noise) and the registration carries the
-> data-plane carrier — both ends must upgrade together; a version mismatch
-> is a hard error.
->
-> **Upgrading to 0.10 (protocol v4)**: the client speaks v4 — one control
-> session per endpoint, carrying every service that dials it, with the server
-> naming a stripe group before its channels are opened — and 0.10.0 is the
-> first release that serves **v4 only**: a v3 client's connection is
-> refused on the connection it happens on, with nothing sent back. Upgrade
-> both ends together, then; either order works, because each side refuses the
-> other's dialect instead of continuing, and the refused connection names the
-> version that was expected.
->
-> **Upgrading to 0.11.0 (protocol v5.0)**: the wire carries transparent (L3)
-> services, so it is v5.0, and 0.11.0 serves **v5.0 only** — a 0.10 peer's
-> connection is refused on that connection alone, with nothing sent back, and
-> the same is true in the other direction. Upgrade both ends together; either
-> order works, and each side says which version it expects.
->
-> **Upgrading to 0.11.1 (protocol v5.1)**: v5.1 is a wire break, not a
-> compatible patch: the hello carries a two-byte version and a transparent data
-> channel negotiates its frame format. A 0.11.0 peer (v5.0) is refused on the
-> connection it happens on, in both directions. Upgrade both ends together;
-> there is no mixed-version deployment.
->
-> **Upgrading to 0.11.2 (protocol v5.2)**: the wire is v5.2. `StartForwardTcp` is gone — every TCP data channel is a stripe group — and the registration carries `max_udp_workers`. A 0.11.1 (v5.1) peer is refused on the connection it happens on; upgrade both ends together.
-> **Upgrading to 0.11.2 (flat Noise tables)**: the handshake is fixed KK and
-> the wire tables are flat. Replace `[client.transport]` / `[client.transport.noise]`
-> with `[client.noise]`, `[server.transport.noise]` with `[server.noise]`, and
-> `[transparent.transport.noise]` with `[transparent.noise]`; rename
-> `local_private_key` to `private_key` and `remote_public_key` to
-> `public_key`. KK needs both sides' keys, so the server adds the client's
-> public key and the client adds its own private key (one `molehill --genkey`
-> per host). `type = "noise"` becomes `data_enable = true` (or an absent key on a
-> forwarding client, where the default is true), and `type = "plain"` becomes
-> `data_enable = false`. `pattern`, `psk`,
-> `psk_location`, `resume` and `proxy` have no replacement. See
-> [Transport](./transport.md#migrating).
+The v1.0 configuration schema is removed in v1.1: a config without
+`config_version = 2` is refused, and there is no compatibility mode. Rewrite
+a v1.0 file:
 
-### Migrating to 0.10: removed keys
+- For a **server**: add `config_version = 2`; drop `[server].default_token`
+  and `[server.noise].public_key`; add one `[server.clients.<name>]` entry per
+  client with its `public_key` (the old `[server.noise].public_key`) and
+  `token` (the old `default_token`). `[server.noise]` keeps only
+  `private_key`.
+- For a **client**: add `config_version = 2`; add a `[client.identities.<name>]`
+  with your private key; add a `[client.servers.<name>]` carrying the old
+  `[client.control].default_addr` (`control_addr`), `[client].default_token`
+  (`token`), `identity`, optional `data_addr` from
+  `[client.data].default_addr`, and `[client.servers.<name>.noise].public_key`
+  from `[client.noise].public_key`; give every service `server = "<name>"`.
+  The client-wide `[client.control]`, `[client.data]` and `[client.noise]`
+  tables are gone, as are the service-level `remote_addr`, `token`,
+  `retry_backoff_max` and `noise` overrides — move each of them onto the server
+  profile it belongs to. `[transparent]` keeps its shape but needs
+  `config_version = 2`.
 
-The tunnel pool is one per session and data transport, pinned at the count its
-configuration names — so the keys that described a pool's *initial* size, a
-per-service pool, or a late-0.8 health check are gone. A config that still carries one does not
-start: the refusal names every key it found and what to write instead. Use
-these replacements:
+A v1.1 client config after the rewrite:
 
-| Removed key | Write instead |
-|---|---|
-| `[client.data].default_count` | Nothing: the pool's width is `[client.data].tunnels`, default 4 |
-| `[client.services.<name>].count` | Nothing: the pool belongs to the session rather than to one service. `[client.data].tunnels` is its width |
-| `[client.services.<name>].pool_size` | `[client.services.<name>].max_udp_workers` for a UDP service (default 2). A TCP service opens one data channel per visitor, on demand |
-| `[client.services.<name>].heartbeat_timeout` | Nothing: the server declares its cadence in the session ack and the client derives the timeout from it. `[client.control].default_heartbeat_timeout` remains as an optional floor |
-| `[server].max_pool_size` | `[server.data].max_tunnels` (the server-wide cap on live tunnels and lanes; unset = open-file-derived, 0 = unlimited) |
-| `[client.services.<name>].health_check` | Nothing: a service stays registered for as long as its client runs; a request that cannot be forwarded fails for that visitor |
+```toml
+config_version = 2
 
-The next section states what each of the replacements does and what it costs;
-[CHANGELOG.md](../CHANGELOG.md) records why the removals happened.
+[client.identities.home]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # security-scan:allow documentation example key
 
-### Migrating: the data plane's shape is no longer a key
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+token = "change-me" # security-scan:allow documentation placeholder
+identity = "home"
 
-`mode` is gone. A config that still carries `[client.data].default_mode` or a
-per-service `[client.services.<name>].mode` does not start: the refusal names
-the key and what to do. What the key used to express is a property of the
-service type now:
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # security-scan:allow documentation example key
 
-| Removed key | Write instead |
-|---|---|
-| `[client.data].default_mode` | Nothing: a forwarding service always multiplexes. `[client.data].tunnels` is how wide its pool is |
-| `[client.services.<name>].mode` | Nothing: the shape follows the protocol — a forwarding service multiplexes, a transparent claim never does |
+[client.services.ssh]
+server = "edge"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+```
 
-A claim's channels *are* its carrier connections — a claim's throughput is the
-sum of connections rather than of streams — so multiplexing one adds framing
-without adding aggregation. The measured trade is in
-[Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
+And the matching server:
 
-### Migrating to 0.11: the carrier and the pool's clock
+```toml
+config_version = 2
 
-Which carrier works is a property of the network, not of the deployment, so the
-data plane chooses it at runtime (mhd first, falling back to TCP) and the keys
-that used to state it are gone. The pool is **pinned** too — it is established
-at service start and repaired, never grown on load or reaped for idleness — so
-there is no shrink clock to configure:
+[server]
+allow_ports = ["5202"]
 
-| Removed key | Write instead |
-|---|---|
-| `[client.data].default_carrier` | Nothing: the data plane dials mhd and falls back to TCP when a session cannot be established. `MOLEHILL_DATA_CARRIER=tcp\|mhd` forces one apart, for a measurement or a test that needs the two paths separated |
-| `[client.services.<name>].carrier` | Nothing — the same reason: the carrier is chosen at runtime, and a service has no width of its own. The width is `[client.data].tunnels` |
-| `[client.data.tcp]` | `[client.data].tunnels`: one pool and one width per data transport, whichever carrier it rides |
-| `[client.data.kcp]` | `[client.data].tunnels` — the same |
-| `[client.data].idle_timeout` | Nothing: a pinned pool is never reaped for idleness, so there is no timeout to set |
+[server.control]
+bind_addr = "0.0.0.0:2333"
 
-### Migrating to 0.11.2: one pool per session
+[server.noise]
+private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # security-scan:allow documentation example key
 
-A forwarding client holds one tunnel pool per data transport of its control
-session now, so the keys that described a per-service width or a pool-ownership
-switch are gone:
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
+```
 
-| Removed key | Write instead |
-|---|---|
-| `[client.services.<name>].tunnels` | `[client.data].tunnels`: it is the session's total width, and every service of the session draws on it |
-| `[client.data].shared_pool` | Nothing: one pool per session and data transport is the only shape. Its width is `[client.data].tunnels` |
-| `[client.services.<name>].nodelay` | Nothing: every forwarded connection has TCP_NODELAY on |
-| `[client.services.<name>].udp_workers` | `[client.services.<name>].max_udp_workers`: the ceiling on the worker set, not the count it starts with |
-| `[client.services.<name>].udp_send_queue_size` | Nothing: the queue is internal and uses CoDel |
-| `[client.services.<name>].udp_idle_timeout` | Nothing: a peer mapping's lifetime follows the peer's own traffic |
-| `[client.services.<name>].udp_forwarder_ipv6` | Nothing: the forwarder follows the address family of `local_addr` |
-| `[client.control].default_retry_interval` | `[client.control].retry_backoff_max`: the key names the retry cap; unset means the adaptive 1-60 s default |
-| `[client.services.<name>].retry_interval` | `[client.services.<name>].retry_backoff_max`: unset inherits `[client.control].retry_backoff_max` |
-| `[transparent.control].default_retry_interval` | `[transparent.control].retry_backoff_max`: the same cap, for the L3 client |
-| `[transparent.claims.<name>].retry_interval` | `[transparent.claims.<name>].retry_backoff_max`: unset inherits `[transparent.control].retry_backoff_max` |
-| `[transparent.claims.<name>].tunnels` | `[transparent.data].tunnels`: a claim's lane count is its share of the client's budget |
-| `[server.data].max_tunnels_per_client` | `[server.data].max_tunnels`: the valve is global now; unset derives it from the open-file limit and 0 is unlimited |
-| `[server.data].stripe_count` | Nothing: a visitor's group starts on one channel, and no configuration key sets how wide it becomes |
-
-### Migrating to 1.0.0: the wire, the carrier's name, and two address keys
-
-**Two client-wide address keys lost the word that repeated their table.**
-`[client.control].default_remote_addr` is `[client.control].default_addr` and
-`[client.data].default_data_addr` is `[client.data].default_addr`; the old
-names are refused with the replacement named. Nothing else about them moved,
-and a per-service `remote_addr` or `remote_bind_addr` is unchanged.
-
-| What you have | What to write |
-|---|---|
-| `[client.control].default_remote_addr` | `[client.control].default_addr` |
-| `[client.data].default_data_addr` | `[client.data].default_addr` |
-
-The data plane's other keys were already carrier-neutral, so apart from those
-two a 0.11.2 `server.toml` / `client.toml` is a 1.0.0 configuration as it
-stands. What else changed is the wire and the names around the carrier:
-
-| What you have | What to do |
-|---|---|
-| a 0.11.2 peer | Upgrade both ends: 1.0.0 speaks wire dialect **6.0**, and a 5.x peer is refused on the connection it happens on, with the version it sent |
-| a build with `--features kcp` | `--features mhd` — the carrier under its own name. Both are in the default set, so a default build needs neither |
-| `MOLEHILL_DATA_CARRIER=kcp` | `MOLEHILL_DATA_CARRIER=mhd` (`tcp` is unchanged) |
-| `MOLEHILL_KCP_STATS=1` | `MOLEHILL_MHD_STATS=1`: the carrier's own phase timings |
-| a status reader watching `kcp_datagrams_out` / `kcp_retransmits` | `mhd_datagrams_out` / `mhd_retransmits`: the same counters for the same tunnels |
-
-The carrier behind those names is a different engine as well as a different
-name: one UDP pool whose lanes carry their own streams, with no yamux above a
-lane and no KCP segment queue below it. What it costs, and how it compares with
-the kernel carrier on the same workload, is on [Benchmarks](benchmarks.md).
 
 ## Choosing your configuration (decision tree)
 
@@ -374,7 +256,7 @@ flowchart TD
     G --> I{"Path quality?"}
     H --> I
     I -- "High pure latency +<br/>UDP game (100ms+ RTT)" --> J["measure mhd vs TCP<br/>with MOLEHILL_DATA_CARRIER"]
-    I -- Otherwise --> Z["Done - tune per service<br/>via [client.services.*] overrides"]
+    I -- Otherwise --> Z["Done - tune per server profile:<br/>[client.servers.*] overrides"]
     J --> Z
 ```
 
@@ -405,44 +287,40 @@ commands.
 Full configuration specification:
 
 ```toml
-[client]
-default_token = "change-me" # Necessary. Must match `[server].default_token`
+config_version = 2 # Necessary. The schema version; v1.0 configurations are refused
 
-[client.control]
-default_addr = "example.com:2333" # Necessary. The address of the server
-# default_heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session — the floor follows the cadence the server declares at that moment (it would time out a healthy server); 0 disables the check
-retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow. Set a value to pin the cap for every outage
-
-[client.data]
-# default_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to the service's control endpoint (`client.services.<name>.remote_addr` when set, else `client.control.default_addr`). The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
-# tunnels = 4 # Optional. The session's single pool width: how many carrier connections the client holds for every service it carries. Default: 4. Must be `>= 1`; values above 64 are clamped. A pool of two or more also dials **one warm tunnel on the other carrier** as it comes up, so it may hold one connection more than this number
-# The carrier is deliberately **not** a key here: the data plane tries mhd (feature `mhd`) and falls back to TCP when a session cannot be established, because which one works is a property of the network and not of the deployment. A transparent claim goes further and moves a lane *while it runs*: each lane is measured (what the server offered it, what that lane's queue refused there, what the client injected off it), and a lane whose carrier is refusing a material share of what it is offered is handed over to the other one — the peer stops placing new flows in it, and it is retired once both ends agree it holds nothing, so a running flow finishes where it is and nothing is reordered. `MOLEHILL_DATA_CARRIER=tcp|mhd` forces one, for a measurement or a test that needs the paths apart — it also disables the fallback and the automatic move
-
-
-[client.noise]
-
+[client.identities.host] # One named host Noise identity per client host
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # Necessary. The client private key, base64 32 bytes
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
-data_enable = true # Optional. Encrypt this client data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
-[client.services.service1]
+[client.servers.edge] # A named server profile: one control session and data pool
+control_addr = "example.com:2333" # Necessary. The server's control endpoint
+# data_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to control_addr. The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
+token = "change-me" # Necessary. The token the server's `[server.clients.<name>]` entry accepts for this client
+identity = "host" # Necessary. The `[client.identities.<name>]` entry this profile dials with
+# tunnels = 4 # Optional. This session's single pool width: how many carrier connections the client holds for every service on this profile. Default: 4. Must be `>= 1`; values above 64 are clamped
+# retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow
+# heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session; 0 disables the check
+# carrier = "auto" # Optional. "auto" (default) keeps the measured policy, "mhd" starts on the datagram carrier and still falls back, "tcp" never dials mhd for this server
+
+[client.servers.edge.noise] # Necessary: the KK handshake is fixed
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes
+data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
+
+[client.services.service1] # A forwarding service, on the "edge" profile
 protocol = "tcp" # Optional. The protocol that needs forwarding. Possible values: ["tcp", "udp"]. Default: "tcp". A service that must own its public ip:port instead is not a forwarding service at all: it belongs to a `[transparent]` block, which is its own run mode — see "Transparent (L3) services" below
+server = "edge" # Necessary. The `[client.servers.<name>]` profile this service belongs to
 local_addr = "127.0.0.1:1081" # Necessary. The address of the local service that needs to be forwarded; it is dialed, so it must be host:port, and a value without a usable port is refused when the config loads
 remote_bind_addr = "0.0.0.0:8081" # Necessary. The public address this service is exposed at on the server. Must be covered by the server's `allow_ports`
-retry_backoff_max = 30 # Optional. This service's cap of the reconnect backoff, with the same semantics as `client.control.retry_backoff_max`. Default: inherits `client.control.retry_backoff_max`, then the adaptive default. The cap belongs to the session's single reconnect loop, so the service that starts the session decides it (at startup, the first by name that dials the endpoint; on hot reload, the service that creates a new session); a later service's own value does not change a running session's cap
-token = "service-specific-token" # Optional. Override `client.default_token` for this service only — e.g. to authenticate against a server that has its own token: the control session this service starts authenticates with it, so a service that names another token gets a session of its own # security-scan:allow documentation placeholder
-remote_addr = "server2.example.com:2333" # Optional. Override `client.control.default_addr` for this service only — its control channel (and, by default, its data plane) dials this server. Lets one client spread services across several molehill servers
-# [client.services.service1.noise] # Optional. Per-service KK overrides: public_key and private_key (to dial another server with its own pair) and data_enable (to make this service data channels plain). Unset fields inherit [client.noise]
 
 [client.services.service2]
 protocol = "udp"
+server = "edge"
 local_addr = "127.0.0.1:1082"
 remote_bind_addr = "0.0.0.0:8082"
 max_udp_workers = 2 # Optional. UDP services only: the ceiling on this service's worker set (1..=64). The client starts one data channel and opens another only when the server asks, up to this value; idle workers retire. Default: 2
 udp_buffer_size = 2048 # Optional. UDP receive buffer in bytes. Default: 2048, maximum 65535
 
 [server]
-default_token = "change-me" # Necessary. Must match `[client].default_token`
 allow_ports = ["6000-6999", "8080"] # Necessary to enable dynamic registration. Empty or missing: ALL registrations are rejected. A requested port is admitted when one of these entries contains it — a literal port, or a range covering it, privileged ports (<1024) included
 
 [server.control]
@@ -455,7 +333,10 @@ heartbeat_interval = 30 # Optional. The interval between two application-layer h
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # Necessary. This server private key, base64 32 bytes
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes; the handshake is fixed KK
+
+[server.clients.host] # Necessary: one entry per authorized client, by its Noise public key
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes
+token = "change-me" # Necessary. The token this client's `[client.servers.<name>]` profile must carry
 
 [server.transparent]
 tun = "molehill0" # Optional. The server's TUN device. Default: molehill0 on Linux and Windows, auto (a free utunN) on macOS. Linux: the daemon creates it if missing and uses an existing one as it is; macOS/Windows: the daemon creates it; the operator routes/forwards
@@ -465,7 +346,9 @@ tun = "molehill0" # Optional. The server's TUN device. Default: molehill0 on Lin
 
 There are no `[server.services.*]` blocks anymore. The lifecycle is:
 
-1. The client authenticates with `default_token`.
+1. The client authenticates with its server profile's token; the server matches
+   the Noise key to a `[server.clients.<name>]` entry and checks the token
+   against that entry's `token` (or `previous_token`).
 2. For each configured service the client sends a `RegisterService` message:
    name, `protocol` (tcp/udp/transparent), `remote_bind_addr`, the data-plane
    `carrier` it will use (tcp/mhd — a `mhd` carrier triggers the server's lazy
@@ -498,7 +381,7 @@ re-registration from a restarting client takes over cleanly.
 
 The `multiplex` feature is part of the default feature set. A registered
 forwarding service runs over a **fixed pool of tunnel connections**
-(`[client.data].tunnels`, default 4), and every data channel it carries
+(the server profile's `tunnels`, default 4), and every data channel it carries
 becomes a yamux stream inside one of them. This removes the per-connection
 handshake latency (TCP connect plus, with `noise`, the Noise handshake) and cuts
 FD usage under many concurrent visitors. The shape is not a key: a forwarding
@@ -558,17 +441,19 @@ service always multiplexes (there is no `mode` to write), and a
   address, **TCP control and UDP mhd share one port number**: TCP and UDP
   are distinct protocols, so both sockets bind the same port without
   conflict (remember to open both protocols in the firewall/NAT).
-- A build without the feature rejects `[client.data]` and `[server.data]` as
-  unknown keys (`deny_unknown_fields`). Delete those tables and every data
-  channel is a connection of its own.
+- A build without the feature rejects `[server.data]` as an unknown key
+  (`deny_unknown_fields`). Delete that table and every data channel is a
+  connection of its own.
 
-**Binding the data plane separately.** By default both planes share the
-control address. To put the data plane on its own port, set both sides:
+**Binding the data plane separately.** By default both planes use the
+`control_addr` of the server profile. To put the data plane on its own port,
+set both sides:
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
 allow_ports = ["5202"]
 
 [server.control]
@@ -578,65 +463,62 @@ bind_addr = "0.0.0.0:2333"
 bind_addr = "0.0.0.0:2343"
 
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes; the handshake is fixed KK
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # Necessary. This server private key, base64 32 bytes
+
+[server.clients.echo]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes; the handshake is fixed KK
+token = "change-me" # Necessary. The token the client's profile carries # security-scan:allow documentation placeholder
 ```
 
 ```toml
 # client.toml
-[client]
-default_token = "change-me"
+config_version = 2
 
-[client.control]
-default_addr = "server.example.com:2333"
-
-
-[client.noise]
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # Necessary. The client private key, base64 32 bytes
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
-data_enable = true # Optional. Encrypt this client data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
-[client.data]
-default_addr = "server.example.com:2343"
+[client.servers.edge]
+control_addr = "server.example.com:2333"
+data_addr = "server.example.com:2343"
+token = "change-me" # Necessary. Must match `[server.clients.<name>].token` # security-scan:allow documentation placeholder
+identity = "host"
+
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
+data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.services.echo]
+server = "edge"
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 The server binds a second TCP listener on `[server.data].bind_addr` and opens
 the mhd UDP socket there on the first mhd registration; open **both** TCP and
-UDP on that port. A service with its own `remote_addr` follows that server for
-both planes, so the client-wide `[client.data].default_addr` does not apply to it.
+UDP on that port. A profile's `data_addr` is where its services' data plane
+connects; unset, it is the profile's `control_addr`.
 
-**Per-service overrides.** `[client.data]` holds the session-wide defaults.
-A service may override `token`, `remote_addr`, `retry_backoff_max` and its
-`noise` block; it cannot override `tunnels`, because services of the session
-that speak the same data transport draw on the same pool.
-`[client.data].default_addr` cannot be overridden per service either — the
-data-plane endpoint follows the service's server profile (see below); in the
-legacy form it follows the service's own `remote_addr`. A service's heartbeat
-is not a per-service knob: one session carries one timer, derived from the
-profile's `heartbeat_timeout` or the legacy
-`[client.control].default_heartbeat_timeout`.
+**Server profiles own the overrides.** A `[client.servers.<name>]` profile is
+the unit of session and pool: its `control_addr` and `data_addr`, token,
+`tunnels`, `retry_backoff_max`, `heartbeat_timeout`, `carrier` and
+`noise.data_enable` apply to every service that names it with `server = "<name>"`.
+A service cannot override any of them; to give a service different settings,
+give it another profile. A service's heartbeat is not a per-service knob: one
+session carries one timer, derived from the profile's `heartbeat_timeout` or
+the server-declared cadence.
 
-**Multiple servers.** With `config_version = 2`, a service names a
-`[client.servers.<name>]` profile (`server = "<name>"`), and the profile owns
-its `control_addr`, optional `data_addr` (defaulting to `control_addr`), token,
-pool width, retry/heartbeat policy and carrier preference; one client can
-therefore spread services across servers and can put a server's data listener
-on its own address without a client-wide setting. In the legacy form a service
-overrides the server with `[client.services.<name>].remote_addr`, which
-replaces `[client.control].default_addr` and the data plane follows by default.
-Every server must authenticate the service with a token: the profile's `token`
-(or a service's own `token` in the legacy form) for a server that does not
-share the client's `default_token`; each server's `allow_ports` (or that
-client's override) must cover the services registered on it, and the client
-derives each session's heartbeat timeout from the cadence that server declares,
-so servers with different cadences coexist. The legacy data-plane endpoint
-chain is: the service's own `remote_addr`, else `[client.data].default_addr`,
-else `[client.control].default_addr`.
+**Multiple servers.** A service names a `[client.servers.<name>]` profile
+(`server = "<name>"`), and the profile owns its `control_addr`, optional
+`data_addr` (defaulting to `control_addr`), token, pool width, retry/heartbeat
+policy and carrier preference; one client can therefore spread services across
+servers and can put a server's data listener on its own address. Every server
+must authenticate the client with a token: the profile's `token` must match the
+`token` of the `[server.clients.<name>]` entry whose `public_key` the profile's
+`identity` presents; each server's `allow_ports` (or that client's override)
+must cover the services registered on it, and the client derives each
+session's heartbeat timeout from the cadence that server declares, so servers
+with different cadences coexist. Each profile's `identity` names a
+`[client.identities.<name>]` entry carrying its private key.
 
 The wire-level design — tunnel upgrade, per-stream framing and windows, and
 why pooled streams need a SYN kick — is in [Internals](./internals.md).
@@ -650,9 +532,14 @@ own kernel answers the visitor — so the backend sees the visitor's real source
 address, TCP keeps its end-to-end semantics, and the server holds no socket and
 no per-flow state for the connection.
 
-It is **its own run mode, with its own model**: a `[transparent]` block, started
-with `molehill <config> --transparent` (or on its own, since the block says what
-the process is). Every service it has is a **claim** on a public address, so
+It is **its own run mode, with its own model**: a `[transparent]` block (with
+`config_version = 2` at the top, like every config), started with
+`molehill <config> --transparent` (or on its own, since the block says what the
+process is). The model keeps its user-facing shape — `default_token`,
+`control`, `data`, `noise`, `status`, `claims` — and lowers internally to the
+same explicit identities, server profiles and services a forwarding client
+writes by hand (which is what `--check`/`--show-config` shows for it). Every
+service it has is a **claim** on a public address, so
 there is no `protocol` key to switch an entry's meaning and the keys a
 forwarding service would use have no home in the schema at all: `local_addr`,
 `nodelay` and the UDP-only keys cannot be written, rather than being written and
@@ -714,7 +601,7 @@ recipes are in [Deployment](./deployment.md#transparent-services).
 
 | Key | Meaning |
 |---|---|
-| `[transparent]` | **the mode**: this block is what makes the process an L3 client, and it is where the client-wide half lives (`default_token`, `tun`, `control`, `data`, `noise`) |
+| `[transparent]` | **the mode**: this block is what makes the process an L3 client, and it is where the client-wide half lives (`default_token`, `tun`, `control`, `data`, `noise`); the config also needs `config_version = 2` at the top |
 | `[transparent.status]` | the optional read-only status API, the same shape as `[client.status]`: `bind_addr` and a non-empty `token` |
 | `[transparent.claims.<name>]` | one claimed public address. The name identifies the claim (shown in logs) |
 | `[transparent.claims.<name>].remote_bind_addr` | the public `ip:port` the client **claims**. Its port must be covered by the server's `allow_ports` — a claim is a registration like any other; the address has to be local on the client (the recipes assign it to the TUN device). IPv4 is written as `10.99.0.1:8443`, IPv6 as `[2001:db8::1]:8443` |
@@ -771,8 +658,7 @@ multiplexes: its lanes are its carrier connections, and its throughput is the
 sum of them. The measured comparison with a pooled stream is in
 [Benchmarks](./benchmarks.md#the-transparent-l3-wire-question-the-acceptance-harness).
 
-`[transparent.data]` takes the same keys as `[client.data]` —
-`default_addr` and `tunnels` — plus `lend`
+`[transparent.data]` takes `default_addr` and `tunnels`, plus `lend`
 (default `true`), which is whether an idle lane of one claim may be lent to a
 sibling carrying more flows than lanes. `lend = false` holds the equal split
 static; the mechanism's worth depends on what limits the path
@@ -820,8 +706,9 @@ The worked recipes are in [Deployment](./deployment.md#transparent-services).
 ```toml
 # server.toml - the server binds nothing: it routes 10.99.0.1/32 into its TUN
 # device. The last table is the switch; without it the registration is refused.
+config_version = 2
+
 [server]
-default_token = "change-me"
 allow_ports = ["8443"]
 
 [server.control]
@@ -829,8 +716,11 @@ bind_addr = "0.0.0.0:2333"
 
 # The control channel is always Noise — required
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes; the handshake is fixed KK
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # Necessary. This server private key, base64 32 bytes
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # Necessary. The client public key, base64 32 bytes; the handshake is fixed KK
+token = "change-me" # Necessary. Matches `[transparent].default_token` # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -839,6 +729,8 @@ tun = "molehill0"
 ```toml
 # client.toml - the client owns 10.99.0.1:8443 and carries the address on its own
 # TUN device, where the application binds it. One block, one mode: claims only.
+config_version = 2
+
 [transparent]
 default_token = "change-me"
 tun = "molehill0"
@@ -884,8 +776,8 @@ RUST_LOG=error ./molehill config.toml
 will run `molehill` with only error level logging.
 
 If `RUST_LOG` is not present, the default logging level is `info`.
-Utility commands (`--genkey`, `--gen-token`, `--check`, `--show-config`,
-`--migrate-config`) print only their requested result, without the startup
+Utility commands (`--genkey`, `--gen-token`, `--check`, `--show-config`)
+print only their requested result, without the startup
 banner, so their stdout can be redirected or captured directly.
 
 Log lines carry colored levels (red ERROR, yellow WARN, green INFO, cyan DEBUG, purple TRACE) and the active span context, e.g. `handle{service=ssh}:`, so every line of a busy server tells you which service produced it. Colors are enabled only on terminals; redirected output stays plain (also honoring `NO_COLOR`). At `debug`/`trace` level the source module is appended to each line.
@@ -966,24 +858,26 @@ external-controller: point a panel or a script at the endpoint. This daemon
 ships no UI.
 
 ```toml
-[client]
-default_token = "the-servers-token" # security-scan:allow documentation placeholder
+config_version = 2
 
-[client.control]
-default_addr = "server.example.com:2333"
-
-
-[client.noise]
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # Necessary. The client private key, base64 32 bytes
+
+[client.servers.edge]
+control_addr = "server.example.com:2333"
+token = "the-servers-token" # security-scan:allow documentation placeholder
+identity = "host"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # Necessary. The server public key, base64 32 bytes; the handshake is fixed KK
-data_enable = true # Optional. Encrypt this client data channels (tunnels and lanes). Default: true; the control channel is always Noise
+data_enable = true # Optional. Encrypt this profile's data channels (tunnels and lanes). Default: true; the control channel is always Noise
 
 [client.status]
 bind_addr = "127.0.0.1:9090"   # default suggestion: the loopback
 token = "a-long-random-string" # required; every request needs it # security-scan:allow documentation placeholder
 
 [client.services.echo]
+server = "edge"
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2334"
 ```
@@ -999,8 +893,8 @@ two entries. A session that does not answer inside the shared 100 ms budget is
 bounded once for all sessions, not once per session.
 
 **Services.** `services[].configured` is the resolved shape: `kind`, `enabled`
-(`false` is the `disabled` actual state), `profile` (or `default` for the
-implicit server), `session` (the server endpoint it dials), `data_transport`
+(`false` is the `disabled` actual state), `profile` (the `[client.servers.<name>]` name it
+uses), `session` (the server endpoint it dials), `data_transport`
 (`noise` or `plain`), `remote_addr` and `local_addr` (omitted for a transparent
 claim). `services[].actual.state` is `active`, `registering`, `rejected`,
 `disabled` or `disconnected` when no session answered; a rejected service also
@@ -1023,8 +917,8 @@ still present.
 ```json
 {
   "schema_version": 1,
-  "version": "1.0.0",
-  "commit": "v1.0.0",
+  "version": "1.1.0",
+  "commit": "v1.1.0",
   "protocol_version": "6.0",
   "uptime_s": 1234,
   "summary": {
@@ -1153,8 +1047,8 @@ deployments are in [Deployment & examples](./deployment.md).
 
 ### Heartbeat
 
-- The client derives its timeout from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. Leave `client.control.default_heartbeat_timeout` unset unless you want a different one; a value below the derived floor is refused when the session connects, naming the server's interval and the floor it needs — that session stops with an `ERROR` and is not retried, while the process and its other sessions keep running — and `0` disables the check. The floor follows the cadence the server declares at that moment, so a value that fits a quiet server (30 s cadence, floor 65 s) is refused by a busy one (60 s cadence, floor 125 s).
-- One session carries one timer, so the timeout is a session-level fact: a service cannot override it (that key is gone — see the migration table above), because a service that wanted faster detection would still share the timer with its siblings.
+- The client derives its timeout from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. Leave the server profile's `heartbeat_timeout` unset unless you want a different one; a value below the derived floor is refused when the session connects, naming the server's interval and the floor it needs — that session stops with an `ERROR` and is not retried, while the process and its other sessions keep running — and `0` disables the check. The floor follows the cadence the server declares at that moment, so a value that fits a quiet server (30 s cadence, floor 65 s) is refused by a busy one (60 s cadence, floor 125 s).
+- One session carries one timer, so the timeout is a session-level fact owned by the server profile; a service cannot override it, because a service that wanted faster detection would still share the timer with its siblings. Give the service a different profile to give it a different timer.
 - Set `server.control.heartbeat_interval = 0` to disable heartbeats; the client then has no cadence to derive a timeout from.
 
 ### A local service that is down
@@ -1162,7 +1056,6 @@ deployments are in [Deployment & examples](./deployment.md).
 - **A service is registered for as long as its client runs.** There is no health check and no health-driven deregistration: `local_addr` does not have to be up when the client starts, and nothing is withdrawn from the server when it goes down.
 - A visitor whose request cannot be forwarded to `local_addr` (connection refused, timeout, ...) gets a **failed request for that connection only** — the same thing any reverse proxy in front of a dead backend does. The visitor's client sees the connection close or reset; the reason is logged on the client (`service=<name>`). Other visitors and every other service of that client are unaffected.
 - Recovering a backend needs no action from molehill. Start it whenever you like, and the already-registered service forwards again — and a backend that flaps does not cost the client a re-registration cycle.
-- **Upgrading from 0.9.0 or earlier:** the `health_check` key was removed. Delete it from `[client.services.<name>]` — a config that still carries it does not start, and the refusal names the key and what to write instead (see the migration table above).
 
 ### UDP services
 
@@ -1176,9 +1069,10 @@ Transport setup — the KK keypairs and `data_enable` — is documented step by
 step in [Transport](./transport.md): generate one keypair per host and write
 the peer's public key beside your private key.
 
-- **Data encryption** is the only transport switch: `data_enable` (default
-  true for a forwarding client, false for a transparent one). The control
-  channel is always KK and has no switch.
+- **Data encryption** is the only transport switch: `data_enable` on the server
+  profile (`[client.servers.<name>.noise]`; default true for a forwarding
+  client, false for a transparent one). The control channel is always KK and
+  has no switch.
 - **No proxy.** The dialer has no proxy implementation; a config that still
   writes a proxy key is refused at startup.
 
@@ -1201,12 +1095,11 @@ the peer's public key beside your private key.
 | `Port N is already in use` | Another service (or another program) holds that port on the server. Pick a different `remote_bind_addr` port. |
 | `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak protocol v6.0 (0.10 serves v4, 0.11.0 serves v5.0, 0.11.1 serves v5.1, 0.11.2 serves v5.2), so an older client *or* an older server gets this; upgrade both ends together. |
 | The client stops with `protocol v6.0` after a server's hello never arrives | The server is older than this build: it reads the version, fails its own check and closes that connection. Upgrade the server. |
-| `Authentication failed` on the client | The token differs between the client (its profile/service token, else `default_token`) and the server identity that owns the client's Noise public key (`[server.clients.<name>]`, or the legacy `[server].default_token`), or the client's static key is not authorized at all. |
-| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `client.control.default_addr` port, or `server.control.bind_addr` not reachable. |
-| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `client.control.default_addr`, `client.services.<name>.remote_addr`, `client.data.default_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
+| `Authentication failed` on the client | The profile's `token` differs from the `[server.clients.<name>].token` (or `previous_token`) of the entry whose `public_key` the client's Noise identity presents, or the client's static key is not authorized at all. |
+| `Failed to connect to <addr>: Connection refused` | Server not running, wrong `[client.servers.<name>].control_addr` port, or `server.control.bind_addr` not reachable. |
+| Config starts but the connection fails with a resolve error (`failed to lookup address information`) | These address keys are only checked for a `:` in the string, not parsed as socket addresses: `[client.servers.<name>].control_addr`, `.data_addr`, `server.data.bind_addr`. A bare IPv6 literal such as `"::1"` therefore passes startup and has no port, failing when the address is resolved. Always write host **and** port, bracketing IPv6 literals — `"[::1]:2333"`. (A service's `remote_bind_addr` is parsed as a `SocketAddr` and rejected at startup instead.) |
 | Repeated `Heartbeat timed out` | The network path drops the connection, or the server stalls. A configured timeout *below* the derived floor does not appear here — it is refused when the session connects. |
 | Noise handshake fails | Keypairs do not match: each side needs its own private key and the other side's public key. |
-| `[client.transport]` / `[server.transport]` rejected at startup | The wire tables moved; write `[client.noise]` / `[server.noise]` (see the migration above). |
 | UDP traffic not flowing | Check `protocol = "udp"`; datagrams larger than `udp_buffer_size` are truncated to it; a mapping is re-bound after its adaptive idle lifetime. |
 | Stateful UDP sessions (games, QUIC, WireGuard) break mid-session | Ensure both ends run a version with UDP session affinity (≥ this fix); a peer quiet for its adaptive lifetime is re-bound to a fresh local socket (new source port) on the next datagram — keep it talking or accept the re-bind. |
 | `Failed to read cmd: early eof` warnings | The peer closed the channel (restart or shutdown); the client reconnects automatically. |
@@ -1217,6 +1110,7 @@ the peer's public key beside your private key.
 | `Reverse-path filtering is on (net.ipv4.conf.<tun>.rp_filter = 1)` | Injected packets carry the visitor's source address, which a strict check drops. Run the `sysctl -w` line the message prints; both `net.ipv4.conf.<tun>.rp_filter` and `net.ipv4.conf.all.rp_filter` must read `0`. |
 | `Address <ip:port> is already claimed by another transparent service on this server` | Two clients claim the same endpoint; the first claim is held for the lifetime of its registration. Give one of them another address or port. |
 | `protocol = "transparent"` is refused inside a `[client.services.<name>]` entry, with a message naming `[transparent.claims.<name>]` | A client that owns its public address is not a forwarding client: move the entry to a `[transparent]` block and start that process with `--transparent`. See [Transparent (L3) services](#transparent-l3-services). |
-| `[client.transparent]` is refused as "configuration this version moved" | The device belongs to the mode now: `[client.transparent].tun` → `[transparent].tun`, and each transparent service becomes a `[transparent.claims.<name>]` entry. |
+| A v1.0 config is refused with `` `config_version = 2` is required; the version-1 configuration schema was removed in v1.1.0 `` | Add `config_version = 2` and rewrite it to the current schema: see [Migrating from v1.0 to v1.1](#migrating-from-v10-to-v11). |
+| The config is refused for an unknown field (`default_token`, `[client.control]`, `[client.data]`, `public_bind_addr`, a service's `remote_addr` / `token` / `noise`) | Those keys belong to the v1.0 schema and were removed. A client declares a `[client.identities.<name>]` and a `[client.servers.<name>]` instead, and every service names its profile with `server = "<name>"`; a server declares `[server.clients.<name>]`. See [Migrating from v1.0 to v1.1](#migrating-from-v10-to-v11). |
 | A `[transparent]` block refused at startup with the platform reason, or with a message naming the missing `transparent` feature | A transparent client runs on Linux and macOS with the `transparent` feature (part of the default set). Windows can serve transparent clients but cannot be one; run the client under WSL2 (Linux) or on Linux/macOS. |
 | A claimed address's visitors get nothing, and `MOLEHILL_L3_STATS=1` counts `unclaimed` drops | The routing is incomplete: the server needs a route for the claimed address into its device and the client the `from <ip>` rule plus its table route (see [Deployment](./deployment.md#transparent-services)). `unclaimed` is a packet whose destination no claim registered yet (the reconnect window), `no_slot` is a registered claim whose members all refused it — a retirement that has not finished — and `no_channel` means a member's queue was full, or that the member a flow is placed on is gone; the per-slot lines say which, and their `draining` / `peer_draining` flags say whose retirement it is. |

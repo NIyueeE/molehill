@@ -140,7 +140,7 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
 ### 模型强制的规则
 
 - **臂必须写明它测的宽度;数据面的形态根本不是臂的参数。** 转发臂的 `pool_cap`
-  是池的 `[client.data].tunnels`,L3 臂的则是透明认领的**车道预算**——
+  是池的 `tunnels`(服务端 profile 的池宽度),L3 臂的则是透明认领的**车道预算**——
   一条车道一条连接,因为认领永不multiplex。数据面的 **carrier 同样不是臂的一维**:
   carrier 由产品在运行时决定(先试 mhd,建立不起来回退 TCP),既没有配置键可写,
   也没有臂字段可设。对照关系落在**路径**上——`--condition udp_blocked
@@ -1491,7 +1491,7 @@ UDP 服务的数据报上限是**服务**的属性,不是阶段日程的属性,�
   `clean#2` 与另一轮的 `clean#2` 相比:返回阶段——恢复轴——是照着基线的*返回*
   判的,不是照着它全新的时候。
 - **tunnel pool 是固定的,所以它的尺寸*就是*一个设置。** 一个构建在服务启动时
-  建立 `[client.data].tunnels` 条连接并保持它们(死亡的会被修复)。
+  建立服务端 profile 的 `tunnels` 条连接并保持它们(死亡的会被修复)。
   `MOLEHILL_POOL_STATS` 行会把配置的 `count` 报在存活的 `size` 旁边:`size` 低于
   `count` 的 pool 就是修复正在被拒绝的 pool,而一个 arm 的宽度和它的 carrier
   一样,也是一个方法参数。

@@ -80,9 +80,10 @@ pub struct Cli {
 
     /// Generate a random 256-bit shared token
     ///
-    /// Prints one lowercase 64-character hex string for `default_token`, a
-    /// service's `token`, or `[client.status].token`. The token is drawn from
-    /// the system CSPRNG and contains no shell- or TOML-special characters.
+    /// Prints one lowercase 64-character hex string for a server profile's
+    /// `token`, a `[server.clients.<name>]` `token`, or a status bearer token.
+    /// The token is drawn from the system CSPRNG and contains no shell- or
+    /// TOML-special characters.
     #[arg(long)]
     pub gen_token: bool,
 
@@ -93,8 +94,4 @@ pub struct Cli {
     /// Print the effective configuration with secrets masked
     #[arg(long, requires = "CONFIG")]
     pub show_config: bool,
-
-    /// Rewrite a version-1 configuration in the version-2 profile model
-    #[arg(long, requires = "CONFIG")]
-    pub migrate_config: bool,
 }

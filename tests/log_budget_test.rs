@@ -144,29 +144,7 @@ struct Scenario {
 
 impl Scenario {
     /// Start a server, wait for it, start a client, wait for forwarding.
-    ///
-    /// `client_extra` is appended to the `[client.services.echo]` table, which
-    /// is how a test asks for a config that is not clean.
-    fn start(label: &str, client_extra: &str) -> Scenario {
-        Scenario::start_with(label, client_extra, "", "")
-    }
-
-    /// The same, with extra keys in `[client.services.echo]`, `[client.data]`
-    /// and `[server]` — a removed key has to be strippable wherever it lived,
-    /// so the scenario that proves it has to be wrong in every section at
-    /// once. An empty `client_data_extra` omits the `[client.data]` table
-    /// entirely, so a clean scenario stays clean.
-    fn start_with(
-        label: &str,
-        client_extra: &str,
-        client_data_extra: &str,
-        server_extra: &str,
-    ) -> Scenario {
-        let data_block = if client_data_extra.is_empty() {
-            String::new()
-        } else {
-            format!("[client.data]\n{client_data_extra}\n")
-        };
+    fn start(label: &str) -> Scenario {
         let dir = std::env::temp_dir().join(format!(
             "molehill-log-budget-{label}-{}",
             std::process::id()
@@ -184,15 +162,19 @@ impl Scenario {
         fs::write(
             &server_cfg,
             format!(
-                "[server]\n\
-                 default_token = \"{TOKEN}\"\n\
+                "config_version = 2\n\
+                 \n\
+                 [server]\n\
                  allow_ports = [\"{exposed}\"]\n\
-                 {server_extra}\n\
+                 \n\
+                 [server.clients.default]\n\
+                 public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
+                 token = \"{TOKEN}\"\n\
+                 \n\
                  [server.control]\n\
                  bind_addr = \"127.0.0.1:{control}\"\n\
                  \n\
                  [server.noise]\n\
-                 public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
                  private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n"
             ),
         )
@@ -200,22 +182,25 @@ impl Scenario {
         fs::write(
             &client_cfg,
             format!(
-                "[client]\n\
-                 default_token = \"{TOKEN}\"\n\
+                "config_version = 2\n\
                  \n\
-                 [client.control]\n\
-                 default_addr = \"127.0.0.1:{control}\"\n\
-                 \n\
-                 {data_block}\
-                 [client.noise]\n\
+                 [client.identities.host]\n\
                  private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
                  \n\
+                 [client.servers.default]\n\
+                 control_addr = \"127.0.0.1:{control}\"\n\
+                 data_addr = \"127.0.0.1:{control}\"\n\
+                 identity = \"host\"\n\
+                 token = \"{TOKEN}\"\n\
+                 \n\
+                 [client.servers.default.noise]\n\
+                 data_enable = true\n\
                  public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
                  \n\
                  [client.services.echo]\n\
+                 server = \"default\"\n\
                  local_addr = \"127.0.0.1:{backend}\"\n\
-                 remote_bind_addr = \"127.0.0.1:{exposed}\"\n\
-                 {client_extra}"
+                 remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
             ),
         )
         .unwrap();
@@ -408,7 +393,7 @@ fn repeated_shapes(log: &str) -> Vec<(usize, String)> {
 /// [`MAX_SHAPE_REPEATS`] times.
 #[test]
 fn a_healthy_run_stays_within_the_log_budget() {
-    let mut scenario = Scenario::start("healthy", "");
+    let mut scenario = Scenario::start("healthy");
     for _ in 0..2 {
         scenario.wait_for_forwarding();
     }
@@ -452,82 +437,39 @@ fn a_healthy_run_stays_within_the_log_budget() {
 }
 
 /// The migration wart, measured the same way: a config that still carries a
-/// key a release removed does **not start**, and the refusal names the key and
-/// what to write instead — the operator runs the binary once and gets the
-/// whole list.
+/// version-1 table or a key the current schema does not know does **not
+/// start**. There is no compatibility path: the `config_version = 2` marker
+/// and the strict parse refuse it, and the refusal is a single error the
+/// operator has to act on, not a handled condition worth one line.
 ///
 /// This case used to start and warn. It is a refusal now, because a key that
 /// secretes a compatibility path for one release is a key that never gets
-/// removed; the upgrade instruction is what matters, and it is worth as much
-/// on a refusal as on a warning. What is measured here is the shape: each end
-/// refuses its own file (every end parses the file it was given), the exit is
-/// non-zero, and the log carries no WARN — the condition is an error the
-/// operator has to act on, not a handled condition worth one line.
+/// removed. What is measured here is the shape: each end refuses its own file
+/// (every end parses the file it was given), the exit is non-zero, the error
+/// is a strict unknown-field refusal naming what the schema expects, and the
+/// log carries no WARN.
 #[test]
-fn every_removed_key_refuses_the_start_with_its_replacement() {
-    // (the removed key's pattern, a fragment of the replacement its refusal
-    // must name). The pattern is matched as the message writes it —
-    // backticked — so `count` cannot be satisfied by the `default_count`
-    // line's text. Each end gets the keys that lived in *its* file: a server
-    // config has no `[client]` tables to carry the client's keys.
-    //
-    // The pool keys are the pinned rewrite's: the elastic pool's `max_tunnels`
-    // (both carriers) and its `[client.data].idle_timeout` shrink clock are
-    // gone, and what the operator has to write instead is the count the pool
-    // establishes at service start.
-    // The two carrier tables are gone as *tables*, so a config that writes
-    // `[client.data.tcp] max_tunnels = 4` is refused at the table — which is why
-    // the deeper `…tcp.max_tunnels` path has no entry of its own any more: the
-    // message a reader gets names the table they wrote and the key that replaces
-    // it.
-    const CLIENT_KEYS: [(&str, &str); 10] = [
-        ("client.data.default_count", "[client.data].tunnels"),
-        ("client.services.*.count", "[client.data].tunnels"),
-        ("client.data.tcp", "[client.data].tunnels"),
-        ("client.data.kcp", "[client.data].tunnels"),
-        ("client.data.default_carrier", "chosen at runtime"),
-        ("client.services.*.carrier", "chosen at runtime"),
-        ("client.data.idle_timeout", "no shrink clock"),
-        ("client.services.*.pool_size", "max_udp_workers"),
-        (
-            "client.services.*.heartbeat_timeout",
-            "default_heartbeat_timeout",
-        ),
-        ("client.services.*.health_check", "registered"),
-    ];
-    const SERVER_KEYS: [(&str, &str); 1] = [("server.max_pool_size", "max_tunnels")];
-    // `[client.data]` (and so the removed pool keys) exists only with the
-    // `multiplex` feature; the other client keys live in tables every build
-    // has, so they are asserted everywhere.
-    let client_data_extra = if cfg!(feature = "multiplex") {
-        "[client.data]\n\
-         default_count = 4\n\
-         idle_timeout = 2\n\
-         default_carrier = \"tcp\"\n\
-         \n\
-         [client.data.tcp]\n\
-         max_tunnels = 4\n\
-         \n\
-         [client.data.kcp]\n\
-         max_tunnels = 4\n"
-    } else {
-        ""
-    };
+fn an_old_schema_config_refuses_the_start() {
     let control = free_port();
     let exposed = free_port();
     let backend = free_port();
     let dir = std::env::temp_dir().join(format!(
-        "molehill-log-budget-removed-key-{}",
+        "molehill-log-budget-old-schema-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
+    // A version-1 client: the old client-wide tables and per-service keys the
+    // profile model replaced (`[client.control]`, `[client.data]`, a service
+    // `count`, ...). `config_version = 2` is present, so the refusal is the
+    // strict parse's unknown-field error rather than the version gate.
     let client_cfg = dir.join("client.toml");
     fs::write(
         &client_cfg,
         format!(
-            "[client]\n\
+            "config_version = 2\n\
+             [client]\n\
              default_token = \"{TOKEN}\"\n\
              [client.control]\n\
              default_addr = \"127.0.0.1:{control}\"\n\
@@ -537,12 +479,7 @@ fn every_removed_key_refuses_the_start_with_its_replacement() {
              [client.services.echo]\n\
              local_addr = \"127.0.0.1:{backend}\"\n\
              remote_bind_addr = \"0.0.0.0:{exposed}\"\n\
-             count = 2\n\
-             carrier = \"tcp\"\n\
-             pool_size = 8\n\
-             heartbeat_timeout = 90\n\
-             health_check = {{ type = \"tcp\", interval = 10 }}\n\
-             {client_data_extra}",
+             count = 2\n"
         ),
     )
     .unwrap();
@@ -550,7 +487,8 @@ fn every_removed_key_refuses_the_start_with_its_replacement() {
     fs::write(
         &server_cfg,
         format!(
-            "[server]\n\
+            "config_version = 2\n\
+             [server]\n\
              default_token = \"{TOKEN}\"\n\
              max_pool_size = 16\n\
              allow_ports = [\"{exposed}\"]\n\
@@ -564,19 +502,14 @@ fn every_removed_key_refuses_the_start_with_its_replacement() {
     )
     .unwrap();
 
-    for (who, cfg, keys) in [
-        ("client", &client_cfg, &CLIENT_KEYS[..]),
-        ("server", &server_cfg, &SERVER_KEYS[..]),
-    ] {
-        assert_refused(who, cfg, keys);
-    }
+    assert_refused("client", &client_cfg, &["default_token", "control"]);
+    assert_refused("server", &server_cfg, &["default_token", "max_pool_size"]);
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// One end refuses its own config file, non-zero, with every key it carried
-/// and each one's replacement named in the message — and with no WARN: the
-/// refusal is the message.
-fn assert_refused(who: &str, cfg: &Path, keys: &[(&str, &str)]) {
+/// One end refuses its own config file, non-zero, as a strict unknown-field
+/// refusal — and with no WARN: the refusal is the message.
+fn assert_refused(who: &str, cfg: &Path, old_keys: &[&str]) {
     let mut out = Command::new(NEW_BIN)
         .arg(if who == "client" {
             "--client"
@@ -599,24 +532,17 @@ fn assert_refused(who: &str, cfg: &Path, keys: &[(&str, &str)]) {
         .read_to_string(&mut stderr)
         .unwrap();
     let code = out.wait().unwrap().code().unwrap_or(-1);
-    assert_ne!(code, 0, "a config with removed keys must fail the {who}");
+    assert_ne!(code, 0, "an old-schema config must fail the {who}");
     assert!(
         !stderr.contains(" WARN "),
         "a refused config must not warn — the refusal is the message ({who}):\n{stderr}"
     );
-    for (pattern, replacement) in keys {
-        // The `[client.data]` table and its carrier tables exist only with the
-        // `multiplex` feature.
-        if pattern.starts_with("client.data.") && !cfg!(feature = "multiplex") {
-            continue;
-        }
-        assert!(
-            stderr.contains(&format!("`{pattern}`")),
-            "the {who}'s refusal must name `{pattern}`:\n{stderr}"
-        );
-        assert!(
-            stderr.contains(replacement),
-            "the {who}'s refusal must name what to write instead ({replacement}):\n{stderr}"
-        );
-    }
+    assert!(
+        stderr.contains("unknown field"),
+        "the {who}'s refusal must be the strict parse's unknown-field error:\n{stderr}"
+    );
+    assert!(
+        old_keys.iter().any(|key| stderr.contains(key)),
+        "the {who}'s refusal must name an old-schema key ({old_keys:?}):\n{stderr}"
+    );
 }

@@ -1,8 +1,8 @@
 //! The session's one pinned : every service of a control session draws
-//! on the same `[client.data].tunnels` connections, and the S1 observation
+//! on the same profile `tunnels` connections, and the S1 observation
 //! that makes the policy falsifiable.
 //!
-//! The pool is **pinned**: it establishes `[client.data].tunnels` (default 4)
+//! The pool is **pinned**: it establishes the profile's `tunnels` (default 4)
 //! at service start and keeps them for the session's lifetime. It never grows
 //! for load and never shrinks when idle; repairing a dead tunnel until the
 //! count is met again is the only establishment after service start, and
@@ -472,7 +472,7 @@ async fn a_burst_past_the_stream_cap_never_costs_a_tunnel() -> Result<()> {
 /// The elastic sequence this replaces (cold pool, synchronously grown by its
 /// first visitor, grown again past the load threshold, shrunk one tunnel after
 /// `idle_timeout`) has no meaning here: `default_count`, `count`, `max_tunnels`
-/// and `[client.data].idle_timeout` are all gone, and what is left is
+/// and `idle_timeout` are all gone, and what is left is
 /// establishment at service start plus repair.
 #[tokio::test]
 async fn a_pinned_pool_starts_at_its_count_and_stays_there() -> Result<()> {
@@ -1079,15 +1079,19 @@ fn write_stats_pair(
     std::fs::write(
         &server_cfg,
         format!(
-            "[server]\n\
-             default_token = \"pool_stats_token\"\n\
+            "config_version = 2\n\
+             \n\
+             [server]\n\
              allow_ports = [\"{exposed_port}\"]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
+             token = \"pool_stats_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{control}\"\n\
              \n\
              [server.noise]\n\
-             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
              private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n\
              {valve_block}"
         ),
@@ -1096,21 +1100,24 @@ fn write_stats_pair(
     std::fs::write(
         &client_cfg,
         format!(
-            "[client]\n\
-             default_token = \"pool_stats_token\"\n\
+            "config_version = 2\n\
              \n\
-             [client.control]\n\
-             default_addr = \"{control}\"\n\
-             \n\
-             [client.noise]\n\
+             [client.identities.host]\n\
              private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
              \n\
-             public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
-             \n\
-             [client.data]\n\
+             [client.servers.default]\n\
+             control_addr = \"{control}\"\n\
+             data_addr = \"{control}\"\n\
+             identity = \"host\"\n\
+             token = \"pool_stats_token\"\n\
              tunnels = {tunnels}\n\
              \n\
+             [client.servers.default.noise]\n\
+             data_enable = true\n\
+             public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
+             \n\
              [client.services.echo]\n\
+             server = \"default\"\n\
              local_addr = \"{STATS_BACKEND}\"\n\
              remote_bind_addr = \"127.0.0.1:{exposed_port}\"\n"
         ),
@@ -1122,7 +1129,7 @@ fn write_stats_pair(
 /// Run the compiled binary as a server+client pair over its own ports, force a
 /// visitor through it, and return everything the client printed.
 ///
-/// `tunnels` is the client's `[client.data].tunnels`; `valve` is the
+/// `tunnels` is the client profile's `tunnels`; `valve` is the
 /// server's `[server.data].max_tunnels` when the scenario wants the
 /// valve to bite. The pairing is what lets one runner measure both the healthy
 /// establishment and the refused one.
@@ -1333,33 +1340,38 @@ fn write_handover_fixture(control_port: u16, exposed_port: u16) -> (String, Stri
     std::fs::write(
         &fixture,
         format!(
-            "[client]\n\
-             default_token = \"default_token_if_not_specify\"\n\
+            "config_version = 2\n\
              \n\
-             [client.control]\n\
-             default_addr = \"{control}\"\n\
-             \n\
-             [client.noise]\n\
+             [client.identities.host]\n\
              private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
              \n\
-             public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
-             \n\
-             [client.data]\n\
+             [client.servers.default]\n\
+             control_addr = \"{control}\"\n\
+             data_addr = \"{control}\"\n\
+             identity = \"host\"\n\
+             token = \"test-token\"\n\
              tunnels = 2\n\
              \n\
+             [client.servers.default.noise]\n\
+             data_enable = true\n\
+             public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
+             \n\
              [client.services.idle]\n\
+             server = \"default\"\n\
              local_addr = \"{POOL_BACKEND_A}\"\n\
              remote_bind_addr = \"{exposed}\"\n\
              \n\
              [server]\n\
-             default_token = \"default_token_if_not_specify\"\n\
              allow_ports = [\"{exposed_port}\"]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
+             token = \"test-token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"{control}\"\n\
              \n\
              [server.noise]\n\
-             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
              private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n"
         ),
     )

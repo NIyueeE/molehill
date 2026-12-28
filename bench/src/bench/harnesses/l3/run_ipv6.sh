@@ -110,8 +110,9 @@ ip netns exec "$NS_SRV" sysctl -qw "net.ipv6.conf.$TUN_SRV.forwarding=1"
 ip netns exec "$NS_CLI" sysctl -qw "net.ipv6.conf.$TUN_CLI.forwarding=1"
 
 cat >"$LOG/server.toml" <<EOF
+config_version = 2
+
 [server]
-default_token = "bench"
 allow_ports = ["$PUBLIC_PORT"]
 
 [server.control]
@@ -120,12 +121,17 @@ bind_addr = "$SRV4:$CONTROL_PORT"
 [server.transparent]
 tun = "$TUN_SRV"
 
+[server.clients.bench]
+public_key = "$NOISE_CLIENT_PUBLIC"
+token = "bench"
+
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"
-public_key = "$NOISE_CLIENT_PUBLIC"
 EOF
 
 cat >"$LOG/client.toml" <<EOF
+config_version = 2
+
 [transparent]
 default_token = "bench"
 tun = "$TUN_CLI"

@@ -1,43 +1,57 @@
 # Fixture for `a_foreign_service_token_rejects_only_that_service`.
 #
-# A session authenticates with the token of the service that starts it, and
-# every service on it proves that credential again. `same` names the server's
-# token explicitly and is accepted; `foreign` names another one, so the client
-# dials a session of its own for it, which the server refuses at
-# authentication — the sibling's session carries on.
+# A session authenticates with the token of the profile that starts it.
+# `same` rides the profile naming the server's own token and is accepted;
+# `foreign` rides a profile naming another one, so the client dials a session
+# of its own for it, which the server refuses at authentication — the
+# sibling's session carries on.
 
-[client]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2375"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.services.same]
-local_addr = "127.0.0.1:8080"
-remote_bind_addr = "0.0.0.0:2376"
-# Same value as `[server].default_token`: accepted.
-token = "default_token_if_not_specify"  # security-scan:allow fixture token
+[client.servers.default]
+control_addr = "127.0.0.1:2375"
+data_addr = "127.0.0.1:2375"
+identity = "host"
+token = "wrong-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.servers.server-2]
+control_addr = "127.0.0.1:2375"
+data_addr = "127.0.0.1:2375"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.server-2.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.foreign]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2377"
-# Never the server's token: this service alone is refused.
-token = "not_the_server_token"  # security-scan:allow fixture token, deliberately wrong
+server = "default"
+
+[client.services.same]
+local_addr = "127.0.0.1:8080"
+remote_bind_addr = "0.0.0.0:2376"
+server = "server-2"
 
 [server]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
 allow_ports = ["2376-2377"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2375"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

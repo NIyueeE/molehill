@@ -84,8 +84,7 @@ pub async fn run_client(
 
 type Nonce = protocol::Digest;
 
-/// Data-plane knobs for one service, resolved from `[client.data]` with the
-/// service's own `tunnels` override.
+/// Data-plane knobs for one service, resolved from its server profile.
 #[derive(Clone, Debug, Default)]
 struct DataOpts {
     /// Whether the service multiplexes its data plane onto tunnels. Derived
@@ -94,13 +93,10 @@ struct DataOpts {
     /// tunnels, so the field does not exist without it.
     #[cfg(feature = "multiplex")]
     enabled: bool,
-    /// Endpoint the data plane dials: the service's own `remote_addr` when
-    /// set, else `[client.data].default_addr`, else the control
-    /// channel's
-    /// `remote_addr`.
+    /// Endpoint the data plane dials: the server profile's `data_addr`.
     addr: String,
-    /// The session's single pool width (`[client.data].tunnels`). Every
-    /// service of the session draws on this one pool.
+    /// The server profile's pool width. Every service of the session draws on
+    /// this one pool.
     #[cfg(feature = "multiplex")]
     tunnels: usize,
     /// Noise key config, `Some` iff the control transport is `noise`; mhd
@@ -324,29 +320,29 @@ impl ClientTransport {
     /// share a control connection exactly when both match. A service that
     /// only flips `data_enable` keeps the same pair and therefore the same
     /// session — the switch changes its data channels, never the control leg.
-    fn noise_keys(client: &ClientConfig, service: &ClientServiceConfig) -> NoiseConfig {
-        service.noise_keys_with(&client.noise.keys)
+    fn noise_keys(service: &ClientServiceConfig) -> NoiseConfig {
+        service.profile().noise.clone()
     }
 
     /// The control channel's stack: always Noise with the effective pair.
-    fn control_config(client: &ClientConfig, service: &ClientServiceConfig) -> TransportConfig {
+    fn control_config(service: &ClientServiceConfig) -> TransportConfig {
         TransportConfig {
             transport_type: TransportType::Noise,
-            noise: Some(Self::noise_keys(client, service)),
+            noise: Some(Self::noise_keys(service)),
         }
     }
 
     /// The data plane's stack: Noise with the same pair when the service's
     /// effective `data_enable` is true, plain otherwise.
-    fn data_config(client: &ClientConfig, service: &ClientServiceConfig) -> TransportConfig {
-        let enabled = service.data_enabled_with(client.noise.data_enable.unwrap_or(true));
+    fn data_config(service: &ClientServiceConfig) -> TransportConfig {
+        let enabled = service.data_enabled();
         TransportConfig {
             transport_type: if enabled {
                 TransportType::Noise
             } else {
                 TransportType::Plain
             },
-            noise: enabled.then(|| Self::noise_keys(client, service)),
+            noise: enabled.then(|| Self::noise_keys(service)),
         }
     }
 
@@ -385,22 +381,16 @@ impl ClientTransport {
 }
 
 impl DataOpts {
-    /// Resolve the data-plane knobs for one service: `[client.data]` is the
-    /// session's pool, and the data endpoint follows the service's own server:
-    /// its `remote_addr` override when set, else
-    /// `[client.data].default_addr` (or the client-wide control endpoint
-    /// when that is unset either).
-    fn for_service(c: &ClientConfig, s: &ClientServiceConfig) -> DataOpts {
+    /// Resolve the data-plane knobs for one service from its server profile.
+    fn for_service(s: &ClientServiceConfig) -> DataOpts {
         DataOpts {
             #[cfg(feature = "multiplex")]
             enabled: s.uses_pool(),
-            addr: s.data_endpoint(c).to_owned(),
+            addr: s.data_endpoint().to_owned(),
             #[cfg(feature = "multiplex")]
-            tunnels: s.effective_tunnels(c),
+            tunnels: s.effective_tunnels(),
             #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
-            noise: s
-                .data_enabled_with(c.noise.data_enable.unwrap_or(true))
-                .then(|| ClientTransport::noise_keys(c, s)),
+            noise: s.data_enabled().then(|| ClientTransport::noise_keys(s)),
         }
     }
 }
@@ -413,13 +403,12 @@ struct ServiceSlot {
     /// in `SessionCmd::Deregister`.
     id: ServiceId,
     service: ClientServiceConfig,
-    /// The service's credential: its own `token` when set, else
-    /// `[client].default_token`.
+    /// The service's credential, from its server profile.
     token: MaskedString,
     /// The wire stack this service's data plane dials with. The control
     /// connection's stack belongs to the session (see [`SessionKey`]).
     transport: Arc<ClientTransport>,
-    /// `[client.data]` knobs with the service's own overrides applied.
+    /// The resolved data-plane knobs for this service.
     data: DataOpts,
     /// Data channels opened before a visitor arrives. A UDP service's
     /// `udp_workers` (its worker set, default 2) are opened as soon as the
@@ -630,15 +619,13 @@ impl LaneDrainState {
 /// a different one would be refused with every service on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
-    /// `[client.control].default_addr`, or the service's own
-    /// `remote_addr`.
+    /// The server profile's control endpoint.
     addr: String,
-    /// The effective KK pair (the service's key overrides applied). The
-    /// control channel is always Noise, so the pair — not a transport type —
-    /// is what distinguishes one session from another.
+    /// The effective KK pair of the service's server profile. The control
+    /// channel is always Noise, so the pair — not a transport type — is what
+    /// distinguishes one session from another.
     noise: NoiseConfig,
-    /// The credential the session authenticates with: the service's own
-    /// `token`, else `[client].default_token`.
+    /// The credential of the service's server profile.
     token: MaskedString,
 }
 
@@ -718,20 +705,17 @@ impl Client {
             .services
             .values()
             .map(|service| {
-                let data_transport =
-                    if service.data_enabled_with(self.config.noise.data_enable.unwrap_or(true)) {
-                        "noise"
-                    } else {
-                        "plain"
-                    };
+                let data_transport = if service.data_enabled() {
+                    "noise"
+                } else {
+                    "plain"
+                };
                 crate::status::ConfiguredService {
                     name: service.name.clone(),
                     kind: crate::status::kind_name(service.service_type),
                     enabled: service.is_enabled(),
-                    profile: service
-                        .profile()
-                        .map_or_else(|| "default".to_owned(), |profile| profile.name.clone()),
-                    session: service.control_endpoint(&self.config).to_owned(),
+                    profile: service.profile().name.clone(),
+                    session: service.control_endpoint().to_owned(),
                     data_transport,
                     remote_addr: service.remote_bind_addr.clone(),
                     local_addr: service.local_addr.clone(),
@@ -835,11 +819,11 @@ impl Client {
     /// The endpoint, wire stack and credential one service dials: its own
     /// `remote_addr` and `token` when it declares them, else the client-wide
     /// control endpoint and token.
-    fn session_key(&self, cfg: &ClientServiceConfig) -> SessionKey {
+    fn session_key(cfg: &ClientServiceConfig) -> SessionKey {
         SessionKey {
-            addr: cfg.control_endpoint(&self.config).to_owned(),
-            noise: ClientTransport::noise_keys(&self.config, cfg),
-            token: cfg.effective_token(&self.config),
+            addr: cfg.control_endpoint().to_owned(),
+            noise: ClientTransport::noise_keys(cfg),
+            token: cfg.effective_token(),
         }
     }
 
@@ -854,18 +838,18 @@ impl Client {
             return Ok(());
         }
         let name = cfg.name.clone();
-        let key = self.session_key(&cfg);
+        let key = Self::session_key(&cfg);
         // Two stacks per service: the session's control channel always speaks
         // KK, while its data channels follow the service's effective
         // `data_enable`. They share the pair, never the type.
         let control_transport = Arc::new(ClientTransport::from_config(
-            &ClientTransport::control_config(&self.config, &cfg),
+            &ClientTransport::control_config(&cfg),
         )?);
         let transport = Arc::new(ClientTransport::from_config(
-            &ClientTransport::data_config(&self.config, &cfg),
+            &ClientTransport::data_config(&cfg),
         )?);
         let token = key.token.clone();
-        let data = DataOpts::for_service(&self.config, &cfg);
+        let data = DataOpts::for_service(&cfg);
         // The client opens its configured channels itself: a v4 registration
         // asks the server for none. A UDP service starts one worker — its
         // sharding targets are streams inside the pool, so the pool's width
@@ -888,9 +872,9 @@ impl Client {
         // startup that is the first service by name that dials the endpoint
         // (see [`startup_order`]); a service added by hot reload decides only
         // the session it creates.
-        let retry_backoff_max = cfg.effective_retry_backoff_max(&self.config);
-        let heartbeat_timeout = cfg.effective_heartbeat_timeout(&self.config);
-        let carrier_preference = cfg.effective_carrier(&self.config);
+        let retry_backoff_max = cfg.effective_retry_backoff_max();
+        let heartbeat_timeout = cfg.effective_heartbeat_timeout();
+        let carrier_preference = cfg.effective_carrier();
 
         // A transparent service's prerequisites are the operator's to satisfy
         // and this process's to verify: on Linux it must already own the
@@ -2744,8 +2728,8 @@ async fn establish_tunnel(
 /// All `tunnels` connections are dialed here, at service start, and kept for
 /// the service's lifetime; a tunnel that dies is replaced by the pool's repair
 /// tick, which is the only establishment after this point. The count is the
-/// operator's `[client.data].tunnels` (or the default, `4`): every service of
-/// the session draws on it, and no service raises it.
+/// server profile's `tunnels` (or the default, `4`): every service of the
+/// session draws on it, and no service raises it.
 ///
 /// The carrier is chosen at runtime, not written: mhd first (feature `mhd`),
 /// TCP when an mhd session cannot be established within the attempt's budget,
@@ -5332,8 +5316,8 @@ struct ActiveService {
     /// plane. `None` means one connection per channel.
     ///
     /// The pool is *owned* by the session (see `ClientSession::pools`), not by
-    /// this service: with `[client.data].shared_pool` several services hold the
-    /// same pool, so dropping one service must not tear the tunnels down.
+    /// this service: several services hold the same pool, so dropping one
+    /// service must not tear the tunnels down.
     #[cfg(feature = "multiplex")]
     tunnel: Option<Tunnels>,
     /// The pool's key in the session, so the service can be counted against it.
@@ -5429,18 +5413,17 @@ fn open_data_channel(
 /// [`SessionCmd`]s. A service never touches the socket: it hands over a
 /// [`ServiceSlot`] and is answered with service-tagged commands.
 struct ClientSession {
-    /// The endpoint this session dials (`[client.control].default_addr`,
-    /// or a service's own `remote_addr`) — the session's identity in logs.
+    /// The endpoint this session dials (its server profile's control
+    /// address) — the session's identity in logs.
     remote_addr: String,
     /// The wire stack the session dials with, shared with the data plane of
     /// every service that joined it.
     transport: Arc<ClientTransport>,
-    /// The session credential: the `token` of the service that started this
-    /// session, else `[client].default_token` — the session key's own token,
-    /// so every service on it proves the same one.
+    /// The session credential: the token of the server profile that started
+    /// this session, so every service on it proves the same one.
     token: MaskedString,
-    /// `[client.control].default_heartbeat_timeout`: an explicit constraint,
-    /// or `None` to derive the timeout from the server's declared cadence.
+    /// The profile's `heartbeat_timeout`: an explicit constraint, or `None` to
+    /// derive the timeout from the server's declared cadence.
     default_heartbeat_timeout: Option<u64>,
     /// The server profile's carrier preference for this session's data plane.
     #[cfg(any(feature = "multiplex", mh_l3_client))]
@@ -5901,8 +5884,8 @@ impl ClientSession {
             None => {
                 return Err(SessionFatal(format!(
                     "The server at {} closed the connection instead of answering the session \
-                     authentication. Check the server's log; the credential is \
-                     `[client].default_token`.",
+                     authentication. Check the server's log and the token of the service's \
+                     server profile.",
                     self.remote_addr
                 ))
                 .into());
@@ -5918,8 +5901,9 @@ impl ClientSession {
                 heartbeat_interval_secs,
             } => Ok((nonce, heartbeat_interval_secs)),
             Ack::AuthFailed => Err(SessionFatal(format!(
-                "Authentication failed: the server at {} rejected `[client].default_token`. \
-                 It must match the server's `[server].default_token`.",
+                "Authentication failed: the server at {} rejected the token of this service's \
+                 server profile. It must match the token of the server client identity that owns \
+                 the client's Noise public key.",
                 self.remote_addr
             ))
             .into()),
@@ -5928,8 +5912,7 @@ impl ClientSession {
     }
 
     /// The session's heartbeat timeout, from the cadence the server declared
-    /// and the client-wide `[client.control].default_heartbeat_timeout` (see
-    /// [`resolve_heartbeat_timeout`]).
+    /// and the profile's `heartbeat_timeout` (see [`resolve_heartbeat_timeout`]).
     fn heartbeat_timeout(&self, interval: u64) -> Result<Option<Duration>> {
         resolve_heartbeat_timeout(interval, self.default_heartbeat_timeout)
     }
@@ -5963,9 +5946,7 @@ impl ClientSession {
                 crate::status::ServiceSnapshot {
                     name: service.name.clone(),
                     kind: crate::status::kind_name(service.service_type),
-                    profile: service
-                        .profile()
-                        .map_or_else(|| "default".to_owned(), |profile| profile.name.clone()),
+                    profile: service.profile().name.clone(),
                     session: self.remote_addr.clone(),
                     data_transport: entry.slot.transport.kind(),
                     remote_addr: service.remote_bind_addr.clone(),

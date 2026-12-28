@@ -16,12 +16,15 @@ default and its allowed values.
 ## Worked examples
 
 Every block below parses with the current binary, enforced by the config
-test suite. The data-plane tables (`[client.data]`, `[server.data]`) require
-the `multiplex` feature, which is part of the default build. A process runs
-one mode (`[client]`, `[server]` or `[transparent]`); the data plane's shape
-follows the service type and its carrier is chosen at runtime, so neither is a
-per-service key
-([Configuration](./configuration.md#migrating-the-data-planes-shape-is-no-longer-a-key)).
+test suite. Every config carries `config_version = 2`; a forwarding client
+declares a named `[client.identities.<name>]` and `[client.servers.<name>]`
+profile and every service names its profile with `server = "<name>"`, and a
+server declares each authorized client as a `[server.clients.<name>]` entry.
+`[server.data]` requires the `multiplex` feature, which is part of the default
+build. A process runs one mode (`[client]`, `[server]` or `[transparent]`); the
+data plane's shape follows the service type and its carrier is chosen at
+runtime, so neither is a per-service key
+([Configuration](./configuration.md#choosing-your-configuration-decision-tree)).
 
 ### Minimal
 
@@ -29,26 +32,30 @@ A minimal client and server pair:
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
 # Master switch for dynamic registration: empty/missing = all registrations rejected
 allow_ports = ["5202"]
 
@@ -57,75 +64,92 @@ bind_addr = "0.0.0.0:2333"
 
 # Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Noise (encrypted transport)
 
 Generate a keypair with `molehill --genkey`, put the client's copy of the
-server's public key on the client and the server's private key on the
-server (see [Transport](./transport.md)). Generate the shared token with
-`molehill --gen-token` and use it as `default_token` on both sides:
+server's public key in the client's `[client.servers.<name>.noise]` and the
+server's private key in `[server.noise]` (see [Transport](./transport.md)), and
+put the client's public key in `[server.clients.<name>]`. Generate the shared
+token with `molehill --gen-token` and use it both as the profile's `token` and
+as that `[server.clients.<name>]` entry's `token`:
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
 # Master switch for dynamic registration: empty/missing = all registrations rejected
 allow_ports = ["5202"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
+# Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### UDP service
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
 protocol = "udp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
 # Master switch for dynamic registration: empty/missing = all registrations rejected
 allow_ports = ["5202"]
 
@@ -134,8 +158,11 @@ bind_addr = "0.0.0.0:2333"
 
 # Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Server and client in one file
@@ -145,23 +172,25 @@ molehill can determine the mode from the config when only one of
 
 ```toml
 # config.toml - run: molehill --server config.toml  /  molehill --client config.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 
 [server]
-default_token = "123"
 # Master switch for dynamic registration: empty/missing = all registrations rejected
 allow_ports = ["5202"]
 
@@ -170,26 +199,32 @@ bind_addr = "0.0.0.0:2333"
 
 # Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ### Connect through a proxy
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "127.0.0.1:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.foo1]
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
@@ -200,32 +235,37 @@ Forward a local iperf3 server over both TCP and UDP:
 
 ```toml
 # client.toml
-[client]
-default_token = "123"
+config_version = 2
 
-[client.control]
-default_addr = "localhost:2333"
-
-
-[client.noise]
+[client.identities.home]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
+
+[client.servers.edge]
+control_addr = "localhost:2333"
+token = "123" # security-scan:allow documentation placeholder
+identity = "home"
+
+[client.servers.edge.noise]
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
 
 [client.services.iperf3-udp]
 protocol = "udp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 
 [client.services.iperf3-tcp]
 protocol = "tcp"
+server = "edge"
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:5202"
 ```
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "123"
 # Master switch for dynamic registration: empty/missing = all registrations rejected
 allow_ports = ["5202"]
 
@@ -234,8 +274,11 @@ bind_addr = "0.0.0.0:2333"
 
 # Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.home]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "123" # security-scan:allow documentation placeholder
 ```
 
 ## Transparent services
@@ -306,8 +349,9 @@ Both recipes end with the same configuration:
 ```toml
 # server.toml - the last table is the switch: without it this server refuses
 # transparent registrations by policy, and never opens a TUN device at all.
+config_version = 2
+
 [server]
-default_token = "change-me"
 allow_ports = ["8443"]
 
 [server.control]
@@ -315,8 +359,11 @@ bind_addr = "0.0.0.0:2333"
 
 # Required: the control channel is always Noise
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -325,6 +372,8 @@ tun = "molehill0"
 ```toml
 # client.toml - the whole process is the L3 client: no forwarding services,
 # nothing to dial, one claim.
+config_version = 2
+
 [transparent]
 default_token = "change-me"
 tun = "molehill0"
@@ -530,16 +579,20 @@ forwarding. Use a fixed `tun = "utunN"` when the pf rule is static.
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
 allow_ports = ["8443"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "utun7"
@@ -547,6 +600,8 @@ tun = "utun7"
 
 ```toml
 # client.toml
+config_version = 2
+
 [transparent]
 default_token = "change-me"
 tun = "utun7"
@@ -598,16 +653,20 @@ client under WSL2 instead.
 
 ```toml
 # server.toml
+config_version = 2
+
 [server]
-default_token = "change-me"
 allow_ports = ["8443"]
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
 [server.noise]
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # security-scan:allow documentation example key
+
+[server.clients.web]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
+token = "change-me" # security-scan:allow documentation placeholder
 
 [server.transparent]
 tun = "molehill0"
@@ -906,7 +965,7 @@ are the limit.
 - The **server** must be reachable from the Internet: `server.control.bind_addr`, `server.data.bind_addr` (when set) and every registered `remote_bind_addr` need inbound access (open the ports in the firewall or port-forward them on the public server). Add the matching **UDP** port as well: the data plane tries mhd, so the mhd listener binds `server.data.bind_addr` — the control port by default — and TCP plus UDP coexist on that port number.
 - The **client** only needs outbound access to `server.control.bind_addr` (and the data endpoint when it differs; TCP, plus UDP for the mhd data plane); no inbound port is required behind the NAT.
 - Running in a container: the image runs as UID 1000 and cannot bind ports below 1024 — see [Container](#container) for the port and config-permission consequences.
-- `client.control.default_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
+- `[client.servers.<name>].control_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
 
 ## Security
 

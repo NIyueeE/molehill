@@ -99,7 +99,7 @@ pub const DEFAULT_MUX_RECEIVE_WINDOW: usize = 32 * 1024 * 1024;
 #[cfg(feature = "multiplex")]
 pub const DEFAULT_MUX_MAX_STREAMS: usize = 64;
 
-/// Upper bound for `[client.data].tunnels`.
+/// Upper bound for a server profile's `tunnels`.
 ///
 /// `tunnels` is how many carrier connections a pool establishes at service
 /// start and keeps for its lifetime, so it is validated (`>= 1`) and clamped,
@@ -107,7 +107,7 @@ pub const DEFAULT_MUX_MAX_STREAMS: usize = 64;
 #[cfg(feature = "multiplex")]
 pub const MAX_MUX_TUNNELS_CAP: u16 = 64;
 
-/// Default `[client.data].tunnels`.
+/// Default `[client.servers.<name>].tunnels`.
 ///
 /// Four is the number the pool carried as its elastic cap's default, and the
 /// measurements behind the sizing guidance are unchanged by the pool being
@@ -175,10 +175,9 @@ pub const MAX_TRANSPARENT_LANES: u16 = 1024;
 /// limit; `0` is unlimited).
 pub const DEFAULT_CLAIM_LANES: u16 = 2;
 
-// The pool no longer reaps idle tunnels (`[client.data].idle_timeout` and this
-// constant are gone with the elastic model): a pool's tunnels are established
-// at service start and kept, so that the capacity a deployment offers does not
-// depend on what it happened to be doing a minute ago.
+// A pool's tunnels are established at service start and kept: it has no idle
+// reaper, so the capacity a deployment offers does not depend on what it
+// happened to be doing a minute ago.
 
 /// The adaptive lifetime of one UDP peer mapping.
 ///

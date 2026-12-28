@@ -1292,7 +1292,7 @@ class Arm:
     * `l3` — the transparent client: whole IP packets over a TUN device.
 
     `binary` is the build under test; two arms differing only in it are the A/B
-    axis. `pool_cap` (the configured `[client.data].tunnels`) and
+    axis. `pool_cap` (the configured `[client.servers.<profile>].tunnels`) and
     `txqueuelen` are the two settings this model prices separately, because both
     are architectural choices rather than tuning: the pool's width separates the
     multiplexer's framing cost from its pool's — the pool is pinned at that
@@ -1306,13 +1306,14 @@ class Arm:
     stated length never reached the queue it was supposed to describe.
 
     `pool_cap` is the third such setting, and it means one thing per kind: for an
-    L4 arm it is the pool's `[client.data].tunnels`; for an L3 arm it is the
-    claim's carrier **lane budget** (`[transparent.data].tunnels`), which is one
-    connection per lane because a claim never multiplexes. `0` leaves the key
-    out of the generated config — the product's own default, four tunnels for a
-    forwarding pool and four lanes per claim for a claim — so an arm states the
-    width it measured instead of inheriting whatever the default is this week,
-    and an arm that wants the pre-0.11 shape writes `pool_cap = <claims>`.
+    L4 arm it is the pool's `[client.servers.<profile>].tunnels`; for an L3 arm
+    it is the claim's carrier **lane budget** (`[transparent.data].tunnels`),
+    which is one connection per lane because a claim never multiplexes. `0`
+    leaves the key out of the generated config — the product's own default, four
+    tunnels for a forwarding pool and four lanes per claim for a claim — so an
+    arm states the width it measured instead of inheriting whatever the default
+    is this week, and an arm that wants the pre-0.11 shape writes
+    `pool_cap = <claims>`.
 
     `lend` states whether the L3 client may move a lane between claims, and only
     an L3 arm may say so (a forwarding service has no lanes to move).
@@ -1338,7 +1339,7 @@ class Arm:
     lend: bool = True
     txqueuelen: int = 1000
     #: Whether an L4 arm's **data channels** are Noise-encrypted
-    #: (`[client.noise].data_enable`).
+    #: (`[client.servers.<profile>.noise].data_enable`).
     #:
     #: `True` is what every arm in this catalog has always written, so it stays
     #: the default and no published number changes meaning. It is *not* what a
@@ -1473,8 +1474,9 @@ ARM_CATALOG: dict = {
     # encryption's cost and of the opening shape that goes with it — see
     # `Arm.noise_data` and `HANDOFF-archive.md` §4.157.
     "l4-plain": Arm("l4-plain", "l4", noise_data=False),
-    # `pool_cap` writes `[client.data].tunnels`, so these arms are the pool
-    # *pinned* at 2 / 8 connections — the arm's width, not a cap it may grow to.
+    # `pool_cap` writes `[client.servers.<profile>].tunnels`, so these arms are
+    # the pool *pinned* at 2 / 8 connections — the arm's width, not a cap it may
+    # grow to.
     # There is no `l4-mux1` arm: one stream on a multiplexed session is
     # measured with `l4-mux2` in a single-flow scenario — the same shape, one
     # stream on one session, over a two-tunnel pool.

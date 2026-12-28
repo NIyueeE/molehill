@@ -131,18 +131,29 @@ def write_configs(dirpath: Path, workers: int) -> tuple[Path, Path, int, int]:
     server = dirpath / "server.toml"
     client = dirpath / "client.toml"
     server.write_text(
+        "config_version = 2\n\n"
         "[server]\n"
-        'default_token = "udp-stress"\n'
         f'allow_ports = ["{exposed}"]\n\n'
         "[server.control]\n"
-        f'bind_addr = "127.0.0.1:{control}"\n'
+        f'bind_addr = "127.0.0.1:{control}"\n\n'
+        "[server.clients.bench]\n"
+        'public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="\n'
+        'token = "udp-stress"\n\n'
+        "[server.noise]\n"
+        'private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="\n'
     )
     client.write_text(
-        "[client]\n"
-        'default_token = "udp-stress"\n\n'
-        "[client.control]\n"
-        f'default_addr = "127.0.0.1:{control}"\n\n'
+        "config_version = 2\n\n"
+        "[client.identities.bench]\n"
+        'private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="\n\n'
+        "[client.servers.bench]\n"
+        f'control_addr = "127.0.0.1:{control}"\n'
+        'token = "udp-stress"\n'
+        'identity = "bench"\n\n'
+        "[client.servers.bench.noise]\n"
+        'public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="\n\n'
         "[client.services.echo]\n"
+        'server = "bench"\n'
         'protocol = "udp"\n'
         f'local_addr = "127.0.0.1:{backend}"\n'
         f'remote_bind_addr = "127.0.0.1:{exposed}"\n'

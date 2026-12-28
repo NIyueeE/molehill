@@ -1,45 +1,49 @@
 # requires: multiplex
+config_version = 2
 
-[client]
-default_token = "default_token_if_not_specify" # Necessary. Must match `[server].default_token`
-
-[client.control]
-default_addr = "example.com:2333" # Necessary. The address of the server
-default_heartbeat_timeout = 40 # Optional. Must be greater than `server.control.heartbeat_interval`. Default: 40 seconds
-retry_backoff_max = 1 # Optional. Cap of the reconnect backoff; unset = adaptive
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
-data_enable = true
 
-[client.data]
-tunnels = 6 # Optional. Tunnels the pool establishes at service start and keeps. Default: 4, raised to the UDP-derived floor of the services that share the pool. A transparent client writes the same key as its lane budget
+[client.servers.default]
+control_addr = "example.com:2333"
+data_addr = "example.com:2333"
+heartbeat_timeout = 40
+identity = "host"
+retry_backoff_max = 1
+token = "test-token"
+tunnels = 6
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.service1]
-protocol = "tcp" # Optional. Possible values: ["tcp", "udp"]. Default: "tcp"
-local_addr = "127.0.0.1:1081" # Necessary. The address of the local service that needs to be forwarded
-remote_bind_addr = "0.0.0.0:8081" # Necessary. The public address this service is exposed at on the server
-retry_backoff_max = 1 # Optional. Override the client-wide cap per service
+local_addr = "127.0.0.1:1081"
+protocol = "tcp"
+remote_bind_addr = "0.0.0.0:8081"
+server = "default"
 
 [client.services.service2]
-protocol = "udp"
 local_addr = "127.0.0.1:1082"
+max_udp_workers = 2
+protocol = "udp"
 remote_bind_addr = "0.0.0.0:8082"
-max_udp_workers = 2 # Optional. Data channels in this UDP service's worker set (UDP services only). Default: 2
-udp_buffer_size = 2048 # Optional. Receive buffer size for datagrams in bytes. Default: 2048, max 65535
+server = "default"
+udp_buffer_size = 2048
 
 [server]
-default_token = "default_token_if_not_specify" # Necessary. Must match `[client].default_token`
-allow_ports = ["6000-6999", "8080-8090"] # Necessary to enable dynamic registration. Empty or missing = all registrations rejected. Privileged ports (<1024) must be listed explicitly
+allow_ports = ["6000-6999", "8080-8090"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
-bind_addr = "0.0.0.0:2333" # Necessary. The address that the server listens for clients.
-heartbeat_interval = 30 # Optional. Default: 30 seconds
+bind_addr = "0.0.0.0:2333"
+heartbeat_interval = 30
 
 [server.data]
-max_tunnels = 16 # Optional. Upper bound on the multiplexed data tunnels one client may hold (0 = unlimited). Default: 0
+max_tunnels = 16
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

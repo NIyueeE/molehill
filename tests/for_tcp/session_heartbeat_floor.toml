@@ -1,32 +1,39 @@
 # Fixture for `a_timeout_below_the_heartbeat_floor_is_refused_once`.
 #
 # The server declares a 30 s cadence, so the client's derived floor is
-# `2 × 30 + 5 = 65` s. The configured 20 s cannot survive it — a healthy
-# server would look dead every 20 s — so the session refuses to run at all:
-# one authenticated connection, a terminal error naming both numbers, and no
-# exposed port.
+# `2 × 30 + 5 = 65` s. The profile's configured 20 s cannot survive it — a
+# healthy server would look dead every 20 s — so the session refuses to run
+# at all: one authenticated connection, a terminal error naming both numbers,
+# and no exposed port.
 
-[client]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2378"
-default_heartbeat_timeout = 20
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2378"
+data_addr = "127.0.0.1:2378"
+heartbeat_timeout = 20
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2379"
+server = "default"
 
 [server]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
 allow_ports = ["2379"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2378"
@@ -34,4 +41,3 @@ heartbeat_interval = 30
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

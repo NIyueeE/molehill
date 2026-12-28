@@ -1,39 +1,56 @@
-# Per-service transport, plain service first: the client's data default is
-# Noise, and the lexicographically first service (`alpha`) turns its data
-# channels plain. The second service (`zeta`) keeps the Noise default, so the
-# plain service establishes its tunnel pool before the Noise service asks for
-# one — the startup order that used to leak plain data channels into a service
-# that asked for Noise.
+# Per-service transport, plain service first: the lexicographically first
+# service (`alpha`) rides the `plain` profile and the second (`zeta`) the
+# Noise `default` profile, so the plain service establishes its tunnel pool
+# before the Noise service asks for one — the startup order that used to leak
+# plain data channels into a service that asked for Noise.
 
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2355"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.noise]
+[client.servers.default]
+control_addr = "127.0.0.1:2355"
+data_addr = "127.0.0.1:2355"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+[client.servers.plain]
+control_addr = "127.0.0.1:2355"
+data_addr = "127.0.0.1:2355"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.plain.noise]
+data_enable = false
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.alpha]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2356"
+server = "plain"
 
-[client.services.alpha.noise]
-data_enable = false
 
 [client.services.zeta]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2357"
+server = "default"
 
 [server]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 allow_ports = ["2356-2357"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2355"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

@@ -1,24 +1,25 @@
-# expect: `[client.data].tunnels` must be at least 1
+# expect: `[client.servers.default].tunnels` must be at least 1
 # requires: multiplex
 
 # The count is what the pool establishes at service start, so `0` would mean
 # "a pool that may never hold a tunnel". It is refused with the carrier's name
 # rather than clamped, so a typo is visible.
 
-[client]
-default_token = "t"
+config_version = 2
 
-[client.control]
-default_addr = "example.com:2333"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.data]
+[client.servers.default]
+control_addr = "example.com:2333"
+identity = "host"
+token = "t"
 tunnels = 0
+
+[client.servers.default.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
 remote_bind_addr = "0.0.0.0:6080"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+server = "default"

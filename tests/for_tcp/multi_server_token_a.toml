@@ -1,36 +1,54 @@
 # Two-token multi-server fixture, client + server A side: server A shares the
-# client's `default_token`, and the pingpong service dials server B
-# (multi_server_token_b.toml) with its own `token` — the only credential that
-# server knows. The session the service starts has to authenticate with it.
+# `default` profile's token, and the pingpong service dials server B
+# (multi_server_token_b.toml) through a profile carrying its own `token` —
+# the only credential that server knows.
 
-[client]
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token, same value as the sibling fixtures
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2390"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.noise]
+[client.servers.default]
+control_addr = "127.0.0.1:2390"
+data_addr = "127.0.0.1:2390"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
 public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+[client.servers.server-2]
+control_addr = "127.0.0.1:2391"
+data_addr = "127.0.0.1:2391"
+identity = "host"
+token = "server-b-token"
+tunnels = 4
+
+[client.servers.server-2.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.echo]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2392"
+server = "default"
 
 [client.services.pingpong]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2393"
-remote_addr = "127.0.0.1:2391"
-token = "server_b_own_token"  # security-scan:allow fixture token, server B's own and not the client's
+server = "server-2"
 
 [server]
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token, same value as the sibling fixtures
 allow_ports = ["2392-2393"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "0.0.0.0:2390"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

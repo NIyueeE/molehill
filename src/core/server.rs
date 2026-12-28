@@ -75,9 +75,9 @@ fn report_auth_failure() {
     AUTH_FAILURES.report(
         || {
             warn!(
-                "Rejected a control channel with a wrong token: the client's \
-                 `default_token` must match `[server].default_token`. Further \
-                 rejections are logged at debug level."
+                "Rejected a control channel: the token did not match the \
+                 authorized client for that Noise key. Further rejections are \
+                 logged at debug level."
             );
         },
         || debug!("Rejected a control channel with a wrong token"),
@@ -551,7 +551,7 @@ struct ServerShared {
 /// One client identity authorized to control this server.
 #[derive(Debug)]
 struct AuthorizedClient {
-    /// The operator's name for this client (`default` for the legacy pair).
+    /// The operator's name for this client.
     name: String,
     #[cfg(feature = "noise")]
     public_key: String,
@@ -563,15 +563,6 @@ struct AuthorizedClient {
 
 fn authorized_clients(config: &ServerConfig) -> Vec<AuthorizedClient> {
     let mut clients = Vec::new();
-    if !config.noise.public_key.is_empty() {
-        clients.push(AuthorizedClient {
-            name: "default".to_owned(),
-            #[cfg(feature = "noise")]
-            public_key: config.noise.public_key.clone(),
-            tokens: vec![config.default_token.clone()],
-            allow_ports: config.allow_ports.clone(),
-        });
-    }
     let mut names: Vec<&String> = config.clients.keys().collect();
     names.sort();
     for name in names {
@@ -691,10 +682,8 @@ impl Server {
             .map(Arc::new)
             .collect();
         #[cfg(feature = "noise")]
-        let noise_keys = if clients.is_empty() {
-            None
-        } else {
-            let keys = clients
+        let noise_keys = Some(
+            clients
                 .iter()
                 .map(|client| {
                     NoiseKeys::from_config(&crate::config::NoiseConfig {
@@ -702,9 +691,8 @@ impl Server {
                         private_key: config.noise.private_key.clone(),
                     })
                 })
-                .collect::<Result<Vec<_>>>()?;
-            Some(keys)
-        };
+                .collect::<Result<Vec<_>>>()?,
+        );
         let max_tunnels = config.max_tunnels();
         let shared = Arc::new(ServerShared {
             tcp,
@@ -2004,7 +1992,7 @@ fn report_lane_refusal(held: usize, cap: usize) {
 ///
 /// The tunnel belongs to the session as a whole: each stream's 4-byte prologue
 /// names its service, so one tunnel may carry streams of **several** services —
-/// which is exactly what a shared pool (`[client.data].shared_pool`) produces,
+/// which is exactly what services sharing one session pool produce,
 /// and what a per-service pool produces only by accident.
 #[cfg(feature = "multiplex")]
 struct TunnelOwner {
@@ -2400,7 +2388,7 @@ fn spawn_tunnel_health_reporter(
 /// must be dropped: an unreadable prologue, or a service that is not registered
 /// on the session. Neither may take the tunnel or the session down.
 ///
-/// Several services may share one tunnel: with `[client.data].shared_pool` the
+/// Several services may share one tunnel: when they share a session pool the
 /// client places a session's streams on one pool, so a tunnel carries whichever
 /// service each stream's prologue names. The routing is per *stream*, not per
 /// tunnel, and has been since the prologue landed.
@@ -6550,7 +6538,7 @@ mod tests {
         );
 
         // A *sibling* service is routable on the same session, which is what a
-        // shared pool (`[client.data].shared_pool`) needs: one tunnel carries
+        // shared pool needs: one tunnel carries
         // streams of several services, each routed by its own prologue.
         let (mut tx, mut rx) = tokio::io::duplex(64);
         write_prologue(&mut tx, 2).await;

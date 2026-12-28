@@ -478,8 +478,9 @@ write_configs() {
         ALLOW_PORTS="\"$PUBLIC_PORT\""
     fi
     cat >"$LOG/server.toml" <<TOML
+config_version = 2
+
 [server]
-default_token = "bench"
 allow_ports = [$ALLOW_PORTS]
 
 [server.control]
@@ -488,9 +489,12 @@ bind_addr = "$SRV_VIS_IP:$CONTROL_PORT"
 [server.transparent]
 tun = "$TUN_SRV"
 
+[server.clients.bench]
+public_key = "$NOISE_CLIENT_PUBLIC"
+token = "bench"
+
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"
-public_key = "$NOISE_CLIENT_PUBLIC"
 TOML
     # The operator's valve is a server-side policy, so it goes in the server's
     # own table — and it counts a claim's lanes, which is what a run with
@@ -500,6 +504,8 @@ TOML
     fi
 
     cat >"$LOG/client.toml" <<TOML
+config_version = 2
+
 [transparent]
 default_token = "bench"
 tun = "$TUN_CLI"
@@ -555,16 +561,20 @@ TOML
 # refuse the registration *by policy* — and before it looks at a device.
 write_no_l3_config() {
     cat >"$LOG/server-no-l3.toml" <<TOML
+config_version = 2
+
 [server]
-default_token = "bench"
 allow_ports = ["$PUBLIC_PORT"]
 
 [server.control]
 bind_addr = "$SRV_VIS_IP:$CONTROL_PORT"
 
+[server.clients.bench]
+public_key = "$NOISE_CLIENT_PUBLIC"
+token = "bench"
+
 [server.noise]
 private_key = "$NOISE_SERVER_PRIVATE"
-public_key = "$NOISE_CLIENT_PUBLIC"
 TOML
 }
 

@@ -1,38 +1,45 @@
 # Fixture for `a_rejected_service_leaves_its_session_and_siblings_running`.
 #
-# One client, one server, one v4 control session carrying two services:
+# One client, one server, one control session carrying two services:
 # `outside` asks for a port the server's `allow_ports` does not cover, `inside`
 # for one it does. The refusal is the server's per-service ack, so `inside`
 # must forward while the session (and the client) carry on.
 
-[client]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2372"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2372"
+data_addr = "127.0.0.1:2372"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.inside]
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:2373"
+server = "default"
 
 [client.services.outside]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2374"
+server = "default"
 
 [server]
-# the token is shared with every other fixture and is not a credential
-default_token = "default_token_if_not_specify"  # security-scan:allow fixture token
 allow_ports = ["2373"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2372"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

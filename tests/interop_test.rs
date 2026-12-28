@@ -56,15 +56,14 @@
 //! The configs are written in each side's own schema, because a release may
 //! move a table between two tags and a released-side config written with the
 //! other side's key fails to start — which the test would then report as an
-//! interop failure instead of the config error it is. v0.11.2 moved the wire
-//! tables (`[server.transport]` to `[server.noise]`, and the L3 client's), and
-//! this build inherits them, so the *server* table these cases write is one
-//! string; **1.0.0 renamed the client's control endpoint** from
-//! `[client.control].default_remote_addr` to `default_addr`, so the client
-//! config is written per side and the two differ in exactly that key. Collapsing
-//! it back into one string is what made the matrix fail to start the released
-//! binary at all, which reads as an interop failure rather than the config
-//! error it is.
+//! interop failure instead of the config error it is. This build requires
+//! `config_version = 2`: the server needs `[server.clients.<name>]` and the
+//! client needs a host identity and a server profile. The previous release
+//! still reads the version-1 schema, so both the server and client configs
+//! are written per side (`server_config` / `client_config` take `old`).
+//! Collapsing the two into one string is what would make the matrix fail to
+//! start the released binary, which reads as an interop failure rather than
+//! the config error it is.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -194,58 +193,95 @@ fn spawn_echo_backend(port: u16) {
     });
 }
 
-/// The server's config, in the schema both binaries read.
+/// The server's config, written for the side that reads it.
 ///
-/// One string, not two: v0.11.2 moved the wire tables to the flat
-/// `[server.noise]` and this build inherited them, so the released side and
-/// this side read the same file. That has been true exactly once before — the
-/// 0.11.2 matrix needed `[server.transport.noise]` with `local_private_key`,
-/// `remote_public_key` and a `pattern` for the released side, and a config
-/// error read as an interop failure. A release that moves a table again
-/// reintroduces the split here, and the split is the signal that it has.
-fn server_config(control: u16, exposed: u16) -> String {
-    format!(
-        "[server]\n\
-         default_token = \"{TOKEN}\"\n\
-         allow_ports = [\"{exposed}\"]\n\
-         \n\
-         [server.control]\n\
-         bind_addr = \"127.0.0.1:{control}\"\n\
-         \n\
-         [server.noise]\n\
-         private_key = \"{NOISE_SERVER_PRIVATE}\"\n\
-         public_key = \"{NOISE_CLIENT_PUBLIC}\"\n"
-    )
+/// `old` selects the released schema: the previous release (v1.0.0) writes a
+/// version-1 `[server]` with `default_token` and the peer's `public_key`
+/// inside `[server.noise]`; this build requires `config_version = 2` and
+/// `[server.clients.<name>]`. A release that moves a table rewrites this
+/// function, and a config error that reads as an interop failure is the
+/// signal that it did.
+fn server_config(control: u16, exposed: u16, old: bool) -> String {
+    if old {
+        format!(
+            "[server]\n\
+             default_token = \"{TOKEN}\"\n\
+             allow_ports = [\"{exposed}\"]\n\
+             \n\
+             [server.control]\n\
+             bind_addr = \"127.0.0.1:{control}\"\n\
+             \n\
+             [server.noise]\n\
+             private_key = \"{NOISE_SERVER_PRIVATE}\"\n\
+             public_key = \"{NOISE_CLIENT_PUBLIC}\"\n"
+        )
+    } else {
+        format!(
+            "config_version = 2\n\
+             \n\
+             [server]\n\
+             allow_ports = [\"{exposed}\"]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"{NOISE_CLIENT_PUBLIC}\"\n\
+             token = \"{TOKEN}\"\n\
+             \n\
+             [server.control]\n\
+             bind_addr = \"127.0.0.1:{control}\"\n\
+             \n\
+             [server.noise]\n\
+             private_key = \"{NOISE_SERVER_PRIVATE}\"\n"
+        )
+    }
 }
 
 /// The client's config, written for the side that reads it.
 ///
-/// `old` selects the released schema: v0.11.2's client names its control
-/// endpoint `[client.control].default_remote_addr`, and 1.0.0 renamed it to
-/// `default_addr` (the old key is refused with a message that names the new
-/// one, see `docs/configuration.md`). Everything else in this string is shared.
+/// `old` selects the released schema: v1.0.0's client is `[client]` with
+/// `default_token`, `[client.control].default_addr` and `[client.noise]`; this
+/// build requires `config_version = 2`, a host identity and a server profile,
+/// and the service names that profile.
 fn client_config(control: u16, exposed: u16, backend: u16, old: bool) -> String {
-    let control_key = if old {
-        "default_remote_addr"
+    if old {
+        format!(
+            "[client]\n\
+             default_token = \"{TOKEN}\"\n\
+             \n\
+             [client.control]\n\
+             default_addr = \"127.0.0.1:{control}\"\n\
+             \n\
+             [client.noise]\n\
+             public_key = \"{NOISE_SERVER_PUBLIC}\"\n\
+             private_key = \"{NOISE_CLIENT_PRIVATE}\"\n\
+             data_enable = true\n\
+             \n\
+             [client.services.echo]\n\
+             local_addr = \"127.0.0.1:{backend}\"\n\
+             remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
+        )
     } else {
-        "default_addr"
-    };
-    format!(
-        "[client]\n\
-         default_token = \"{TOKEN}\"\n\
-         \n\
-         [client.control]\n\
-         {control_key} = \"127.0.0.1:{control}\"\n\
-         \n\
-         [client.noise]\n\
-         public_key = \"{NOISE_SERVER_PUBLIC}\"\n\
-         private_key = \"{NOISE_CLIENT_PRIVATE}\"\n\
-         data_enable = true\n\
-         \n\
-         [client.services.echo]\n\
-         local_addr = \"127.0.0.1:{backend}\"\n\
-         remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
-    )
+        format!(
+            "config_version = 2\n\
+             \n\
+             [client.identities.host]\n\
+             private_key = \"{NOISE_CLIENT_PRIVATE}\"\n\
+             \n\
+             [client.servers.default]\n\
+             control_addr = \"127.0.0.1:{control}\"\n\
+             data_addr = \"127.0.0.1:{control}\"\n\
+             identity = \"host\"\n\
+             token = \"{TOKEN}\"\n\
+             \n\
+             [client.servers.default.noise]\n\
+             data_enable = true\n\
+             public_key = \"{NOISE_SERVER_PUBLIC}\"\n\
+             \n\
+             [client.services.echo]\n\
+             server = \"default\"\n\
+             local_addr = \"127.0.0.1:{backend}\"\n\
+             remote_bind_addr = \"127.0.0.1:{exposed}\"\n"
+        )
+    }
 }
 
 /// One launched process, with its output on disk: a pipe nobody drains (or
@@ -459,7 +495,10 @@ fn old_server_refuses_new_client_and_says_so() {
     let backend = free_port();
     spawn_echo_backend(backend);
 
-    let server_cfg = case.write("server-old.toml", &server_config(control, case.exposed));
+    let server_cfg = case.write(
+        "server-old.toml",
+        &server_config(control, case.exposed, true),
+    );
     let old_client_cfg = case.write(
         "client-old.toml",
         &client_config(control, case.exposed, backend, true),
@@ -529,7 +568,10 @@ fn new_server_refuses_old_client_and_keeps_serving() {
     let backend = free_port();
     spawn_echo_backend(backend);
 
-    let server_cfg = case.write("server-new.toml", &server_config(control, case.exposed));
+    let server_cfg = case.write(
+        "server-new.toml",
+        &server_config(control, case.exposed, false),
+    );
     let client_cfg = case.write(
         "client-new.toml",
         &client_config(control, case.exposed, backend, false),
@@ -628,7 +670,10 @@ fn old_server_rejects_unknown_dialect_and_survives() {
     let backend = free_port();
     spawn_echo_backend(backend);
 
-    let server_cfg = case.write("server-old.toml", &server_config(control, case.exposed));
+    let server_cfg = case.write(
+        "server-old.toml",
+        &server_config(control, case.exposed, true),
+    );
     let client_cfg = case.write(
         "client-old.toml",
         &client_config(control, case.exposed, backend, true),

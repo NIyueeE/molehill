@@ -81,8 +81,8 @@ const STRIPED_EXPOSED: u16 = 2366;
 #[cfg(feature = "multiplex")]
 const STRIPE_SERVICE: u32 = 1;
 
-const DEFAULT_TOKEN: &str = "session_test_default_token";
-const WRONG_TOKEN: &str = "not_the_server_token";
+const DEFAULT_TOKEN: &str = "session-token";
+const WRONG_TOKEN: &str = "wrong-token";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -329,8 +329,8 @@ async fn open_session() -> Result<(NoiseStream<TcpStream>, Digest)> {
 struct Session {
     conn: NoiseStream<TcpStream>,
     nonce: Digest,
-    /// The session credential (`digest(default_token ‖ nonce)`), which the
-    /// server also accepts as each service's credential — it owns no
+    /// The session credential (`digest(token ‖ nonce)`), which the client
+    /// also sends with each service's registration — the server owns no
     /// per-service token table.
     key: Digest,
 }

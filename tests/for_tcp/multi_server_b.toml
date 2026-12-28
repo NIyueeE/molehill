@@ -1,14 +1,18 @@
 # Multi-server fixture, server B side: binds its own control listener. The
-# client's pingpong service points here with its per-service `remote_addr`;
-# server A and the client block live in multi_server_a.toml.
+# client's pingpong service points here through the `server-2` profile; server
+# A and the client block live in multi_server_a.toml.
+
+config_version = 2
 
 [server]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 allow_ports = ["2334-2337"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "0.0.0.0:2347"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

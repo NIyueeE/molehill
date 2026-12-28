@@ -251,6 +251,7 @@ fn calculate_instance_config_events<T: InstanceConfig>(
 mod test {
     use super::*;
     use crate::config::ServerConfig;
+    use crate::config::parsing::ServerControlConfig;
 
     #[test]
     fn test_calculate_events() {
@@ -290,17 +291,20 @@ mod test {
     /// running server on the old configuration with nothing in the log.
     #[test]
     fn a_server_block_edit_restarts_the_instance() {
-        let with_token = |token: &str| Config {
+        let with_token = |addr: &str| Config {
             config_version: None,
             server: Some(ServerConfig {
-                default_token: token.into(),
+                control: ServerControlConfig {
+                    bind_addr: addr.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             client: None,
             transparent: None,
         };
-        let old = with_token("old-token");
-        let new = with_token("new-token");
+        let old = with_token("127.0.0.1:2333");
+        let new = with_token("127.0.0.1:2334");
         assert_eq!(
             calculate_events(&old, &new),
             Some(vec![ConfigChange::General(Box::new(new.clone()))]),

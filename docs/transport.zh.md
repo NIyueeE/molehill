@@ -5,8 +5,8 @@
 公钥,服务端也知道客户端的——所以中间人无法冒充任何一端,配置里也没有可选的
 匿名套件。会话的每一条记录——控制流量与 TCP 通道的数据都一样——随后用
 **AES-256-GCM** 封装,密钥由该握手派生;握手负责认证,它自己的密码只在每次
-会话跑一次。本页讲密钥、唯一的数据加密开关,以及按服务和 L3 的覆盖。已移除的表
-见[配置](configuration.zh.md#迁移到-0112每条会话一个池)。
+会话跑一次。本页讲密钥、唯一的数据加密开关,以及按 profile 和 L3 的覆盖。v1.0 到
+v1.1 的配置迁移见[配置](configuration.zh.md#从-v10-迁移到-v11)。
 
 ## Noise 协议
 
@@ -33,17 +33,21 @@ GQYTKSbWLBUSZiGfdWPSgek9yoOuaiwGD/GIX8Z1kkE=
 # 服务端
 [server.noise]
 private_key = "服务端的私钥"
+
+[server.clients.laptop]
 public_key = "客户端的公钥"
 
 # 客户端
-[client.noise]
+[client.identities.host]
 private_key = "客户端的私钥"
+
+[client.servers.edge.noise]
 public_key = "服务端的公钥"
-data_enable = true
 ```
 
-两个块里的两把密钥都必填,且都必须解码为 32 字节,否则守护进程拒绝启动并点
-名该块与该键。同一对密钥也用于数据面,所以通常每台主机一对密钥。
+两把密钥都必填,且都必须解码为 32 字节,否则守护进程拒绝启动并点名该块与该键。
+客户端把私钥放在 `[client.identities.<name>]`,把服务端公钥放在服务端 profile 的
+`[client.servers.<name>.noise]`。同一对密钥也用于数据面,所以通常每台主机一对密钥。
 
 ### 固定握手
 
@@ -57,7 +61,7 @@ BLAKE2s;仍写这些键的配置会被拒绝,并给出替代写法(或说明没�
 控制通道始终用客户端密钥对加密。它发布数据通道认证所用的会话 nonce,明文
 控制段等于把该凭证交给路径上的所有人;服务端会在连接到达时拒绝明文控制通道。
 
-**数据通道**由 `data_enable` 决定:
+**数据通道**由服务端 profile 上的 `data_enable` 决定:
 
 - `true`(客户端默认)保护每一条数据通道。TCP 隧道与直连通道包进同一个
   KK 记录流;mhd 上的流用它所属车道那次握手派生的密钥密封,而那次握手只由该车道的
@@ -67,38 +71,41 @@ BLAKE2s;仍写这些键的配置会被拒绝,并给出替代写法(或说明没�
   这一跳不再为第二次加密花 CPU。控制通道无论如何都是加密的。
 
 ```toml
-[client.noise]
-private_key = "客户端的私钥"
+[client.servers.edge.noise]
 public_key = "服务端的公钥"
-data_enable = false # 数据通道走明文;控制通道仍为 KK
+data_enable = false # 该 profile 的数据通道走明文;控制通道仍为 KK
 ```
 
 服务端不需要开关:它在同一个监听器上接受选择 `data_enable = false` 的客户端的
 明文数据通道,以及其他客户端的 Noise 数据通道。
 
-### 按服务覆盖
+### 按 profile 覆盖
 
-转发服务可以覆盖密钥对(用另一套密钥连另一台服务器)和数据开关。未设置的字段
-继承 `[client.noise]`:
+服务端 profile 拥有自己的数据加密开关与服务端公钥。服务没有自己的 Noise 表:
+它用 `server = "<名称>"` 指名一个 profile,密钥对与 `data_enable` 都来自那个
+profile。要让某个服务用另一套密钥或开关,就给它另一个 profile:
 
 ```toml
-[client.services.ssh]              # 继承客户端密钥对与 data_enable
+[client.servers.flat]
+control_addr = "example.com:2333"
+token = "change-me"
+identity = "host"
+[client.servers.flat.noise]
+public_key = "example.com 的公钥"
+data_enable = false # 该 profile 的数据通道走明文
 
-[client.services.bulk]
-[client.services.bulk.noise]
-data_enable = false                # 这个服务的数据通道走明文
-
-[client.services.region-b]
-remote_addr = "region-b.example.com:2333"
-[client.services.region-b.noise]
-private_key = "这个客户端的另一把私钥"
+[client.servers.region-b]
+control_addr = "region-b.example.com:2333"
+token = "change-me"
+identity = "region-b-host"
+[client.servers.region-b.noise]
 public_key = "region-b 的公钥"
 ```
 
-密钥对是会话的身份:端点相同、密钥对相同的服务共用一条控制连接,不同的密钥对
-得到自己的会话。单靠 `data_enable` 永远不会拆分会话,但会拆分数据面:同一会话中
-要求不同数据加密方式的服务各自拥有隧道池,所以无论哪个服务先启动,它的
-`data_enable` 都会生效。
+密钥对是会话的身份:指名同一主机身份与同一服务端的 profile 上的服务共用一条
+控制连接,不同的密钥对得到自己的会话。单靠 `data_enable` 永远不会拆分会话,但会
+拆分数据面:同一会话中要求不同数据加密方式的服务各自拥有隧道池,所以无论哪个
+服务先启动,profile 的 `data_enable` 都会生效。
 
 ### 透明(L3)客户端
 
@@ -124,13 +131,10 @@ claim 也可以覆盖密钥对去连第二台服务器;未设置的字段继承
 
 ### 迁移
 
-旧的 `[client.transport]`、`[server.transport]` 与
-`[transparent.transport]` 表分别移到 `[client.noise]`、
-`[server.noise]` 与 `[transparent.noise]`;
-`local_private_key` 变成 `private_key`,
-`remote_public_key` 变成 `public_key`。现在的握手需要两端的密钥,
-所以要在 `[server.noise]` 里补上客户端的公钥,在 `[client.noise]` 里
-补上客户端的私钥。`type = "noise"` 变成 `data_enable = true`(转发客户端
-也可以不写,因为其默认值为 true);`type = "plain"` 变成 `data_enable = false`;
-`[client.services.<name>.transport]` 变成
-`[client.services.<name>.noise]`。
+v1.0 的客户端级 `[client.noise]` 已移除。加上 `config_version = 2`,把
+`private_key` 挪进一个 `[client.identities.<name>]` 条目,把服务端的
+`public_key`、`data_enable` 与地址挪进一个 `[client.servers.<name>]` profile,
+并给每个服务写 `server = "<名称>"`。服务端这边,`[server.noise]` 只保留
+`private_key`,每个客户端的公钥挪进它自己的 `[server.clients.<name>]` 条目。
+`[transparent]` 保持形状,只需要加上 `config_version = 2`。完整映射见
+[从 v1.0 迁移到 v1.1](configuration.zh.md#从-v10-迁移到-v11)。

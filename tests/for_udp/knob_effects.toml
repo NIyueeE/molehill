@@ -1,6 +1,6 @@
 # The two UDP knobs whose documented effect needs real traffic to observe:
-# `udp_buffer_size` (the datagram limit) and `udp_idle_timeout` (the peer
-# mapping's lifetime, and with it the local source port the backend sees).
+# `udp_buffer_size` (the datagram limit) and the UDP mapping's lifetime (and
+# with it the local source port the backend sees).
 #
 # Both are deliberately small so one scenario can reach them: a datagram of a
 # few KiB exercises the 1 KiB limit, and a mapping expires inside a test's
@@ -8,38 +8,44 @@
 # (the suite's neighbours own 2333-2351, 2360-2366 and 2370-2396; the backends
 # live on 8102/8103 beside the other suites' 8080-8101).
 
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2352"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.services.small]
-protocol = "udp"
-local_addr = "127.0.0.1:8102"
-remote_bind_addr = "127.0.0.1:2353"
-# A datagram larger than this does not arrive intact (see the test for what
-# the shipped code actually does with it).
-udp_buffer_size = 1024
+[client.servers.default]
+control_addr = "127.0.0.1:2352"
+data_addr = "127.0.0.1:2352"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.idle]
-protocol = "udp"
 local_addr = "127.0.0.1:8103"
+protocol = "udp"
 remote_bind_addr = "127.0.0.1:2354"
-# Seconds without traffic before the peer's local socket is recycled.
+server = "default"
+
+[client.services.small]
+local_addr = "127.0.0.1:8102"
+protocol = "udp"
+remote_bind_addr = "127.0.0.1:2353"
+server = "default"
+udp_buffer_size = 1024
 
 [server]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
 allow_ports = ["2353-2354"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2352"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

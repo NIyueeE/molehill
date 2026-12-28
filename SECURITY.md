@@ -16,10 +16,10 @@ fixes are developed privately and released as soon as possible.
 
 ## Scope notes for molehill
 
-- The shared `default_token` authenticates control channels; the server's
-  `allow_ports` whitelist bounds what any client can register. Reports about
-  bypassing either are in scope.
-- Transport-layer concerns (Noise handshake, key and PSK handling)
+- The per-client token authenticates control channels; `[server.clients.<name>]`
+  binds each token to a Noise public key and its `allow_ports` whitelist bounds
+  what that client can register. Reports about bypassing either are in scope.
+- Transport-layer concerns (Noise handshake and key handling)
   are in scope. Transport docs: [docs/transport.md](docs/transport.md).
 - Supply-chain reports (a compromised dependency or CI action) also go here;
   actions are pinned to commit SHAs and audited by `cargo audit` /

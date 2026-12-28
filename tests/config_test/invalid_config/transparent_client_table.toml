@@ -1,15 +1,22 @@
 # requires: transparent-client
-# expect: configuration this version moved
+# expect: unknown field
 #
 # `[client.transparent]` held the device when transparent was a service type.
-# It is a run mode now, so the strict parse would only say "unknown field":
-# the moved-table scan answers with what to write instead.
+# It is a run mode now: an L3 client is its own `[transparent]` block, so the
+# strict parse refuses this table as an unknown field.
 
-[client]
-default_token = "t"
+config_version = 2
 
-[client.control]
-default_addr = "example.com:2333"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "example.com:2333"
+identity = "host"
+token = "t"
+
+[client.servers.default.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.transparent]
 tun = "molehill0"
@@ -18,8 +25,4 @@ tun = "molehill0"
 protocol = "tcp"
 local_addr = "127.0.0.1:8080"
 remote_bind_addr = "0.0.0.0:8081"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+server = "default"

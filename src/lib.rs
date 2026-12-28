@@ -222,14 +222,6 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
     if let Some(curve) = args.genkey {
         return genkey(curve);
     }
-    if args.migrate_config {
-        let path = args
-            .config_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("--migrate-config needs a config path"))?;
-        print!("{}", crate::config::inspect::migrate(path)?);
-        return Ok(());
-    }
     if args.check || args.show_config {
         let path = args
             .config_path

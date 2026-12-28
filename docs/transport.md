@@ -8,8 +8,8 @@ anonymous suite. Every record of the session — control traffic and a TCP lane'
 data alike — is sealed with **AES-256-GCM** under keys derived from that
 handshake, so the handshake is what authenticates and its own cipher only runs
 once per session. This page covers the keys, the one switch that controls data
-encryption, and the per-service and L3 overrides. The removed tables are on
-[Configuration](configuration.md#migrating-to-0112-one-pool-per-session).
+encryption, and the per-profile and L3 overrides. The v1.0 → v1.1 config
+migration is on [Configuration](configuration.md#migrating-from-v10-to-v11).
 
 ## Noise Protocol
 
@@ -38,18 +38,23 @@ its own private key and writes the **other** host's public key.
 # Server side
 [server.noise]
 private_key = "the server's private key"
+
+[server.clients.laptop]
 public_key = "the client's public key"
 
 # Client side
-[client.noise]
+[client.identities.host]
 private_key = "the client's private key"
+
+[client.servers.edge.noise]
 public_key = "the server's public key"
-data_enable = true
 ```
 
-Both keys are required in both blocks and must decode to 32 bytes, or the
-daemon refuses to start and names the block and the key. The same pair also
-seeds the data plane, so one keypair per host is the normal deployment.
+Both keys are required and must decode to 32 bytes, or the daemon refuses to
+start and names the block and the key. On the client the private key lives in
+`[client.identities.<name>]` and the server's public key in the server profile's
+`[client.servers.<name>.noise]`. The same pair also seeds the data plane, so one
+keypair per host is the normal deployment.
 
 ### The fixed pattern
 
@@ -67,7 +72,7 @@ publishes the session nonce the data channels authenticate with, so a plaintext
 control leg would hand that credential to everyone on the path; a server
 refuses a plaintext control channel on the connection it arrives on.
 
-The **data channels** follow `data_enable`:
+The **data channels** follow `data_enable` on the server profile:
 
 - `true` (the client default) protects every data channel. A TCP tunnel or a
   direct channel is wrapped in the same KK record stream; an `mhd` stream is
@@ -80,41 +85,46 @@ The **data channels** follow `data_enable`:
   second encryption. The control channel stays encrypted either way.
 
 ```toml
-[client.noise]
-private_key = "the client's private key"
+[client.servers.edge.noise]
 public_key = "the server's public key"
-data_enable = false # data channels are plain; the control channel is still KK
+data_enable = false # this profile's data channels are plain; the control channel is still KK
 ```
 
 The server needs no switch: it accepts a plain data channel from a client that
 chose `data_enable = false` and a Noise one from everyone else, on the same
 listener.
 
-### Per-service overrides
+### Per-profile overrides
 
-A forwarding service may override the pair (to dial another server with its own
-keypair) and the data switch. Unset fields inherit `[client.noise]`:
+A server profile owns its data-encryption switch and its server's public key.
+A service has no Noise table of its own: it names a profile with
+`server = "<name>"`, and every setting — the pair and `data_enable` — comes from
+that profile. To put a service on another pair or switch, give it another
+profile:
 
 ```toml
-[client.services.ssh]              # inherits the client pair and data_enable
+[client.servers.flat]
+control_addr = "example.com:2333"
+token = "change-me"
+identity = "host"
+[client.servers.flat.noise]
+public_key = "example.com's public key"
+data_enable = false # this profile's data channels are plain
 
-[client.services.bulk]
-[client.services.bulk.noise]
-data_enable = false                # this service's data channels are plain
-
-[client.services.region-b]
-remote_addr = "region-b.example.com:2333"
-[client.services.region-b.noise]
-private_key = "this client's other private key"
+[client.servers.region-b]
+control_addr = "region-b.example.com:2333"
+token = "change-me"
+identity = "region-b-host"
+[client.servers.region-b.noise]
 public_key = "region-b's public key"
 ```
 
-The pair is the session's identity: services with the same endpoint and the
-same pair share one control connection, and a different pair gets a session of
-its own. `data_enable` alone never splits a session. It does split the data
-plane: services of one session that ask for different data transports each
-get their own tunnel pool, so a service's `data_enable` is honoured whichever
-of them starts first.
+The pair is the session's identity: services on profiles that name the same
+host identity and the same server share one control connection, and a different
+pair gets a session of its own. `data_enable` alone never splits a session. It
+does split the data plane: services of one session that ask for different data
+transports each get their own tunnel pool, so a profile's `data_enable` is
+honoured whichever of them starts first.
 
 ### Transparent (L3) clients
 
@@ -141,14 +151,11 @@ inherit `[transparent.noise]`.
 
 ### Migrating
 
-The old `[client.transport]`, `[server.transport]` and
-`[transparent.transport]` tables move to `[client.noise]`,
-`[server.noise]` and `[transparent.noise]`;
-`local_private_key` becomes `private_key` and
-`remote_public_key` becomes `public_key`. The handshake now needs both
-sides' keys, so add the client's public key to `[server.noise]` and the
-client's private key to `[client.noise]`. `type = "noise"` becomes
-`data_enable = true` (or an absent key on a forwarding client, where the default
-is true); `type = "plain"` becomes `data_enable = false`; and
-`[client.services.<name>.transport]` becomes
-`[client.services.<name>.noise]`.
+The v1.0 client-wide `[client.noise]` is gone. Add `config_version = 2`, move
+your `private_key` into a `[client.identities.<name>]` entry and your server's
+`public_key`, `data_enable` and address into a `[client.servers.<name>]` profile,
+and give each service `server = "<name>"`. On the server, `[server.noise]` keeps
+only `private_key`, and each client's public key moves to its own
+`[server.clients.<name>]` entry. The `[transparent]` block keeps its shape and
+needs only `config_version = 2`. The full mapping is
+[Migrating from v1.0 to v1.1](configuration.md#migrating-from-v10-to-v11).

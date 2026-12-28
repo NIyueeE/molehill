@@ -1,29 +1,32 @@
 # expect: remote_bind_addr
 
-[client]
-default_token = "t"
+config_version = 2
 
-[client.control]
-default_addr = "example.com:2333"
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "example.com:2333"
+identity = "host"
+token = "t"
+
+[client.servers.default.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.test]
 local_addr = "127.0.0.1:80"
+server = "default"
 # `remote_bind_addr` is required
 
 [server]
-default_token = "t"
 allow_ports = ["6000-6999"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "t"
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-
-
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="

@@ -1,34 +1,40 @@
-
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
-
-[client.control]
-default_addr = "127.0.0.1:2333"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
-
-[client.services.echo]
-local_addr = "127.0.0.1:8080"
-remote_bind_addr = "0.0.0.0:2334"
-
-[server]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
-allow_ports = ["2334-2337"]
-
-[server.control]
-bind_addr = "0.0.0.0:2333"
-
 # Every visitor connection is spread over 4 parallel data channels: the
 # server gathers 4 pooled channels per visitor and labels each one as a
 # stripe of one group. Both ends are this binary, so the striped
 # data-channel framing is exercised end to end.
 
-[server.noise]
-private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
+config_version = 2
 
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2333"
+data_addr = "127.0.0.1:2333"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.services.echo]
+local_addr = "127.0.0.1:8080"
+remote_bind_addr = "0.0.0.0:2334"
+server = "default"
+
+[server]
+allow_ports = ["2334-2337"]
+
+[server.clients.default]
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
+
+[server.control]
+bind_addr = "0.0.0.0:2333"
 
 [server.data]
+
+[server.noise]
+private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="

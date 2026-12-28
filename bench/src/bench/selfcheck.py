@@ -198,6 +198,36 @@ class Checker:
         return 0
 
 
+#: The forwarding tables a generated config may carry, and the keys each must
+#: no longer write. The product's loader refuses them by name, so a config that
+#: still wrote one would not load. This is the forwarding model only — the
+#: `[transparent]` block is a separate model whose user syntax is unchanged.
+REMOVED_TABLE_KEYS = {
+    "client": ("default_token", "control", "data", "noise"),
+    "server": ("default_token",),
+    "server.noise": ("public_key",),
+    "client.services": ("remote_addr", "token", "retry_backoff_max", "noise"),
+}
+
+
+def _removed_config_keys(doc: dict) -> list:
+    """Removed-schema keys in one parsed config's forwarding tables."""
+    found: list = []
+    for path, keys in REMOVED_TABLE_KEYS.items():
+        node = doc
+        for part in path.split("."):
+            node = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            continue
+        if path == "client.services":
+            for name, service in node.items():
+                if isinstance(service, dict):
+                    found.extend(f"{path}.{name}.{k}" for k in keys if k in service)
+        else:
+            found.extend(f"{path}.{k}" for k in keys if k in node)
+    return found
+
+
 def _check_registry(c: Checker) -> None:
     ids = [m.id for m in model.METRICS.values()]
     c.equal("metric ids are unique", len(ids), len(set(ids)))
@@ -313,11 +343,29 @@ def _check_arms(c: Checker) -> None:
             for role in ("server", "client"):
                 text = (cfg[role]).read_text()
                 try:
-                    tomllib.loads(text)
+                    doc = tomllib.loads(text)
                     ok, why = True, ""
                 except tomllib.TOMLDecodeError as e:
                     ok, why = False, str(e)
+                    doc = {}
                 c.check(f"arm {name} {role} config parses", ok, why)
+                # The schema version is stated on every file (`config_version`
+                # = 2 is the only one the loader accepts), and no file may
+                # still carry a key the schema removed: a generated config
+                # that has one does not load at all, and the arm would fail
+                # every cell of a run that has already paid for its
+                # namespaces.
+                c.equal(
+                    f"arm {name} {role} config is schema 2",
+                    doc.get("config_version"),
+                    topology.CONFIG_VERSION,
+                )
+                stale = _removed_config_keys(doc)
+                c.check(
+                    f"arm {name} {role} config has no removed keys",
+                    not stale,
+                    ", ".join(stale),
+                )
             # Parsing is not starting, and this is the half a TOML grammar
             # cannot see: an arm whose config the product *refuses* (a
             # mandatory key the topology writer never wrote, a value the

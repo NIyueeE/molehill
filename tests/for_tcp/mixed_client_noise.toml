@@ -2,17 +2,23 @@
 # channel and data planes are all Noise, against the same server that also
 # serves the plain-data client in mixed_server.toml.
 
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow dummy fixture token, same value as the sibling transport fixtures
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2348"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.default]
+control_addr = "127.0.0.1:2348"
+data_addr = "127.0.0.1:2348"
+identity = "host"
+token = "test-token"
+tunnels = 4
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.pingpong]
 local_addr = "127.0.0.1:8081"
 remote_bind_addr = "0.0.0.0:2335"
+server = "default"

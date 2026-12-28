@@ -243,13 +243,14 @@ async fn settle(secs: f64) {
     time::sleep(Duration::from_secs_f64(secs)).await;
 }
 
-/// Per-run overrides of `[client.data]` fields, materialized into a temp copy
-/// of a fixture.
+/// Per-run overrides of a server profile's fields, materialized into a temp
+/// copy of a fixture.
 #[cfg(feature = "multiplex")]
 #[derive(Debug, Default)]
 struct ClientOverrides {
-    /// `[client.data].tunnels`: the pinned pool's count — the tunnels it
-    /// establishes at service start and keeps, not a cap it grows to.
+    /// `[client.servers.<name>].tunnels`: the pinned pool's count — the
+    /// tunnels it establishes at service start and keeps, not a cap it grows
+    /// to. Applied to every server profile of the fixture.
     tunnels: Option<u16>,
 }
 
@@ -259,34 +260,30 @@ struct ClientOverrides {
 #[derive(Debug)]
 struct ClientOverrides;
 
-/// Materialize a copy of `config_path` with the requested `[client.data]`
-/// fields applied.
+/// Materialize a copy of `config_path` with the requested profile fields
+/// applied to every `[client.servers.<name>]` table.
 ///
-/// Fixtures intentionally omit `[client.data]` so they follow the compiled-in
-/// defaults (`tunnels = 4`, with the `multiplex` feature). Explicit copies are
-/// what give the integration matrix its wider-count legs. The copy lives in the
-/// system temp dir and is removed after the scenario.
+/// Fixtures write their own `tunnels`; explicit copies are what give the
+/// integration matrix its wider-count legs. The copy lives in the system temp
+/// dir and is removed after the scenario.
 #[cfg(feature = "multiplex")]
 fn write_client_variant(config_path: &str, overrides: &ClientOverrides) -> Result<PathBuf> {
     let source = Path::new(config_path);
     let contents = fs::read_to_string(source)?;
     let mut doc: toml::Value = toml::from_str(&contents)?;
-    let client = doc
-        .get_mut("client")
-        .and_then(toml::Value::as_table_mut)
-        .ok_or_else(|| anyhow::anyhow!("Test fixture {config_path} has no [client] table"))?;
-    if overrides.tunnels.is_some() {
-        if !client.contains_key("data") {
-            client.insert("data".to_owned(), toml::Value::Table(toml::map::Map::new()));
-        }
-        let data = client
-            .get_mut("data")
+    if let Some(count) = overrides.tunnels {
+        let servers = doc
+            .get_mut("client")
+            .and_then(|client| client.get_mut("servers"))
             .and_then(toml::Value::as_table_mut)
             .ok_or_else(|| {
-                anyhow::anyhow!("Test fixture {config_path} has a non-table [client.data]")
+                anyhow::anyhow!("Test fixture {config_path} has no [client.servers] table")
             })?;
-        if let Some(count) = overrides.tunnels {
-            data.insert("tunnels".to_owned(), toml::Value::Integer(i64::from(count)));
+        for (name, profile) in servers.iter_mut() {
+            let profile = profile.as_table_mut().ok_or_else(|| {
+                anyhow::anyhow!("Test fixture {config_path} has a non-table server {name}")
+            })?;
+            profile.insert("tunnels".to_owned(), toml::Value::Integer(i64::from(count)));
         }
     }
 
@@ -540,7 +537,7 @@ type PoolShape = (usize, Vec<(usize, usize, usize, molehill_rathole::Carrier)>);
 /// empty) is the same pool size as the spread.
 ///
 /// The four tunnels are already there: a fixture that writes no
-/// `[client.data].tunnels` gets the default count (`DEFAULT_MUX_TUNNELS`, 4),
+/// `tunnels` on its server profile gets the default count (`DEFAULT_MUX_TUNNELS`, 4),
 /// established at
 /// service start. What is waited for is therefore the *group's* placement —
 /// each of its four channels landing on a distinct tunnel — not the pool
@@ -781,11 +778,11 @@ async fn striped_data_channels_under_a_stalled_reader() -> Result<()> {
     Ok(())
 }
 
-/// Per-service servers: one client registers its services on two different
-/// molehill servers — the echo service follows the client-wide control
-/// endpoint (server A), the pingpong service overrides it with its own
-/// `remote_addr` (server B). Both data planes follow their service's own
-/// server, and both must survive a client restart.
+/// Per-profile servers: one client registers its services on two different
+/// molehill servers — the echo service rides the `default` profile (server A),
+/// the pingpong service rides the `server-2` profile (server B). Both data
+/// planes follow their service's own profile, and both must survive a client
+/// restart.
 #[tokio::test]
 async fn services_on_different_servers() -> Result<()> {
     if cfg!(not(all(feature = "client", feature = "server"))) {
@@ -860,8 +857,8 @@ async fn services_on_different_servers() -> Result<()> {
     Ok(())
 }
 
-/// Data plane decoupled from the control plane: the client dials
-/// `[client.data].default_addr` and the server binds `[server.data].bind_addr`, so
+/// Data plane decoupled from the control plane: the client's profile dials
+/// `[client.servers.<name>].data_addr` and the server binds `[server.data].bind_addr`, so
 /// tunnel connections never touch the control listener.
 #[cfg(feature = "multiplex")]
 #[tokio::test]
@@ -1116,7 +1113,7 @@ async fn mixed_transports() -> Result<()> {
 }
 
 /// The mhd data plane: data tunnels are mhd-over-UDP sessions (Noise-wrapped
-/// with the control transport's keys, `[client.data].tunnels` established at
+/// with the profile's keys, the profile's `tunnels` established at
 /// service start — the default 4 when unwritten); the control channel stays
 /// TCP+Noise. Full lifecycle.
 #[cfg(all(feature = "multiplex", feature = "mhd"))]
@@ -1153,7 +1150,7 @@ async fn mhd_tunnel_carries_streams() -> Result<()> {
 }
 
 /// mhd tunnels on the default data-plane endpoint: with neither
-/// `[client.data].default_addr` nor `[server.data].bind_addr` set, the mhd sessions
+/// a profile `data_addr` nor `[server.data].bind_addr` set, the mhd sessions
 /// dial the control address over UDP — TCP control and UDP mhd data share
 /// one port number (different protocols). Two sessions share the single UDP
 /// listener, demuxed by peer address + conversation id.
@@ -2053,15 +2050,16 @@ async fn a_rejected_service_leaves_its_session_and_siblings_running() -> Result<
     Ok(())
 }
 
-/// D2, the credential half: a service whose own `token` is the server's is
-/// accepted, and one whose token differs is refused **alone**.
+/// D2, the credential half: a service whose server profile carries the
+/// server's token is accepted, and one whose profile carries another token is
+/// refused **alone**.
 ///
-/// The server owns no per-service token table, so the accepted service names
-/// the same value `[server].default_token` holds. The foreign one names
-/// another token, so the client dials a control session of its own for it,
-/// which the server refuses at authentication; the sibling's session is
-/// untouched, and the server's own session count proves the refused one never
-/// joined it.
+/// The server owns no per-service token table, so the accepted service rides a
+/// profile naming the token `[server.clients.<name>]` holds. The foreign one
+/// rides a profile naming another token, so the client dials a control session
+/// of its own for it, which the server refuses at authentication; the
+/// sibling's session is untouched, and the server's own session count proves
+/// the refused one never joined it.
 #[cfg(all(feature = "client", feature = "server"))]
 #[tokio::test]
 async fn a_foreign_service_token_rejects_only_that_service() -> Result<()> {
@@ -2106,11 +2104,11 @@ async fn a_foreign_service_token_rejects_only_that_service() -> Result<()> {
     Ok(())
 }
 
-/// A service that names another server's token authenticates against it: the
-/// control session it starts carries its own `token`, not the client-wide
-/// `default_token`. Server B knows only its own token, so a session that
-/// presented the client-wide one would be refused and the service would never
-/// register — while the sibling on server A has to keep working.
+/// A service whose profile names another server's token authenticates against
+/// it: the control session it starts carries that profile's `token`. Server B
+/// knows only its own token, so a session that presented the other server's
+/// token would be refused and the service would never register — while the
+/// sibling on server A has to keep working.
 #[cfg(all(feature = "client", feature = "server"))]
 #[tokio::test]
 async fn a_service_token_authenticates_its_own_session() -> Result<()> {

@@ -46,8 +46,9 @@ from bench.targets.base import (
 
 #: The token every peer's own handshake uses. It is not a secret: it is a
 #: bench-local value written into every config the way the L4 arms write
-#: `default_token = "bench"`, so no peer is accidentally left open to whatever
-#: else shares the namespace.
+#: `[server.clients.bench].token = "bench"` and
+#: `[client.servers.bench].token = "bench"`, so no peer is accidentally left
+#: open to whatever else shares the namespace.
 TOKEN = "bench"  # noqa: S105 — a bench-local constant, not a credential
 
 #: The exposed address — the *server* namespace's own — and the loopback every

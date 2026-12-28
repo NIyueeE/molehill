@@ -215,7 +215,7 @@ struct TunnelStatus {
 
 #[derive(Serialize)]
 struct PoolConfigured {
-    /// The width the pool was asked for (`[client.data].tunnels`).
+    /// The width the pool was asked for (the server profile's `tunnels`).
     size: usize,
 }
 

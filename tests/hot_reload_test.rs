@@ -162,16 +162,20 @@ fn write_server_config(dir: &Path, control: u16, allowed: [u16; 2]) -> Result<Pa
     std::fs::write(
         &path,
         format!(
-            "[server]\n\
-             default_token = \"hot_reload_token\"\n\
+            "config_version = 2\n\
+             \n\
+             [server]\n\
              allow_ports = [\"{}\", \"{}\"]\n\
+             \n\
+             [server.clients.default]\n\
+             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
+             token = \"hot_reload_token\"\n\
              \n\
              [server.control]\n\
              bind_addr = \"127.0.0.1:{control}\"\n\
              \n\
              [server.noise]\n\
              private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n\
-             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\
              \n",
             allowed[0], allowed[1]
         ),
@@ -183,15 +187,21 @@ fn write_server_config(dir: &Path, control: u16, allowed: [u16; 2]) -> Result<Pa
 /// services — the "the user saved the file" step of every reload below.
 fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)]) -> Result<()> {
     let mut cfg = format!(
-        "[client]\n\
-         default_token = \"hot_reload_token\"\n\
+        "config_version = 2\n\
          \n\
-         [client.control]\n\
-         default_addr = \"127.0.0.1:{control}\"\n\
-         \n\
-         [client.noise]\n\
-         public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
+         [client.identities.host]\n\
          private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\
+         \n\
+         [client.servers.default]\n\
+         control_addr = \"127.0.0.1:{control}\"\n\
+         data_addr = \"127.0.0.1:{control}\"\n\
+         identity = \"host\"\n\
+         token = \"hot_reload_token\"\n\
+         tunnels = 4\n\
+         \n\
+         [client.servers.default.noise]\n\
+         data_enable = true\n\
+         public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\
          \n",
     );
     for (name, local, remote) in services {
@@ -199,7 +209,8 @@ fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)])
             cfg,
             "\n[client.services.{name}]\n\
              local_addr = \"127.0.0.1:{local}\"\n\
-             remote_bind_addr = \"127.0.0.1:{remote}\"\n"
+             remote_bind_addr = \"127.0.0.1:{remote}\"\n\
+             server = \"default\"\n"
         )?;
     }
     std::fs::write(path, cfg)?;

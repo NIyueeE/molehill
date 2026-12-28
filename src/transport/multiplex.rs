@@ -768,7 +768,7 @@ pub struct PoolSnapshot {
     pub carrier: &'static str,
     /// The number of live tunnels.
     pub size: usize,
-    /// How many tunnels the pool establishes (`[client.data].tunnels`).
+    /// How many tunnels the pool establishes (the server profile's `tunnels`).
     /// A pool at this size is complete; one below it is repairing.
     pub count: usize,
     /// Cumulative establishments since the pool was created.

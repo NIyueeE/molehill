@@ -1,41 +1,44 @@
 # The operator's valve (`[server.data].max_tunnels`) against a
-# client that asks for more: the client's own count is 2, the server's valve
-# is 1, so one of the two startup establishments is refused while the tunnel
-# the client got keeps forwarding. `tests/pool_test.rs` asserts the pool holds
-# at one tunnel and that the session survives the refusal; the refusal's own
-# report (once, not per attempt) is asserted on the real binary in the same
-# file.
+# client that asks for more: the profile's own `tunnels` is 2, the server's
+# valve is 1, so one of the two startup establishments is refused while the
+# tunnel the client got keeps forwarding. `tests/pool_test.rs` asserts the pool
+# holds at one tunnel and that the session survives the refusal; the refusal's
+# own report (once, not per attempt) is asserted on the real binary in the
+# same file.
 
-[client]
-default_token = "default_token_if_not_specify" # security-scan:allow fixture placeholder, not a credential
+config_version = 2
 
-[client.control]
-default_addr = "127.0.0.1:2370"
-
-[client.noise]
-public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
-
+[client.identities.host]
 private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 
-[client.data]
-
+[client.servers.default]
+control_addr = "127.0.0.1:2370"
+data_addr = "127.0.0.1:2370"
+identity = "host"
+token = "test-token"
 tunnels = 2
+
+[client.servers.default.noise]
+data_enable = true
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.valve]
 local_addr = "127.0.0.1:8090"
 remote_bind_addr = "127.0.0.1:2371"
+server = "default"
 
 [server]
-default_token = "default_token_if_not_specify" # security-scan:allow fixture placeholder, not a credential
 allow_ports = ["2371"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "test-token"
 
 [server.control]
 bind_addr = "127.0.0.1:2370"
 
-[server.noise]
-private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
-
 [server.data]
 max_tunnels = 1
+
+[server.noise]
+private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="

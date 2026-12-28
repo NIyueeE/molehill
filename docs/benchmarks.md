@@ -177,7 +177,7 @@ just bench-selfcheck                   # the model's own checks (a fast gate)
 
 - **An arm states the width it measured, and the data plane's shape is not an
   arm parameter at all.** `pool_cap` is the pool's
-  `[client.data].tunnels` for a forwarding arm and a transparent claim's
+  `tunnels` (the server profile's pool width) for a forwarding arm and a transparent claim's
   **lane budget** for an L3 one — one connection per lane, because a claim never
   multiplexes. The data plane's **carrier is not an arm axis either**: the
   product chooses it at runtime (mhd, falling back to TCP), so there is no key
@@ -2000,7 +2000,7 @@ your own host.
   with `clean#2` of another: the return stage — the recovery axis — is judged
   against the baseline's *return*, not against its fresh start.
 - **The tunnel pool is pinned, so its size *is* a setting.** A build
-  establishes `[client.data].tunnels` connections at service start and
+  establishes the server profile's `tunnels` connections at service start and
   keeps them (a dead one is repaired). The `MOLEHILL_POOL_STATS` line reports
   the configured `count` beside the live `size`: a `size` below `count` is a
   pool whose repair is being refused, and an arm's width is a method parameter

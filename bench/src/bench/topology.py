@@ -80,46 +80,59 @@ NOISE_SERVER_PUBLIC = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 NOISE_CLIENT_PRIVATE = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 NOISE_CLIENT_PUBLIC = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
 
-#: The server's half of the control block, common to every arm. The client
-#: decides `type` per connection and the server only places its keys, so this
-#: table carries no `type`.
+#: The schema version every generated config states first. The product's
+#: loader accepts schema 2 only: there is no version-1 fallback to write for.
+CONFIG_VERSION = 2
+
+#: The server's credential block, common to every arm. The schema authorizes
+#: every client by name under `[server.clients.<name>]` with its Noise public
+#: key and token; `[server.noise]` carries only the server's own private key.
+#: The bench's single client is `bench` on both ends.
 NOISE_SERVER_BLOCK = f"""
+[server.clients.bench]
+public_key = "{NOISE_CLIENT_PUBLIC}"
+token = "bench"
+
 [server.noise]
 private_key = "{NOISE_SERVER_PRIVATE}"
-public_key = "{NOISE_CLIENT_PUBLIC}"
 """
 
-#: The client half: its own private key and the server's public key. The
-#: control channel is always KK; the data planes follow `data_enable`.
+#: The client half: one named host identity under `[client.identities.bench]`
+#: and one server profile under `[client.servers.bench]` that names that
+#: identity, the server's public key and the bench token. Services pick the
+#: profile with `server = "bench"`.
 #:
 #: **`data_enable` is an arm parameter, not a constant** (`HANDOFF-archive.md` §4.105).
-#: The product's default is `false` — a plain data plane, one Noise handshake per
-#: *control* session and none per data stream — and every arm here used to write
-#: `true`, so the published numbers described a data plane a default deployment
-#: does not run. It stays `true` for the arms that always said so, because their
-#: numbers are already published against it; `l4-plain` is the arm that runs what
-#: a default deployment runs.
+#: The product's default is `false` in some shapes — a plain data plane, one
+#: Noise handshake per *control* session and none per data stream — and every
+#: arm here used to write `true`, so the published numbers described a data
+#: plane a default deployment does not run. It stays `true` for the arms that
+#: always said so, because their numbers are already published against it;
+#: `l4-plain` is the arm that runs what a default deployment runs.
 NOISE_CLIENT_TEMPLATE = """
-[client.noise]
-public_key = "{server_public}"
+[client.identities.bench]
 private_key = "{client_private}"
+
+[client.servers.bench]
+control_addr = "{control_addr}"
+identity = "bench"
+token = "bench"
+data_addr = "{control_addr}"
+{tunnels}
+[client.servers.bench.noise]
+public_key = "{server_public}"
 data_enable = {data_enable}
 """
 
-#: The arm set this file has always written, kept as a name so the many call
-#: sites below read as they did.
-NOISE_CLIENT_BLOCK = NOISE_CLIENT_TEMPLATE.format(
-    server_public=NOISE_SERVER_PUBLIC,
-    client_private=NOISE_CLIENT_PRIVATE,
-    data_enable="true",
-)
 
-
-def noise_client_block(arm) -> str:
-    """The client's Noise table for this arm's data plane."""
+def noise_client_block(arm, control_addr: str) -> str:
+    """The client's identity and server-profile tables for this arm."""
+    tunnels = f"tunnels = {arm.pool_cap}\n" if arm.pool_cap else ""
     return NOISE_CLIENT_TEMPLATE.format(
         server_public=NOISE_SERVER_PUBLIC,
         client_private=NOISE_CLIENT_PRIVATE,
+        control_addr=control_addr,
+        tunnels=tunnels,
         data_enable="true" if arm.noise_data else "false",
     )
 
@@ -786,14 +799,16 @@ def service_config(arm: model.Arm, work: Path) -> dict[str, Path]:
     d = work / f"arm-{arm.id}"
     d.mkdir(parents=True, exist_ok=True)
     ports = f'["{ECHO_PORT}-{IPERF_UDP_PORT}"]'
+    header = f"config_version = {CONFIG_VERSION}\n"
+    server_control = (
+        f"{header}\n"
+        "[server]\n"
+        f"allow_ports = {ports}\n\n"
+        "[server.control]\n"
+        f'bind_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"\n'
+    )
     if arm.kind == "l3":
-        server = f"""[server]
-default_token = "bench"
-allow_ports = {ports}
-
-[server.control]
-bind_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
-
+        server = f"""{server_control}
 [server.transparent]
 tun = "{TUN_SRV}"
 {NOISE_SERVER_BLOCK}"""
@@ -820,7 +835,8 @@ tun = "{TUN_SRV}"
         # the per-carrier tables were merged — hence the parse check in
         # `just bench selfcheck`).
         cap = f"\ntunnels = {arm.pool_cap}" if arm.pool_cap else ""
-        client = f"""[transparent]
+        client = f"""{header}
+[transparent]
 default_token = "bench"
 tun = "{TUN_CLI}"
 
@@ -837,10 +853,10 @@ lend = {str(arm.lend).lower()}{cap}
 
 {claims}"""
     else:
-        cap = f"\ntunnels = {arm.pool_cap}" if arm.pool_cap else ""
         services = []
         for port in SERVICE_PORTS:
             block = [f"[client.services.s{port}]"]
+            block.append('server = "bench"')
             if port in (UDP_PORT, IPERF_UDP_PORT):
                 block.append('protocol = "udp"')
             block.append(f'local_addr = "127.0.0.1:{port}"')
@@ -855,6 +871,7 @@ lend = {str(arm.lend).lower()}{cap}
             "\n".join(
                 [
                     f"[client.services.s{IPERF_UDP_PORT}-ctrl]",
+                    'server = "bench"',
                     'protocol = "tcp"',
                     f'local_addr = "127.0.0.1:{IPERF_UDP_PORT}"',
                     f'remote_bind_addr = "{model.TOPO_SRV_IP}:{IPERF_UDP_PORT}"',
@@ -862,23 +879,11 @@ lend = {str(arm.lend).lower()}{cap}
             )
             + "\n"
         )
-        server = f"""[server]
-default_token = "bench"
-allow_ports = {ports}
-
-[server.control]
-bind_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
-{NOISE_SERVER_BLOCK}"""
-        client = f"""[client]
-default_token = "bench"
-
-[client.control]
-default_addr = "{model.TOPO_SRV_IP}:{CONTROL_PORT}"
-
-{noise_client_block(arm)}
-[client.data]{cap}
-
-{"".join(services)}"""
+        server = f"{server_control}{NOISE_SERVER_BLOCK}"
+        client = (
+            f"{header}{noise_client_block(arm, f'{model.TOPO_SRV_IP}:{CONTROL_PORT}')}"
+            f"\n{''.join(services)}"
+        )
     (d / "server.toml").write_text(server)
     (d / "client.toml").write_text(client)
     return {"server": d / "server.toml", "client": d / "client.toml"}

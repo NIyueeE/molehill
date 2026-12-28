@@ -2,9 +2,14 @@
 
 # The legacy `[server.services.*]` blocks were removed in 0.7.0
 
+config_version = 2
+
 [server]
-default_token = "t"
 allow_ports = ["6000-6999"]
+
+[server.clients.default]
+public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="
+token = "t"
 
 [server.control]
 bind_addr = "0.0.0.0:2333"
@@ -14,5 +19,3 @@ bind_addr = "0.0.0.0:6080"
 
 [server.noise]
 private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE="
-
-public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE="

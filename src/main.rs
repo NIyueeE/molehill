@@ -57,11 +57,7 @@ async fn entry() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<bool>(1);
     // Generators print one machine-readable answer and exit; they must not
     // emit a startup banner or install a signal task.
-    let utility = args.genkey.is_some()
-        || args.gen_token
-        || args.check
-        || args.show_config
-        || args.migrate_config;
+    let utility = args.genkey.is_some() || args.gen_token || args.check || args.show_config;
     if !utility {
         tokio::spawn(async move {
             if let Err(e) = signal::ctrl_c().await {
