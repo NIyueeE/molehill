@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A 1-N operations runbook in the configuration guide** covers one client
   with N servers (with brief N-1 and N-N sections): service replication,
-  profile draining, key rotation, protocol-upgrade windows, connection sizing,
+  disabling a profile, key rotation, protocol-upgrade windows, connection sizing,
   validation and observability.
 
 - **The status API is now an ops view:** top-level `schema_version`, binary
@@ -127,6 +127,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--gen-token` still makes one.
 
 ### Fixed
+
+- **A transparent claim's `remote_addr` routes its data plane too.** The
+  schema-2 lowering gave every claim the client-wide `[transparent.data]`
+  default (or control endpoint) as its data address, so a claim that named
+  another server for its control channel still opened its lanes to the first
+  server. A claim's `remote_addr` now overrides both its control and data
+  endpoints, with `[transparent.data].default_addr` applying to claims that do
+  not name one.
+
+- **`carrier = "tcp"` holds the whole pool to TCP.** The class policy that
+  rebalances a mixed session's carrier mix ran even on a profile pinned to
+  TCP, so it could ask for datagram spares and dial mhd despite the profile's
+  preference. A TCP-pinned endpoint now stands the class policy down, and a
+  carrier move to mhd is refused for it; `MOLEHILL_DATA_CARRIER` still wins as
+  the process-wide measurement override.
 
 - **A server profile's `carrier` preference reaches its registration.** The
   carrier declared in a service registration came from the build default, not

@@ -1424,9 +1424,9 @@ impl TunnelPoolInner {
     /// exists immediately, and the over-represented tunnel is removed when it
     /// empties on its own.
     ///
-    /// Bounded by construction: at most one, only while the mix is unsatisfied,
-    /// and it is given back by [`TunnelPool::trim_step`] as soon as a tunnel of
-    /// the over-represented carrier is idle.
+    /// Bounded by construction: at most `SPARE_MAX` (two), only while the mix
+    /// is unsatisfied, and given back by [`TunnelPool::trim_step`] as soon as
+    /// a tunnel of the over-represented carrier is idle.
     fn spare_owed(&self, entries: &[PoolEntry], count: usize) -> Option<Carrier> {
         if entries.len() >= count.saturating_add(crate::transport::pool::SPARE_MAX) {
             return None;
@@ -1483,6 +1483,18 @@ impl TunnelPoolInner {
         // measurement defect: a run pinned to mhd still grew kernel-carrier spares
         // as soon as a second service's class appeared (§4.514).
         if crate::transport::carrier::forced_carrier().is_some() {
+            return None;
+        }
+        // A profile pinned to `carrier = "tcp"` is the same kind of answer for
+        // one server: its pool stays on the kernel carrier and never grows a
+        // datagram spare. `auto` and `mhd` both permit the class policy.
+        #[cfg(feature = "client")]
+        if self
+            .shared
+            .carrier_choice
+            .as_deref()
+            .is_some_and(|choice| !choice.permits_mhd())
+        {
             return None;
         }
         let (bulk, conversational, every_service_bulk) = {
@@ -3822,9 +3834,10 @@ impl TunnelPool {
     /// emptiness test every other move uses. Nothing that is carrying traffic is
     /// ever removed — a live stream finishes on the tunnel it started on.
     ///
-    /// If no such tunnel is idle the pool keeps the spare and stays one wide: a
-    /// pool one over its configured count is bounded, visible in `size` against
-    /// `count`, and strictly better than a mix that can never be reached.
+    /// If no such tunnel is idle the pool keeps the spare and stays wide: a
+    /// pool up to `SPARE_MAX` over its configured count is bounded, visible in
+    /// `size` against `count`, and strictly better than a mix that can never be
+    /// reached.
     fn trim_step(&self) -> bool {
         let mut state = self.inner.state.lock();
         let count = state.count;
@@ -6701,6 +6714,42 @@ mod tests {
             Carrier::Tcp => tcp_target,
         };
         assert!(short >= 1, "the carrier it dials is one the mix asked for");
+    }
+
+    /// A profile pinned to `carrier = "tcp"` is an operator's decision for that
+    /// server, not a starting point the class policy can override: a mixed
+    /// session on it must not grow datagram spares.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn a_tcp_profile_does_not_let_the_class_policy_add_mhd() {
+        use crate::config::CarrierPreference;
+        use crate::transport::carrier::CarrierChoice;
+        use crate::transport::pool::{CLASS_WINDOW, Observation};
+
+        let choice = CarrierChoice::with_preference("tcp-profile:1", CarrierPreference::Tcp);
+        let preferred_choice = std::sync::Arc::clone(&choice);
+        let carrier = choice.carrier();
+        let pool = TunnelPool::with_choice(
+            carrier,
+            "tcp-profile".to_owned(),
+            Vec::new(),
+            4,
+            None,
+            std::sync::Arc::new(move || preferred_choice.carrier()),
+            std::sync::Arc::new(PinRegistry::new()),
+            PoolOptions::from_env().with_carrier_choice(Some(choice)),
+        );
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        for _ in 0..(CLASS_WINDOW * 2) {
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+            pool.inner.shared.note_observation(chat, Observation::Small);
+        }
+        assert_eq!(
+            pool.inner.target_mix(4),
+            None,
+            "a profile pinned to tcp must not ask the class policy for mhd spares"
+        );
     }
 
     fn growable_pool(n: usize, count: usize) -> TunnelPool {

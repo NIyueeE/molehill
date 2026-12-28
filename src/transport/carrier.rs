@@ -216,6 +216,17 @@ impl CarrierChoice {
                 || now_ms() >= self.retry_at_ms.load(Ordering::Relaxed))
     }
 
+    /// Whether this endpoint's profile permits the datagram carrier at all.
+    ///
+    /// `carrier = "tcp"` is an operator's answer for this server, not a
+    /// starting point the class policy may override: `auto` and `mhd` both
+    /// permit mhd, while a forced `MOLEHILL_DATA_CARRIER` still wins over
+    /// what this says.
+    #[must_use]
+    pub fn permits_mhd(&self) -> bool {
+        self.preference != Some(Carrier::Tcp)
+    }
+
     /// The carrier in use right now, for keys and telemetry.
     #[must_use]
     pub fn carrier(&self) -> Carrier {
@@ -310,6 +321,11 @@ impl CarrierChoice {
         if forced_carrier().is_some() || !cfg!(feature = "mhd") {
             // A forced carrier is the run's answer (see `forced_carrier`), and a
             // build without mhd has only one carrier to be on.
+            return false;
+        }
+        if carrier == Carrier::Mhd && !self.permits_mhd() {
+            // The profile pinned this server to TCP; a policy or diagnostic
+            // asking for mhd cannot reopen it.
             return false;
         }
         if self.carrier() == carrier {
@@ -495,6 +511,14 @@ mod tests {
         assert!(
             !choice.try_mhd(),
             "an explicit TCP preference is not a probe"
+        );
+        assert!(
+            !choice.permits_mhd(),
+            "a TCP profile stands the class policy down too"
+        );
+        assert!(
+            !choice.prefer(Carrier::Mhd, "the class policy asks"),
+            "no policy may move a TCP-pinned endpoint to mhd"
         );
     }
 

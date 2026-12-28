@@ -80,8 +80,9 @@ pub struct TransparentClaimConfig {
     /// registration like any other.
     pub remote_bind_addr: String,
     /// Override `[transparent.control].default_addr` for this claim
-    /// only: the claim's control channel (and, by default, its data plane)
-    /// dials this server instead of the client-wide one.
+    /// only: the claim's control channel and data plane dial this server
+    /// instead of the client-wide one. Without it, the data plane uses
+    /// `[transparent.data].default_addr` when set, else the control endpoint.
     pub remote_addr: Option<String>,
     /// Override `[transparent.control].retry_backoff_max` for this claim.
     pub retry_backoff_max: Option<u64>,
@@ -212,11 +213,6 @@ impl TransparentClientConfig {
         // profile. The L3 block's client-wide settings are copied into those
         // generated tables, so the runtime sees exactly the same profile
         // model a forwarding client writes by hand.
-        let base_data_addr = self
-            .data
-            .default_addr
-            .clone()
-            .unwrap_or_else(|| self.control.default_addr.clone());
         let mut identities = HashMap::new();
         let mut servers = HashMap::new();
         let mut services = HashMap::new();
@@ -236,13 +232,23 @@ impl TransparentClientConfig {
                 .remote_addr
                 .clone()
                 .unwrap_or_else(|| self.control.default_addr.clone());
+            // A claim's control and data endpoints resolve together: its own
+            // `remote_addr` first, then `[transparent.data].default_addr`, then
+            // the client-wide control endpoint. Using one lowered data address
+            // for every claim sent a claim that dials a second server back to
+            // the first server's data plane.
+            let data_addr = claim
+                .remote_addr
+                .clone()
+                .or_else(|| self.data.default_addr.clone())
+                .unwrap_or_else(|| self.control.default_addr.clone());
 
             identities.insert(name.clone(), ClientIdentityConfig { private_key });
             servers.insert(
                 name.clone(),
                 ServerProfile {
                     control_addr,
-                    data_addr: Some(base_data_addr.clone()),
+                    data_addr: Some(data_addr),
                     enabled: None,
                     identity: name.clone(),
                     #[cfg(feature = "multiplex")]
@@ -377,6 +383,55 @@ remote_bind_addr = "10.99.0.1:8443"
         assert_eq!(
             &*client.identities["web"].private_key, TEST_CLIENT_PRIVATE,
             "the claim's identity is the table's private key"
+        );
+    }
+
+    /// A claim that names another server takes its data plane there too.
+    /// Lowering all claims onto one client-wide data endpoint sent the lanes of
+    /// a second-server claim back to the first server while its control session
+    /// went to the second.
+    #[test]
+    fn a_claims_remote_addr_routes_its_data_plane_too() {
+        let config = Config::from_str(
+            r#"
+config_version = 2
+
+[transparent]
+tun = "l3test0"
+
+[transparent.control]
+default_addr = "primary.example.com:2333"
+
+[transparent.data]
+default_addr = "primary-data.example.com:2343"
+
+[transparent.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[transparent.claims.ssh]
+remote_addr = "other.example.com:2333"
+remote_bind_addr = "10.99.0.1:2222"
+
+[transparent.claims.web]
+remote_bind_addr = "10.99.0.1:8443"
+"#,
+        )
+        .unwrap();
+
+        let client = config.into_l3_client().unwrap().client.unwrap();
+        let ssh = client.services.get("ssh").unwrap().profile();
+        assert_eq!(ssh.control_addr, "other.example.com:2333");
+        assert_eq!(
+            ssh.data_addr, "other.example.com:2333",
+            "a claim with its own server must not send its lanes to the client-wide data default"
+        );
+
+        let web = client.services.get("web").unwrap().profile();
+        assert_eq!(web.control_addr, "primary.example.com:2333");
+        assert_eq!(
+            web.data_addr, "primary-data.example.com:2343",
+            "a claim without its own remote_addr inherits the data-plane default"
         );
     }
 

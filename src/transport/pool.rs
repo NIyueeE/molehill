@@ -115,11 +115,11 @@ pub(crate) const CAPACITY_WAIT: std::time::Duration = std::time::Duration::from_
 
 /// Why the pool changed size. Rendered verbatim in the `pool-stats` timeline.
 ///
-/// A pinned pool establishes its configured count at service start; the one
-/// size change left to record is a *repair* after a tunnel died. There is no
-/// load growth and no idle shrink — capacity is a function of configuration,
-/// and a deployment's throughput must not depend on what it happened to be
-/// doing a minute ago.
+/// A pinned pool establishes its configured count at service start; after that
+/// its ordinary growth is a *repair* after a tunnel died, besides the bounded
+/// carrier-mix spares. There is no load growth and no idle shrink — capacity
+/// is a function of configuration, and a deployment's throughput must not
+/// depend on what it happened to be doing a minute ago.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrowReason {
     /// A tunnel was lost (or never came up) and the count is short.
