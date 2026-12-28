@@ -243,6 +243,7 @@ impl TransparentClientConfig {
                 ServerProfile {
                     control_addr,
                     data_addr: Some(base_data_addr.clone()),
+                    enabled: None,
                     identity: name.clone(),
                     #[cfg(feature = "multiplex")]
                     tunnels: None,

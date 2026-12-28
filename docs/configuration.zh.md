@@ -91,7 +91,13 @@ remote_bind_addr = "0.0.0.0:5202"
 - profile 拥有全部会话级设置:端点、身份、池宽度、重连上限、心跳超时、carrier 与数据加密。
   服务不能覆盖它们——服务块只有自己的协议、`local_addr`、`remote_bind_addr`、`server`、
   `enabled` 与 UDP 键。共用同一个服务端 profile 的服务共用一条控制会话及其数据池。
-- `enabled = false` 让服务保持声明但不启动;状态 API 将它报告为 `disabled`。
+- `[client.servers.<name>]` 上的 `enabled = false` 让该 profile 的全部服务保持声明，
+  但既不启动这些服务，也不为这个 profile 打开会话;这些服务仍以 `disabled` 列出。
+  不设置或设为 `true` 则启动。开启热重载时，只改这个开关会作为这些服务的停止/启动
+  来应用，不重启客户端实例;修改 profile 的其他任何键仍会重启。它就是 1-N 部署里
+  摘除一台服务器的开关。
+- 服务上的 `enabled = false` 让该服务即使所属 profile 已启用也保持声明但不启动;
+  状态 API 将它报告为 `disabled`。
 
 ### 一个服务端承载多个客户端
 
@@ -206,6 +212,95 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # security-scan:all
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # security-scan:allow documentation example key
 ```
 
+## 部署拓扑：1-N、N-1 与 N-N
+
+配对以边为单位：一个 `[client.servers.<name>]` profile 指向一台服务器，那台服务器
+的 `[server.clients.<name>]` 条目授权客户端的 Noise 公钥。三种常见形态的差别只在
+于多少条这样的边共享端点。本节重点讲 1-N，也就是一个客户端进程连接多台服务器；
+N-1 和 N-N 在末尾简述。
+
+### 1-N：一个客户端，N 台服务器
+
+一个客户端进程持有 N 个 server profile:
+
+```text
+一个客户端进程
+ ├─ [client.servers.jp]  ── 会话/池 ── 日本服务器
+ ├─ [client.servers.eu]  ── 会话/池 ── 欧洲服务器
+ └─ [client.servers.us]  ── 会话/池 ── 美国服务器
+```
+
+每个服务用 `server = "<名称>"` 只指定一个 profile。profile 拥有自己的控制与数据
+端点、身份、池宽度、carrier 偏好、重连与心跳设置，以及 `noise.data_enable`。
+非主 profile 没有特殊之处:它的 `carrier` 偏好与主 profile 完全一样——`mhd` 或
+`auto` 在编译了该特性时从 mhd 起步，`tcp` 让该 profile 不拨 mhd；
+`MOLEHILL_DATA_CARRIER` 则为了测量把整个进程固定到一种载体。
+
+**密钥与名称。** 客户端可以让 N 个 profile 共用同一个
+`[client.identities.<name>]`。每台服务器保留自己的 `[server.noise].private_key`，
+用一个 `[server.clients.<name>]` 条目授权客户端(`public_key = "<CLIENT_PUBLIC>"`)，
+并把本服务器公钥写进对应客户端 profile 的 `noise.public_key`。名称只是本地标签:
+服务器可以把自己的条目叫 `office`，而客户端把它的 profile 叫 `edge`；真正授权的是
+密钥匹配。要缩小影响范围或独立撤销某一台服务器，就给它单独用一个
+`[client.identities.<name>]`；客户端进程数仍然是一个。
+
+**服务与复制。** 要把同一个本地应用发布到多台服务器，就要为每台服务器声明一个
+service 块:服务名不同、`local_addr` 相同，各自有自己的 `remote_bind_addr` 和
+`server` profile。profile 之间没有自动复制、负载均衡或故障切换。一台服务器故障
+只会让它自己的服务进入 `disconnected`，其他 profile 上的服务继续运行。若要多个
+服务器共用同一个公网地址，应在它们前面放 DNS、负载均衡器或其他可用性层。
+
+**摘除一台服务器。** 把那个 profile 的 `enabled = false`。它的服务仍然保留在配置
+里，因此文档和配置语义还在，但客户端不会为这个 profile 打开会话，并释放它注册的
+公网端点。开启热重载时，只修改 `enabled` 会作为这些服务的停止/启动来应用，不重启
+客户端实例；改回 `true` 或删掉该键就会恢复。其他任何 profile 编辑仍然是整体变更并
+重启客户端，所以维护时应使用 `enabled`，不要删除 service 块。
+
+**密钥轮换。** 没有控制 token，只有公钥需要分发。轮换客户端密钥时，先用
+`molehill --genkey` 生成新密钥对，在每台服务器上把新公钥加进另一个
+`[server.clients.<新名称>]` 条目(旧条目仍然有效)，再切换客户端身份——让 profile
+引用一个新的 `[client.identities.<name>]`，或替换共用身份里的私钥；确认新会话建立
+后，再删掉旧条目。轮换服务器密钥时，生成新密钥对，替换该服务器的
+`[server.noise].private_key`，并替换所有拨这台服务器的客户端 profile 里的
+`noise.public_key`。修改身份或 profile 密钥会重启客户端实例，所以要安排维护窗口；
+每台服务器使用单独的客户端身份，就能一次只滚一条服务器边，其余边不受影响。
+
+**协议升级。** 一个客户端一次只说一种方言。在 1-N 部署里，客户端和全部 N 台服务器
+必须运行同一种方言(当前是 v6.1；v6.0，包括 v1.0.0，两个方向都会被拒绝)。没有
+混合版本服务路径:在一个窗口内升级服务器和客户端，检查 `--version`，然后确认各个
+profile 重新连上。
+
+**资源。** 每个不同的 profile/会话会建立自己的固定隧道池。默认 `tunnels = 4` 时，
+N 个不共享会话的活跃转发 profile 意味着客户端上有 N 条控制连接和最多 4N 条载体
+连接，另外还有文件描述符与 NAT 映射。十台服务器都采用默认值时，就是十条会话和最多
+四十条载体连接。小服务可以调低每个 profile 的 `tunnels`；只有确实属于同一台服务器
+且同一会话的服务才共享一个 profile。每台服务器上，`[server.data].max_tunnels`
+统计该服务器面向所有客户端的每一条多路复用隧道和每一条透明车道。
+
+**校验与可见性。** 在客户端和每台服务器上运行 `molehill --check`：它只校验本地
+语法与引用，无法知道远端服务器是否列了这个客户端公钥、是否允许该端口、是否说同一种
+方言；这些要到第一次连接才会暴露。服务端 INFO 日志会在会话与服务生命周期行里写出
+匹配到的授权条目(`client=<server.clients 名称>`)。客户端 `/status` 列出每个已配置
+服务的 profile、会话端点与启用状态，每条会话的连接状态与计数，以及每个池的载体、
+隧道和字节数。`connected: false` 表示这次探测没有收到会话回答；具体原因在客户端
+日志里。
+
+### N-1：N 个客户端，一台服务器
+
+一台服务器给 N 个客户端各自一个 `[server.clients.<name>]` 条目(公钥，可选
+`allow_ports`)来授权它们。每个客户端有自己的 profile 和服务，用同一把服务器公钥
+拨同一个控制端点。会话与服务按客户端隔离；服务器权限按条目生效，而
+`[server.data].max_tunnels` 是全服务器共享的。服务端 INFO 日志里的 `client=` 标签
+用来区分客户端；删掉一个条目就只撤销那一个客户端。
+
+### N-N：N 个客户端，N 台服务器
+
+每个客户端可以包含指向任意服务器子集的 profile，每台服务器列出拨它的那些客户端
+公钥。配对仍然以边为单位:没有全局注册表或自动服务发现，每条边的两端都要配置。
+同一套密钥归属、服务复制、`enabled` 摘除、轮换、升级与资源规则都按边生效；成本与
+需要轮换的密钥数量随边数增长。大规模网状部署应使用外部配置管理与清单工具来维护
+服务器列表和公钥。
+
 ## 选择配置(决策树)
 
 第一个选择是模式:`[client]` 转发到本地应用,`[transparent]` 则自己拥有公网地址
@@ -267,6 +362,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # 必填。客户�
 control_addr = "example.com:2333" # 必填。服务端的控制端点
 # data_addr = "example.com:2343" # 可选。数据面端点;默认等于 control_addr。mhd 会话用 UDP 拨该地址,所以 TCP 控制通道与 mhd 数据面可以共用一个端口(协议不同互不冲突)
 identity = "host" # 必填。该 profile 用作拨号身份的那个 `[client.identities.<name>]` 条目;它的 `private_key` 就是服务端按 `public_key` 授权的客户端身份
+# enabled = true # 可选。`false` 让该 profile 的服务保持声明但不启动它们与会话。只改这个开关会在热重载时实时应用
 # tunnels = 4 # 可选。该会话唯一隧道池的宽度:客户端为本 profile 上每个服务持有多少条载体连接。默认:4。必须 `>= 1`;大于 64 的值会被收敛到 64
 # retry_backoff_max = 30 # 可选。重连退避的上限,而非固定间隔:延迟按 3 倍增长并带抖动,最高不超过该值(抖动会让单次睡眠最长达到该上限的两倍)。不设置 = 自适应:随着连续失败次数增长依次为 1、2、4、8、16、32、60 秒
 # heartbeat_timeout = 65 # 可选。应用层心跳超时。不设置(默认)时由服务端在会话确认里声明的节奏推导:`max(10 秒, 2 × server.control.heartbeat_interval + 5 秒)`。低于该下限的取值会在会话连接时被拒绝,作为该会话的致命错误;设为 0 禁用检测
@@ -449,6 +545,9 @@ Noise 公钥授权客户端:profile 的 `identity` 给出的静态密钥必须�
 自己的白名单)必须覆盖注册在它上面的服务。客户端按各个服务端声明的节奏分别推导
 该会话的心跳超时,因此节奏不同的服务端可以共存。每个 profile 的 `identity` 引用一个
 `[client.identities.<name>]` 条目,其中携带私钥。
+
+一个客户端连接 N 台服务器的运维配方——服务复制、摘除、密钥轮换、升级与容量——
+见[部署拓扑](#部署拓扑1-nn-1-与-n-n)。
 
 线级设计——隧道升级、每流分帧与窗口,以及池化流为何需要 SYN 启动——
 见[内部原理](./internals.md)。
@@ -774,8 +873,8 @@ remote_bind_addr = "0.0.0.0:2334"
 两条记录。在共享的 100 ms 预算内未应答的会话显示 `connected: false`,其余报告仍
 照常返回——等待只对所有会话发生一次,不是每个会话一次。
 
-**服务。** `services[].configured` 是解析后的形状:`kind`、`enabled`(`false`
-对应实际状态 `disabled`)、`profile`(它所用的 `[client.servers.<name>]` 名称)、`session`(它拨的
+**服务。** `services[].configured` 是解析后的形状:`kind`、`enabled`(服务自身或
+所属 server profile 被禁用时为 `false`，此时实际状态为 `disabled`)、`profile`(它所用的 `[client.servers.<name>]` 名称)、`session`(它拨的
 服务端端点)、`data_transport`(`noise` 或 `plain`)、`remote_addr` 与
 `local_addr`(透明 claim 省略 `local_addr`)。`services[].actual.state` 为
 `active`、`registering`、`rejected`、`disabled`,或没有会话应答时的
@@ -969,7 +1068,8 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 
 - 运行中编辑客户端配置:一般性修改(Noise 密钥、地址、数据面设置)会重启
   实例;添加、删除或修改服务则无需重启即可生效(服务在现有控制通道上
-  注销/重新注册)。
+  注销/重新注册)。只改一个 server profile 的 `enabled` 开关会作为这些服务的
+  停止/启动来应用，不重启实例;profile 的其他编辑都会重启它。
 - 运行中编辑服务端配置:对 `[server]` 的任何修改都会重启实例。服务端没有
   按服务的配置,没有可以增量应用的东西;它的客户端会自行重连并重新注册。
 - 编辑期间保持文件有效——无效配置会在启动或重载时被拒绝,并继续运行

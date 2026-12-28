@@ -98,8 +98,16 @@ remote_bind_addr = "0.0.0.0:5202"
   cannot override them — a service block is only its protocol, `local_addr`,
   `remote_bind_addr`, `server`, `enabled` and the UDP keys. Services that share
   a server profile share one control session and its data pool.
-- `enabled = false` keeps a service declared without starting it; the status
-  API reports it as `disabled`.
+- `enabled = false` on `[client.servers.<name>]` keeps every service on that
+  profile declared but starts neither those services nor the profile's
+  sessions; the services stay listed as `disabled`. Unset or `true` starts
+  them. With hot reload, changing only this switch is applied as those
+  services stop or start — it does not restart the client instance; any other
+  profile key change still does. It is the drain switch for one server in a
+  1-N deployment.
+- `enabled = false` on a service keeps that service declared without starting
+  it even when its profile is enabled; the status API reports it as
+  `disabled`.
 
 ### Multiple clients on one server
 
@@ -230,6 +238,119 @@ public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # security-scan:allo
 ```
 
 
+## Deployment topologies: 1-N, N-1 and N-N
+
+Pairing is per edge: a `[client.servers.<name>]` profile names one server, and
+that server's `[server.clients.<name>]` entry authorizes the client's Noise
+public key. The three common shapes differ only in how many such edges share an
+end. This section concentrates on 1-N, the shape for one client process that
+must reach several servers; N-1 and N-N are summarized at the end.
+
+### 1-N: one client, N servers
+
+One client process carries N server profiles:
+
+```text
+one client process
+ ├─ [client.servers.jp]  ── session/pool ── jp server
+ ├─ [client.servers.eu]  ── session/pool ── eu server
+ └─ [client.servers.us]  ── session/pool ── us server
+```
+
+Every service names exactly one profile with `server = "<name>"`. The profile
+owns its control and data endpoints, identity, pool width, carrier preference,
+retry and heartbeat settings, and `noise.data_enable`. A non-primary profile is
+not special: its `carrier` preference works exactly like the primary's — `mhd`
+or `auto` starts on mhd where the feature is built in, `tcp` keeps that profile
+off mhd — and `MOLEHILL_DATA_CARRIER` pins the whole process for a measurement.
+
+**Keys and names.** The client may reuse one `[client.identities.<name>]` across
+all N profiles. Each server keeps its own `[server.noise].private_key`,
+authorizes the client as one `[server.clients.<name>]` entry with
+`public_key = "<CLIENT_PUBLIC>"`, and its own public key is written in that
+client profile's `noise.public_key`. Names are local labels: a server can call
+its entry `office` while the client calls its profile `edge`; the key match is
+what authorizes the edge. To limit the blast radius or revoke one server
+independently, give that server its own `[client.identities.<name>]`; the
+process count stays one.
+
+**Services and replication.** To publish the same local application on several
+servers, declare one service block per server: distinct service names, the same
+`local_addr`, and each with its own `remote_bind_addr` and `server` profile.
+There is no automatic copy, load balancing or failover between profiles. A
+failed server leaves its own services `disconnected`; services on the other
+profiles keep running. For one public address across several servers, put DNS,
+a load balancer or another availability layer in front of them.
+
+**Draining a server.** Set that profile's `enabled = false`. Its services stay
+declared, so the configuration still documents them, but the client opens no
+session for the profile and releases its registered public endpoints. With hot
+reload, changing only `enabled` is applied as those services stop and start
+without restarting the client instance; setting it back to `true` or removing
+the key resumes them. Every other profile edit remains a general change and
+restarts the client, so use `enabled` for maintenance rather than deleting
+service blocks.
+
+**Key rotation.** There is no control token: only public keys are distributed.
+For the client key, generate a new pair with `molehill --genkey`, add the new
+public key as another `[server.clients.<new-name>]` entry on every server while
+the old entry still works, switch the client identity (a new
+`[client.identities.<name>]` referenced by the profiles, or the private key in
+the shared identity), verify the new sessions, then remove the old entries. For
+a server key, generate a new pair, replace that server's
+`[server.noise].private_key`, and replace `noise.public_key` in every client
+profile that dials it. Changing an identity or a profile key restarts the
+client instance, so plan a window; per-server client identities let you roll
+one server edge at a time and keep the other edges unchanged.
+
+**Protocol upgrades.** A client speaks one dialect at a time. In a 1-N
+deployment the client and all N servers must run the same dialect (currently
+v6.1; v6.0, including v1.0.0, is refused in both directions). There is no
+mixed-version serving path: upgrade the servers and the client in one window,
+check `--version`, then verify that the profiles reconnect.
+
+**Resources.** Each distinct profile/session establishes its own pinned tunnel
+pool. With the default `tunnels = 4`, N active forwarding profiles that do not
+share a session mean N control connections and up to 4N carrier connections on
+the client, plus their file descriptors and NAT mappings. Ten servers at the
+defaults is ten sessions and up to forty carrier connections. Lower `tunnels`
+per profile for small services, or share one profile only when the services
+really belong to the same server and session. On each server,
+`[server.data].max_tunnels` counts every multiplexed tunnel and every
+transparent lane that server holds across all its clients.
+
+**Validation and visibility.** Run `molehill --check` on the client and on
+every server: it validates local syntax and references, but it cannot know
+whether a remote server lists the client's public key, allows the port, or
+speaks the same dialect; those appear on the first connection. Server INFO logs
+name the matched authorization entry (`client=<server.clients name>`) on the
+session and service lifecycle lines. The client's `/status` lists each
+configured service's profile, session endpoint and enabled state, each
+session's connected state and counts, and every pool's carrier, tunnels and
+bytes. A `connected: false` session means it did not answer that probe; the
+client log carries the reason.
+
+### N-1: N clients, one server
+
+One server authorizes N clients by giving each its own
+`[server.clients.<name>]` entry (public key, optionally `allow_ports`). Each
+client has its own profiles and services and dials the same control endpoint
+with the same server public key. Sessions and services are isolated per client;
+server permissions are per entry, while `[server.data].max_tunnels` is
+server-wide. The `client=` label in server INFO logs tells the clients apart;
+removing one entry revokes exactly that client.
+
+### N-N: N clients, N servers
+
+Each client can contain profiles for any subset of the servers, and each
+server lists the public keys of whichever clients dial it. Pairing is still
+per edge: there is no global registry or automatic service discovery, and both
+sides of every edge must be configured. The same key ownership, replication,
+`enabled` drain, rotation, upgrade and resource rules apply per edge; the cost
+and the number of keys to rotate grow with the number of edges. For large
+meshes, use external configuration management and inventory tooling for the
+server lists and public keys.
+
 ## Choosing your configuration (decision tree)
 
 The first choice is the mode: `[client]` forwards to a local application,
@@ -295,6 +416,7 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # Necessary. The cl
 control_addr = "example.com:2333" # Necessary. The server's control endpoint
 # data_addr = "example.com:2343" # Optional. Data-plane endpoint; defaults to control_addr. The mhd sessions dial that address over UDP, so a TCP control channel and the mhd data plane can share one port (distinct protocols)
 identity = "host" # Necessary. The `[client.identities.<name>]` entry this profile dials with; its `private_key` is the client identity the server authorizes by its `public_key`
+# enabled = true # Optional. `false` keeps the profile's services declared but starts neither them nor its sessions. Changing only this switch is applied live on hot reload
 # tunnels = 4 # Optional. This session's single pool width: how many carrier connections the client holds for every service on this profile. Default: 4. Must be `>= 1`; values above 64 are clamped
 # retry_backoff_max = 30 # Optional. Cap of the reconnect backoff, not a fixed interval: the delay grows by a factor of 3 with jitter and is capped at this value (jitter can make one sleep up to twice the cap). Unset = adaptive: 1, 2, 4, 8, 16, 32, then 60 s as consecutive failures grow
 # heartbeat_timeout = 65 # Optional. Application-layer heartbeat timeout. Unset (the default) derives it from the cadence the server declares in the session ack: `max(10 s, 2 × server.control.heartbeat_interval + 5 s)`. A value below that floor is refused when the session connects, as a fatal error for that session; 0 disables the check
@@ -513,6 +635,10 @@ profile's `identity` presents a static key that must be the private half of a
 it. The client derives each session's heartbeat timeout from the cadence that
 server declares, so servers with different cadences coexist. Each profile's
 `identity` names a `[client.identities.<name>]` entry carrying its private key.
+
+The operational recipe for one client talking to N servers — replication,
+draining, key rotation, upgrades and sizing — is under
+[Deployment topologies](#deployment-topologies-1-n-n-1-and-n-n).
 
 The wire-level design — tunnel upgrade, per-stream framing and windows, and
 why pooled streams need a SYN kick — is in [Internals](./internals.md).
@@ -883,8 +1009,9 @@ two entries. A session that does not answer inside the shared 100 ms budget is
 bounded once for all sessions, not once per session.
 
 **Services.** `services[].configured` is the resolved shape: `kind`, `enabled`
-(`false` is the `disabled` actual state), `profile` (the `[client.servers.<name>]` name it
-uses), `session` (the server endpoint it dials), `data_transport`
+(`false` when the service itself or its server profile is disabled, and then
+the actual state is `disabled`), `profile` (the `[client.servers.<name>]` name
+it uses), `session` (the server endpoint it dials), `data_transport`
 (`noise` or `plain`), `remote_addr` and `local_addr` (omitted for a transparent
 claim). `services[].actual.state` is `active`, `registering`, `rejected`,
 `disabled` or `disconnected` when no session answered; a rejected service also
@@ -1068,7 +1195,7 @@ the peer's public key beside your private key.
 
 ### Hot reload
 
-- Editing the client config while running: general changes (Noise keys, addresses, data-plane settings) restart the instance; adding, removing, or modifying a service applies without a restart (services are unregistered/re-registered over the existing control channels).
+- Editing the client config while running: general changes (Noise keys, addresses, data-plane settings) restart the instance; adding, removing, or modifying a service applies without a restart (services are unregistered/re-registered over the existing control channels). Changing only a server profile's `enabled` switch is applied as those services stop or start without restarting the instance; every other profile edit restarts it.
 - Editing the server config while running: any change to `[server]` restarts the instance. The server owns no per-service configuration, so there is nothing to apply incrementally; its clients reconnect and re-register on their own.
 - Keep the file valid while editing — an invalid config is rejected at startup or reload, and the previous state keeps running.
 

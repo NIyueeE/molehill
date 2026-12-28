@@ -32,8 +32,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bearer token) or private key accepts `env:NAME` or `file:PATH`; the value is
   resolved at load/reload and errors name the key.
 
-- **Per-service `enabled = false`** keeps a service in the configuration
-  without starting it; the status API reports it as `disabled`.
+- **Per-service and per-server-profile `enabled = false`.** A disabled service
+  stays configured without starting. A disabled server profile keeps every
+  service on it configured but starts neither them nor the profile's sessions;
+  the status API reports those services as `disabled`, and `molehill --check`
+  shows the profile's enabled state. Changing only a profile's `enabled`
+  switch is applied live through hot reload as those services stop or start;
+  every other profile edit still restarts the client instance.
+
+- **Server INFO logs name the authorized client.** A control session and the
+  services registered on it log the matched `[server.clients.<name>]` entry as
+  `client=<name>`, so a multi-client server can be read without enabling DEBUG.
+
+- **A 1-N operations runbook in the configuration guide** covers one client
+  with N servers (with brief N-1 and N-N sections): service replication,
+  profile draining, key rotation, protocol-upgrade windows, connection sizing,
+  validation and observability.
 
 - **The status API is now an ops view:** top-level `schema_version`, binary
   `version`/`commit`, `protocol_version`, `uptime_s`, a live `sessions` list,
@@ -113,6 +127,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--gen-token` still makes one.
 
 ### Fixed
+
+- **A server profile's `carrier` preference reaches its registration.** The
+  carrier declared in a service registration came from the build default, not
+  the profile: a profile with `carrier = "tcp"` could still make its server open
+  the mhd listener, and the profile's choice was invisible there. The
+  advertised carrier now follows the profile (a forced `MOLEHILL_DATA_CARRIER`
+  still wins), so primary and secondary profiles select their carriers
+  independently.
 
 - **A profile's `data_enable` is honoured when profiles share a control
   session.** A tunnel pool's encryption is fixed when it is built, while

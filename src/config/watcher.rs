@@ -43,15 +43,20 @@ trait InstanceConfig: Clone {
 impl InstanceConfig for ClientConfig {
     type ServiceConfig = ClientServiceConfig;
     fn equal_without_service(&self, rhs: &Self) -> bool {
-        let left = ClientConfig {
-            services: HashMap::default(),
-            ..self.clone()
-        };
+        // A profile's `enabled` switch is the one session-level setting that
+        // changes only whether its services run: it is applied by the service
+        // diffs below, not by a process restart. Every other profile setting
+        // still requires the restart a General change triggers.
+        fn comparable(mut config: ClientConfig) -> ClientConfig {
+            config.services.clear();
+            for profile in config.servers.values_mut() {
+                profile.enabled = None;
+            }
+            config
+        }
 
-        let right = ClientConfig {
-            services: HashMap::default(),
-            ..rhs.clone()
-        };
+        let left = comparable(self.clone());
+        let right = comparable(rhs.clone());
 
         left == right
     }
@@ -249,6 +254,11 @@ fn calculate_instance_config_events<T: InstanceConfig>(
 
 #[cfg(all(test, feature = "hot-reload"))]
 mod test {
+    #![expect(
+        clippy::panic,
+        clippy::expect_used,
+        reason = "a failed assertion is this test's finding"
+    )]
     use super::*;
     use crate::config::ServerConfig;
     use crate::config::parsing::ServerControlConfig;
@@ -367,6 +377,89 @@ mod test {
             calculate_events(&l3, &edited),
             Some(vec![ConfigChange::General(Box::new(edited.clone()))]),
             "an edit inside the block must not be ignored"
+        );
+    }
+
+    /// A server profile's `enabled` switch is service state, not a process
+    /// setting: toggling it must produce service updates so the affected
+    /// services stop or start without restarting every other server's session.
+    #[test]
+    fn a_profile_enabled_switch_is_a_service_update_not_a_restart() {
+        use crate::config::parsing::{TEST_CLIENT_PRIVATE, TEST_SERVER_PUBLIC};
+
+        fn config(enabled: bool, control_addr: &str) -> Config {
+            Config::from_str(&format!(
+                r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "{control_addr}"
+identity = "host"
+enabled = {enabled}
+
+noise.public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.echo]
+server = "edge"
+local_addr = "127.0.0.1:8080"
+remote_bind_addr = "0.0.0.0:8080"
+"#
+            ))
+            .expect("the profile-enabled test config is valid")
+        }
+
+        let on = config(true, "example.com:2333");
+        let off = config(false, "example.com:2333");
+
+        let events = calculate_events(&on, &off).expect("a profile toggle has an event");
+        assert_eq!(events.len(), 1, "one service belongs to the profile");
+        match &events[0] {
+            ConfigChange::ClientChange(change) => match change.as_ref() {
+                ClientServiceChange::Add(service) => {
+                    assert_eq!(service.name, "echo");
+                    assert!(
+                        !service.is_enabled(),
+                        "the disabled profile stops the service"
+                    );
+                }
+                other @ ClientServiceChange::Delete(_) => {
+                    panic!("expected a service Add, got {other:?}")
+                }
+            },
+            other @ ConfigChange::General(_) => {
+                panic!("a profile toggle must not restart the client: {other:?}")
+            }
+        }
+
+        let events = calculate_events(&off, &on).expect("re-enabling has an event too");
+        match &events[0] {
+            ConfigChange::ClientChange(change) => match change.as_ref() {
+                ClientServiceChange::Add(service) => {
+                    assert!(
+                        service.is_enabled(),
+                        "the re-enabled profile starts the service"
+                    );
+                }
+                other @ ClientServiceChange::Delete(_) => {
+                    panic!("expected a service Add, got {other:?}")
+                }
+            },
+            other @ ConfigChange::General(_) => {
+                panic!("re-enabling must not restart the client: {other:?}")
+            }
+        }
+
+        let moved = config(true, "other.example:2333");
+        assert!(
+            matches!(
+                calculate_events(&on, &moved),
+                Some(events)
+                    if matches!(events.as_slice(), [ConfigChange::General(_)])
+            ),
+            "every other profile setting still restarts the client"
         );
     }
 }

@@ -35,7 +35,7 @@ use crate::transparent::lanes::{self, ClaimLoad, LaneLoad};
 #[cfg(any(feature = "multiplex", mh_l3_client))]
 use crate::transport::carrier::{Carrier, CarrierChoice};
 #[cfg(feature = "multiplex")]
-use crate::transport::carrier::{MHD_ATTEMPT_BUDGET, first_carrier};
+use crate::transport::carrier::{MHD_ATTEMPT_BUDGET, initial_carrier};
 use crate::transport::{AddrMaybeCached, SocketOpts, TcpTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use backon::BackoffBuilder;
@@ -437,16 +437,16 @@ impl ServiceSlot {
                 name: self.service.name.clone(),
                 service_type: self.service.service_type,
                 bind_addr,
-                // The carrier the client will **try first** (mhd where the
-                // feature is built in, TCP otherwise). The server opens the
-                // listener that needs opening and validates nothing further: a
-                // channel that arrives on the other carrier is served exactly
-                // the same, which is what lets the fallback work without a
-                // second registration.
+                // The carrier this profile will **try first**: its `carrier`
+                // preference, the build default when unset, or a forced
+                // carrier. The server opens the listener that needs opening
+                // and validates nothing further: a channel that arrives on the
+                // other carrier is served exactly the same, which is what lets
+                // the fallback work without a second registration.
                 carrier: {
                     #[cfg(feature = "multiplex")]
                     {
-                        protocol::Carrier::from_data_carrier(first_carrier())
+                        registration_carrier(&self.service)
                     }
                     #[cfg(not(feature = "multiplex"))]
                     {
@@ -468,6 +468,12 @@ impl ServiceSlot {
             },
         })
     }
+}
+
+/// The carrier a service's first registration advertises to its server.
+#[cfg(feature = "multiplex")]
+fn registration_carrier(service: &ClientServiceConfig) -> protocol::Carrier {
+    protocol::Carrier::from_data_carrier(initial_carrier(service.effective_carrier()))
 }
 
 /// What the client's other code asks a session to do.
@@ -7213,5 +7219,55 @@ mod tests {
                 assert!(msg.contains(&needle), "{needle:?} missing from {msg:?}");
             }
         }
+    }
+
+    /// A server profile's `carrier` preference must reach the registration
+    /// that tells the server whether to open its mhd listener. Choosing TCP on
+    /// one profile and mhd on another used to send the build default for both.
+    #[cfg(all(feature = "multiplex", feature = "mhd"))]
+    #[test]
+    fn a_profiles_carrier_preference_reaches_its_registration() {
+        use crate::config::parsing::{TEST_CLIENT_PRIVATE, TEST_SERVER_PUBLIC};
+
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.tcp]
+control_addr = "tcp.example.com:2333"
+identity = "host"
+carrier = "tcp"
+noise.public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.servers.mhd]
+control_addr = "mhd.example.com:2333"
+identity = "host"
+carrier = "mhd"
+noise.public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.tcp]
+server = "tcp"
+local_addr = "127.0.0.1:8081"
+remote_bind_addr = "0.0.0.0:8081"
+
+[client.services.mhd]
+server = "mhd"
+local_addr = "127.0.0.1:8082"
+remote_bind_addr = "0.0.0.0:8082"
+"#
+        );
+        let parsed = Config::from_str(&config).expect("the carrier-preference config is valid");
+        let client = parsed.client.expect("a client block");
+        assert_eq!(
+            registration_carrier(&client.services["tcp"]),
+            protocol::Carrier::Tcp
+        );
+        assert_eq!(
+            registration_carrier(&client.services["mhd"]),
+            protocol::Carrier::Mhd
+        );
     }
 }

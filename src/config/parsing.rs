@@ -155,6 +155,10 @@ pub struct ServerProfile {
     pub control_addr: String,
     /// Data endpoint; defaults to the profile's control address.
     pub data_addr: Option<String>,
+    /// `false` keeps every service on this profile declared without starting
+    /// it or its sessions. Unset means enabled.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// The named host identity (`[client.identities.<name>]`) this server
     /// profile dials with.
     pub identity: String,
@@ -174,6 +178,7 @@ pub(crate) struct ResolvedProfile {
     pub(crate) name: String,
     pub(crate) control_addr: String,
     pub(crate) data_addr: String,
+    pub(crate) enabled: bool,
     #[cfg(feature = "multiplex")]
     pub(crate) tunnels: usize,
     pub(crate) retry_backoff_max: Option<u64>,
@@ -282,10 +287,15 @@ impl ClientServiceConfig {
         }
     }
 
-    /// Whether this service should be started. Unset means enabled.
+    /// Whether this service should be started: its own switch is on *and* its
+    /// server profile is enabled. Unset means enabled.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+            && self
+                .resolved_server
+                .as_deref()
+                .is_none_or(|profile| profile.enabled)
     }
 
     /// The effective server profile.
@@ -1287,6 +1297,7 @@ impl Config {
                 name: profile_name,
                 control_addr: control,
                 data_addr: data,
+                enabled: raw.enabled.unwrap_or(true),
                 #[cfg(feature = "multiplex")]
                 tunnels,
                 retry_backoff_max: raw.retry_backoff_max,
@@ -2294,6 +2305,42 @@ remote_bind_addr = "0.0.0.0:5202"
         let profile = service.profile();
         assert_eq!(profile.data_addr, "203.0.113.10:2333");
         assert!(profile.data_enable, "data encryption defaults to on");
+        Ok(())
+    }
+
+    #[test]
+    fn a_disabled_profile_disables_its_services() -> Result<()> {
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+identity = "host"
+enabled = false
+
+[client.servers.edge.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.ssh]
+server = "edge"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        let parsed = Config::from_str(&config)?;
+        let service = parsed
+            .client
+            .as_ref()
+            .and_then(|client| client.services.get("ssh"))
+            .expect("the ssh service");
+        assert!(
+            !service.is_enabled(),
+            "a disabled profile keeps its services declared but not started"
+        );
         Ok(())
     }
 

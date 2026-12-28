@@ -451,6 +451,25 @@ pub fn first_carrier() -> Carrier {
     }
 }
 
+/// The carrier a profile with `preference` puts in its first registration.
+///
+/// The registration is what makes the server open its mhd listener: it must
+/// follow the profile's `carrier` choice, not just the build's default. A
+/// forced carrier still wins, because the switch exists to pin an entire run.
+#[cfg(feature = "multiplex")]
+#[must_use]
+pub fn initial_carrier(preference: crate::config::CarrierPreference) -> Carrier {
+    use crate::config::CarrierPreference;
+
+    if let Some(forced) = forced_carrier() {
+        return forced;
+    }
+    match preference {
+        CarrierPreference::Tcp => Carrier::Tcp,
+        CarrierPreference::Auto | CarrierPreference::Mhd => first_carrier(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

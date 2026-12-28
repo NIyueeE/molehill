@@ -185,6 +185,16 @@ fn write_server_config(dir: &Path, control: u16, allowed: [u16; 2]) -> Result<Pa
 /// Rewrite the client config with exactly the given `(name, local, remote)`
 /// services — the "the user saved the file" step of every reload below.
 fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)]) -> Result<()> {
+    write_client_config_with_profile(path, control, services, true)
+}
+
+/// The same writer with the `default` server profile's enabled switch set.
+fn write_client_config_with_profile(
+    path: &Path,
+    control: u16,
+    services: &[(&str, u16, u16)],
+    profile_enabled: bool,
+) -> Result<()> {
     let mut cfg = format!(
         "config_version = 2\n\
          \n\
@@ -195,6 +205,7 @@ fn write_client_config(path: &Path, control: u16, services: &[(&str, u16, u16)])
          control_addr = \"127.0.0.1:{control}\"\n\
          data_addr = \"127.0.0.1:{control}\"\n\
          identity = \"host\"\n\
+         enabled = {profile_enabled}\n\
          tunnels = 4\n\
          \n\
          [client.servers.default.noise]\n\
@@ -244,6 +255,15 @@ impl Running {
     /// backend, written in place.
     fn write(&self, services: &[(&str, u16, u16)]) -> Result<()> {
         write_client_config(&self.config, self.control, services)
+    }
+
+    /// The same write with the server profile's enabled switch set.
+    fn write_profile_enabled(
+        &self,
+        profile_enabled: bool,
+        services: &[(&str, u16, u16)],
+    ) -> Result<()> {
+        write_client_config_with_profile(&self.config, self.control, services, profile_enabled)
     }
 
     async fn stop(self) {
@@ -349,6 +369,37 @@ async fn a_running_client_applies_add_modify_and_delete() -> Result<()> {
     assert_eq!(
         sessions, 1,
         "the client's hot reloads must stay on one control session, not restart the instance"
+    );
+
+    running.stop().await;
+    Ok(())
+}
+
+/// A server profile's `enabled` switch is applied while the client runs:
+/// disabling it releases the profile's service from the server, and enabling
+/// it brings the service back on the same client process.
+#[tokio::test]
+async fn a_profile_enabled_switch_stops_and_restarts_its_services() -> Result<()> {
+    init();
+
+    let sessions_before = molehill_rathole::control_sessions_accepted();
+    let running = start_pair().await?;
+    let services = [("alpha", running.backend_a, running.alpha)];
+
+    running.write_profile_enabled(false, &services)?;
+    wait_for_port_release(&running.alpha_addr(), RELEASE_BUDGET).await?;
+    assert_eq!(
+        molehill_rathole::control_sessions_accepted() - sessions_before,
+        1,
+        "disabling a profile must not open another session"
+    );
+
+    running.write_profile_enabled(true, &services)?;
+    wait_for_reply(&running.alpha_addr(), ALPHA_REPLY, RELOAD_BUDGET).await?;
+    assert_eq!(
+        molehill_rathole::control_sessions_accepted() - sessions_before,
+        2,
+        "re-enabling the profile opens a fresh session after the old one was released"
     );
 
     running.stop().await;

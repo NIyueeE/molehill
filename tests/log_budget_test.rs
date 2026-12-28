@@ -431,6 +431,12 @@ fn a_healthy_run_stays_within_the_log_budget() {
     );
     // The scenario is only meaningful if it forwarded something.
     assert!(visitors >= 1, "the scenario never forwarded a visitor");
+    assert!(
+        server_log
+            .lines()
+            .any(|line| line.contains(" INFO ") && line.contains("client=default")),
+        "server INFO logs must name the matched [server.clients.<name>] entry:\n{server_log}"
+    );
 }
 
 /// The migration wart, measured the same way: a config that still carries a

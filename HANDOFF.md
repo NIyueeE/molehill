@@ -23,8 +23,15 @@
 > `[transparent].default_token` and a claim's `token` are gone; only the status
 > API keeps a bearer token), and the wire dialect is **6.1**: the handshake has
 > no `Auth` message, no `Ack::AuthFailed`, and a registration carries no `auth`
-> digest. `[Unreleased]` in `CHANGELOG.md` records the work; a single-owner mhd
-> actor was re-evaluated and is not adopted (see §5).
+> digest. The 1-N operational set follows: a client server profile accepts
+> `enabled = false` (its services stay declared while its sessions stop, and
+> changing only that switch applies through service events on hot reload);
+> server INFO logs carry the matched `[server.clients.<name>]` label; and the
+> configuration guide has a 1-N runbook with brief N-1 and N-N topologies. A
+> profile's `carrier` preference now also reaches its service registration, so
+> primary and secondary profiles choose mhd or TCP independently.
+> `[Unreleased]` in `CHANGELOG.md` records the work; a single-owner mhd actor
+> was re-evaluated and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F.
@@ -53,7 +60,7 @@
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 says what each reported on this tree |
-| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. `[Unreleased]` records the v1.1 work; the open list also carries a bench-only Pillow alert with no patched release (2026-12-28) |
+| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads remain the L3 field confirmation, a twelve-second drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F. A `/status` review found it sufficient for inventory and traffic but not for failure diagnosis: a session reports `connected: false` without the transport error and without an explicit profile label, while a service carries the endpoint string rather than a session id; no schema change was made. `[Unreleased]` records the v1.1 work; the open list also carries a bench-only Pillow alert with no patched release (2026-12-28) |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never

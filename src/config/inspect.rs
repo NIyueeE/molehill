@@ -105,8 +105,8 @@ fn describe_client(out: &mut String, client: &ClientConfig) {
     for name in profile_names {
         let profile = profiles[name];
         out.push_str(&format!(
-            "  server_profile {name}: control={} data={} carrier={:?}",
-            profile.control_addr, profile.data_addr, profile.carrier
+            "  server_profile {name}: enabled={} control={} data={} carrier={:?}",
+            profile.enabled, profile.control_addr, profile.data_addr, profile.carrier
         ));
         #[cfg(feature = "multiplex")]
         out.push_str(&format!(" tunnels={}", profile.tunnels));

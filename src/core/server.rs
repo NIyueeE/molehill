@@ -979,6 +979,7 @@ fn transparent_for(server_config: &ServerConfig) -> Result<&TransparentConfig, S
 )]
 async fn register_service(
     reg: &ServiceRegistration,
+    client: &str,
     #[cfg_attr(
         not(any(feature = "mhd", mh_l3_server)),
         expect(
@@ -999,7 +1000,12 @@ async fn register_service(
     registry: &Arc<Registry>,
     allow_ports: &[PortRange],
 ) -> Result<Registration> {
-    info!(service = %reg.name, "Registering service at {}", reg.bind_addr);
+    info!(
+        client = %client,
+        service = %reg.name,
+        "Registering service at {}",
+        reg.bind_addr
+    );
 
     if reg.service_type != ServiceType::Transparent && reg.transparent_capabilities.is_some() {
         let reason = format!(
@@ -1255,6 +1261,7 @@ async fn do_session_handshake(
         heartbeat_interval_secs: heartbeat_interval,
     };
     write_register_result(&mut conn, &session_ok).await?;
+    info!(client = %client.name, "Control session established");
     // One authenticated session per control connection: the integration test
     // for D1 asserts that a client's services share a session, which needs a
     // number the process can be asked for (see `control_sessions_accepted`).
@@ -1540,12 +1547,17 @@ impl SessionCtx {
             .get_mut(&self.nonce)
             .and_then(|session| session.services.remove(&service_id));
         if let Some(previous) = replaced {
-            info!(service = %reg.reg.name, "Dropping previous control channel");
+            info!(
+                client = %self.client.name,
+                service = %reg.reg.name,
+                "Dropping previous control channel"
+            );
             previous.shutdown();
         }
 
         let registered = match register_service(
             &reg.reg,
+            &self.client.name,
             &self.server_config,
             &self.shared,
             &self.registry,
@@ -1624,7 +1636,11 @@ impl SessionCtx {
         if transparent {
             self.send_ack(&Ack::Ok).await?;
         }
-        info!(service = %service.name, "Control channel established");
+        info!(
+            client = %self.client.name,
+            service = %service.name,
+            "Control channel established"
+        );
         Ok(())
     }
 

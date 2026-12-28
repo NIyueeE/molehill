@@ -239,3 +239,47 @@ remote_bind_addr = "0.0.0.0:5202"
         "{text}"
     );
 }
+
+#[test]
+fn config_check_shows_a_disabled_profile_and_its_services() {
+    let dir = workdir("check-disabled-profile");
+    let cfg = dir.join("client.toml");
+    fs::write(
+        &cfg,
+        r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
+
+[client.servers.edge]
+control_addr = "203.0.113.10:2333"
+identity = "host"
+enabled = false
+
+[client.servers.edge.noise]
+public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
+
+[client.services.ssh]
+server = "edge"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+"#,
+    )
+    .unwrap();
+    let out = run_cli(&["--check", cfg.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("server_profile edge: enabled=false"),
+        "the effective view must show the profile switch:\n{text}"
+    );
+    assert!(
+        text.contains("service ssh:") && text.contains("enabled=false"),
+        "the service inherits the disabled state:\n{text}"
+    );
+}
