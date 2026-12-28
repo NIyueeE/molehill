@@ -165,16 +165,6 @@ pub mod ports {
         }
         (ports, held)
     }
-
-    /// One free localhost port, checked for both protocols and **not** held:
-    /// the caller binds it itself, which is what a test that spawns the process
-    /// under test needs.
-    #[must_use]
-    pub fn free() -> u16 {
-        let (ports, held) = reserve::<1>();
-        drop(held);
-        ports[0]
-    }
 }
 
 pub mod tcp {
