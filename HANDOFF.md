@@ -457,7 +457,8 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 |---|---|
 | `just check` | **green** on this tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
-| `just interop` | **green** on `9b6c6be`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
+| `just interop` | **green** on `81889c0`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
+| CI | **green on `81889c0`**, 2026-12-29, run 52428757176 — every job passed, including `test noise`, `test noise + multiplex`, the full check chain, both macOS builds and the Windows build/tests. The red runs before it (622ce00, d0d84a1, 9b6c6be) carried the same two failures, fixed in `81889c0`: shared fixtures and the hot-reload writer put the multiplex-only `tunnels` key in a no-multiplex build's config, the status tests asserted a pool width a no-multiplex build does not have, and two Windows config tests predated schema 2 (one missed `config_version = 2`, one embedded a Windows path unescaped in a TOML basic string) |
 | v1.1.0 release gates | the sweep is the one release gate not yet run: two attempts on 2026-12-28 aborted on the `control` arm's `timeline` (`ip netns exec … python3` timed out at 8 s) while another session ran 8–9 `rurouting` CPU processes; aborted results are `~/tmp/bench-v1.1.0-aborted-130057.json` and `~/tmp/bench-v1.1.0-aborted-2-134915.json`, never release artifacts. `just tag-check` rehearses the review after the record exists. The v1.0.0 record and its gate evidence are §3 and §4.565 |
 
 **Host and harness traps (each cost real time)**
@@ -469,6 +470,14 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   `cargo test --tests --no-default-features --features server,client,noise,hot-reload,multiplex --no-run`
   and `--features server,client,transparent`. Two commits on 2026-12-12 were red for
   exactly this (`cannot find function … in crate`).
+
+- **`cargo test` stops at the first failing test target, so one CI failure
+  hides the next.** The `test noise` leg on 9b6c6be showed only
+  `hot_reload_test`; fixing it exposed shared fixtures failing in
+  `integration_test`, and then the status tests. Run the whole feature leg
+  locally (`cargo test --no-default-features --features
+  server,client,noise,hot-reload -- --test-threads=1`) after the first fix,
+  not one target at a time.
 
 - **Fixed ports.** The integration test binds 2333/2334. A killed test leaves its
   binary alive holding them, and every later run fails at startup with
