@@ -16,7 +16,6 @@ control_addr = "127.0.0.1:2378"
 data_addr = "127.0.0.1:2378"
 heartbeat_timeout = 20
 identity = "host"
-tunnels = 4
 
 [client.servers.default.noise]
 data_enable = true

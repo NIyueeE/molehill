@@ -11,7 +11,6 @@ private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE="
 control_addr = "127.0.0.1:2349"
 data_addr = "127.0.0.1:2349"
 identity = "host"
-tunnels = 4
 
 [client.servers.default.noise]
 data_enable = true
@@ -21,7 +20,6 @@ public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 control_addr = "127.0.0.1:2349"
 data_addr = "127.0.0.1:2349"
 identity = "host"
-tunnels = 4
 
 [client.servers.plain.noise]
 data_enable = false

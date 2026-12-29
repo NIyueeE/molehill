@@ -254,9 +254,10 @@ struct ClientOverrides;
 /// Materialize a copy of `config_path` with the requested profile fields
 /// applied to every `[client.servers.<name>]` table.
 ///
-/// Fixtures write their own `tunnels`; explicit copies are what give the
-/// integration matrix its wider-count legs. The copy lives in the system temp
-/// dir and is removed after the scenario.
+/// A fixture shared with a build that has no `multiplex` feature cannot write
+/// `tunnels` — the key belongs to that feature's schema — so the override is
+/// what gives the integration matrix its wider-count legs. The copy lives in
+/// the system temp dir and is removed after the scenario.
 #[cfg(feature = "multiplex")]
 fn write_client_variant(config_path: &str, overrides: &ClientOverrides) -> Result<PathBuf> {
     let source = Path::new(config_path);

@@ -209,7 +209,17 @@ fn assert_live_report_shape(report: &serde_json::Value, body: &str) -> Result<()
     assert_eq!(profiles[0]["control_addr"], "127.0.0.1:2333");
     assert_eq!(profiles[0]["data_addr"], "127.0.0.1:2333");
     assert_eq!(profiles[0]["carrier"], "auto");
+    // The pool width is a `multiplex` feature's schema field: on a build
+    // without it the status answer states `null` rather than inventing a
+    // width for a pool that cannot exist.
+    #[cfg(feature = "multiplex")]
     assert_eq!(profiles[0]["tunnels"], 4);
+    #[cfg(not(feature = "multiplex"))]
+    assert!(
+        profiles[0]["tunnels"].is_null(),
+        "a build without multiplex reports no pool width: {}",
+        profiles[0]
+    );
     assert_eq!(profiles[0]["data_enable"], true);
     assert_eq!(profiles[0]["session_id"], sessions[0]["id"]);
     let services = report["services"].as_array().unwrap_or(&Vec::new()).clone();
@@ -251,6 +261,13 @@ async fn a_failing_session_reports_its_state_and_profile_mapping() -> Result<()>
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let config = dir.join("client.toml");
+    // `tunnels` belongs to the `multiplex` feature's schema; a build without
+    // it must not be handed a key its parser refuses.
+    let tunnels = if cfg!(feature = "multiplex") {
+        "tunnels = 6\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &config,
         format!(
@@ -272,8 +289,7 @@ control_addr = "127.0.0.1:{off}"
 identity = "host"
 enabled = false
 carrier = "tcp"
-tunnels = 6
-
+{tunnels}
 noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 
 [client.services.echo]
@@ -365,7 +381,13 @@ fn assert_failing_report(report: &serde_json::Value) -> Result<()> {
     assert_eq!(down_profile["enabled"], true);
     assert_eq!(down_profile["identity"], "host");
     assert_eq!(down_profile["carrier"], "mhd");
+    #[cfg(feature = "multiplex")]
     assert_eq!(down_profile["tunnels"], 4);
+    #[cfg(not(feature = "multiplex"))]
+    assert!(
+        down_profile["tunnels"].is_null(),
+        "a build without multiplex reports no pool width: {down_profile}"
+    );
     assert_eq!(down_profile["data_enable"], true);
     assert_eq!(down_profile["session_id"], session["id"]);
     let off_profile = profiles
@@ -374,7 +396,13 @@ fn assert_failing_report(report: &serde_json::Value) -> Result<()> {
         .context("the disabled profile is listed")?;
     assert_eq!(off_profile["enabled"], false);
     assert_eq!(off_profile["carrier"], "tcp");
+    #[cfg(feature = "multiplex")]
     assert_eq!(off_profile["tunnels"], 6);
+    #[cfg(not(feature = "multiplex"))]
+    assert!(
+        off_profile["tunnels"].is_null(),
+        "a build without multiplex reports no pool width: {off_profile}"
+    );
     assert!(
         off_profile["session_id"].is_null(),
         "a disabled profile has no session to join: {off_profile}"

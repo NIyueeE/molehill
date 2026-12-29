@@ -2038,6 +2038,8 @@ remote_bind_addr = "10.99.0.1:8443"
     fn a_windows_server_can_serve_transparent_clients() {
         let config = format!(
             r#"
+config_version = 2
+
 [server]
 
 [server.control]
@@ -2593,6 +2595,10 @@ public_key = "{TEST_CLIENT_PUBLIC}"
             std::env::temp_dir().join(format!("molehill-secret-{}-token", std::process::id()));
         std::fs::write(&path, "token-from-file\n")?;
         let config = |token: &str| {
+            // A TOML basic string reads `\` as an escape, and an absolute
+            // Windows path is full of them: escape the token here so the test
+            // measures the secret source, not TOML's quoting rules.
+            let token = token.replace('\\', "\\\\").replace('"', "\\\"");
             format!(
                 r#"
 config_version = 2

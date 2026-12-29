@@ -195,6 +195,14 @@ fn write_client_config_with_profile(
     services: &[(&str, u16, u16)],
     profile_enabled: bool,
 ) -> Result<()> {
+    // The pool width belongs to the `multiplex` feature's schema; a leg built
+    // without it (CI's `test noise` job) refuses the key as unknown, so writing
+    // it unconditionally passed only in the default-feature build.
+    let tunnels = if cfg!(feature = "multiplex") {
+        "tunnels = 4\n"
+    } else {
+        ""
+    };
     let mut cfg = format!(
         "config_version = 2\n\
          \n\
@@ -206,7 +214,7 @@ fn write_client_config_with_profile(
          data_addr = \"127.0.0.1:{control}\"\n\
          identity = \"host\"\n\
          enabled = {profile_enabled}\n\
-         tunnels = 4\n\
+         {tunnels}\
          \n\
          [client.servers.default.noise]\n\
          data_enable = true\n\

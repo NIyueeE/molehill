@@ -4,6 +4,11 @@
 //! The carrier is forced through the child processes' environment rather than
 //! through a process-wide in-memory switch: the switch is read once per
 //! process, so an in-process test could leak its choice into its neighbours.
+
+// The pool under test is a `multiplex` concept: a build without that feature
+// has no carrier pool to report, and the status answer correctly says so.
+#![cfg(feature = "multiplex")]
+
 use anyhow::{Context, Result};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
