@@ -1,15 +1,16 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-29).** **v1.0.0 is released.** The tag points at `05d548c`;
-> the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
-> `:v1.0.0` and `:latest`, and crates.io has `molehill-rathole` 1.0.0. The
-> 2026-12-12 publication and its same-day withdrawal are
-> [`HANDOFF-archive.md`](HANDOFF-archive.md) §4.556: the tag, the
-> GitHub Release and ten container versions were deleted then, and this release is
-> the one that restored them. PR #9 reads **merged**: the rebuilt tree was
-> force-pushed to `main` (the §8 sanctioned history exception).
+> **State (2026-12-29).** **v1.1.0 is released.** The tag `v1.1.0` points at
+> `50796a6`; the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
+> `:v1.1.0` and `:latest`, and crates.io has `molehill-rathole` 1.1.0 (release
+> run 52544577245, all jobs green; the tag was pushed 2026-12-29 after the
+> explicit human go-ahead). The previous tag `v1.0.0` points at `05d548c`; its
+> 2026-12-14 release restored the 2026-12-12 publication that was withdrawn the
+> same day ([`HANDOFF-archive.md`](HANDOFF-archive.md) §4.556). PR #9 reads
+> **merged**: the rebuilt tree was force-pushed to `main` (the §8 sanctioned
+> history exception).
 >
-> **Post-release work is on `main` and targets v1.1.0**: the data-transport pool
+> **The 1.1.0 line that shipped**: the data-transport pool
 > key fix, the scheduler-stall removals (event-driven bulk checks, bounded mhd
 > drains), `--gen-token`, client profiles and named host identities with explicit
 > server profiles, per-client server authentication, secret sources, the ops
@@ -38,20 +39,19 @@
 > profiles/sessions/services by `session_id`, and reports each session's
 > `state`/`last_error`/`failures`/`retry_in_ms`; it remains client-only and
 > pull-only.
-> **The v1.1.0 release preparation is complete on `main`**: the six-arm sweep
-> ran on 2026-12-29 at `7bbc4cc` — 171 measured triples, fingerprint
-> `988260eca3999060`, revision `v1.0.0-16-g7bbc4cc`, `just bench gate`
-> **PASS** without a baseline — and its record, chart set and the
-> dual-language benchmarks/CHANGELOG updates are committed. **No `v1.1.0`
-> tag exists**; creating it is the deliberate human step (AGENTS.md §5).
-> `just tag-check` reviews the prepared tree. A single-owner mhd actor was
-> re-evaluated and is not adopted (see §5).
+> **The release record**: the six-arm sweep ran on 2026-12-29 at `7bbc4cc` —
+> 171 measured triples, fingerprint `988260eca3999060`, revision
+> `v1.0.0-16-g7bbc4cc`, `just bench gate` **PASS** without a baseline — and its
+> record, chart set and the dual-language benchmarks/CHANGELOG updates are in
+> the tagged commit. The release is a **re-baseline** and makes no
+> performance-improvement claim (§3). A single-owner mhd actor was re-evaluated
+> and is not adopted (see §5).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F
 > — plus the `/status` client-only/pull-only limit and the bench-only Pillow
-> alert recorded in Open threads; the release tag is the one deliberate step
-> left.
+> alert recorded in Open threads. `just tag-check` now reports
+> `refs/tags/v1.1.0` as existing: that is the post-release state, not a failure.
 >
 > Acceptance and the carrier trade are §4 C's record and
 > [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
@@ -63,19 +63,19 @@
 
 | fact | value |
 |---|---|
-| branch | `main` tracks the v1.1.0 working line; **`v1.0.0` is tagged at `05d548c`**, with the post-1.0.0 work on `main` after it |
+| branch | `main` tracks post-1.1.0 work; **`v1.1.0` is tagged at `50796a6`**, with `v1.0.0` at `05d548c` before it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
-| version / dialect | `1.1.0` in `Cargo.toml` (v1.1.0 is the release target, not tagged yet); wire **6.1** — the control-plane token's removal moved it off the released v1.0.0's 6.0, so a v6.0 peer is refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone |
+| version / dialect | `1.1.0` in `Cargo.toml`, **released 2026-12-29 at `50796a6`**; wire **6.1** — the control-plane token's removal moved it off the released v1.0.0's 6.0, so a v6.0 peer is refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
 | release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
-| release notes | **`## [1.1.0] - 2026-12-29` is the one dated section; `[Unreleased]` is empty.** It carries the v1.1.0 work — the config-schema break, the tokenless control plane, the mhd performance work, the ops status view, bench-review corrections, and the measured release record. The date is the day the tag is cut (2026-12-29 as prepared); `pre-tag` does not check the day, so it is a review item, not a gate |
-| release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0. **v1.1.0 is prepared, not released** — no `v1.1.0` tag exists |
+| release notes | **`## [1.1.0] - 2026-12-29` is the one dated section; `[Unreleased]` is empty.** It carries the v1.1.0 work — the config-schema break, the tokenless control plane, the mhd structural pass, the ops status view, bench-review corrections, and the measured release record. The date is the day the tag was cut (2026-12-29); `pre-tag` does not check the day, so it is a review item, not a gate |
+| release | **v1.1.0 published 2026-12-29** (release run 52544577245 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.1.0` and `:latest` at the same index digest, crates.io `molehill-rathole` 1.1.0). **v1.0.0 published 2026-12-14** (run 49337798462, same three channels) |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-schema and tokenless-control revisions changed `model.py`, `topology.py` and `targets/peers/base.py`, so the engine hash is now `5a35d5f5cf8605fb` over 23 files (v1.0.0's `069a1e63aa592b03` is older), and under the current peers and iperf3 the sweep fingerprint is `988260eca3999060`. The v1.1.0 sweep ran on 2026-12-29 as a re-baseline; the two 2026-12-28 attempts aborted on host contention (§7). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
-| gates | `just check`, `just bench gate`, `just tag-check`; §7 has the v1.1 tree's evidence and §4.565 the v1.0.0 release's |
-| open | **nothing blocking the v1.1.0 line except the deliberate tag.** The sweep, gate, charts and docs are done; `just tag-check` reviews the prepared tree. §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state |
+| gates | `just check`, `just bench gate`, `just tag-check` (now reports the tag as existing); §7 has the v1.1 evidence and release run, §4.565 the v1.0.0 release's |
+| open | **nothing blocking the v1.1.0 line; it shipped 2026-12-29.** §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -98,17 +98,17 @@ Binding constraints, all still in force:
   profiles; profiles name explicit `[client.identities.<name>]` host identities;
   servers authorize explicit `[server.clients.<name>]` entries. Any incompatible
   key change *after* a schema is released needs a new schema version and a
-  migration note, not an implicit fallback; schema 2 is still unreleased on this
-  line, so the control-token removal lands inside it before the v1.1.0 tag. The
+  migration note, not an implicit fallback; schema 2 was edited in place before
+  the v1.1.0 tag (the control-token removal) and is released with it, so the
+  next incompatible change is schema 3. The
   control plane carries no shared token: the Noise static key pair
   is the client identity and `[server.clients.<name>]` authorizes a public key
   and a port scope; the only tokens are status API bearer tokens. The wire moved
   to 6.1 with that removal (schema 2 is unchanged).
-- **Wire changes require the next dialect**; dialect 6.0 is released and fixed.
-  Dialect 6.1 is the next one and is not tagged yet, so its commands are still
-  extended in place. `just interop` proves a peer of another dialect refuses on
-  the connection it happens on, in both directions. No two tags are compatible;
-  a dialect is `major.minor`.
+- **Wire changes require the next dialect**; dialects 6.0 and 6.1 are released
+  and fixed, so the next change is dialect 6.2. `just interop` proves a peer of
+  another dialect refuses on the connection it happens on, in both directions.
+  No two tags are compatible; a dialect is `major.minor`.
 - `Carrier::{Tcp, Mhd}`, the `"mhd"` wire tag, the `unsafe` rules, the permission
   boundary, TCP fallback, the L3/UDP forwarding semantics, the log budget
   (`tests/log_budget_test.rs`) and the serial test convention are all fixed.
@@ -179,6 +179,16 @@ two runs shared read 12.645 Gbit/s against 8.641 at `clean` and 1.934 ms against
 30.797 at `clean`'s p99. The v1.1.0 record's comparison paragraph is on
 [benchmarks.md](docs/benchmarks.md); the two tag records are context only, not
 a gated pair.
+
+Nothing in this release claims a performance improvement. The release sweep is
+a one-round coverage artifact; the cycle's own 8-round A/Bs for the mhd
+hot-path work were no-regression readings and none cleared the model's floors
+(§5). Nor can the two tag records be compared: `just bench compare` refuses
+them for the differing engine hash and host id, the tool-free control arm moved
+13% and 11% at `clean` and `clean#2`, and the product arm's same-condition
+`clean` → `clean#2` spread was +18% (v1.0.0) and −12% (v1.1.0). No cross-tag
+improvement or regression is claimable from them; the published tables state
+the same limit.
 
 The superseded `c8b8e6f` record (87 triples, 2026-12-03) and the older `p3330`
 one are in `HANDOFF-archive.md`, "The 1.0.0 line's closed exploration": neither
@@ -462,9 +472,11 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 | `just check` | **green** on this tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
 | `just interop` | **green** on `81889c0`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
-| CI | **green on `81889c0`**, 2026-12-29, run 52428757176 — every job passed, including `test noise`, `test noise + multiplex`, the full check chain, both macOS builds and the Windows build/tests. The red runs before it (622ce00, d0d84a1, 9b6c6be) carried the same two failures, fixed in `81889c0`: shared fixtures and the hot-reload writer put the multiplex-only `tunnels` key in a no-multiplex build's config, the status tests asserted a pool width a no-multiplex build does not have, and two Windows config tests predated schema 2 (one missed `config_version = 2`, one embedded a Windows path unescaped in a TOML basic string) |
+| CI | **green on `50796a6`**, 2026-12-29, run 52530801801 — the release commit's full chain: every job passed, including `full check chain`, the feature powerset, `test noise`, `test noise + multiplex`, `test server lib`, `test client lib`, `test transparent lib`, both macOS builds and the Windows build/tests; the Docs run 52530801825 is also green. It was green on `81889c0` before it (run 52428757176); the red runs before that (622ce00, d0d84a1, 9b6c6be) carried the same two failures, fixed in `81889c0`: shared fixtures and the hot-reload writer put the multiplex-only `tunnels` key in a no-multiplex build's config, the status tests asserted a pool width a no-multiplex build does not have, and two Windows config tests predated schema 2 (one missed `config_version = 2`, one embedded a Windows path unescaped in a TOML basic string) |
 | `just bench gate` | **PASS** without a baseline on `benches/records/results-bench-v1.1.0.json`, 2026-12-29: 171 triples at fingerprint `988260eca3999060`, revision `['v1.0.0-16-g7bbc4cc', True]`; 108 staged cells with a throughput sample; 105 endpoint-invariant samples; SLO on 4 clean-stage cells; capacity control/`molehill`/`l3` 8 of 8; half-close 2 subject cells carry the tail; drift checked; the `l3` `udp_blocked@tunnel` silence is a between-stage wedge, reported not judged; frp's 4 of 8 is a peer finding |
-| v1.1.0 release gates | **the sweep is done**: it ran on a quiet host on 2026-12-29, all six arms in 16 923 s, and `just bench gate` passes without a baseline (§3, and the gate row above). The failed 2026-12-28 attempts aborted on the `control` arm's `timeline` (`ip netns exec … python3` timed out at 8 s) while another session ran 8–9 `rurouting` CPU processes; their results stay in `~/tmp/bench-v1.1.0-aborted-130057.json` and `~/tmp/bench-v1.1.0-aborted-2-134915.json`, never release artifacts. `just tag-check` reviews the prepared tree; the tag itself is the deliberate human step. The v1.0.0 record and its gate evidence are §3 and §4.565 |
+| `just tag` / tag push | **v1.1.0 tagged at `50796a6`**, 2026-12-29 — annotated tag object `3fa4444c`, tagger date 2026-12-29 14:45:22 UTC; `just tag` passed the pre-tag review, and the tag-only push passed the pre-push release review. Pushed after the explicit human go-ahead (AGENTS.md §5) |
+| Release | **v1.1.0 published 2026-12-29**, release run 52544577245 green — ten build legs, `every artifact built`, GHCR, `Create GitHub Release` and `Publish to crates.io` all succeeded. Verified independently: the Release has 10 archives + `SHA256SUMS`, and `sha256sum -c` passes on all ten; the release notes equal `githooks/changelog-notes 1.1.0` output; GHCR `:v1.1.0` and `:latest` return the same index digest `sha256:9a157bfc0f6e16e23aad8c8711a116d123214b777f56732128d89aa2a4e67f0b` (linux/amd64, linux/arm64); crates.io `molehill-rathole` 1.1.0 exists, not yanked, published 2026-12-29T15:00:13Z. The gnu archive's binary reports `Build Version: 1.1.0`, `Commit SHA: Some("50796a6")` |
+| v1.1.0 release gates | **all done**: the sweep ran on a quiet host on 2026-12-29, all six arms in 16 923 s, and `just bench gate` passes without a baseline (§3, and the gate row above); the tag was pushed after the explicit human go-ahead and the release run is green (rows above). The failed 2026-12-28 attempts aborted on the `control` arm's `timeline` (`ip netns exec … python3` timed out at 8 s) while another session ran 8–9 `rurouting` CPU processes; their results stay in `~/tmp/bench-v1.1.0-aborted-130057.json` and `~/tmp/bench-v1.1.0-aborted-2-134915.json`, never release artifacts. The v1.0.0 record and its gate evidence are §3 and §4.565 |
 
 **Host and harness traps (each cost real time)**
 

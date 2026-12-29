@@ -245,12 +245,12 @@ is the voice contract for writing it.
   dialect's release is still in development its commands may be extended **in
   place** under that number; once the tag exists, the next change is the next
   number. The line so far: 0.6 v1, 0.7 v2, 0.8–0.9 v3, 0.10 v4, 0.11.0 v5.0,
-  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0 — each read off its tag's
-  `CURRENT_PROTO_VERSION` — and 1.1.0 v6.1, whose tag does not exist yet, so
-  its commands are still extended in place. v5.0 is tagged, so its commands are
-  fixed. v5.1 deliberately breaks the v5.0 wire in a patch release (the two-byte
-  version and the transparent frame-format negotiation); `5.1` is a dialect
-  label, not a SemVer-compatible minor. v6.0 is the carrier's own dialect: the
+  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1 — each read off its tag's
+  `CURRENT_PROTO_VERSION`; each dialect is fixed by its tag, and the next
+  change is the next number. v5.1 deliberately breaks the v5.0 wire in a patch
+  release (the two-byte version and the transparent frame-format negotiation);
+  `5.1` is a dialect label, not a SemVer-compatible minor. v6.0 is the
+  carrier's own dialect: the
   data plane is this repository's `mhd` engine, a lane carries its own streams
   under a per-lane root, and the registration carries the carrier's name —
   which is why renaming it was a wire change rather than a cosmetic one. v6.1
