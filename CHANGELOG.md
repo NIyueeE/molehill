@@ -103,6 +103,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The structural pass adds `atomic-waker` 1.1.2, a dependency with no
   transitive crates.
 
+- **The v1.1.0 benchmark sweep is a re-baseline.** The configuration-schema
+  revision and the tokenless control plane changed three modules the method
+  hash covers — `bench/src/bench/model.py`, `topology.py` and
+  `targets/peers/base.py` — so the current engine hash
+  (`5a35d5f5cf8605fb`) is a different instrument from the one that produced
+  `results-bench-v1.0.0.json`. The v1.1.0 sweep is gated without a baseline
+  and becomes the next one; its record, tables and charts are updated together
+  in this release. See [docs/release.md](docs/release.md) and
+  [Benchmarks](docs/benchmarks.md).
+
 ### Removed
 
 - **The v1.0 configuration schema is gone.** Every config now requires

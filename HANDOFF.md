@@ -62,14 +62,14 @@
 | version / dialect | `1.1.0` in `Cargo.toml` (v1.1.0 is the release target, not tagged yet); wire **6.1** — the control-plane token's removal moved it off the released v1.0.0's 6.0, so a v6.0 peer is refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline. It describes the tagged tree; the v1.1 bench config-schema revision moved `engine_hash`, so this is not a v1.1 baseline and the next release needs a fresh sweep (see "bench tree") |
+| release record | `benches/records/results-bench-v1.0.0.json`, measured **2026-12-14 at `93bb859`**: fingerprint `9e0c642f6b29cf1e`, 172 triples, `just bench gate` **PASS** without a baseline. It describes the tagged tree; the v1.1 bench revisions moved `engine_hash` (v1.0.0's was `069a1e63aa592b03`), so this is not a v1.1 baseline and the next release needs a fresh sweep — two attempts on 2026-12-28 aborted on host contention (§7), so the v1.1.0 record does not exist yet |
 | release notes | **`## [1.0.0] - 2026-12-14` is the one dated section; `[Unreleased]` holds the v1.1.0 work**, including the config-schema break, bench-review corrections and the compatibility cleanup. The date is the day the tag was cut (2026-12-14); `pre-tag` does not check the day, so it is a review item, not a gate. The notes' `### Known gaps` no longer claim the truncation is open; it is a `### Fixed` entry, and the remaining open thread is named there |
 | release | **v1.0.0 published 2026-12-14**: release run 49337798462 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.0.0` and `:latest`, crates.io `molehill-rathole` 1.0.0 |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
-| bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-method revision changed `topology.py`, so the fingerprint is now `d9f9cdc6c789664c` over 23 files; the v1.0.0 record's fingerprint is older, so v1.1 needs a fresh sweep (not run here). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
+| bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-schema and tokenless-control revisions changed `model.py`, `topology.py` and `targets/peers/base.py`, so the engine hash is now `5a35d5f5cf8605fb` over 23 files (v1.0.0's `069a1e63aa592b03` is older), and under the current peers and iperf3 the sweep fingerprint is `988260eca3999060`; v1.1 needs a fresh sweep as a re-baseline (not run yet; see §7 for the two aborted attempts). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
 | gates | `just check`, `just bench gate`, `just tag-check`; §7 has the v1.1 tree's evidence and §4.565 the v1.0.0 release's |
-| open | **nothing blocking the v1.1.0 line.** The v1.1 bench sweep has not been run (the method hash changed); §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state. `[Unreleased]` records the v1.1 work |
+| open | **nothing blocking the v1.1.0 line except the release sweep.** The method hash changed, so the v1.1.0 sweep is a re-baseline (`just bench gate` without `--baseline`); two attempts on 2026-12-28 aborted because the host was shared with another session's CPU load, and the next one waits for a quiet host and an explicit go-ahead. §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state. `[Unreleased]` records the v1.1 work |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -455,9 +455,10 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| `just check` | **green** on this tree, 2026-12-28 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
-| `just powerset` | **green** on this tree, 2026-12-28 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
-| v1.1.0 release gates | not yet run on this tree: the sweep (the method hash changed; see §1 bench tree), `just interop`, and `just tag-check`. The v1.0.0 record and its gate evidence are §3 and §4.565 |
+| `just check` | **green** on this tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
+| `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
+| `just interop` | **green** on `9b6c6be`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
+| v1.1.0 release gates | the sweep is the one release gate not yet run: two attempts on 2026-12-28 aborted on the `control` arm's `timeline` (`ip netns exec … python3` timed out at 8 s) while another session ran 8–9 `rurouting` CPU processes; aborted results are `~/tmp/bench-v1.1.0-aborted-130057.json` and `~/tmp/bench-v1.1.0-aborted-2-134915.json`, never release artifacts. `just tag-check` rehearses the review after the record exists. The v1.0.0 record and its gate evidence are §3 and §4.565 |
 
 **Host and harness traps (each cost real time)**
 
@@ -478,6 +479,14 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 - **Network namespaces.** A bench that dies leaves `mhbvis`/`mhbsrv`/`mhbcli`
   behind; delete them before the next run, and never delete one while a bench is
   still running — that is how one sweep was destroyed.
+- **Another session's CPU load kills a sweep through the instrument, not the
+  product.** Both 2026-12-28 v1.1.0 attempts died on the `control` arm's
+  `timeline`: `ip netns exec … python3` timed out at 8 s while another session
+  ran 8–9 `rurouting` processes (load 13–17 on 20 cores). The same shape is
+  §4.543 in the archive. A missing `control` `timeline` fails the coverage gate,
+  so abort and rerun on a quiet host; check `uptime` and `just bench doctor`
+  before starting, and keep aborted results in `~/tmp`, never in
+  `benches/records/`.
 - **Container restarts.** The container is recreated between sessions: `/tmp` is
   wiped and load averages reset. Artifacts and evidence go to `~/tmp`.
 - **The page cache is a measured quantity.** The run's own artifacts pin the
