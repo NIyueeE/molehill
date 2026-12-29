@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
 ### Added
 
 - **`molehill --gen-token`** prints one cryptographically random 256-bit token
@@ -108,10 +110,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hash covers — `bench/src/bench/model.py`, `topology.py` and
   `targets/peers/base.py` — so the current engine hash
   (`5a35d5f5cf8605fb`) is a different instrument from the one that produced
-  `results-bench-v1.0.0.json`. The v1.1.0 sweep is gated without a baseline
-  and becomes the next one; its record, tables and charts are updated together
-  in this release. See [docs/release.md](docs/release.md) and
-  [Benchmarks](docs/benchmarks.md).
+  `results-bench-v1.0.0.json`. `benches/records/results-bench-v1.1.0.json` is
+  171 measured triples at fingerprint `988260eca3999060`, revision
+  `v1.0.0-16-g7bbc4cc`, six arms, one round, 4 h 42 m; `just bench gate`
+  passes it without a baseline and it becomes the next one. The control arm,
+  `molehill` (both architectures), rathole and nps hold 8 of 8 streams on the
+  capacity ramp, frp 4 of 8; half-close delivers 65 536 bytes for the control
+  arm, both architectures and rathole, and 0 for frp and nps. On the cells the
+  two tags share, `molehill` (L4) reads 12.377 Gbit/s at `clean` against
+  12.645 and 2.297 ms p99 against 1.934; the method fingerprint differs, so
+  the gate refuses the two records as a baseline pair
+  ([Benchmarks](docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-29-this-model)).
 
 ### Removed
 
@@ -395,7 +404,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instrument's reason. Against `v0.11.2`, whose sweep used the previous model on
   a shorter schedule, the cells both runs share read 12.645 Gbit/s at `clean`
   against 8.641 and 1.934 ms p99 against 30.797
-  ([Benchmarks](docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-14-this-model)).
+  ([Benchmarks](docs/benchmarks.md#where-the-product-stands-against-the-peers-2026-12-29-this-model)).
 
 - The bench's gate refuses a record there is nothing to judge. A file that names
   another model or schema, records an error, was cut short, holds no samples, or
