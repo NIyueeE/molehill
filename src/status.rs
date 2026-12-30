@@ -325,6 +325,50 @@ struct SessionReport {
     pools: usize,
 }
 
+/// One data endpoint's carrier decision, as a session reports it.
+///
+/// The decision lives with the endpoint, not with a profile: two services of
+/// one session dialing the same address share it, and the session answers for
+/// it because it is the state the session's own dialer keeps.
+#[derive(Clone)]
+pub(crate) struct CarrierSnapshot {
+    /// The data endpoint the decision is for.
+    pub(crate) endpoint: String,
+    /// `mhd` or `tcp`: the carrier chosen now.
+    pub(crate) carrier: &'static str,
+    /// `auto`, `mhd` or `tcp`: the preference the choice was made under.
+    pub(crate) preference: &'static str,
+    /// Why the last decision was taken.
+    pub(crate) reason: String,
+    /// Seconds since the last decision.
+    pub(crate) since_s: u64,
+    /// Time left before the decision may change, when one is scheduled.
+    pub(crate) reconsider_in_ms: Option<u64>,
+}
+
+/// One data endpoint's carrier decision in the answer.
+#[derive(Serialize)]
+struct CarrierReport {
+    /// The `sessions[].id` of the session that owns the decision.
+    session_id: u64,
+    /// The data endpoint the decision is for.
+    endpoint: String,
+    /// `mhd` or `tcp`: the carrier chosen now.
+    carrier: &'static str,
+    /// `auto`, `mhd` or `tcp`: the configured preference behind the choice.
+    preference: &'static str,
+    /// Why the last decision was taken: the initial choice, the mhd failure
+    /// that fell back to TCP, the evidence behind a deliberate switch, or mhd
+    /// coming back.
+    reason: String,
+    /// Seconds since the last decision.
+    since_s: u64,
+    /// Time left before the decision may change: the mhd re-probe after a
+    /// fallback, or the end of a switch's hold. Absent when nothing is due.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconsider_in_ms: Option<u64>,
+}
+
 /// One configured server profile, with the live session carrying it when one
 /// exists.
 #[derive(Serialize)]
@@ -389,6 +433,9 @@ struct StatusReport {
     /// Every live tunnel pool, with its configured width beside its actual
     /// utilization.
     pools: Vec<PoolReport>,
+    /// The carrier decision of every data endpoint an answering session has
+    /// dialed, one entry per endpoint and session.
+    carriers: Vec<CarrierReport>,
     /// The transparent claims and their lanes, when this build and config
     /// carry any; absent (not empty) when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -571,6 +618,8 @@ pub(crate) struct SessionView {
     /// Empty on a build without the transparent client; the report then has
     /// no claims to show.
     pub(crate) claims: Vec<ClaimSnapshot>,
+    /// One entry per data endpoint this session has a carrier decision for.
+    pub(crate) carriers: Vec<CarrierSnapshot>,
     /// The keys of the tunnel pools the session owns
     /// (`session:<data endpoint>:<data transport>`). The status task uses them
     /// to tell a live pool from a registry entry whose session has stopped
@@ -731,6 +780,7 @@ async fn report(
 ) -> Result<String> {
     let mut observed_services: Vec<ServiceSnapshot> = Vec::new();
     let mut observed_claims: Vec<ClaimSnapshot> = Vec::new();
+    let mut observed_carriers: Vec<CarrierReport> = Vec::new();
     let mut answered_pools: HashSet<String> = HashSet::new();
     // Send every ask before waiting for any answer: one slow session adds one
     // `ASK_BUDGET` in total, not one per session.
@@ -772,6 +822,16 @@ async fn report(
         answered_pools.extend(view.pool_keys);
         observed_services.extend(view.services);
         observed_claims.extend(view.claims);
+        let session_id = report.id;
+        observed_carriers.extend(view.carriers.into_iter().map(|carrier| CarrierReport {
+            session_id,
+            endpoint: carrier.endpoint,
+            carrier: carrier.carrier,
+            preference: carrier.preference,
+            reason: carrier.reason,
+            since_s: carrier.since_s,
+            reconsider_in_ms: carrier.reconsider_in_ms,
+        }));
     }
 
     let mut session_by_profile: HashMap<String, u64> = HashMap::new();
@@ -787,6 +847,7 @@ async fn report(
     let profiles = profile_reports(profiles, &session_by_profile);
     let claims = claim_reports(configured, &services, &observed_claims);
     let summary = summarize(&services, &claims, &pools, &session_reports);
+    observed_carriers.sort_by(|a, b| (a.session_id, &a.endpoint).cmp(&(b.session_id, &b.endpoint)));
     let answer = StatusReport {
         schema_version: STATUS_SCHEMA_VERSION,
         version: env!("CARGO_PKG_VERSION"),
@@ -798,6 +859,7 @@ async fn report(
         sessions: session_reports,
         services,
         pools,
+        carriers: observed_carriers,
         claims: (!claims.is_empty()).then_some(claims),
     };
     serde_json::to_string(&answer).context("status API: serializing the report")

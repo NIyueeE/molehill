@@ -1011,7 +1011,8 @@ TCP keepalive is also enabled by default on these sockets (20s idle time, 8s pro
 
 An optional, read-only view of what a running **client** is carrying: its
 profiles, services, sessions (with their connection and failure state), their
-tunnel pools with per-tunnel bytes and mhd ARQ health, and a
+tunnel pools with per-tunnel bytes and mhd ARQ health, each data endpoint's
+carrier decision, and a
 transparent client's claims and lanes. JSON over one HTTP endpoint. The
 frontend is a separate program, following the split used by mihomo's
 external-controller: point a panel or a script at the endpoint. This daemon
@@ -1101,6 +1102,21 @@ snapshot lock was momentarily busy — the status query waits for the snapshot.
 counters are `null`; the tunnel, its carrier and its delivered/written bytes are
 still present.
 
+**Carriers.** `carriers[]` lists every data endpoint an answering session has
+made a carrier decision for, one entry per endpoint and session; the decision
+is per endpoint because the network path is, and a profile that has not dialed
+its data plane yet has none. `carrier` is the carrier chosen now (`mhd` or
+`tcp`); `preference` is the configured preference the choice was made under
+(`auto`, `mhd` or `tcp`); `reason` is the last decision's own sentence — the
+initial choice, the mhd failure that fell back to TCP, the evidence behind a
+deliberate switch, or mhd coming back; and `since_s` is how long ago it was
+taken. `reconsider_in_ms` appears while a
+re-decision is due: the mhd re-probe after a fallback, or the end of a
+switch's hold. A fallback to TCP is therefore readable here even though its
+`INFO` line is printed once; once a fallback's cooldown has elapsed, a new
+channel probes mhd again while `carrier` keeps saying `tcp` until mhd actually
+comes up. A build without a carrier choice reports an empty list.
+
 ```json
 {
   "schema_version": 1,
@@ -1153,6 +1169,9 @@ still present.
       }
     }
   ],
+  "carriers": [
+    { "session_id": 0, "endpoint": "server.example.com:2333", "carrier": "mhd", "preference": "auto", "reason": "auto: mhd first", "since_s": 1234 }
+  ],
   "claims": [
     {
       "name": "web",
@@ -1185,7 +1204,8 @@ Without the block, the feature is off: no listener or endpoint. With the block:
   a digest, so timing leaks nothing about the token.
 - The answer lists every configured service and claim beside its actual
   state, and every live pool with its configured width beside its live
-  tunnels, stream distribution and per-tunnel counters. `disconnected` marks
+  tunnels, stream distribution and per-tunnel counters; each data endpoint's
+  carrier decision names its carrier, reason and age. `disconnected` marks
   a configured entry no session answered for; a session between reconnects is
   a gap in the report, not an error: what is still known is what is shown.
 - `Access-Control-Allow-Origin: *` is sent on every response, so a browser

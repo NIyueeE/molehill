@@ -25,9 +25,9 @@
 //! unchanged, which is what keeps the feature gate from being a second data
 //! plane.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::logging::RepeatNotice;
 
@@ -84,6 +84,36 @@ pub const MHD_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 /// decision rate-limited rather than a reaction to one bad second.
 pub const SWITCH_COOLDOWN: Duration = Duration::from_secs(120);
 
+/// The last carrier decision for one endpoint: what was chosen, why, and when.
+#[derive(Debug, Clone)]
+struct Decision {
+    /// The reason the last decision was taken: the initial choice, an mhd
+    /// failure that fell back to TCP, the evidence behind a deliberate switch,
+    /// or mhd coming back.
+    reason: String,
+    /// When it was taken, on the monotonic clock. The status answer reports the
+    /// age rather than a wall-clock time, whose value could step.
+    at: Instant,
+}
+
+/// One endpoint's carrier decision, as the status API states it.
+#[derive(Debug, Clone)]
+pub struct CarrierDecision {
+    /// The data endpoint the decision is for.
+    pub endpoint: String,
+    /// The carrier chosen now.
+    pub carrier: Carrier,
+    /// The configured preference the choice was made under; `None` is `auto`.
+    pub preference: Option<Carrier>,
+    /// Why the last decision was taken.
+    pub reason: String,
+    /// How long ago the last decision was taken.
+    pub since: Duration,
+    /// Time left before this decision may change: the mhd re-probe after a
+    /// fallback, or the end of a switch's hold.
+    pub reconsider_in: Option<Duration>,
+}
+
 /// One data endpoint's carrier decision, shared by every channel that dials it.
 ///
 /// The scope is the endpoint because the network path is: two services of one
@@ -128,6 +158,11 @@ pub struct CarrierChoice {
     /// off the datagram carrier for the session's life; `Some(Mhd)` starts
     /// there and still falls back; `None` is the measured `auto` policy.
     preference: Option<Carrier>,
+    /// The last decision and its reason, for the status API. Written on every
+    /// carrier decision — the initial choice, a fallback, a deliberate switch,
+    /// or mhd coming back — so a reader gets the event that put the endpoint
+    /// where it is.
+    decision: Mutex<Decision>,
 }
 
 /// Milliseconds since the Unix epoch, saturating at `u64::MAX`.
@@ -161,12 +196,22 @@ impl CarrierChoice {
             CarrierPreference::Mhd => Some(Carrier::Mhd),
             CarrierPreference::Tcp => Some(Carrier::Tcp),
         };
-        let chosen = if let Some(forced) = forced_carrier() {
+        let forced = forced_carrier();
+        let chosen = if let Some(forced) = forced {
             forced
         } else if preference == Some(Carrier::Tcp) {
             Carrier::Tcp
         } else {
             first_carrier()
+        };
+        let reason = if let Some(forced) = forced {
+            format!("MOLEHILL_DATA_CARRIER={}", forced.as_str())
+        } else if let Some(pinned) = preference {
+            format!("carrier preference: {}", pinned.as_str())
+        } else if chosen == Carrier::Mhd {
+            "auto: mhd first".to_owned()
+        } else {
+            "auto: tcp".to_owned()
         };
         Arc::new(Self {
             endpoint: endpoint.into(),
@@ -177,6 +222,10 @@ impl CarrierChoice {
             switch_notice: RepeatNotice::new(),
             switches: AtomicU32::new(0),
             preference,
+            decision: Mutex::new(Decision {
+                reason,
+                at: Instant::now(),
+            }),
         })
     }
 
@@ -246,6 +295,47 @@ impl CarrierChoice {
         self.switches.load(Ordering::Relaxed)
     }
 
+    /// The last carrier decision for this endpoint: the carrier chosen, the
+    /// preference behind it, why and when the last decision was taken, and
+    /// when the decision may next change.
+    #[must_use]
+    pub fn decision(&self) -> CarrierDecision {
+        let (reason, at) = {
+            let last = self
+                .decision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (last.reason.clone(), last.at)
+        };
+        let now = now_ms();
+        let reconsider_in = [
+            self.retry_at_ms.load(Ordering::Relaxed),
+            self.switch_allowed_at_ms.load(Ordering::Relaxed),
+        ]
+        .into_iter()
+        .filter(|at| *at > now)
+        .min()
+        .map(|at| Duration::from_millis(at - now));
+        CarrierDecision {
+            endpoint: self.endpoint.clone(),
+            carrier: self.carrier(),
+            preference: self.preference,
+            reason,
+            since: Instant::now().saturating_duration_since(at),
+            reconsider_in,
+        }
+    }
+
+    /// Record a decision's reason and time for the status API.
+    fn record_decision(&self, reason: &str) {
+        let mut last = self
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reason.clone_into(&mut last.reason);
+        last.at = Instant::now();
+    }
+
     /// mhd could not be established. Answers whether the caller should fall
     /// back to TCP (and records the fallback when it should): a **forced** mhd
     /// carrier does not fall back, because the run asked for mhd and a failure
@@ -267,6 +357,7 @@ impl CarrierChoice {
         let until = now_ms()
             .saturating_add(u64::try_from(MHD_RETRY_COOLDOWN.as_millis()).unwrap_or(u64::MAX));
         self.retry_at_ms.store(until, Ordering::Relaxed);
+        self.record_decision(why);
         let endpoint = &self.endpoint;
         self.fallback_notice.report(
             || {
@@ -356,6 +447,7 @@ impl CarrierChoice {
             now.saturating_add(u64::try_from(SWITCH_COOLDOWN.as_millis()).unwrap_or(u64::MAX)),
             Ordering::Relaxed,
         );
+        self.record_decision(why);
         let endpoint = &self.endpoint;
         let from = match carrier {
             Carrier::Mhd => "tcp",
@@ -399,6 +491,7 @@ impl CarrierChoice {
         }
         if self.chosen.swap(Carrier::Mhd as u8, Ordering::Relaxed) == Carrier::Tcp as u8 {
             self.retry_at_ms.store(0, Ordering::Relaxed);
+            self.record_decision("mhd is reachable again");
             tracing::info!("mhd is reachable again at {}; using it", self.endpoint);
         }
     }
@@ -655,6 +748,86 @@ mod tests {
             .store(now_ms().saturating_sub(1), Ordering::Relaxed);
         choice.reached_mhd();
         assert_eq!(choice.carrier(), Carrier::Mhd);
+    }
+
+    /// The status snapshot states the endpoint, the carrier chosen, why and
+    /// when, and the pending re-probe a fallback schedules.
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn the_decision_names_the_initial_choice_and_a_fallback() {
+        let choice = CarrierChoice::new("data.example:2343");
+        let initial = choice.decision();
+        assert_eq!(initial.endpoint, "data.example:2343");
+        assert_eq!(initial.carrier, first_carrier());
+        assert_eq!(initial.preference, None);
+        assert!(
+            initial.reason.starts_with("auto:"),
+            "the initial decision says how the endpoint started: {}",
+            initial.reason
+        );
+        assert!(
+            initial.reconsider_in.is_none(),
+            "a fresh choice has no re-decision pending"
+        );
+
+        assert!(
+            choice.on_mhd_failure("mhd establishment timed out"),
+            "an unforced failure falls back"
+        );
+        let fallback = choice.decision();
+        assert_eq!(fallback.carrier, Carrier::Tcp);
+        assert_eq!(fallback.reason, "mhd establishment timed out");
+        let wait = fallback.reconsider_in.unwrap_or_default();
+        assert!(
+            wait > Duration::ZERO,
+            "a fallback schedules the mhd re-probe"
+        );
+        assert!(wait <= MHD_RETRY_COOLDOWN);
+
+        choice.reached_mhd();
+        let reached = choice.decision();
+        assert_eq!(reached.carrier, Carrier::Mhd);
+        assert_eq!(reached.reason, "mhd is reachable again");
+        assert!(reached.reconsider_in.is_none());
+    }
+
+    /// A deliberate switch puts its evidence in the snapshot and states the
+    /// hold that is the next time the decision may change.
+    #[cfg(feature = "mhd")]
+    #[test]
+    fn a_deliberate_switch_states_its_evidence_and_hold() {
+        let choice = CarrierChoice::new("data.example:2343");
+        let other = if first_carrier() == Carrier::Mhd {
+            Carrier::Tcp
+        } else {
+            Carrier::Mhd
+        };
+        assert!(choice.prefer(other, "measured: twice the delivered rate"));
+        let decision = choice.decision();
+        assert_eq!(decision.carrier, other);
+        assert_eq!(decision.reason, "measured: twice the delivered rate");
+        let hold = decision.reconsider_in.unwrap_or_default();
+        assert!(
+            hold > Duration::ZERO,
+            "a deliberate switch holds the next one"
+        );
+        assert!(hold <= SWITCH_COOLDOWN);
+    }
+
+    /// A profile pinned to TCP says so as the reason the choice was made, and
+    /// schedules no probe: a pin is not a fallback.
+    #[cfg(feature = "multiplex")]
+    #[test]
+    fn a_tcp_preference_states_its_pin_as_the_initial_reason() {
+        let choice = CarrierChoice::with_preference(
+            "data.example:2343",
+            crate::config::CarrierPreference::Tcp,
+        );
+        let decision = choice.decision();
+        assert_eq!(decision.carrier, Carrier::Tcp);
+        assert_eq!(decision.preference, Some(Carrier::Tcp));
+        assert_eq!(decision.reason, "carrier preference: tcp");
+        assert!(decision.reconsider_in.is_none());
     }
 
     /// A fallback and a switch are different news about one endpoint, and each

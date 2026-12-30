@@ -246,6 +246,52 @@ fn assert_live_report_shape(report: &serde_json::Value, body: &str) -> Result<()
     assert_eq!(report["summary"]["services"]["down"], 0);
     assert_eq!(report["summary"]["sessions"]["configured"], 1);
     assert_eq!(report["summary"]["sessions"]["connected"], 1);
+    #[cfg(any(feature = "multiplex", mh_l3_client))]
+    assert_carrier_decision(report, &sessions[0]["id"], body)?;
+    // A build without a carrier choice (no `multiplex` and no L3 client) has
+    // no decisions to report; the field is still an empty array, not absent.
+    #[cfg(not(any(feature = "multiplex", mh_l3_client)))]
+    assert!(
+        report["carriers"].as_array().is_some_and(Vec::is_empty),
+        "a build without a carrier choice reports no decision: {body}"
+    );
+    Ok(())
+}
+
+/// The carriers section of a healthy report: the data endpoint the session
+/// dialed is listed, owned by the live session, with the chosen carrier, the
+/// preference behind it, and the reason and age of the last decision.
+#[cfg(any(feature = "multiplex", mh_l3_client))]
+fn assert_carrier_decision(
+    report: &serde_json::Value,
+    session_id: &serde_json::Value,
+    body: &str,
+) -> Result<()> {
+    let carriers = report["carriers"]
+        .as_array()
+        .expect("the report lists its carrier decisions");
+    let Some(carrier) = carriers
+        .iter()
+        .find(|carrier| carrier["endpoint"] == "127.0.0.1:2333")
+    else {
+        anyhow::bail!("no carrier decision for the data endpoint: {body}");
+    };
+    assert_eq!(&carrier["session_id"], session_id);
+    assert_eq!(carrier["preference"], "auto");
+    assert!(
+        matches!(carrier["carrier"].as_str(), Some("mhd" | "tcp")),
+        "the decision names the carrier in use: {carrier}"
+    );
+    assert!(
+        carrier["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "the decision carries its reason: {carrier}"
+    );
+    assert!(
+        carrier["since_s"].as_u64().is_some(),
+        "the decision is dated: {carrier}"
+    );
     Ok(())
 }
 

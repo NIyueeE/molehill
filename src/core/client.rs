@@ -6076,9 +6076,35 @@ impl ClientSession {
         #[cfg(not(feature = "multiplex"))]
         let pool_keys = Vec::new();
 
+        #[cfg(any(feature = "multiplex", mh_l3_client))]
+        let carriers = self
+            .carriers
+            .values()
+            .map(|choice| {
+                let decision = choice.decision();
+                crate::status::CarrierSnapshot {
+                    endpoint: decision.endpoint,
+                    carrier: decision.carrier.as_str(),
+                    preference: match decision.preference {
+                        None => "auto",
+                        Some(Carrier::Mhd) => "mhd",
+                        Some(Carrier::Tcp) => "tcp",
+                    },
+                    reason: decision.reason,
+                    since_s: decision.since.as_secs(),
+                    reconsider_in_ms: decision
+                        .reconsider_in
+                        .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                }
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(any(feature = "multiplex", mh_l3_client)))]
+        let carriers = Vec::new();
+
         crate::status::SessionView {
             services,
             claims,
+            carriers,
             pool_keys,
         }
     }

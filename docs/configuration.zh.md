@@ -873,8 +873,8 @@ TRACE)和当前 span 上下文,例如 `handle{service=ssh}:`——繁忙服务�
 ## 状态 API
 
 一个可选的只读接口，显示正在运行的**客户端**承载了什么：它的 profile、
-服务、会话(含健康与失败状态)、各隧道池(含每隧道字节数与 mhd ARQ 健康),
-以及透明客户端的 claim 与 lane。
+服务、会话(含健康与失败状态)、各隧道池(含每隧道字节数与 mhd ARQ 健康)、
+每个数据端点的 carrier 决策,以及透明客户端的 claim 与 lane。
 单个 HTTP 端点上的 JSON。前端是另一个程序，沿用 mihomo external-controller
 的那种分离：把面板或脚本指向这个端点即可，本守护进程不带 UI。
 
@@ -950,6 +950,16 @@ profile,`session_id` 为 `null`。
 实际挂上的。**TCP** 载体上两个仅 mhd 有的计数为 `null`;隧道、它的 carrier 以及
 已收/已发字节仍然会返回。
 
+**载体。** `carriers[]` 列出每个已被应答会话做出 carrier 决策的数据端点,每个
+端点每条会话一条;决策按端点划分,因为网络路径按端点划分,尚未拨过数据面的
+profile 没有条目。`carrier` 是当前选定的 carrier(`mhd` 或 `tcp`);`preference`
+是做出该选择时的配置偏好(`auto`、`mhd` 或 `tcp`);`reason` 是最近一次决策自己
+的句子——初始选择、导致回退到 TCP 的 mhd 失败、一次有意切换的依据,或 mhd
+恢复可用;`since_s` 是该决策距今多久。`reconsider_in_ms` 在有重新决策待发生时出现:回退后下一次 mhd 探测,或
+一次切换保持期的结束。因此回退到 TCP 在这里可读,尽管它的 `INFO` 行只打印
+一次;回退的冷却时间过去后,新通道会再次尝试 mhd,而 `carrier` 会一直显示
+`tcp`,直到 mhd 真正建立。没有 carrier 选择的构建返回空数组。
+
 ```json
 {
   "schema_version": 1,
@@ -1002,6 +1012,9 @@ profile,`session_id` 为 `null`。
       }
     }
   ],
+  "carriers": [
+    { "session_id": 0, "endpoint": "server.example.com:2333", "carrier": "mhd", "preference": "auto", "reason": "auto: mhd first", "since_s": 1234 }
+  ],
   "claims": [
     {
       "name": "web",
@@ -1030,7 +1043,8 @@ profile,`session_id` 为 `null`。
   `401` 与 `WWW-Authenticate: Bearer` 质询。比对走摘要,时序不泄漏
   token 的任何信息。
 - 应答把每个配置的服务/claim 与其实际状态并列,并把每个活跃池的配置宽度与
-  实际隧道、流分布、每隧道计数器并列。`disconnected` 表示配置了但没有会话
+  实际隧道、流分布、每隧道计数器并列;每个数据端点的 carrier 决策给出其
+  carrier、原因与时间。`disconnected` 表示配置了但没有会话
   应答;处于重连间隙的会话是应答里的一段空白,而不是错误:还知道的就照实显示。
 - 每个响应都带 `Access-Control-Allow-Origin: *`,因此另一 origin 上的
   浏览器面板可以读取(带 token,这就是 bearer);响应还带

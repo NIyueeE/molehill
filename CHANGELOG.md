@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`/status` reports each data endpoint's carrier decision.** `carriers[]`
+  names the endpoint, the carrier chosen now, the configured preference behind
+  it, the last decision's reason and age, and when a re-decision is due. A
+  fallback to TCP is no longer visible only in the one `INFO` line that
+  announced it. Additive to `schema_version` 1.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

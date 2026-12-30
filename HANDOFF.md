@@ -1,6 +1,6 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-29).** **v1.1.0 is released.** The tag `v1.1.0` points at
+> **State (2026-12-30).** **v1.1.0 is released.** The tag `v1.1.0` points at
 > `50796a6`; the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
 > `:v1.1.0` and `:latest`, and crates.io has `molehill-rathole` 1.1.0 (release
 > run 52544577245, all jobs green; the tag was pushed 2026-12-29 after the
@@ -45,7 +45,9 @@
 > record, chart set and the dual-language benchmarks/CHANGELOG updates are in
 > the tagged commit. The release is a **re-baseline** and makes no
 > performance-improvement claim (§3). A single-owner mhd actor was re-evaluated
-> and is not adopted (see §5).
+> and is not adopted (see §5). `main` carries one unreleased change for the
+> next version: `/status` reports each data endpoint's carrier decision
+> (`carriers[]`, additive to `schema_version` 1; `[Unreleased]`).
 >
 > **What remains open** is §4's list — the L3 field confirmation, a twelve-second
 > drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F
@@ -314,6 +316,9 @@ dependency alert. Each experiment is the next step for whoever takes it on.
   live `session_id`; `sessions[]` names its profiles and reports `state`
   (`connecting`/`connected`/`backoff`/`failed`), `failures`, `last_error` and
   `retry_in_ms`; configured services add `profile_enabled` and `session_id`.
+  `carriers[]` (unreleased, on `main` for the next version) reports each data
+  endpoint's carrier decision: the chosen carrier, the preference behind it,
+  the last decision's reason and age, and the time to a re-decision.
   There is still no server-side status endpoint and no history or Prometheus
   surface: a panel polls this client, and an N-server deployment still needs
   each server's logs for its half of the state.
