@@ -650,9 +650,13 @@ from a token bucket at the larger of `cwnd / srtt` and 5/4 of the rate its
 acknowledgements demonstrate. The demonstrated rate is a **windowed maximum**
 over two round trips: a decayed estimate would ratchet itself down whenever the
 drain phase spent less than the measured rate. The bucket engages when the
-smoothed round trip rises above the minimum, **or when the socket posts more
-than twice the rate the peer confirms** — a drop-tail shaper can lower delivery
-without raising RTT, and an RTT-only gate let a lane flood the hop until the
+smoothed round trip rises above the minimum, **or when the lane posts payload at
+more than twice the payload rate the peer confirms** — compared payload against
+payload, because a small-packet flow's framing is about as large as its payload
+and a wire-rate comparison read a clean 64-byte request/response flow as a
+flood, engaging the pacer on a lane with no queue. A drop-tail shaper can lower
+delivery without raising RTT, and an RTT-only gate let a lane flood the hop
+until the
 control channel's heartbeats timed out. While engaged, the rate is 3/4 of
 confirmed delivery, not the window's larger allowance: that allowance is what
 filled the queue. Pacing at exactly the delivered rate keeps a drop-tail hop

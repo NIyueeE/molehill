@@ -418,6 +418,33 @@ the next step for whoever takes it on.
   at the head), a lost opening is re-sent under its number, the salt round
   trip, the AckSet run test, and Karn's rule. `just interop` 5/5 against
   v1.1.0 and 5/5 with `MOLEHILL_OLD_TAG=v1.0.0` (both are refusal modes now).
+- **Latency: the carrier's own tail was the pacer misreading small packets
+  (2026-12-31).** Direct carrier measurement — `--profile full --scenarios
+  transport` (raw TCP control beside the mhd stream on the same path), then
+  `transport-loss` and `cost` — found mhd's first-byte p99 at **1.15-2.25 ms**
+  against the control's 21-37 µs, with p50 only 56 µs: a bimodal ~1 ms step on
+  ~20 % of requests. The request leg (server read completion minus client
+  post) carried it, not the response (14-20 µs). Raising `READ_POLL` from
+  1 ms to 10 ms changed nothing; tracing the pump's send and token events
+  found the **pacer's flood gate** — `posted_rate > 2 × delivery` compared
+  datagram bytes (headers included) with acknowledged payload bytes. On a
+  64-byte request/response flow the framing is about as large as the payload
+  (625 KB/s posted against 275 KB/s delivered on the loopback cell), so a clean
+  path read as a flood, the pacer engaged, and its token unit is a full
+  1 400-byte datagram: a sub-millisecond token wait rounds up to Tokio's 1 ms
+  timer tick (~20 % of requests, exactly the measured share). The gate now
+  compares **posted payload with delivered payload** (`Conn::posted_payload`
+  / `posted_payload_rate`). Measured after: first-byte p99 **71-86 µs** (p50
+  56 µs, p90 69 µs, max 221-445 µs) for reuse and fresh, against the control's
+  21-37 µs; `cost` clean interactive RTT p50 1.14-1.20 ms / p99 2.37-4.16 ms
+  against the control's 2.07-2.10 / 3.62-3.75 (the stage's own spread, so no
+  regression from the wider window); `transport-loss` detect 2.22-2.26 ms —
+  the age deadline plus the 1 ms timer tick on a 1 ms-clamped loopback RTT,
+  unchanged by the gate fix and the cell a delivery-time detector would have to
+  beat. New test `a_small_packet_flow_is_not_a_flood` pins both sides (a clean
+  small-packet sample does not pace; a payload flood still does). `transport`
+  is not part of the sweep, so the release record will not carry these numbers;
+  the benchmarks page's carrier-cost section is where they belong if published.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

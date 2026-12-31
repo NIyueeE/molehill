@@ -1492,16 +1492,32 @@ pub(crate) struct Conn {
     /// [`Conn::note_delivery`]).
     delivery: u64,
     /// What this end handed to the socket over the same sample, in bytes per
-    /// second. A drop-tail path can lose heavily without inflating the round
-    /// trip, so delivery alone cannot tell the pacer that its egress is running
-    /// ahead of the path.
+    /// second — datagram bytes, headers included, for the window line. The
+    /// pacer's flood gate reads [`Conn::posted_payload_rate`] beside it: a wire
+    /// rate against a payload delivery rate misreads small-packet flows.
     posted_rate: u64,
+    /// Payload bytes this end has handed to stream packets, cumulative.
+    ///
+    /// The denominator the flood gate compares against delivery. `posted` counts
+    /// datagram bytes and so includes every header: on a 64-byte request/response
+    /// flow that framing is about as large as the payload (the `transport` cell
+    /// measured 625 KB/s posted against 275 KB/s delivered on a clean loopback
+    /// path), and the gate read that clean flow as a flood — engaged the pacer,
+    /// whose token unit is a full 1 400-byte datagram, so a sub-millisecond token
+    /// wait rounded up to Tokio's 1 ms timer tick. Measured: ~20 % of requests
+    /// paid 1.1 ms. Comparing payload with payload is the same number for a bulk
+    /// flow (framing is ~3 % of it) and does not fire on a small-packet one.
+    posted_payload: u64,
+    /// `posted_payload` over the same window as `posted_rate`.
+    posted_payload_rate: u64,
     /// The instant the delivery sample window opened, and the bytes acknowledged
     /// since it did.
     delivery_at: Instant,
     delivery_bytes: u64,
     /// `posted` when the delivery sample opened, so the two rates share a window.
     delivery_posted: u64,
+    /// `posted_payload` when the delivery sample opened.
+    delivery_posted_payload: u64,
     /// Set when the connection ended.
     closed: Option<ResetCode>,
     /// A close that waits for what is already queued to leave first.
@@ -1672,9 +1688,12 @@ impl Conn {
             window_judged: 0,
             delivery: 0,
             posted_rate: 0,
+            posted_payload: 0,
+            posted_payload_rate: 0,
             delivery_at: now,
             delivery_bytes: 0,
             delivery_posted: 0,
+            delivery_posted_payload: 0,
             closed: None,
             close_after: None,
             keepalive_at: now + KEEPALIVE,
@@ -3075,6 +3094,9 @@ impl Conn {
         // is the whole of the "is the lane re-sending itself" question, and it is
         // recorded here because this is the one place a data packet leaves.
         self.ledger.note_sent(len, repair);
+        self.posted_payload = self
+            .posted_payload
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
         if let Some(state) = self.streams.get_mut(&id) {
             if repair {
                 // The range is on the wire again; what is still owed stays
@@ -3801,8 +3823,14 @@ impl Conn {
     /// lowers delivery without necessarily raising the round trip, so an RTT-only
     /// gate let a lane flood the queue until the control channel timed out.
     pub(crate) fn pacing_needed(&self) -> bool {
+        // **Payload against payload.** `posted_rate` counts datagram bytes and so
+        // includes every header; against an acknowledged *payload* rate that reads
+        // a clean 64-byte request/response flow (framing ≈ payload) as a flood
+        // and engages the pacer on a lane with no queue at all. `posted_payload_rate`
+        // is the same sample in the same units as `delivery`, so the gate fires on
+        // what it means: the lane posting payload the peer is not confirming.
         let loss = self.delivery != 0
-            && self.posted_rate > self.delivery.saturating_mul(2).max(PACING_FLOOR);
+            && self.posted_payload_rate > self.delivery.saturating_mul(2).max(PACING_FLOOR);
         loss || self.queued()
     }
 
@@ -3810,12 +3838,13 @@ impl Conn {
     /// minimum the lane has seen, by a slack that is a small number of
     /// milliseconds.
     ///
-    /// The queue signal on its own. The pacer also gates on the posted rate, but
-    /// that is a *flood* signal (the socket is posting more than twice what the
-    /// peer confirms), and for the window's own growth it reads backwards: a lane
-    /// posting faster than the path delivers is one whose window is too small, not
-    /// too big. Measured 2026-12-31 on `loss1@tunnel`: the recovery evidence read
-    /// `pacing=true` at `posted=80 KB/s, delivery=3.6 KB/s` and stayed additive.
+    /// The queue signal on its own. The pacer also gates on the posted payload
+    /// rate, but that is a *flood* signal (the lane posting more than twice the
+    /// payload the peer confirms), and for the window's own growth it reads
+    /// backwards: a lane posting faster than the path delivers is one whose window
+    /// is too small, not too big. Measured 2026-12-31 on `loss1@tunnel`: the
+    /// recovery evidence read `pacing=true` at `posted=80 KB/s, delivery=3.6 KB/s`
+    /// and stayed additive.
     fn queued(&self) -> bool {
         let Some(min) = self.recovery.min_rtt() else {
             // No round-trip sample at all: the lane has not sent anything yet.
@@ -5102,6 +5131,10 @@ impl Conn {
         let rate = self.delivery_bytes.saturating_mul(1_000_000) / micros;
         let posted = self.posted.saturating_sub(self.delivery_posted);
         let posted_rate = posted.saturating_mul(1_000_000) / micros;
+        let posted_payload = self
+            .posted_payload
+            .saturating_sub(self.delivery_posted_payload);
+        let posted_payload_rate = posted_payload.saturating_mul(1_000_000) / micros;
         let window = self
             .recovery
             .smoothed_rtt()
@@ -5119,9 +5152,15 @@ impl Conn {
         {
             self.posted_rate = posted_rate;
         }
+        if posted_payload_rate >= self.posted_payload_rate
+            || now.saturating_duration_since(self.delivery_at) > window
+        {
+            self.posted_payload_rate = posted_payload_rate;
+        }
         self.delivery_at = now;
         self.delivery_bytes = 0;
         self.delivery_posted = self.posted;
+        self.delivery_posted_payload = self.posted_payload;
     }
 
     /// Apply the peer's acknowledgement: retire what it covers, rewind what
@@ -9212,11 +9251,11 @@ mod tests {
         let now = Instant::now();
         conn.delivery_at = now.checked_sub(DELIVERY_SAMPLE).unwrap();
         conn.delivery_bytes = 1_000_000;
-        conn.posted = 8_000_000;
+        conn.posted_payload = 8_000_000;
         conn.note_delivery(now, 0);
 
         assert_eq!(conn.delivery, 100_000_000);
-        assert_eq!(conn.posted_rate, 800_000_000);
+        assert_eq!(conn.posted_payload_rate, 800_000_000);
         assert!(conn.pacing_needed(), "posting eight times delivery is loss");
         assert_eq!(
             conn.pacing_rate(),
@@ -9224,8 +9263,50 @@ mod tests {
             "the window cannot override the drain rate"
         );
 
-        conn.posted_rate = conn.delivery.saturating_mul(2);
+        conn.posted_payload_rate = conn.delivery.saturating_mul(2);
         assert!(!conn.pacing_needed(), "a clean flight is not loss");
+    }
+
+    /// A small-packet request/response flow on a clean path is not a flood.
+    ///
+    /// The gate compared datagram bytes with acknowledged payload bytes. For a
+    /// 64-byte request the framing is about as large as the payload — the
+    /// `transport` cell measured 625 KB/s posted against 275 KB/s delivered on a
+    /// clean loopback path — so the pacer engaged; its token unit is a full
+    /// 1 400-byte datagram, and every sub-millisecond token wait rounded up to
+    /// Tokio's 1 ms timer tick. Measured: ~20 % of requests paid 1.1 ms, the
+    /// carrier's first-byte p99 at 1.15-2.2 ms against raw TCP's 25-42 µs. The
+    /// gate now compares posted payload with delivered payload, so the clean
+    /// flow does not engage it and a real payload flood still does.
+    #[test]
+    fn a_small_packet_flow_is_not_a_flood() {
+        let mut conn = Conn::new(7, true);
+        conn.seed_rtt(Duration::from_millis(10));
+        let now = Instant::now();
+        conn.delivery_at = now.checked_sub(DELIVERY_SAMPLE).unwrap();
+        // One 10 ms sample: 275 KB/s delivered, 625 KB/s on the wire, because
+        // the request's headers and its piggybacked ACK are most of the datagram.
+        conn.delivery_bytes = 2_750;
+        conn.posted = 6_250;
+        conn.posted_payload = 2_750;
+        conn.note_delivery(now, 0);
+        assert_eq!(conn.delivery, 275_000);
+        assert_eq!(conn.posted_rate, 625_000, "the wire rate is still reported");
+        assert_eq!(conn.posted_payload_rate, 275_000);
+        assert!(
+            !conn.pacing_needed(),
+            "a clean small-packet flow is not a flood"
+        );
+
+        // A real drop-tail flood: the payload posted keeps up while the peer
+        // confirms almost none of it.
+        conn.posted_payload = 2_002_750;
+        conn.note_delivery(now + DELIVERY_SAMPLE, 0);
+        assert_eq!(conn.posted_payload_rate, 200_000_000);
+        assert!(
+            conn.pacing_needed(),
+            "payload posted far ahead of the payload confirmed is still loss"
+        );
     }
 
     /// The send buffer is bounded in products of the path it is on.

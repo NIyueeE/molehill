@@ -122,6 +122,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A small-packet `mhd` flow is no longer paced as a flood.** The pacer's
+  flood gate compared datagram bytes — headers included — with acknowledged
+  payload bytes; on a 64-byte request/response flow the framing is about as
+  large as the payload, so a clean loopback path read as a flood and the pacer
+  engaged. Its token unit is a full 1 400-byte datagram and each
+  sub-millisecond token wait rounded up to Tokio's 1 ms timer tick, so about a
+  fifth of requests paid 1.1 ms. The gate compares posted payload with
+  delivered payload now. On the `transport` cell — the carrier against a raw
+  TCP socket on the same path — the first-byte p99 went from 1.15-2.25 ms to
+  71-86 µs (p50 56 µs; the raw TCP control's p99 is 21-37 µs).
+
 - **`mhd` data endpoints on IPv6 use the datagram carrier.** The lane socket is
   bound to the peer's address family, so the default carrier establishes on
   `[::1]` instead of falling back to TCP with `EAFNOSUPPORT`; a failed lane's
