@@ -533,7 +533,12 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   'rurouting|pcbworld'` and `just bench doctor` before starting, and keep
   aborted results in `~/tmp`, never in `benches/records/`. The 2026-12-29 run
   completed all six arms in 16 923 s on a quiet host (load below 1 at the
-  start, no other session's heavy process).
+  start, no other session's heavy process). The 2026-12-31 v1.2.0 attempt was
+  stopped about ten minutes in, at the user's request, while another session
+  ran `rurouting` processes (load 3–13); its artifacts stay in
+  `~/tmp/bench-20261231-045006` and
+  `~/tmp/bench-v1.2.0-aborted-20261231-045006.json`, never a release artifact,
+  and the v1.2.0 sweep is still pending on a quiet host.
 - **Container restarts.** The container is recreated between sessions: `/tmp` is
   wiped and load averages reset. Artifacts and evidence go to `~/tmp`.
 - **The page cache is a measured quantity.** The run's own artifacts pin the
