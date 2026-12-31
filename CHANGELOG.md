@@ -130,6 +130,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged, a single loss recovers in bounded round trips, heavy loss stays
   additive, and the window is never cut.
 
+- **The `mhd` recovery evidence reads the path's loss, not the RTO's work.**
+  Three faults kept a 1 %-loss path in additive growth: the loss share counted
+  timer-declared re-sends (the whole stale flight) as lost and read 20-60 % on
+  a 1 %-loss path; the "window is the limit" admission was the last write's
+  outcome, cleared by a full write between two refusals; and the no-queue
+  evidence used the pacer's posted-rate flood gate, which reads backwards for
+  growth (a lane posting faster than the path delivers is window-limited, not
+  queueing). The share now comes from the threshold declarations and the
+  confirmations, the admission is a refusal count plus the unsent backlog
+  judged when the phase is entered, and the no-queue evidence is the RTT alone.
+
 - **A server hot reload that cannot bind keeps the running instance.** The
   replacement's listeners are preflighted before the old instance stops, a
   replacement that fails before its listeners are ready rolls back to the

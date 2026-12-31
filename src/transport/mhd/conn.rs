@@ -1460,15 +1460,22 @@ pub(crate) struct Conn {
     /// `1000` — no evidence — so a lane never re-opens its growth phase on an
     /// empty sample.
     loss_permille: u64,
-    /// Whether the last write that could not take everything the caller offered
-    /// was refused by the **congestion window** — and it is still the bound the
-    /// writer is waiting on.
+    /// How many writes the **congestion window** has refused, and the count the
+    /// recovery evidence last judged.
     ///
-    /// This is the ACK/admission evidence that the window is the limit: a writer
-    /// that is being turned away by the window has more to send than the lane is
-    /// allowed to carry, so a larger window is what would carry it. An app-limited
-    /// lane clears the flag by having its next write accepted whole.
-    window_bound: bool,
+    /// This is the admission evidence that the window is the limit: a writer
+    /// turned away by the window has more to send than the lane may carry, so a
+    /// larger window is what would carry it. A counter, not the last write's
+    /// outcome: a full write between two refusals does not mean the window is not
+    /// the limit, and the old boolean was cleared by exactly that write —
+    /// measured 2026-12-31 on `loss1@tunnel`, where the writer was refused about
+    /// 2 300 times a second yet the evidence read "not window-bound" at the moment
+    /// it was judged, so the window stayed additive at 812 KB after 70 s and one
+    /// round read 0.039 Gbit/s. An app-limited lane never raises the count, so its
+    /// next judgement reads false.
+    window_refusals: u64,
+    /// The refusal count the recovery evidence last read (see [`Conn::window_bound`]).
+    window_judged: u64,
     /// What the path is actually delivering, in bytes per second (see
     /// [`Conn::note_delivery`]).
     delivery: u64,
@@ -1648,7 +1655,8 @@ impl Conn {
             loss_evidence_acked: 0,
             loss_evidence_lost: 0,
             loss_permille: 1_000,
-            window_bound: false,
+            window_refusals: 0,
+            window_judged: 0,
             delivery: 0,
             posted_rate: 0,
             delivery_at: now,
@@ -1908,7 +1916,9 @@ impl Conn {
             // The recovery evidence's admission bit: a writer turned away by the
             // window has more to send than the lane may carry, which is the one
             // thing a larger window would fix.
-            self.window_bound = refusal == Refusal::Window;
+            if refusal == Refusal::Window {
+                self.window_refusals = self.window_refusals.saturating_add(1);
+            }
             // Per lane, beside the process-wide counter: four lanes summed into one
             // line cannot say whether *this* writer was parked on the window or on
             // the buffer (`HANDOFF-archive.md` §4.179).
@@ -1953,11 +1963,6 @@ impl Conn {
                     "mhd write refused: what the recovery table holds"
                 );
             }
-        }
-        if take == bytes.len() {
-            // A write that took everything says the window (or another bound) is
-            // not what the writer is waiting on.
-            self.window_bound = false;
         }
         if take == 0 {
             // An opening that cannot write a byte is the arrival path's whole
@@ -3707,9 +3712,20 @@ impl Conn {
     pub(crate) fn pacing_needed(&self) -> bool {
         let loss = self.delivery != 0
             && self.posted_rate > self.delivery.saturating_mul(2).max(PACING_FLOOR);
-        if loss {
-            return true;
-        }
+        loss || self.queued()
+    }
+
+    /// Whether the path is showing a queue: the smoothed round trip above the
+    /// minimum the lane has seen, by a slack that is a small number of
+    /// milliseconds.
+    ///
+    /// The queue signal on its own. The pacer also gates on the posted rate, but
+    /// that is a *flood* signal (the socket is posting more than twice what the
+    /// peer confirms), and for the window's own growth it reads backwards: a lane
+    /// posting faster than the path delivers is one whose window is too small, not
+    /// too big. Measured 2026-12-31 on `loss1@tunnel`: the recovery evidence read
+    /// `pacing=true` at `posted=80 KB/s, delivery=3.6 KB/s` and stayed additive.
+    fn queued(&self) -> bool {
         let Some(min) = self.recovery.min_rtt() else {
             // No round-trip sample at all: the lane has not sent anything yet.
             return false;
@@ -4837,7 +4853,9 @@ impl Conn {
                 // A full window of confirmations: the additive rule's own
                 // cadence, and the point at which recovery is judged.
                 self.acked_since_growth = 0;
-                if self.recovery_evidence() {
+                let bound = self.window_bound();
+                self.window_judged = self.window_refusals;
+                if bound && self.recovery_evidence() {
                     self.window_phase = WindowPhase::Recover;
                     self.cwnd = self.cwnd.saturating_add(bytes).min(self.window_ceiling());
                 } else {
@@ -4845,6 +4863,12 @@ impl Conn {
                 }
             }
             WindowPhase::Recover => {
+                // The window-bound admission was judged on entry: re-reading a
+                // per-write refusal count on every acknowledgement would drop the
+                // phase on the next one (the judgement consumes the count and the
+                // writer's next refusal is a round away). The queue and loss
+                // evidence are re-read on every acknowledgement, which is what the
+                // probe is for.
                 if self.recovery_evidence() {
                     // Probe: exponential again, on the evidence above and capped
                     // at the same ceiling the clean path has.
@@ -4874,20 +4898,28 @@ impl Conn {
     /// Whether the evidence says this lane may grow its window exponentially
     /// again after a loss.
     ///
-    /// Three conditions, all read from what the lane has actually demonstrated —
-    /// no constant stands in for a measurement:
+    /// Two conditions are re-read on every acknowledgement, and a third is the
+    /// admission that starts the probe:
     ///
-    /// - **no queue** ([`Conn::pacing_needed`]): the smoothed round trip is at
-    ///   its minimum and the socket is not posting twice what the peer
-    ///   confirms. A queue says the window is already too big for the path, and
+    /// - **no queue** ([`Conn::queued`]): the smoothed round trip is at its
+    ///   minimum. A queue says the window is already too big for the path, and
     ///   that is the failure every earlier attempt to re-open growth produced.
-    /// - **the window is the limit** ([`Conn::window_bound`]): the writer is
-    ///   being refused by the congestion window itself, so there is more to send
-    ///   than the window allows. An app-limited or credit-blocked lane is not
-    ///   waiting on the window and clears the bit.
-    /// - **loss is light**: the last full sample of confirmed plus lost bytes
-    ///   was at least 85 % confirmed (see [`Conn::note_loss_evidence`]). Heavy
-    ///   loss stays additive, and no condition anywhere cuts the window.
+    ///   The pacer's posted-rate flood gate is *not* part of this: a lane posting
+    ///   faster than the path delivers is one whose window is too small.
+    /// - **loss is light**: the last full sample of confirmed plus
+    ///   threshold-declared lost bytes was at least 85 % confirmed (see
+    ///   [`Conn::note_loss_evidence`]). Heavy loss stays additive, and no
+    ///   condition anywhere cuts the window. A timer's re-send batch is not part
+    ///   of that sample: it re-declares the whole stale flight, so counting it
+    ///   read 20-60 % "loss" on a 1 %-loss path (measured 2026-12-31,
+    ///   `loss1@tunnel`).
+    ///
+    /// The admission is **the window is the limit** ([`Conn::window_bound`]),
+    /// judged when the additive phase enters `Recover`: the writer was refused
+    /// by the congestion window, or the lane holds bytes the window will not let
+    /// it send. It is not re-read while recovering — a per-write refusal count
+    /// consumed by the judgement reads false on the very next acknowledgement,
+    /// which is what kept the phase additive.
     ///
     /// A round-trip sample and a delivery measurement must exist, so a lane that
     /// has never measured its path does not probe it.
@@ -4895,13 +4927,35 @@ impl Conn {
         if self.recovery.smoothed_rtt().is_none() || self.delivery == 0 {
             return false;
         }
-        if self.pacing_needed() || !self.window_bound {
+        if self.queued() {
             return false;
         }
         self.loss_permille <= RECOVERY_MAX_LOSS_PERMILLE
     }
 
-    /// Track confirmed and declared-lost bytes for the recovery evidence.
+    /// Whether the congestion window is what is limiting the lane.
+    ///
+    /// Two ways it can be: the writer was refused by the window since the last
+    /// judgement (a count, not the last write's outcome — a full write between
+    /// two refusals does not mean the window is not the limit), or the app has
+    /// handed the lane everything it has and the lane still holds bytes the
+    /// window will not let it send (the single-loss test's 4 MiB write ends
+    /// app-limited with a backlog the window is draining). An app-limited lane
+    /// with nothing waiting raises neither, so its judgement reads false.
+    fn window_bound(&self) -> bool {
+        if self.window_refusals > self.window_judged {
+            return true;
+        }
+        let full = self
+            .recovery
+            .data_flight_bytes()
+            .saturating_add(u64::try_from(self.max_stream_payload()).unwrap_or(u64::MAX))
+            >= self.cwnd;
+        full && self.streams.values().any(|state| state.send.has_unsent())
+    }
+
+    /// Track confirmed and threshold-declared lost bytes for the recovery
+    /// evidence.
     ///
     /// One window's worth of `acked + lost` is the sample: its lost share is
     /// recorded in permille and the counters restart. Before the first full
@@ -4909,6 +4963,13 @@ impl Conn {
     /// its growth phase on an empty sample. The sample is counted in bytes
     /// rather than in time so it means the same thing on a 20 ms path and a
     /// 200 ms one.
+    ///
+    /// `acked` comes from the confirmations in [`Conn::grow_window`] and `lost`
+    /// from the **threshold** declarations in [`Conn::apply_ack`] — the packets
+    /// a later number has actually passed, which is the path's loss rate. A
+    /// timer loss is deliberately not fed here: it re-declares the whole stale
+    /// flight, bytes that were sent once and may be lost or merely late, so it
+    /// measures the RTO's work rather than the path's loss.
     fn note_loss_evidence(&mut self, acked: u64, lost: u64) {
         self.loss_evidence_acked = self.loss_evidence_acked.saturating_add(acked);
         self.loss_evidence_lost = self.loss_evidence_lost.saturating_add(lost);
@@ -5277,10 +5338,17 @@ impl Conn {
         }
         self.note_retransmits(lost.len());
         if !lost.is_empty() {
-            self.note_loss_evidence(0, Self::declared_lost_bytes(&lost));
             // A timer that found stale records is a path that could not carry
             // them: the exponential phase ends and the additive rule takes over.
             // The window is still not cut; recovery has to earn its way back.
+            //
+            // **Not a loss-rate sample.** The timer re-declares the whole stale
+            // flight, and feeding those bytes to the loss share inflated it to
+            // 20-60 % on a 1 %-loss path (measured 2026-12-31, `loss1@tunnel`:
+            // `loss_permille` 200-1000 while the path lost 1 %, so the recovery
+            // evidence never held and one round sat at the initial 13 410-byte
+            // window for ~18 s and read 0.197 Gbit/s against pinned TCP's 5.7).
+            // The share comes from the threshold declarations in `apply_ack`.
             self.window_phase = WindowPhase::Additive;
         }
         for sent in &lost {
@@ -8775,6 +8843,77 @@ mod tests {
         );
     }
 
+    /// A timer loss is a stall, not a loss-rate sample.
+    ///
+    /// The timer re-declares the whole stale flight; feeding those bytes to the
+    /// loss share read 20-60 % "loss" on a 1 %-loss path (measured 2026-12-31,
+    /// `loss1@tunnel`: `loss_permille` 200-1000 while the path lost 1 %, the
+    /// recovery evidence never held and the window sat at its initial 13 410
+    /// bytes for ~18 s). The share comes from the threshold declarations and
+    /// the confirmations, so a path that only lost one flight reads light loss.
+    #[test]
+    fn a_timer_loss_is_not_a_loss_rate_sample() {
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(8 * 1024);
+        assert_eq!(
+            link.a.write(stream.id, &bytes),
+            bytes.len(),
+            "the opening window takes the whole write"
+        );
+        // On the wire and never delivered: a timer can only find a flight.
+        let mut buf = Vec::new();
+        let mut clock = now;
+        for _ in 0..400 {
+            clock += Duration::from_millis(1);
+            if link.next_a(clock, &mut buf).is_none() {
+                break;
+            }
+        }
+        let (_, lost) = link.a.on_timeout(clock + Duration::from_secs(2));
+        assert!(lost > 0, "the timer found the flight stale");
+        assert_eq!(
+            link.a.loss_evidence_lost, 0,
+            "a timer loss must not feed the loss-rate sample"
+        );
+        assert_eq!(
+            link.a.loss_permille(),
+            1_000,
+            "with no confirmation and no threshold loss the share is still no evidence"
+        );
+
+        // Deliver and acknowledge: the first full sample is taken from the
+        // confirmations and the threshold declarations, so a path that only
+        // lost one flight reads light loss — never the timer's batch.
+        let more = payload(64 * 1024);
+        let mut written = 0usize;
+        let mut peer: Option<u32> = None;
+        let mut clock = clock + Duration::from_secs(2);
+        for _ in 0..200 {
+            clock += Duration::from_millis(5);
+            link.pump(clock);
+            if peer.is_none() {
+                peer = link.b.accept().map(|handle| handle.id);
+            }
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < more.len() {
+                written += link.a.write(stream.id, &more[written..]);
+            }
+            if link.a.loss_permille() < 1_000 {
+                break;
+            }
+        }
+        assert!(
+            link.a.loss_permille() <= RECOVERY_MAX_LOSS_PERMILLE,
+            "after a timer repair the confirmations must read light loss, got {}",
+            link.a.loss_permille()
+        );
+    }
+
     /// The pacing rate is the larger of the flight's rate and a gain on delivery.
     ///
     /// Both halves were measured: pacing on the window alone crawled when a filled
@@ -9242,12 +9381,21 @@ mod tests {
             panic!(
                 "the window must recover after one loss: loss at round {loss_round} with \
                  cwnd {loss_cwnd}, still cwnd {cwnd} phase {} after 200 rounds \
-                 (window_bound={} loss_permille={} pacing={} written={written}/{})",
+                 (window_bound={} loss_permille={} pacing={} written={written}/{} \
+                 flight={} unsent={} refusals={} judged={})",
                 phase.as_str(),
-                link.a.window_bound,
+                link.a.window_bound(),
                 link.a.loss_permille(),
                 link.a.pacing_needed(),
                 bytes.len(),
+                link.a.recovery.data_flight_bytes(),
+                link.a
+                    .streams
+                    .values()
+                    .filter(|s| s.send.has_unsent())
+                    .count(),
+                link.a.window_refusals,
+                link.a.window_judged,
             )
         });
         let half_round_trips = recovered_round - loss_round;

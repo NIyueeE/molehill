@@ -329,11 +329,22 @@ the next step for whoever takes it on.
   itself is still open. Each has a measured price and a pre-registered next
   experiment.
 - **The v1.2.0 changes that need a measurement before they are claimed.** The
-  P0-1 window recovery is unit-tested (a single loss recovers in bounded round
-  trips; heavy loss stays additive) but the `loss1@tunnel` and `loss5@tunnel`
-  cells have **not been re-measured**; the published loss readings predate the
-  rule and are marked so on the benchmark page. The delivery guard is unmeasured
-  as a cell. The v1.2.0 release sweep is the first record that will carry them.
+  P0-1 window recovery is unit-tested and, on 2026-12-31, measured at
+  `loss1@tunnel` against pinned TCP (same binary, `MOLEHILL_DATA_CARRIER`,
+  `stage`/`cost`, 2-3 rounds, `MOLEHILL_MHD_STATS=1`): pinned TCP reads
+  5.63-5.73 Gbit/s (0.40-0.43 s/Gbit); pinned mhd's good rounds read 2.25-2.30
+  Gbit/s (2.0-2.1 s/Gbit, about 2.5x below TCP, the window at its 5.24 MB
+  ceiling), but rounds still collapse intermittently to 0.004-0.52 Gbit/s.
+  Three evidence faults found on the way are fixed in `conn.rs` (the timer's
+  re-send batch counted as loss; the last-write window-bound bit; the pacer's
+  posted-rate gate used as the no-queue evidence) and the recovery now reads
+  the RTT queue signal alone. The remaining collapse is the upload direction's
+  repair storm: the timer's 9/8 x RTT reordering window re-declares a small
+  flight before its acknowledgement returns, the receiver sees ~80 % duplicate
+  bytes, and repairs fill the flight, so the new-data window is never full
+  (`bound=false` in the window trace). `loss5@tunnel`, `clean` and the
+  `mtu1280` cells are **not re-measured**; the delivery guard is unmeasured as
+  a cell. The v1.2.0 release sweep is the first record that will carry them.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
