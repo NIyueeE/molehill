@@ -396,6 +396,47 @@ const WINDOW_FLOOR: u64 = 256 * 1024;
 /// been five mebibytes — the flat ceiling this change exists to remove.
 const WINDOW_REFERENCE: u64 = 1_000;
 
+/// The most loss a lane may still be seeing, in permille of the confirmed plus
+/// declared-lost bytes of one window, and keep probing its window upward after
+/// a loss.
+///
+/// A path losing more than one byte in seven is not a path to open a window on:
+/// growing into it would buy more repair traffic and a longer queue, and the
+/// additive rule is the conservative answer. A clean or mildly lossy path sits
+/// far below this, and a path with a standing queue is refused by the queue
+/// test in [`Conn::recovery_evidence`] regardless of its loss share.
+const RECOVERY_MAX_LOSS_PERMILLE: u64 = 150;
+
+/// Which phase the congestion window is growing in.
+///
+/// One clean-path phase, one that a loss moves the lane to, and one recovery
+/// phase that returns to exponential growth **only while the evidence says the
+/// path is not queueing and the window is what limits the lane**. The window is
+/// never cut in any phase: a loss is repaired by retransmission, not charged to
+/// the pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowPhase {
+    /// Exponential: every acknowledged byte buys a byte of window, so the
+    /// flight doubles per round trip. The clean path, unchanged.
+    Open,
+    /// Additive: one payload per window acknowledged, after a loss.
+    Additive,
+    /// Exponential again after a loss, on delivery, RTT and loss evidence that
+    /// the path can take it (see [`Conn::recovery_evidence`]).
+    Recover,
+}
+
+impl WindowPhase {
+    /// The name the per-lane window line prints.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Additive => "additive",
+            Self::Recover => "recover",
+        }
+    }
+}
+
 /// Why a frame could not be accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rejected {
@@ -1391,17 +1432,43 @@ pub(crate) struct Conn {
     /// pump), which is what keeps the flight smooth; this is the bound that keeps it
     /// proportional to the path's bandwidth-delay product.
     cwnd: u64,
+    /// The largest datagram this session sends, in bytes.
+    ///
+    /// The engine's [`wire::MAX_DATAGRAM`] at birth and **shrink-only** afterwards:
+    /// the pump reads the kernel's path MTU and lowers this when the path is
+    /// smaller. It drives the stream-frame chunk length (see
+    /// [`Conn::max_stream_payload`]) and the pacer's per-packet budget, so a
+    /// 1 280-byte path carries datagrams that fit it instead of fragments.
+    datagram: usize,
     /// When the periodic stats line last read the window.
     window_reported_at: Instant,
-    /// Whether the window is still looking for the path's capacity.
+    /// Which growth phase the window is in (see [`WindowPhase`]).
     ///
-    /// True until the path drops something: while it is, every acknowledged byte
-    /// buys a byte of window (doubling per round trip). It latches off at the
-    /// first loss and never comes back — a path that has dropped is a path whose
-    /// capacity has been found.
-    slow_start: bool,
+    /// `Open` until the path drops something; a loss moves it to `Additive` and
+    /// never cuts the window; the lane returns to exponential growth only in
+    /// `Recover`, while [`Conn::recovery_evidence`] holds.
+    window_phase: WindowPhase,
     /// Bytes acknowledged since the window last grew additively.
     acked_since_growth: u64,
+    /// Confirmed and declared-lost bytes since the loss-rate sample opened.
+    ///
+    /// One window's worth of the two is the sample; its lost share is what
+    /// [`RECOVERY_MAX_LOSS_PERMILLE`] judges.
+    loss_evidence_acked: u64,
+    loss_evidence_lost: u64,
+    /// The declared-lost share of the last full sample, in permille. Starts at
+    /// `1000` — no evidence — so a lane never re-opens its growth phase on an
+    /// empty sample.
+    loss_permille: u64,
+    /// Whether the last write that could not take everything the caller offered
+    /// was refused by the **congestion window** — and it is still the bound the
+    /// writer is waiting on.
+    ///
+    /// This is the ACK/admission evidence that the window is the limit: a writer
+    /// that is being turned away by the window has more to send than the lane is
+    /// allowed to carry, so a larger window is what would carry it. An app-limited
+    /// lane clears the flag by having its next write accepted whole.
+    window_bound: bool,
     /// What the path is actually delivering, in bytes per second (see
     /// [`Conn::note_delivery`]).
     delivery: u64,
@@ -1483,6 +1550,11 @@ impl Conn {
     }
 
     /// A fresh connection. The dialing end opens odd stream ids.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field in declaration order; \
+                  splitting it would separate a field from its initial value"
+    )]
     pub(crate) fn new(id: u32, dialer: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -1569,9 +1641,14 @@ impl Conn {
             written: 0,
             buffered: 0,
             cwnd: INITIAL_CWND,
+            datagram: wire::MAX_DATAGRAM,
             window_reported_at: Instant::now(),
-            slow_start: true,
+            window_phase: WindowPhase::Open,
             acked_since_growth: 0,
+            loss_evidence_acked: 0,
+            loss_evidence_lost: 0,
+            loss_permille: 1_000,
+            window_bound: false,
             delivery: 0,
             posted_rate: 0,
             delivery_at: now,
@@ -1675,6 +1752,11 @@ impl Conn {
     /// A partial write is normal: the caller writes again when the window moves,
     /// which is what makes a slow reader backpressure its writer instead of
     /// filling the sender's memory.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the admission arithmetic and each bound's refusal label are one \
+                  linear decision; splitting them hides which minimum refused"
+    )]
     pub(crate) fn write(&mut self, stream: u32, bytes: &[u8]) -> usize {
         // The peer's credit is an absolute byte count — where its reader has
         // got to, plus one window — so the room left is measured against
@@ -1823,6 +1905,10 @@ impl Conn {
                 Refusal::Buffer
             };
             self.last_refusal = Some(refusal);
+            // The recovery evidence's admission bit: a writer turned away by the
+            // window has more to send than the lane may carry, which is the one
+            // thing a larger window would fix.
+            self.window_bound = refusal == Refusal::Window;
             // Per lane, beside the process-wide counter: four lanes summed into one
             // line cannot say whether *this* writer was parked on the window or on
             // the buffer (`HANDOFF-archive.md` §4.179).
@@ -1867,6 +1953,11 @@ impl Conn {
                     "mhd write refused: what the recovery table holds"
                 );
             }
+        }
+        if take == bytes.len() {
+            // A write that took everything says the window (or another bound) is
+            // not what the writer is waiting on.
+            self.window_bound = false;
         }
         if take == 0 {
             // An opening that cannot write a byte is the arrival path's whole
@@ -2295,6 +2386,7 @@ impl Conn {
         let Some(rtt) = self.recovery.smoothed_rtt() else {
             return;
         };
+        let max_payload = self.max_stream_payload();
         for state in self.streams.values_mut() {
             if state.reset.is_some() {
                 state.prefix_at = None;
@@ -2345,7 +2437,7 @@ impl Conn {
             }
             let want = usize::try_from(state.send.next_offset() - base)
                 .unwrap_or(usize::MAX)
-                .min(wire::MAX_STREAM_PAYLOAD);
+                .min(max_payload);
             if want == 0 || state.send.available(base, want) == 0 {
                 continue;
             }
@@ -2742,6 +2834,9 @@ impl Conn {
         };
         // Before the stream is borrowed: the instrument touches another field.
         self.note_first_byte_wait(id, offset, repair, now);
+        // A sealed frame's tag lives inside the payload, so its plaintext room
+        // is one tag smaller than the session's chunk length.
+        let max_sealed = self.max_sealed_payload();
         // **Everything that can refuse happens before a packet number is taken**,
         // and before the dwell stamp is cleared. A number consumed by a packet
         // that is never built is a hole in the peer's cumulative *number*
@@ -2758,7 +2853,7 @@ impl Conn {
                 self.none_reason = Some("stream retired mid-pick");
                 return None;
             };
-            let Some((want, sealed)) = Self::payload_plan(state, want) else {
+            let Some((want, sealed)) = Self::payload_plan(state, want, max_sealed) else {
                 self.none_reason = Some("stream has no key");
                 return None;
             };
@@ -2971,7 +3066,11 @@ impl Conn {
     /// `None` is the one outcome that is not allowed to reach the wire: the lane
     /// has a root, so the peer expects ciphertext, but this stream lost its key —
     /// sending the bytes in the clear would be worse than sending nothing.
-    fn payload_plan(state: &StreamState, want: usize) -> Option<(usize, bool)> {
+    fn payload_plan(
+        state: &StreamState,
+        want: usize,
+        max_sealed_payload: usize,
+    ) -> Option<(usize, bool)> {
         let sealed = state.sealed;
         if sealed && state.send_cipher.is_none() {
             // A stream created with a root but no key is the one state that must
@@ -2983,7 +3082,7 @@ impl Conn {
         // plaintext is the frame's payload minus the tag.
         Some((
             if sealed {
-                want.min(wire::MAX_SEALED_PAYLOAD)
+                want.min(max_sealed_payload)
             } else {
                 want
             },
@@ -3336,6 +3435,9 @@ impl Conn {
             self.abandon_stuck_streams();
         }
         let cursor = self.cursor;
+        // The chunk length this session's datagram carries, read before the
+        // closure borrows the stream table (a shrunk path chunks smaller).
+        let max_payload = self.max_stream_payload();
         // One read, before the closure: whether the peer has acknowledged inside
         // its budget, which is what outranks a spent repair budget below.
         let peer_alive = self
@@ -3362,7 +3464,7 @@ impl Conn {
             // are admitted however many have been posted (see [`PEER_ACK_BUDGET`]).
             let stuck = !peer_alive
                 && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
-            if !stuck && let Some((offset, len)) = state.send.next_repair(MAX_STREAM_PAYLOAD) {
+            if !stuck && let Some((offset, len)) = state.send.next_repair(max_payload) {
                 return Some(Pick {
                     id: *id,
                     offset,
@@ -3382,7 +3484,7 @@ impl Conn {
             (state.send.next_offset() < state.send.written()).then(|| {
                 let offset = state.send.next_offset();
                 let unsent = state.send.unacked();
-                let want = usize::try_from(unsent).unwrap_or(0).min(MAX_STREAM_PAYLOAD);
+                let want = usize::try_from(unsent).unwrap_or(0).min(max_payload);
                 Pick {
                     id: *id,
                     offset,
@@ -3495,6 +3597,46 @@ impl Conn {
             .unwrap_or(1)
             .max(1);
         WINDOW_FLOOR.saturating_mul(hops).min(MAX_CWND)
+    }
+
+    /// The datagram size this session currently sends, in bytes.
+    ///
+    /// The pump reads it for its pacer budget; the connection reads it for every
+    /// stream-frame chunk. It starts at [`wire::MAX_DATAGRAM`] and only shrinks.
+    pub(crate) fn max_datagram(&self) -> usize {
+        self.datagram
+    }
+
+    /// Shrink this session's datagram to `bytes`, answering whether it moved.
+    ///
+    /// **Shrink-only.** A probe that reports a larger path is ignored, so a
+    /// route change cannot oscillate the segment size; a session that needs a
+    /// bigger datagram starts a new one. Bounded below by [`wire::MIN_DATAGRAM`]
+    /// and above by [`wire::MAX_DATAGRAM`], so a nonsensical probe cannot make
+    /// the carrier unsendable.
+    pub(crate) fn set_datagram_size(&mut self, bytes: usize) -> bool {
+        let bytes = bytes.min(wire::MAX_DATAGRAM);
+        if bytes >= self.datagram || bytes < wire::MIN_DATAGRAM {
+            return false;
+        }
+        self.datagram = bytes;
+        true
+    }
+
+    /// The largest stream payload this session's datagrams carry.
+    ///
+    /// [`wire::MAX_STREAM_PAYLOAD`] is the ceiling a full datagram carries; a
+    /// path that shrank the datagram to 1 232 bytes chunks at 1 173 instead, so
+    /// every packet still fits the path it is about to cross.
+    pub(crate) fn max_stream_payload(&self) -> usize {
+        wire::stream_payload(self.datagram).max(1)
+    }
+
+    /// The same for a sealed stream frame, whose tag lives inside the payload.
+    fn max_sealed_payload(&self) -> usize {
+        self.max_stream_payload()
+            .saturating_sub(wire::SEAL_TAG)
+            .max(1)
     }
 
     /// The rate this lane may post at, in bytes per second.
@@ -4007,6 +4149,7 @@ impl Conn {
     }
 
     pub(crate) fn worst_stream(&self) -> Option<WorstStream> {
+        let max_payload = self.max_stream_payload();
         self.streams
             .iter()
             // The stream with the most **unacknowledged** bytes, not the most
@@ -4039,7 +4182,7 @@ impl Conn {
                 reset: state.reset.is_some(),
                 repair: state
                     .send
-                    .next_repair(super::wire::MAX_STREAM_PAYLOAD)
+                    .next_repair(max_payload)
                     .map(|(offset, len)| (offset, len as u64)),
             })
     }
@@ -4244,18 +4387,29 @@ impl Conn {
 
     /// The congestion window's own state, for the periodic stats line.
     ///
-    /// `(cwnd, flight, slow_start)` — the three numbers that say whether a lane
-    /// that has fallen behind a clean path is growing its window or sitting on
-    /// one. `slow_start` latches off at the first loss and never returns, so a
-    /// lane measured late in a shaping schedule is in congestion avoidance by
-    /// construction; this is what makes that visible instead of inferred.
-    pub(crate) fn window_state(&self) -> (u64, u64, bool, u64) {
+    /// `(cwnd, flight, phase)` — the numbers that say whether a lane that has
+    /// fallen behind a clean path is growing its window or sitting on one.
+    ///
+    /// `phase` is `Open` until the first loss, `Additive` after it, and
+    /// `Recover` while the lane is probing upward again on evidence that the
+    /// path is not queueing. A lane measured late in a shaping schedule is in
+    /// one of the last two by construction; this is what makes that visible
+    /// instead of inferred.
+    pub(crate) fn window_state(&self) -> (u64, u64, WindowPhase, u64) {
         (
             self.cwnd,
             self.recovery.flight_bytes(),
-            self.slow_start,
+            self.window_phase,
             self.acked_since_growth,
         )
+    }
+
+    /// How much loss the last full evidence sample saw, in permille.
+    ///
+    /// `1000` until a window's worth of confirmed and lost bytes has been
+    /// recorded, so it is a conservative answer rather than an optimistic one.
+    pub(crate) fn loss_permille(&self) -> u64 {
+        self.loss_permille
     }
 
     /// This lane's send/receive ledger since the last call, and clear it.
@@ -4647,29 +4801,134 @@ impl Conn {
 
     /// Open the window on `bytes` of confirmed delivery.
     ///
-    /// Two phases, the way every transport that has to find a path's capacity does it. Until the path has
-    /// dropped something, every acknowledged byte buys a byte of window, so the flight doubles once per
-    /// round trip. After a loss it is additive — one payload per window acknowledged — and the window is
-    /// never cut: a loss is repaired by retransmission, not paid for by halving the pipe.
+    /// The clean path's phase is unchanged: until the path has dropped
+    /// something, every acknowledged byte buys a byte of window, so the flight
+    /// doubles once per round trip (capped at the ceiling). A loss moves the
+    /// lane to the additive rule — one payload per window acknowledged — and
+    /// **never cuts the window**: a loss is repaired by retransmission, not
+    /// paid for by halving the pipe.
+    ///
+    /// Recovery is the principled way back out of the additive phase. Rather
+    /// than leaving the window frozen wherever the first drop landed, the lane
+    /// re-enters exponential growth while the evidence still says the window is
+    /// what limits it (see [`Conn::recovery_evidence`]): no queue in the round
+    /// trip, the window demonstrably in flight and delivering at its own rate,
+    /// and a loss share below [`RECOVERY_MAX_LOSS_PERMILLE`]. The evidence is
+    /// re-read on every acknowledgement, so a path that starts queueing — or
+    /// losing heavily — drops back to additive at once, with the window intact.
     ///
     /// Its own function because two acknowledgement paths feed it now: a retirement by packet number
     /// (`Acked::bytes`) and a byte-prefix advance when the number path paid nothing.
     fn grow_window(&mut self, now: Instant, bytes: u64) {
         self.note_delivery(now, bytes);
-        if self.slow_start {
-            // Doubling stops at the ceiling and the additive rule takes over, because an unspaced burst
-            // that outruns the peer's buffer costs the connection its liveness (see [`WINDOW_FLOOR`]).
-            self.cwnd = self.cwnd.saturating_add(bytes).min(self.window_ceiling());
-        } else {
-            self.acked_since_growth += bytes;
-            if self.acked_since_growth >= self.cwnd {
+        self.note_loss_evidence(bytes, 0);
+        match self.window_phase {
+            WindowPhase::Open => {
+                // Doubling stops at the ceiling and the additive rule takes over, because an unspaced burst
+                // that outruns the peer's buffer costs the connection its liveness (see [`WINDOW_FLOOR`]).
+                self.cwnd = self.cwnd.saturating_add(bytes).min(self.window_ceiling());
+            }
+            WindowPhase::Additive => {
+                let confirmed = self.acked_since_growth.saturating_add(bytes);
+                if confirmed < self.cwnd {
+                    self.acked_since_growth = confirmed;
+                    return;
+                }
+                // A full window of confirmations: the additive rule's own
+                // cadence, and the point at which recovery is judged.
                 self.acked_since_growth = 0;
-                self.cwnd = self
-                    .cwnd
-                    .saturating_add(MAX_STREAM_PAYLOAD as u64)
-                    .min(self.window_ceiling());
+                if self.recovery_evidence() {
+                    self.window_phase = WindowPhase::Recover;
+                    self.cwnd = self.cwnd.saturating_add(bytes).min(self.window_ceiling());
+                } else {
+                    self.grow_additively();
+                }
+            }
+            WindowPhase::Recover => {
+                if self.recovery_evidence() {
+                    // Probe: exponential again, on the evidence above and capped
+                    // at the same ceiling the clean path has.
+                    self.cwnd = self.cwnd.saturating_add(bytes).min(self.window_ceiling());
+                } else {
+                    // The evidence is gone: back to additive at once, with the
+                    // window it has already grown to left intact.
+                    self.window_phase = WindowPhase::Additive;
+                    self.acked_since_growth = bytes;
+                    if self.acked_since_growth >= self.cwnd {
+                        self.grow_additively();
+                    }
+                }
             }
         }
+    }
+
+    /// The additive phase's one growth step: one payload per window acknowledged.
+    fn grow_additively(&mut self) {
+        self.acked_since_growth = 0;
+        self.cwnd = self
+            .cwnd
+            .saturating_add(u64::try_from(self.max_stream_payload()).unwrap_or(u64::MAX))
+            .min(self.window_ceiling());
+    }
+
+    /// Whether the evidence says this lane may grow its window exponentially
+    /// again after a loss.
+    ///
+    /// Three conditions, all read from what the lane has actually demonstrated —
+    /// no constant stands in for a measurement:
+    ///
+    /// - **no queue** ([`Conn::pacing_needed`]): the smoothed round trip is at
+    ///   its minimum and the socket is not posting twice what the peer
+    ///   confirms. A queue says the window is already too big for the path, and
+    ///   that is the failure every earlier attempt to re-open growth produced.
+    /// - **the window is the limit** ([`Conn::window_bound`]): the writer is
+    ///   being refused by the congestion window itself, so there is more to send
+    ///   than the window allows. An app-limited or credit-blocked lane is not
+    ///   waiting on the window and clears the bit.
+    /// - **loss is light**: the last full sample of confirmed plus lost bytes
+    ///   was at least 85 % confirmed (see [`Conn::note_loss_evidence`]). Heavy
+    ///   loss stays additive, and no condition anywhere cuts the window.
+    ///
+    /// A round-trip sample and a delivery measurement must exist, so a lane that
+    /// has never measured its path does not probe it.
+    fn recovery_evidence(&self) -> bool {
+        if self.recovery.smoothed_rtt().is_none() || self.delivery == 0 {
+            return false;
+        }
+        if self.pacing_needed() || !self.window_bound {
+            return false;
+        }
+        self.loss_permille <= RECOVERY_MAX_LOSS_PERMILLE
+    }
+
+    /// Track confirmed and declared-lost bytes for the recovery evidence.
+    ///
+    /// One window's worth of `acked + lost` is the sample: its lost share is
+    /// recorded in permille and the counters restart. Before the first full
+    /// sample the share stays at `1000` — total loss — so a lane never re-opens
+    /// its growth phase on an empty sample. The sample is counted in bytes
+    /// rather than in time so it means the same thing on a 20 ms path and a
+    /// 200 ms one.
+    fn note_loss_evidence(&mut self, acked: u64, lost: u64) {
+        self.loss_evidence_acked = self.loss_evidence_acked.saturating_add(acked);
+        self.loss_evidence_lost = self.loss_evidence_lost.saturating_add(lost);
+        let total = self
+            .loss_evidence_acked
+            .saturating_add(self.loss_evidence_lost);
+        if total >= self.cwnd.max(1) {
+            self.loss_permille = self.loss_evidence_lost.saturating_mul(1_000) / total;
+            self.loss_evidence_acked = 0;
+            self.loss_evidence_lost = 0;
+        }
+    }
+
+    /// The stream bytes a set of declared-lost records carried, for the
+    /// recovery evidence. A finish carries no bytes, so only finite ranges count.
+    fn declared_lost_bytes(lost: &[super::recovery::Sent]) -> u64 {
+        lost.iter()
+            .filter_map(|sent| sent.range)
+            .map(|range| u64::from(range.len))
+            .sum()
     }
 
     /// Track what the path is actually delivering, in bytes per second.
@@ -4856,14 +5115,16 @@ impl Conn {
         // is on the wire and not what is owed.
         self.note_retransmits(acked.lost.len());
         if !acked.lost.is_empty() {
-            // The path dropped something: its capacity has been found, and the
-            // window grows additively from here on. Nothing is cut — the loss
-            // itself is repaired by retransmission.
+            self.note_loss_evidence(0, Self::declared_lost_bytes(&acked.lost));
+            // The path dropped something: the exponential phase is over and the
+            // window grows additively from here. Nothing is cut — the loss itself
+            // is repaired by retransmission — and `grow_window` can return to
+            // exponential growth on evidence that the path is not queueing.
             self.ledger.lost_by_threshold = self
                 .ledger
                 .lost_by_threshold
                 .saturating_add(u64::try_from(acked.lost.len()).unwrap_or(u64::MAX));
-            self.slow_start = false;
+            self.window_phase = WindowPhase::Additive;
         }
         for sent in acked.lost {
             if let Some(range) = sent.range {
@@ -5016,10 +5277,11 @@ impl Conn {
         }
         self.note_retransmits(lost.len());
         if !lost.is_empty() {
-            // A timer that re-sent the flight is a path that could not carry it:
-            // the capacity phase is over, and so is the flight that filled its
-            // queue (see [`WINDOW_CUT`]).
-            self.slow_start = false;
+            self.note_loss_evidence(0, Self::declared_lost_bytes(&lost));
+            // A timer that found stale records is a path that could not carry
+            // them: the exponential phase ends and the additive rule takes over.
+            // The window is still not cut; recovery has to earn its way back.
+            self.window_phase = WindowPhase::Additive;
         }
         for sent in &lost {
             if let Some(range) = sent.range {
@@ -5114,6 +5376,11 @@ mod tests {
         reorder_every: usize,
         /// Datagrams the reordering pattern has counted.
         reordered: usize,
+        /// Drop the next datagram the `a` side sends, once.
+        ///
+        /// A one-shot drop that a test can place at a chosen round without the
+        /// periodic pattern (whose counter only runs while the pattern is on).
+        drop_next: bool,
     }
 
     impl Link {
@@ -5154,6 +5421,7 @@ mod tests {
                 carried: 0,
                 reorder_every: 0,
                 reordered: 0,
+                drop_next: false,
             }
         }
 
@@ -5243,6 +5511,11 @@ mod tests {
         /// these, and the reordering window is derived from that.
         const DELAY: Duration = Duration::from_millis(5);
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one in-memory pump pass: send both directions, deliver what is \
+                      due, and run the timers against one shared clock"
+        )]
         fn pump_spaced(&mut self, now: Instant, spacing: Duration) -> usize {
             let mut moved = 0;
             let mut at = now;
@@ -5278,6 +5551,13 @@ mod tests {
                     } else {
                         Duration::ZERO
                     };
+                    if std::mem::take(&mut self.drop_next) {
+                        // The test placed one loss at this round: the peer never
+                        // sees this datagram, and the pattern is not involved.
+                        at += spacing;
+                        progress = true;
+                        continue;
+                    }
                     if self.takes_this_one() {
                         // The pattern took it: the peer never sees this datagram.
                         at += spacing;
@@ -5525,12 +5805,15 @@ mod tests {
         assert!(moved > 0);
         // The carrier's own account at the moment the transfer stopped moving, so
         // a failure names why instead of only where.
-        let (cwnd, flight, slow_start, _) = link.a.window_state();
+        let (cwnd, flight, phase, _) = link.a.window_state();
         let backlog = link.a.backlog();
         eprintln!(
-            "sealed={sealed} cwnd={cwnd} flight={flight} slow_start={slow_start} \
+            "sealed={sealed} cwnd={cwnd} flight={flight} phase={} \
              backlog_streams={} backlog_bytes={} worst={:?}",
-            backlog.streams, backlog.total, backlog.worst
+            phase.as_str(),
+            backlog.streams,
+            backlog.total,
+            backlog.worst
         );
         for id in 0..4u32 {
             eprintln!("  stream {id}: got={}", got[id as usize].len());
@@ -5637,7 +5920,7 @@ mod tests {
     ///
     /// The passing four-stream test writes whatever `Conn::write` takes; the
     /// stripe layer writes a whole frame at a time, so every write is longer than
-    /// the sealed packet's clamped payload (`MAX_SEALED_PAYLOAD`) and the sender
+    /// the sealed packet's clamped payload (a full payload less its tag) and the sender
     /// sees partial writes on every one. That is the shape the sealed striped
     /// integration test fails in, and no unit test had it.
     #[test]
@@ -5873,8 +6156,8 @@ mod tests {
     /// for byte, with the stream opened by naming it and accepted from the queue.
     /// A sealed stream carries a payload **larger than one packet**.
     ///
-    /// A sealed packet holds `MAX_SEALED_PAYLOAD`, which is `MAX_STREAM_PAYLOAD`
-    /// minus the tag — so a writer that hands the stream a full record needs a
+    /// A sealed packet holds `MAX_STREAM_PAYLOAD` minus the tag — so a writer that
+    /// hands the stream a full record needs a
     /// second packet for the remaining bytes. If that tail is never emitted the
     /// frame never completes and the writer parks for ever, which is the shape of
     /// the striped echo's stalls.
@@ -5890,7 +6173,7 @@ mod tests {
         let stream = link.a.open();
         let max = super::wire::MAX_STREAM_PAYLOAD;
         let bytes = payload(max);
-        assert!(bytes.len() > super::wire::MAX_SEALED_PAYLOAD);
+        assert!(bytes.len() > max - super::wire::SEAL_TAG);
         assert_eq!(link.a.write(stream.id, &bytes), bytes.len());
 
         link.pump(now);
@@ -8772,6 +9055,259 @@ mod tests {
         assert!(
             after >= before,
             "a threshold loss does not cut the window: {before} -> {after}"
+        );
+    }
+
+    /// The session's datagram size is shrink-only and drives the chunk length.
+    ///
+    /// The path-MTU probe lowers it; nothing raises it. A 1 280-byte IPv6 path
+    /// makes the datagram 1 232 and the stream payload 1 173, and the sealed
+    /// payload one tag smaller still, so every packet the connection builds
+    /// fits the path without fragmenting.
+    #[test]
+    fn the_session_datagram_shrinks_only_and_drives_the_chunk_size() {
+        let mut conn = Conn::new(7, true);
+        assert_eq!(conn.max_datagram(), super::wire::MAX_DATAGRAM);
+        assert_eq!(
+            conn.max_stream_payload(),
+            super::wire::MAX_STREAM_PAYLOAD,
+            "a full datagram carries the full payload"
+        );
+        assert!(
+            !conn.set_datagram_size(super::wire::MAX_DATAGRAM),
+            "the same size is not a move"
+        );
+        assert!(
+            conn.set_datagram_size(1232),
+            "a 1 280-byte v6 path shrinks the datagram to 1 232"
+        );
+        let payload = 1232 - super::wire::HEAD - super::wire::ACK - super::wire::STREAM;
+        assert_eq!(conn.max_stream_payload(), payload);
+        assert_eq!(
+            conn.max_sealed_payload(),
+            payload - super::wire::SEAL_TAG,
+            "the tag lives inside the payload"
+        );
+        assert!(
+            !conn.set_datagram_size(super::wire::MAX_DATAGRAM),
+            "never grows back: a session that needs a bigger datagram starts a new one"
+        );
+        assert!(
+            !conn.set_datagram_size(super::wire::MIN_DATAGRAM - 1),
+            "a nonsensical probe cannot make the carrier unsendable"
+        );
+        assert_eq!(conn.max_datagram(), 1232);
+    }
+
+    /// Every packet a shrunk session builds fits the path it shrank to.
+    #[test]
+    fn a_shrunk_session_sends_datagrams_that_fit_the_path() {
+        let mut conn = Conn::new(7, true);
+        assert!(conn.set_datagram_size(1232));
+        let stream = conn.open();
+        let bytes = payload(16 * 1024);
+        assert!(
+            conn.write(stream.id, &bytes) > 0,
+            "the opening window takes bytes straight away"
+        );
+        let mut out = Vec::new();
+        let mut sizes = Vec::new();
+        while let Some(len) = conn.poll_transmit(Instant::now(), &mut out) {
+            sizes.push(len);
+        }
+        assert!(!sizes.is_empty(), "the write has packets to send");
+        assert!(
+            sizes.iter().all(|len| *len <= 1232),
+            "a packet must fit the session's 1 280-byte v6 path: {sizes:?}"
+        );
+        // Nothing has arrived, so these packets carry no acknowledgement block:
+        // the full chunk is the header, the stream frame and the 1 173-byte
+        // payload. A packet that also carries an ACK block is 1 232 bytes.
+        let full = conn.max_stream_payload() + super::wire::HEAD + super::wire::STREAM;
+        assert!(
+            sizes.contains(&full),
+            "a full payload packet is {full} bytes without an ACK block: {sizes:?}"
+        );
+        assert!(full + super::wire::ACK <= 1232);
+    }
+
+    /// A clean lane never leaves the open phase: the clean path's growth rule is
+    /// unchanged by the recovery work.
+    #[test]
+    fn a_clean_lane_keeps_the_open_phase() {
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(512 * 1024);
+        let mut written = 0usize;
+        let mut clock = now;
+        let mut peer: Option<u32> = None;
+        for _ in 0..40 {
+            clock += Duration::from_millis(5);
+            // Tight spacing so the harness has no artificial queue: a clean path
+            // is one where nothing is dropped or declared lost.
+            link.pump_spaced(clock, Duration::from_micros(10));
+            if peer.is_none() {
+                peer = link.b.accept().map(|handle| handle.id);
+            }
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+            let (_, _, phase, _) = link.a.window_state();
+            assert_eq!(
+                phase,
+                WindowPhase::Open,
+                "a path with no loss stays in the clean path's open phase"
+            );
+        }
+        assert!(written > 0);
+        let (cwnd, _, phase, _) = link.a.window_state();
+        assert_eq!(phase, WindowPhase::Open);
+        assert!(
+            cwnd > INITIAL_CWND,
+            "the clean lane's exponential growth is unchanged: {cwnd}"
+        );
+    }
+
+    /// One lost datagram, and the window recovers in a bounded number of round
+    /// trips instead of freezing where the drop landed.
+    ///
+    /// The old rule latched the growth phase off at the first loss and grew by
+    /// one payload per window acknowledged — 65 KB/s on a 20 ms path, so the
+    /// window was effectively frozen for the rest of the flow. The recovery rule
+    /// returns to exponential growth on delivery/RTT/loss evidence, so a lane
+    /// that loses one datagram and then runs clean doubles its window again in a
+    /// handful of round trips.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "the failure path reports the recovery evidence it measured; a bare \
+                  assertion would hide which evidence failed"
+    )]
+    fn a_single_loss_recovers_the_window_within_bounded_round_trips() {
+        let mut link = Link::new();
+        // A 20 ms path: the ceiling is 5.24 MB, so there is room to recover into.
+        link.a.seed_rtt(Duration::from_millis(20));
+        link.b.seed_rtt(Duration::from_millis(20));
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(4 * 1024 * 1024);
+        let mut written = 0usize;
+        let mut clock = now;
+        let mut peer: Option<u32> = None;
+        let mut loss_round: Option<usize> = None;
+        let mut loss_cwnd = 0u64;
+        let mut recovered_round: Option<usize> = None;
+        // Packets go out 10 us apart: a path with no standing queue, which is the
+        // condition the recovery probe asks for. The link's own delay is 5 ms each
+        // way, so the measured round trip is the path's minimum.
+        let tight = Duration::from_micros(10);
+        // The link's one-way delay is 5 ms, so one 5 ms step is half a round trip.
+        for round in 0..200 {
+            clock += Duration::from_millis(5);
+            if round == 4 {
+                // Drop exactly the next datagram (a's data), then stop losing.
+                link.drop_next = true;
+                link.pump_spaced(clock, tight);
+            } else {
+                link.pump_spaced(clock, tight);
+            }
+            if peer.is_none() {
+                peer = link.b.accept().map(|handle| handle.id);
+            }
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+            let (cwnd, _, phase, _) = link.a.window_state();
+            if loss_round.is_none() && phase != WindowPhase::Open {
+                loss_round = Some(round);
+                loss_cwnd = cwnd;
+            }
+            if loss_round.is_some() && cwnd >= loss_cwnd.saturating_mul(2) {
+                recovered_round = Some(round);
+                break;
+            }
+        }
+        let loss_round = loss_round.expect("the dropped datagram must be declared lost");
+        let recovered_round = recovered_round.unwrap_or_else(|| {
+            let (cwnd, _, phase, _) = link.a.window_state();
+            panic!(
+                "the window must recover after one loss: loss at round {loss_round} with \
+                 cwnd {loss_cwnd}, still cwnd {cwnd} phase {} after 200 rounds \
+                 (window_bound={} loss_permille={} pacing={} written={written}/{})",
+                phase.as_str(),
+                link.a.window_bound,
+                link.a.loss_permille(),
+                link.a.pacing_needed(),
+                bytes.len(),
+            )
+        });
+        let half_round_trips = recovered_round - loss_round;
+        assert!(
+            half_round_trips <= 16,
+            "the window must recover within 8 round trips of the loss; took \
+             {half_round_trips} half-round-trip steps ({loss_cwnd} -> {})",
+            link.a.window_state().0
+        );
+    }
+
+    /// Heavy loss keeps the window intact and stays additive: the recovery probe
+    /// is gated on light loss, and nothing cuts the window to zero.
+    #[test]
+    fn heavy_loss_keeps_the_window_intact_and_additive() {
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        link.b.seed_rtt(Duration::from_millis(20));
+        // One datagram in four is dropped, in both directions.
+        link.loss_every = 4;
+        let now = Instant::now();
+        let stream = link.a.open();
+        let bytes = payload(1024 * 1024);
+        let mut written = 0usize;
+        let mut clock = now;
+        let mut peer: Option<u32> = None;
+        let mut min_cwnd = u64::MAX;
+        let mut largest_loss = 0u64;
+        for _ in 0..120 {
+            clock += Duration::from_millis(5);
+            // No artificial queue, so the loss guard is what decides the phase.
+            link.pump_spaced(clock, Duration::from_micros(10));
+            if peer.is_none() {
+                peer = link.b.accept().map(|handle| handle.id);
+            }
+            if let Some(id) = peer {
+                let _ = take(&mut link.b, id);
+            }
+            if written < bytes.len() {
+                written += link.a.write(stream.id, &bytes[written..]);
+            }
+            let (cwnd, _, _, _) = link.a.window_state();
+            min_cwnd = min_cwnd.min(cwnd);
+            largest_loss = largest_loss.max(link.a.loss_permille());
+        }
+        let (cwnd, _, phase, _) = link.a.window_state();
+        assert!(
+            min_cwnd >= INITIAL_CWND && cwnd >= INITIAL_CWND,
+            "heavy loss must not collapse the window: min {min_cwnd}, final {cwnd}, \
+             initial {INITIAL_CWND}"
+        );
+        assert!(cwnd > 0, "the window is never cut to zero");
+        assert!(
+            largest_loss > RECOVERY_MAX_LOSS_PERMILLE,
+            "the loss sample must have seen heavy loss: {largest_loss} permille"
+        );
+        assert_eq!(
+            phase,
+            WindowPhase::Additive,
+            "heavy loss is not a path to probe the window upward on"
         );
     }
 }

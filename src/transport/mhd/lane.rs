@@ -60,6 +60,14 @@ pub(crate) struct Shared {
     ended: tokio::sync::Notify,
     /// The per-connection counters the status API reads.
     pub(crate) health: std::sync::Arc<SessionHealth>,
+    /// Why the pump ended this connection, when it ended on a socket error.
+    ///
+    /// A socket error used to die at `DEBUG` in the pump and leave every waiter
+    /// with `LaneError::Closed` — "the lane is gone" — which then travelled into
+    /// the carrier's `INFO` fallback line and named the wrong failure. The first
+    /// cause is kept here so the layer that reports the fallback can say what
+    /// actually happened.
+    failure: Mutex<Option<String>>,
     /// Whether the pump is inside [`Shared::wait`], which is the only state in
     /// which a wake-up is a *latency* rather than a no-op.
     parked: std::sync::atomic::AtomicBool,
@@ -96,6 +104,7 @@ impl Shared {
             streams: tokio::sync::Notify::new(),
             ended: tokio::sync::Notify::new(),
             health,
+            failure: Mutex::new(None),
             wakes: std::sync::atomic::AtomicU64::new(0),
             parked: std::sync::atomic::AtomicBool::new(false),
             wake_stamp_us: std::sync::atomic::AtomicU64::new(0),
@@ -152,6 +161,24 @@ impl Shared {
             tracing::debug!("mhd connection closed: {code:?}");
         }
         self.notify_closed();
+    }
+
+    /// Record the socket error that ended this connection, once.
+    ///
+    /// The pump is the only caller: it is the one task that sees `send_to` and
+    /// `recv_from` fail, and the one that used to log the error at `DEBUG` and
+    /// drop it. The first cause is the one worth reporting — a later error is a
+    /// consequence of the lane already being closed.
+    pub(crate) fn note_failure(&self, why: String) {
+        let mut slot = self.failure.lock();
+        if slot.is_none() {
+            *slot = Some(why);
+        }
+    }
+
+    /// The first socket error that ended this connection, if any.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.lock().clone()
     }
 
     /// Ask for the close, after whatever is already queued has been sent.

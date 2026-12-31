@@ -229,7 +229,9 @@ where
 // ---------------------------------------------------------------------------
 // The pinned tunnel pool: bookkeeping, placement and repair.
 // ---------------------------------------------------------------------------
-use crate::transport::pool::{GrowReason, Placement, ShrinkReason, TunnelLoad};
+use crate::transport::pool::{
+    GrowReason, MIX_SETTLE, MixGate, Placement, ShrinkReason, TunnelLoad,
+};
 
 /// One tunnel's bookkeeping counters, shared by the pool's placement and
 /// telemetry code.
@@ -1003,15 +1005,6 @@ struct ProbeState {
     backoff_until: Option<std::time::Instant>,
 }
 
-/// How long a changed carrier mix must persist before the pool resizes for it.
-///
-/// Stage boundaries can flip the observed traffic class twice in fifty
-/// milliseconds. Resizing on each sample made the pool give a tunnel back and
-/// immediately dial its replacement, which stalled new interactive pairings on
-/// the very path being measured. The first mix still applies at once; only
-/// changes after it are debounced.
-const MIX_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// The last stable carrier mix and the candidate currently being measured.
 struct MixSample {
     stable: Option<(usize, usize)>,
@@ -1061,6 +1054,10 @@ struct PoolShared {
     started: std::time::Instant,
     /// The debounced carrier mix (see [`MIX_SETTLE`]).
     mix_sample: std::sync::Mutex<MixSample>,
+    /// When a *successful* mix reshape may act (see [`MixGate`]): the target
+    /// dwell and the reshape cooldown that keep ordinary mixed traffic from
+    /// cycling the pool (issue #13). Failure repair never consults it.
+    mix_gate: std::sync::Mutex<MixGate>,
     diagnostic_handover_fired: std::sync::atomic::AtomicBool,
     /// When this pool's diagnostic handover fires, read from the environment
     /// **at pool creation**: the switch is documented as "that many seconds
@@ -1117,6 +1114,13 @@ struct PoolShared {
     /// Dropped with the last real user of the pool: the maintenance and
     /// telemetry tasks hold only a `Weak` and exit on it.
     alive: std::sync::Arc<()>,
+    /// Whether the pool has been shut down: its session ended, so it keeps no
+    /// tunnels, refuses opens and repairs, and is no longer reported. A
+    /// reconnect builds a new pool for the new session; a data-channel task or
+    /// a keeper still holding a clone of the old one must not keep its tunnels
+    /// (their streams, fds and repair dials) alive (HANDOFF §4, "reconnect
+    /// leaves old tunnel pools alive").
+    closed: std::sync::atomic::AtomicBool,
     /// The carrier rule's previous health sample (see `carrier_rule_step`):
     /// `None` until the first tick, and replaced every tick after. A window
     /// is this minus the previous — the same difference-two-snapshots shape
@@ -1135,6 +1139,25 @@ struct PoolShared {
     /// [`CARRIER_RULE_WINDOW_TICKS`] rather than once per tick.
     #[cfg(feature = "client")]
     rule_tick: std::sync::atomic::AtomicU32,
+    /// The delivery guard's previous health sample: the default-on safety net
+    /// for a tunnel that is *alive but delivering badly*. Its own state, not
+    /// the carrier rule's: the two run independently (the carrier rule
+    /// supersedes it when enabled, see [`TunnelPool::delivery_guard_step`]).
+    #[cfg(feature = "client")]
+    guard_sample: std::sync::Mutex<Option<HealthSample>>,
+    /// Consecutive windows the delivery guard has judged a tunnel losing
+    /// (see [`CARRIER_RULE_CONFIRM_TICKS`]).
+    #[cfg(feature = "client")]
+    guard_streak: std::sync::Mutex<u32>,
+    /// Maintenance ticks since the pool started, so the guard judges once per
+    /// [`CARRIER_RULE_WINDOW_TICKS`] rather than once per tick.
+    #[cfg(feature = "client")]
+    guard_tick: std::sync::atomic::AtomicU32,
+    /// When the delivery guard last acted: at most one bounded action per
+    /// `SWITCH_COOLDOWN`, so a carrier that stays bad is not handed over tunnel
+    /// after tunnel once the endpoint's choice has already moved.
+    #[cfg(feature = "client")]
+    guard_acted_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// When this pool's tunnels died **while carrying traffic**, for as long as
     /// they are judged ([`CARRIER_DEATH_WINDOW`]).
     #[cfg(feature = "client")]
@@ -1427,11 +1450,26 @@ impl TunnelPoolInner {
     /// Bounded by construction: at most `SPARE_MAX` (two), only while the mix
     /// is unsatisfied, and given back by [`TunnelPool::trim_step`] as soon as
     /// a tunnel of the over-represented carrier is idle.
+    ///
+    /// This answers *whether* the split is short, not whether the pool may act
+    /// on it now: [`Self::spare_owed_now`] is the action form, behind the
+    /// [`MixGate`]. The plain form is what `grow_locked` reads when it sizes
+    /// the limit of a dial already decided on.
     fn spare_owed(&self, entries: &[PoolEntry], count: usize) -> Option<Carrier> {
+        let target = self.stable_target_mix(count);
+        Self::spare_for_target(entries, count, target)
+    }
+
+    /// The spare owed for an already-computed target: the arithmetic alone.
+    fn spare_for_target(
+        entries: &[PoolEntry],
+        count: usize,
+        target: Option<(usize, usize)>,
+    ) -> Option<Carrier> {
         if entries.len() >= count.saturating_add(crate::transport::pool::SPARE_MAX) {
             return None;
         }
-        let (mhd_target, tcp_target) = self.stable_target_mix(count)?;
+        let (mhd_target, tcp_target) = target?;
         let mhd = entries
             .iter()
             .filter(|entry| entry.carrier == Carrier::Mhd)
@@ -1441,6 +1479,44 @@ impl TunnelPoolInner {
             Some(Carrier::Tcp)
         } else if tcp > tcp_target && mhd < mhd_target {
             Some(Carrier::Mhd)
+        } else {
+            None
+        }
+    }
+
+    /// The spare the pool may add **now**: the mix's arithmetic behind the
+    /// reshape gate (target dwell + reshape cooldown).
+    ///
+    /// A spare is optimisation convergence, not repair: a dead tunnel is
+    /// replaced by repair at once (it never goes through this). The gate is
+    /// fed on every call, so the dwell is measured on the same raw target the
+    /// trim step reads.
+    fn spare_owed_now(&self, entries: &[PoolEntry], count: usize) -> Option<Carrier> {
+        let target = self.reshape_target(count);
+        Self::spare_for_target(entries, count, target)
+    }
+
+    /// The mix target a *successful* reshape may act on now, after the
+    /// [`MixGate`] has seen it: `None` when there is no mix to converge on or
+    /// the gate is damping it.
+    ///
+    /// The gate is fed the **raw** target ([`Self::target_mix`]), not the
+    /// debounced one: [`Self::stable_target_mix`] keeps its last value while
+    /// the raw target churns faster than [`MIX_SETTLE`], so a dwell measured
+    /// on the debounced value would accept a target that has not been observed
+    /// for two seconds in a row — exactly the mixed-HTTP flicker the dwell
+    /// exists to refuse. A target the gate accepts has by construction held
+    /// longer than `MIX_SETTLE`, so the debounced target agrees with it.
+    fn reshape_target(&self, count: usize) -> Option<(usize, usize)> {
+        let target = self.target_mix(count);
+        let now = std::time::Instant::now();
+        let mut gate = self
+            .shared
+            .mix_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gate.allows(target, now) {
+            target
         } else {
             None
         }
@@ -1719,6 +1795,7 @@ impl TunnelPool {
             carrier,
             started: now,
             mix_sample: std::sync::Mutex::new(MixSample::new(now)),
+            mix_gate: std::sync::Mutex::new(MixGate::new()),
             diagnostic_handover_fired: std::sync::atomic::AtomicBool::new(false),
             hatch_at: options.hatch_at,
             key,
@@ -1732,6 +1809,7 @@ impl TunnelPool {
             grown: tokio::sync::Notify::new(),
             capacity_freed: tokio::sync::Notify::new(),
             alive: std::sync::Arc::new(()),
+            closed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "client")]
             health_sample: std::sync::Mutex::new(None),
             #[cfg(feature = "client")]
@@ -1740,6 +1818,14 @@ impl TunnelPool {
             probe: std::sync::Mutex::new(ProbeState::default()),
             #[cfg(feature = "client")]
             rule_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            guard_sample: std::sync::Mutex::new(None),
+            #[cfg(feature = "client")]
+            guard_streak: std::sync::Mutex::new(0),
+            #[cfg(feature = "client")]
+            guard_tick: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "client")]
+            guard_acted_at: std::sync::Mutex::new(None),
             #[cfg(feature = "client")]
             deaths: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "client")]
@@ -2060,7 +2146,132 @@ impl TunnelPool {
             );
             return;
         }
-        self.move_convicted_tunnel(tunnel_id, &why);
+        self.move_convicted_tunnel(tunnel_id, &why, "carrier rule");
+    }
+
+    /// The default-on safety net for a tunnel that is **alive but delivering
+    /// badly**: no tunnel died, no dial failed, and the stream never reached
+    /// the 4 MiB drain-point trigger — the carrier is up and losing what the
+    /// peer hands it.
+    ///
+    /// The verdicts are the carrier rule's *measured* ones, reused unchanged
+    /// rather than re-tuned: a tunnel that delivered under 60 % of what the
+    /// peer handed it, or that re-sent at least 4 % while delivering under
+    /// 90 %, for [`CARRIER_RULE_CONFIRM_TICKS`] consecutive windows. The
+    /// action is bounded three ways: it moves the endpoint's carrier decision
+    /// to TCP through [`crate::transport::carrier::CarrierChoice::prefer`]
+    /// (held for `SWITCH_COOLDOWN`), hands **one** tunnel over through the
+    /// no-disruption handover, and does nothing further for a
+    /// `SWITCH_COOLDOWN` — a carrier that stays bad is not drained tunnel by
+    /// tunnel after the decision has already moved.
+    ///
+    /// It never probes and never moves a TCP tunnel back: the probe is what
+    /// costs a tunnel for up to thirty seconds, which is exactly why the
+    /// carrier rule (verdict + probe) is off by default.
+    /// `MOLEHILL_TUNNEL_CARRIER_RULE=1` supersedes this guard — the rule
+    /// already runs these verdicts plus the probe, and two rules acting on one
+    /// window would double the move. A forced carrier and a pool already on
+    /// TCP stand it down like every other carrier policy.
+    #[cfg(feature = "client")]
+    fn delivery_guard_step(&self) {
+        if self.inner.shared.rule_enabled
+            || self.inner.shared.carrier != Carrier::Mhd
+            || crate::transport::carrier::forced_carrier().is_some()
+        {
+            return;
+        }
+        let tick = self
+            .inner
+            .shared
+            .guard_tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if !tick.is_multiple_of(CARRIER_RULE_WINDOW_TICKS) {
+            return;
+        }
+        let now = self.health_sample();
+        let mut previous = self
+            .inner
+            .shared
+            .guard_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(last) = previous.replace(now.clone()) else {
+            return; // a first sample is a baseline, not a window
+        };
+        drop(previous);
+        let stopped = carrier_rule_verdict(&last, &now);
+        let degraded = carrier_rule_degraded(&last, &now);
+        let losing = match (stopped, degraded) {
+            (Some((id, pct)), _) => Some((
+                id,
+                format!(
+                    "tunnel {id} is alive but delivered only {pct:.1}% of what the peer handed it"
+                ),
+            )),
+            (None, Some((id, share_pct, delivery_pct))) => Some((
+                id,
+                format!(
+                    "tunnel {id} is alive but re-sent {share_pct:.1}% of its datagrams and \
+                     delivered only {delivery_pct:.1}% of what the peer handed it"
+                ),
+            )),
+            (None, None) => None,
+        };
+        let Some((tunnel_id, why)) = losing else {
+            *self
+                .inner
+                .shared
+                .guard_streak
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+            return;
+        };
+        let mut streak = self
+            .inner
+            .shared
+            .guard_streak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *streak += 1;
+        if *streak < CARRIER_RULE_CONFIRM_TICKS {
+            return;
+        }
+        *streak = 0;
+        drop(streak);
+        // One bounded action per switch cooldown: once the decision has moved,
+        // the handover is not a licence to drain the pool tunnel by tunnel on
+        // a path that stays bad.
+        let at = std::time::Instant::now();
+        {
+            let mut acted = self
+                .inner
+                .shared
+                .guard_acted_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if acted.is_some_and(|when| {
+                at.saturating_duration_since(when) < crate::transport::carrier::SWITCH_COOLDOWN
+            }) {
+                return;
+            }
+            *acted = Some(at);
+        }
+        let choice = self.inner.shared.carrier_choice.as_deref();
+        let switched = choice.is_none_or(|choice| choice.prefer(Carrier::Tcp, &why));
+        if !switched && choice.is_some_and(|choice| choice.carrier() != Carrier::Tcp) {
+            debug!(
+                pool = %self.inner.shared.key,
+                "delivery guard: move to tcp deferred by the switch cooldown"
+            );
+            return;
+        }
+        info!(
+            pool = %self.inner.shared.key,
+            tunnel = tunnel_id,
+            "delivery guard: {why}; choosing tcp for the session and handing the tunnel over"
+        );
+        self.move_convicted_tunnel(tunnel_id, &why, "delivery guard");
     }
 
     /// The move a confirmed losing verdict earns: hand the convicted tunnel
@@ -2071,20 +2282,20 @@ impl TunnelPool {
     /// "handing it over" describe the tunnel that actually left. Best effort by
     /// design: the endpoint's choice has already moved, so a tunnel that dies
     /// instead of draining is replaced on the other carrier.
-    fn move_convicted_tunnel(&self, convicted: usize, why: &str) {
+    fn move_convicted_tunnel(&self, convicted: usize, why: &str, label: &str) {
         if let Some(moved) = self.begin_handover_on(Carrier::Mhd, Carrier::Tcp, Some(convicted)) {
             if moved == convicted {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
-                    "carrier rule: {why}; handing it over to tcp"
+                    "{label}: {why}; handing it over to tcp"
                 );
             } else {
                 info!(
                     pool = %self.inner.shared.key,
                     tunnel = moved,
                     convicted,
-                    "carrier rule: {why}, and the convicted tunnel cannot drain right now; \
+                    "{label}: {why}, and the convicted tunnel cannot drain right now; \
                      handing over the least-loaded one"
                 );
             }
@@ -2092,7 +2303,7 @@ impl TunnelPool {
             debug!(
                 pool = %self.inner.shared.key,
                 tunnel = convicted,
-                "carrier rule: no eligible tunnel to hand over"
+                "{label}: no eligible tunnel to hand over"
             );
         }
     }
@@ -2592,6 +2803,44 @@ impl TunnelPool {
         self.inner.state.lock().entries.len()
     }
 
+    /// Shut the pool down: the session that owned it has ended, so it releases
+    /// every tunnel it holds, wakes any open waiting on a repair, and refuses
+    /// every later open or repair. Idempotent.
+    ///
+    /// The client calls this before it drops a session's pools: a reconnect
+    /// builds a new pool for the new session, and a data-channel task or a
+    /// group keeper still holding a clone of the old one must not keep its
+    /// tunnels — and their streams, sockets and repair dials — alive, nor show
+    /// the old pool in [`live_pools`] (HANDOFF §4, "reconnect leaves old tunnel
+    /// pools alive"). Dropping the entries drops each tunnel's shutdown sender,
+    /// which is what ends its driver task.
+    pub(crate) fn shutdown(&self) {
+        use std::sync::atomic::Ordering;
+        if self.inner.shared.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Move the entries out of the lock and drop them outside it: an entry
+        // owns the tunnel handle and its driver's shutdown sender.
+        let entries = {
+            let mut state = self.inner.state.lock();
+            let entries = std::mem::take(&mut state.entries);
+            // Clearing the handover (a plain, Copy record) is all it needs:
+            // it holds nothing that has to be released.
+            state.handover = None;
+            entries
+        };
+        drop(entries);
+        // Every waiter re-reads the pool on wake-up. It is empty and closed
+        // now, so an open reports `NoTunnel` instead of sleeping out its
+        // budget and a repair dial never starts.
+        self.inner.shared.grown.notify_waiters();
+        self.inner.shared.capacity_freed.notify_waiters();
+        info!(
+            pool = %self.inner.shared.key,
+            "pool-stats: tunnel pool shut down"
+        );
+    }
+
     /// Whether the pool currently holds a tunnel on `carrier`.
     ///
     /// This is what a carrier move is worth checking before it is taken: the
@@ -2821,6 +3070,16 @@ impl TunnelPool {
         service: Option<crate::protocol::ServiceId>,
         avoid: &[usize],
     ) -> Result<StreamLease, OpenError> {
+        // A shut-down pool has nothing to place on and never will: fail fast
+        // rather than dial or wait for a repair that is not coming.
+        if self
+            .inner
+            .shared
+            .closed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(OpenError::NoTunnel);
+        }
         // Where a visitor's five to eight milliseconds actually go. The stream
         // open itself is measured on the lane (`hs_us`) and stays under five; this
         // interval is everything **in front of** it — reserving a slot in the pool,
@@ -3052,7 +3311,14 @@ impl TunnelPool {
         // ever. On timeout the caller sees the pool's real state.
         let _ = tokio::time::timeout(crate::transport::pool::GROW_WAIT_BUDGET, async {
             loop {
-                if self.size() >= target || !resizing.load(Ordering::Acquire) {
+                if self.size() >= target
+                    || !resizing.load(Ordering::Acquire)
+                    || self
+                        .inner
+                        .shared
+                        .closed
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     return;
                 }
                 let grown = self.inner.shared.grown.notified();
@@ -3062,7 +3328,14 @@ impl TunnelPool {
                 // poll would otherwise be lost and the caller would sleep until
                 // some later resize happened to notify.
                 grown.as_mut().enable();
-                if self.size() >= target || !resizing.load(Ordering::Acquire) {
+                if self.size() >= target
+                    || !resizing.load(Ordering::Acquire)
+                    || self
+                        .inner
+                        .shared
+                        .closed
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     return;
                 }
                 grown.await;
@@ -3395,6 +3668,14 @@ impl TunnelPool {
         self.inner.shared.grown.notify_waiters();
         match result {
             Ok(()) => {
+                if reason == GrowReason::Mix {
+                    self.inner
+                        .shared
+                        .mix_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .note_reshape(std::time::Instant::now());
+                }
                 *self.lock_grow_failure() = None;
                 GROW_REFUSED.clear();
             }
@@ -3441,6 +3722,9 @@ impl TunnelPool {
 
     async fn grow_locked(&self, reason: GrowReason) -> Result<(), String> {
         use std::sync::atomic::Ordering;
+        if self.inner.shared.closed.load(Ordering::Relaxed) {
+            return Err("the pool is closed".to_owned());
+        }
         let Some(dial) = self.inner.dial.clone() else {
             return Err("the pool has no dialer".to_owned());
         };
@@ -3449,7 +3733,12 @@ impl TunnelPool {
         // `SPARE_MAX`.
         let (size, count, spare) = {
             let state = self.inner.state.lock();
-            let spare = self.inner.spare_owed(&state.entries, state.count);
+            // A spare is only added on the gate's terms; a repair dial (the
+            // pool short of its count) is never held back by the dampers.
+            let spare = match reason {
+                GrowReason::Mix => self.inner.spare_owed_now(&state.entries, state.count),
+                GrowReason::Repair => self.inner.spare_owed(&state.entries, state.count),
+            };
             (state.entries.len(), state.count, spare)
         };
         let limit = if spare.is_some() {
@@ -3521,14 +3810,28 @@ impl TunnelPool {
         // the pool's birth carrier would hide a handover's replacement (and
         // did: a switched run read `carrier="mhd"` for every repair while the
         // truth lived only in the pool-stats timeline).
-        info!(
-            pool = %self.inner.shared.key,
-            carrier = wanted.as_str(),
-            reason = reason.as_str(),
-            from,
-            to,
-            "pool-stats: tunnel pool repaired"
-        );
+        // The two causes are different news and different timeline entries:
+        // `repair` is a failure (a tunnel was lost), `mix` is optimisation
+        // convergence (the split moved and the pool followed). The reasons
+        // are what separates them in the `+repair` / `+mix` timeline.
+        match reason {
+            GrowReason::Repair => info!(
+                pool = %self.inner.shared.key,
+                carrier = wanted.as_str(),
+                reason = reason.as_str(),
+                from,
+                to,
+                "pool-stats: tunnel pool repaired"
+            ),
+            GrowReason::Mix => info!(
+                pool = %self.inner.shared.key,
+                carrier = wanted.as_str(),
+                reason = reason.as_str(),
+                from,
+                to,
+                "pool-stats: the carrier mix added a tunnel on the short carrier"
+            ),
+        }
         Ok(())
     }
 
@@ -3805,10 +4108,20 @@ impl TunnelPool {
     /// of configuration, so it cannot depend on what the pool was doing a
     /// minute ago.
     async fn maintain(&self) {
+        if self
+            .inner
+            .shared
+            .closed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         #[cfg(feature = "client")]
         self.diagnostic_handover();
         #[cfg(feature = "client")]
         self.carrier_rule_step();
+        #[cfg(feature = "client")]
+        self.delivery_guard_step();
         self.reap_dead();
         #[cfg(feature = "client")]
         self.carrier_death_step();
@@ -3838,15 +4151,31 @@ impl TunnelPool {
     /// pool up to `SPARE_MAX` over its configured count is bounded, visible in
     /// `size` against `count`, and strictly better than a mix that can never be
     /// reached.
+    ///
+    /// A trim is optimisation convergence, so the [`MixGate`] decides when the
+    /// target may be acted on: an idle over-represented tunnel is given back at
+    /// most once per reshape cooldown, and only for a target that held through
+    /// its dwell. Failure repair (a dead tunnel) never comes through here.
     fn trim_step(&self) -> bool {
         let mut state = self.inner.state.lock();
         let count = state.count;
         if state.entries.len() <= count {
             return false;
         }
-        let Some((mhd_target, tcp_target)) = self.inner.stable_target_mix(count) else {
+        let Some((mhd_target, tcp_target)) = self.inner.reshape_target(count) else {
             return false;
         };
+        // While the mix is still owed a tunnel on the short carrier, keep the
+        // spare: giving an over-represented tunnel back before the short side
+        // has caught up is what made a converging pool bounce `7 -> 8 -> 7`
+        // (issue #13). At the `SPARE_MAX` ceiling no spare is owed either, so
+        // the idle over-represented tunnels are given back there and the pool
+        // stays wide until the target is reached, then settles to its count.
+        if TunnelPoolInner::spare_for_target(&state.entries, count, Some((mhd_target, tcp_target)))
+            .is_some()
+        {
+            return false;
+        }
         let mhd = state
             .entries
             .iter()
@@ -3877,17 +4206,24 @@ impl TunnelPool {
         drop(state);
         self.inner
             .shared
+            .mix_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_reshape(std::time::Instant::now());
+        self.inner
+            .shared
             .shrinks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.shared.push_event(PoolEvent {
             grow: false,
-            reason: "mix",
+            reason: ShrinkReason::Mix.as_str(),
             from,
             to,
         });
         info!(
             pool = %self.inner.shared.key,
             carrier = over.as_str(),
+            reason = ShrinkReason::Mix.as_str(),
             from, to,
             "pool-stats: the mix converged; giving the spare tunnel back"
         );
@@ -3904,7 +4240,9 @@ impl TunnelPool {
     async fn repair(&self) {
         let (size, count, spare) = {
             let state = self.inner.state.lock();
-            let spare = self.inner.spare_owed(&state.entries, state.count);
+            // Only a spare the reshape gate allows can raise the ceiling; a
+            // pool short of its count is repaired at once either way.
+            let spare = self.inner.spare_owed_now(&state.entries, state.count);
             (state.entries.len(), state.count, spare)
         };
         let limit = if spare.is_some() {
@@ -3915,14 +4253,16 @@ impl TunnelPool {
         if size >= limit || self.growth_held_off() {
             return;
         }
-        if let Some(carrier) = spare {
-            info!(
-                pool = %self.inner.shared.key,
-                carrier = carrier.as_str(),
-                "pool-stats: this session carries both kinds of service; adding one tunnel on the short carrier"
-            );
-        }
-        self.grow(GrowReason::Repair).await;
+        // The cause is the reason the identity is: a pool short of its count
+        // is repairing a failure; a pool at its count that adds a spare is
+        // converging on a carrier mix. The two must not be conflated in the
+        // logs or the +repair / +mix timeline (issue #13).
+        let reason = if size < count {
+            GrowReason::Repair
+        } else {
+            GrowReason::Mix
+        };
+        self.grow(reason).await;
     }
 
     /// Start the per-pool maintenance task; it exits with the pool.
@@ -3939,6 +4279,13 @@ impl TunnelPool {
                 tick.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
                 let Some(_alive) = alive.upgrade() else { break };
+                if inner
+                    .shared
+                    .closed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
                 let pool = TunnelPool { inner };
                 pool.maintain().await;
             }
@@ -3970,7 +4317,14 @@ pub fn live_pools() -> Vec<PoolSnapshot> {
     let mut guard = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.retain(|w| w.strong_count() > 0);
+    guard.retain(|w| {
+        w.upgrade().is_some_and(|inner| {
+            !inner
+                .shared
+                .closed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    });
     guard
         .iter()
         .filter_map(std::sync::Weak::upgrade)
@@ -4169,6 +4523,12 @@ mod pool_stats {
 
     static REGISTRY: OnceLock<Mutex<Vec<Weak<TunnelPoolInner>>>> = OnceLock::new();
 
+    /// Whether the reporter task is running. A `Mutex<bool>` rather than a
+    /// `Once`: a process can close every pool and then open a new one (a
+    /// session reconnect shuts the old pool down), and the reporter has to
+    /// come back for it.
+    static RUNNING: Mutex<bool> = Mutex::new(false);
+
     /// `true` when `MOLEHILL_POOL_STATS=1` is set in the environment.
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -4181,15 +4541,26 @@ mod pool_stats {
 
     /// Register one pool, spawning the reporter on the first registration.
     pub(super) fn register(inner: &Arc<TunnelPoolInner>) {
-        static SPAWNED: std::sync::Once = std::sync::Once::new();
         if !enabled() {
             return;
+        }
+        // The flag is taken before the pool is published and held across the
+        // push: the reporter clears it under the same lock only after seeing
+        // the registry empty, so a pool that arrives in between is either
+        // seen by the running reporter or starts a new one — never missed.
+        let mut running = RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let spawn = !*running;
+        if spawn {
+            *running = true;
         }
         registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::downgrade(inner));
-        SPAWNED.call_once(|| {
+        drop(running);
+        if spawn {
             tokio::spawn(async {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4199,12 +4570,37 @@ mod pool_stats {
                         let mut guard = registry()
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.retain(|w| w.strong_count() > 0);
+                        // A shut-down pool is not reported: its session is
+                        // gone and a live task holding its clone is exactly
+                        // the ghost the shutdown exists to retire.
+                        guard.retain(|w| {
+                            w.upgrade().is_some_and(|inner| {
+                                !inner
+                                    .shared
+                                    .closed
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            })
+                        });
                         guard.iter().filter_map(Weak::upgrade).collect()
                     };
                     if pools.is_empty() {
-                        // Every pool of this process is gone.
-                        break;
+                        // Every pool of this process is gone or shut down.
+                        // Take the flag under the same lock a registration
+                        // takes; only an empty registry lets the reporter end.
+                        let mut running = RUNNING
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let empty = registry()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .iter()
+                            .all(|w| w.strong_count() == 0);
+                        if empty {
+                            *running = false;
+                            break;
+                        }
+                        // A pool arrived in between: report it next tick.
+                        continue;
                     }
                     for inner in pools {
                         let pool = TunnelPool { inner };
@@ -4212,7 +4608,7 @@ mod pool_stats {
                     }
                 }
             });
-        });
+        }
     }
 }
 
@@ -6620,6 +7016,22 @@ mod tests {
             pool.inner.shared.note_observation(bulk, Observation::Bulk);
         }
         assert_eq!(spare(), Some(Carrier::Tcp));
+        // The dwell is `MixGate`'s business and has its own tests; let the gate
+        // accept the target here so this test stays about the spare dial and the
+        // trim instead of waiting two seconds for the clock.
+        {
+            let target = pool.inner.target_mix(4);
+            let now = std::time::Instant::now();
+            let mut gate = pool.inner.shared.mix_gate.lock().unwrap();
+            assert!(
+                !gate.allows(target, now),
+                "the first sighting of a target is only a candidate"
+            );
+            assert!(
+                gate.allows(target, now + crate::transport::pool::MIX_DWELL),
+                "the gate accepts a target that held for the dwell"
+            );
+        }
         // The repair dials it: one more tunnel, riding the short carrier.
         pool.repair().await;
         {
@@ -6750,6 +7162,276 @@ mod tests {
             None,
             "a profile pinned to tcp must not ask the class policy for mhd spares"
         );
+    }
+
+    /// The damping in the pool itself: a target change right after a
+    /// successful reshape does not move the pool, while a lost tunnel is still
+    /// repaired at once. This is issue #13's 7 -> 8 -> 7 bounded to one change
+    /// per reshape cooldown, without touching failure repair.
+    #[tokio::test]
+    async fn a_mix_reshape_is_damped_but_a_lost_tunnel_is_still_repaired() {
+        use crate::transport::pool::{CLASS_WINDOW, Observation};
+        let pool = growable_pool_on(Carrier::Mhd, 4, 4);
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        for _ in 0..(CLASS_WINDOW * 2) {
+            pool.inner.shared.note_observation(chat, Observation::Small);
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        // Half the traffic each: the mix wants two kernel and two datagram
+        // tunnels, and the first target applies at once.
+        assert_eq!(pool.inner.target_mix(4), Some((2, 2)));
+        let layouts = || {
+            let state = pool.inner.state.lock();
+            let mhd = state
+                .entries
+                .iter()
+                .filter(|entry| entry.carrier == Carrier::Mhd)
+                .count();
+            (mhd, state.entries.len() - mhd, state.entries.len())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while layouts() != (2, 2, 4) && std::time::Instant::now() < deadline {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            layouts(),
+            (2, 2, 4),
+            "the accepted target converges (spares added, old carriers trimmed)"
+        );
+        // The traffic shifts conversational: the mix now wants three datagram
+        // tunnels and one kernel one, so it would add a datagram spare and give
+        // a kernel tunnel back. The target has changed, and the pool's reshape
+        // cooldown is running: neither may happen yet.
+        for _ in 0..(CLASS_WINDOW * 4) {
+            pool.inner.shared.note_observation(chat, Observation::Small);
+        }
+        assert_eq!(pool.inner.target_mix(4), Some((3, 1)));
+        // Let the 500 ms debounce pass so the *changed* target is the stable
+        // one the policy would act on; the gate still refuses it.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(
+            !pool.trim_step(),
+            "a changed target must not reshape the pool at once"
+        );
+        pool.repair().await;
+        assert_eq!(
+            layouts(),
+            (2, 2, 4),
+            "the pool stays where the accepted target left it"
+        );
+        // A dead tunnel is failure repair, not optimisation: the pool short of
+        // its count refills at once, gate or no gate. Kill both datagram
+        // tunnels so the refill cannot be mistaken for a mix spare.
+        {
+            let state = pool.inner.state.lock();
+            for entry in state
+                .entries
+                .iter()
+                .filter(|entry| entry.carrier == Carrier::Mhd)
+            {
+                entry.tunnel.mark_dead();
+            }
+        }
+        pool.reap_dead();
+        assert_eq!(pool.size(), 2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.size() < 4 && std::time::Instant::now() < deadline {
+            pool.repair().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            pool.size(),
+            4,
+            "a pool short of its count is repaired at once, cooldown or not"
+        );
+        // The timeline says which cause each change was: the spares and trims
+        // `mix`, the deaths `dead`, the refill `repair`.
+        let events: Vec<(bool, &str)> = pool
+            .inner
+            .shared
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.grow, e.reason))
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|(grow, reason)| *grow && *reason == "mix"),
+            "the mix's size changes read `mix`: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(grow, reason)| !*grow && *reason == "mix"),
+            "a mix trim reads `mix`: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(grow, reason)| *grow && *reason == "repair"),
+            "the refill of a dead tunnel reads `repair`: {events:?}"
+        );
+        assert_eq!(
+            events.iter().rev().find(|(grow, _)| *grow).map(|(_, r)| *r),
+            Some("repair"),
+            "the last growth was failure repair, not a mix spare: {events:?}"
+        );
+    }
+
+    /// A trim is optimisation convergence too, and the timeline says `mix` —
+    /// never `repair`, whose meaning is a failure.
+    #[tokio::test]
+    async fn a_mix_trim_is_logged_as_optimisation_not_repair() {
+        use crate::transport::pool::{CLASS_WINDOW, Observation};
+        // One tunnel over its count, with a mixed target and no reshape yet:
+        // the first target applies at once and gives the spare back.
+        let pool = growable_pool_on(Carrier::Mhd, 5, 4);
+        let bulk = crate::protocol::ServiceId::new(1);
+        let chat = crate::protocol::ServiceId::new(2);
+        for _ in 0..(CLASS_WINDOW * 2) {
+            pool.inner.shared.note_observation(chat, Observation::Small);
+            pool.inner.shared.note_observation(bulk, Observation::Bulk);
+        }
+        assert_eq!(pool.inner.target_mix(4), Some((2, 2)));
+        // The first target must hold for the dwell before the trim acts.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.size() > 4 && std::time::Instant::now() < deadline {
+            pool.maintain().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(pool.size(), 4, "the accepted target gives the spare back");
+        let last = pool
+            .inner
+            .shared
+            .events
+            .lock()
+            .unwrap()
+            .last()
+            .map(|e| (e.grow, e.reason));
+        assert_eq!(
+            last,
+            Some((false, "mix")),
+            "a trim is mix convergence, not a repair"
+        );
+    }
+
+    /// The delivery guard: a tunnel that is **alive but delivering badly** —
+    /// no death, no failed dial, and a stream far below the 4 MiB drain-point
+    /// threshold — moves the endpoint's decision to TCP and hands one tunnel
+    /// over; a merely busy sender that still delivers does not.
+    #[cfg(feature = "mhd")]
+    #[tokio::test]
+    async fn the_delivery_guard_moves_a_tunnel_that_is_alive_but_undelivering() {
+        let (pool, _rxs, choice) =
+            duplex_pool_with_choice_rules(Carrier::Mhd, 2, 2, rules(false, false));
+        let counters: Vec<std::sync::Arc<TunnelCounters>> = {
+            let state = pool.inner.state.lock();
+            state
+                .entries
+                .iter()
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
+                .collect()
+        };
+        let mut seq = 0u8;
+        let mut window = |delivered: u64, handed: u64, arq: (u64, u64)| {
+            seq = seq.wrapping_add(1);
+            for counters in &counters {
+                counters
+                    .delivered
+                    .fetch_add(delivered, std::sync::atomic::Ordering::Relaxed);
+                counters.note_peer_health(arq, handed, seq);
+            }
+        };
+        // A healthy baseline window, then healthy-but-lossy ones: re-sending is
+        // a probe's subject (the off-by-default carrier rule), not the guard's.
+        window(7 << 20, 8 << 20, (100_000, 1_000));
+        for _ in 0..20 {
+            pool.delivery_guard_step();
+        }
+        for _ in 0..CARRIER_RULE_CONFIRM_TICKS {
+            window(7_900_000, 8 << 20, (100_000, 11_401));
+            for _ in 0..20 {
+                pool.delivery_guard_step();
+            }
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "a merely re-sending path that still delivers is not the guard's verdict"
+        );
+        assert!(pool.snapshot().handover.is_none());
+        // Now the tunnel stays up but delivers a tenth of a short stream: 256
+        // KiB handed a second — nowhere near the 4 MiB the drain-point move
+        // needs — and 25 KiB arrives.
+        for _ in 0..CARRIER_RULE_CONFIRM_TICKS {
+            window(25 * 1024, 256 * 1024, (100_000, 1_000));
+            for _ in 0..20 {
+                pool.delivery_guard_step();
+            }
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "alive but undelivering moves the endpoint's decision"
+        );
+        assert!(
+            pool.snapshot().handover.is_some(),
+            "and it hands one tunnel over"
+        );
+        // The action is bounded: a further burst of losing windows inside the
+        // switch cooldown does not drain another tunnel.
+        pool.inner.state.lock().handover = None;
+        for _ in 0..CARRIER_RULE_CONFIRM_TICKS {
+            window(25 * 1024, 256 * 1024, (100_000, 1_000));
+            for _ in 0..20 {
+                pool.delivery_guard_step();
+            }
+        }
+        assert!(
+            pool.snapshot().handover.is_none(),
+            "at most one bounded action per switch cooldown"
+        );
+    }
+
+    /// `MOLEHILL_TUNNEL_CARRIER_RULE=1` supersedes the delivery guard: the rule
+    /// already runs these verdicts plus the probe, so the guard stands down
+    /// rather than acting twice on one window.
+    #[cfg(feature = "mhd")]
+    #[tokio::test]
+    async fn the_delivery_guard_stands_down_when_the_carrier_rule_is_on() {
+        let (pool, _rxs, choice) =
+            duplex_pool_with_choice_rules(Carrier::Mhd, 2, 2, rules(true, false));
+        let counters: Vec<std::sync::Arc<TunnelCounters>> = {
+            let state = pool.inner.state.lock();
+            state
+                .entries
+                .iter()
+                .map(|e| std::sync::Arc::clone(e.tunnel.counters()))
+                .collect()
+        };
+        let mut seq = 0u8;
+        for _ in 0..CARRIER_RULE_CONFIRM_TICKS {
+            seq = seq.wrapping_add(1);
+            for counters in &counters {
+                counters
+                    .delivered
+                    .fetch_add(25 * 1024, std::sync::atomic::Ordering::Relaxed);
+                counters.note_peer_health((100_000, 1_000), 256 * 1024, seq);
+            }
+            for _ in 0..20 {
+                pool.delivery_guard_step();
+            }
+        }
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Mhd,
+            "the opt-in carrier rule owns this evidence when it is enabled"
+        );
+        assert!(pool.snapshot().handover.is_none());
     }
 
     fn growable_pool(n: usize, count: usize) -> TunnelPool {

@@ -26,9 +26,12 @@
 //! what is supposed to be there, what is there, and how loaded it is without
 //! keeping the config open.
 //!
-//! The HTTP is written by hand on purpose: one GET path, fixed response
-//! headers, no routing, no framework — an axum dependency for a single
-//! endpoint is a dependency-graph cost the gates would audit and reject.
+//! The HTTP is written by hand on purpose: one path, fixed response headers, no
+//! routing, no framework — an axum dependency for a single endpoint is a
+//! dependency-graph cost the gates would audit and reject. `GET` and `HEAD`
+//! read the report, and `OPTIONS` answers the browser's preflight so a panel on
+//! another origin can actually send its bearer token; every response, including
+//! a `401` or `405`, carries the CORS origin header for the same reason.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -51,6 +54,17 @@ use crate::transport::multiplex;
 /// The one path this API serves. A request for anything else is a 404 with
 /// no body worth reading: the surface does not grow by accident.
 const PATH: &str = "/status";
+
+/// The extra headers a preflight answer carries: the methods and headers the
+/// browser may use, how long it may cache the answer, and the plain `Allow`
+/// list for non-browser clients that read it.
+const PREFLIGHT_HEADERS: &str = "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+                                 Access-Control-Allow-Headers: Authorization\r\n\
+                                 Access-Control-Max-Age: 600\r\n\
+                                 Allow: GET, HEAD, OPTIONS\r\n";
+
+/// The `Allow` header of a `405`, naming the methods that do exist.
+const ALLOW_HEADER: &str = "Allow: GET, HEAD, OPTIONS\r\n";
 
 /// The JSON contract's version. Bumped when an existing field changes meaning
 /// or disappears; additive fields leave it alone.
@@ -134,6 +148,11 @@ pub(crate) struct ServiceSnapshot {
     pub(crate) state: &'static str,
     /// The server's refusal reason, when `state` is `rejected`.
     pub(crate) error: Option<String>,
+    /// Failed connections to the service's local backend since the service was
+    /// placed on this session, and the latest failure's sentence. A transparent
+    /// claim has no local backend, so it stays zero.
+    pub(crate) local_failures: u64,
+    pub(crate) last_local_error: Option<String>,
 }
 
 /// One L3 lane of one claim, as the status answer states it.
@@ -184,6 +203,14 @@ struct ServiceActual {
     /// The server's refusal reason for a rejected service.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Failed connections to the service's local backend since the service's
+    /// session placed it; zero when every visitor reached the backend. This is
+    /// the per-service count the visitor's empty reply never had.
+    local_failures: u64,
+    /// The most recent local-backend connection failure's sentence, absent
+    /// while none has failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_local_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -287,7 +314,14 @@ struct PoolReport {
 struct ServiceSummary {
     configured: usize,
     active: usize,
+    /// `configured - active`: every configured service not serving right now,
+    /// whatever the reason. Kept for existing dashboards; the fields below split
+    /// it so an intentional disablement is not mistaken for an outage.
     down: usize,
+    disabled: usize,
+    registering: usize,
+    rejected: usize,
+    disconnected: usize,
 }
 
 #[derive(Serialize)]
@@ -390,7 +424,12 @@ struct ProfileReport {
 struct ClaimSummary {
     configured: usize,
     active: usize,
+    /// `configured - active`; split as for `summary.services`.
     down: usize,
+    disabled: usize,
+    registering: usize,
+    rejected: usize,
+    disconnected: usize,
     lanes_configured: usize,
     lanes_live: usize,
 }
@@ -598,6 +637,66 @@ impl SessionHealth {
     }
 }
 
+/// The local-backend health of one service, as its session's data path sees it:
+/// how many times a visitor's connection could not reach `local_addr`, and the
+/// most recent failure's sentence.
+///
+/// This is the missing half of `services[].actual.state`: a service is `active`
+/// while it is registered, whether or not its backend answers, because there is
+/// no health check and registration does not probe the backend. The counters
+/// make a dead backend visible in `/status` without promoting each failed
+/// request to a loud log line (the log contract keeps a failed request at
+/// DEBUG). They are per service slot: a service placed on a session anew — a
+/// restart or a hot reload that re-registers it — starts from zero.
+#[derive(Debug, Default)]
+pub(crate) struct ServiceHealth {
+    inner: Mutex<ServiceHealthState>,
+}
+
+#[derive(Debug, Default)]
+struct ServiceHealthState {
+    failures: u64,
+    last_error: Option<String>,
+}
+
+/// One service's forwarding-failure view at the moment a report is built.
+#[derive(Clone, Debug)]
+pub(crate) struct ServiceHealthSnapshot {
+    pub(crate) failures: u64,
+    pub(crate) last_error: Option<String>,
+}
+
+impl ServiceHealth {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one failed connection to the service's local backend. The
+    /// sentence is what the report shows; it names the address and cause the
+    /// client tried, never key material.
+    pub(crate) fn note_failure(&self, error: impl Into<String>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.failures = state.failures.saturating_add(1);
+        state.last_error = Some(error.into());
+    }
+
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> ServiceHealthSnapshot {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ServiceHealthSnapshot {
+            failures: state.failures,
+            last_error: state.last_error.clone(),
+        }
+    }
+}
+
 /// One live session as the status listener can reach it.
 ///
 /// The listener receives a watch of these, so sessions added by hot reload are
@@ -627,22 +726,42 @@ pub(crate) struct SessionView {
     pub(crate) pool_keys: Vec<String>,
 }
 
+/// Bind the status listener.
+///
+/// Separate from [`run`] so the client binds **before** it spawns the status
+/// task and a bind failure fails startup: a `/status` flag cannot report a
+/// listener that never bound, and an orchestrator otherwise sees a healthy
+/// process with no metrics endpoint. The error names the key and the cause.
+///
+/// # Errors
+///
+/// Fails when `status.bind_addr` cannot be bound (in use, not an address on
+/// this host, missing port, ...).
+pub async fn bind(config: &StatusConfig) -> Result<TcpListener> {
+    TcpListener::bind(&config.bind_addr).await.with_context(|| {
+        format!(
+            "status API: failed to listen at `client.status.bind_addr` (or \
+             `transparent.status.bind_addr`) ({})",
+            config.bind_addr
+        )
+    })
+}
+
 /// Run the status API until the process shuts down.
 ///
-/// Called from the client's run loop once the sessions exist; the ask
-/// channel is a fan the status task holds one end of, with a sender per
-/// session (a session that is reconnecting simply does not answer for a
-/// moment, and the report says so with what is still known).
+/// Called from the client's run loop once the sessions exist and the listener
+/// was bound by [`bind`]; the ask channel is a fan the status task holds one
+/// end of, with a sender per session (a session that is reconnecting simply
+/// does not answer for a moment, and the report says so with what is still
+/// known).
 pub async fn run(
     config: StatusConfig,
+    listener: TcpListener,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<bool>,
     sessions: tokio::sync::watch::Receiver<Vec<StatusSession>>,
     configured: tokio::sync::watch::Receiver<Vec<ConfiguredService>>,
     profiles: tokio::sync::watch::Receiver<Vec<ConfiguredProfile>>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(&config.bind_addr)
-        .await
-        .with_context(|| format!("status API: binding {}", config.bind_addr))?;
     info!("status API listening on {} (GET {PATH})", config.bind_addr);
 
     let token = config.token;
@@ -678,6 +797,12 @@ pub async fn run(
 /// Sequential by design — a status reader is not a load the client needs to
 /// parallelize, and a connection that wants more than one request is a
 /// crawler, which `Connection: close` is the answer to.
+///
+/// `OPTIONS` is the browser's preflight and is answered before the credential
+/// check (a preflight carries no `Authorization` by spec); `HEAD` mirrors `GET`
+/// without a body; anything else is a `405` naming what does exist. Every
+/// answer goes through [`answer`], so every one of them — the `401` included —
+/// carries the CORS origin header a cross-origin panel needs.
 async fn serve(
     mut stream: tokio::net::TcpStream,
     token: &str,
@@ -697,7 +822,7 @@ async fn serve(
                 break;
             }
             if read == buf.len() {
-                return answer(&mut stream, 400, "request too large").await;
+                return answer(&mut stream, 400, "request too large", "", false).await;
             }
         }
         let head = std::str::from_utf8(&buf[..read]).unwrap_or("");
@@ -707,13 +832,27 @@ async fn serve(
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("");
 
-        if method != "GET" {
-            return answer(&mut stream, 405, "only GET is spoken here").await;
-        }
         // A query string is not part of the path this API serves.
         let path = path.split('?').next().unwrap_or(path);
+        if method == "OPTIONS" {
+            if path != PATH {
+                return answer(&mut stream, 404, "not found", "", true).await;
+            }
+            return answer(&mut stream, 204, "", PREFLIGHT_HEADERS, true).await;
+        }
+        let head_only = method == "HEAD";
+        if method != "GET" && !head_only {
+            return answer(
+                &mut stream,
+                405,
+                "only GET, HEAD and OPTIONS are spoken here",
+                ALLOW_HEADER,
+                head_only,
+            )
+            .await;
+        }
         if path != PATH {
-            return answer(&mut stream, 404, "not found").await;
+            return answer(&mut stream, 404, "not found", "", head_only).await;
         }
         // The one credential check: the bearer token, compared by digest so
         // the comparison itself does not leak its length or its prefix.
@@ -736,17 +875,16 @@ async fn serve(
         if !authorized {
             // A plain 401 with the challenge header: the response a panel
             // needs to prompt for the token, and an attacker needs nothing
-            // more from.
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\n\
-                  WWW-Authenticate: Bearer realm=\"molehill status\"\r\n\
-                  Content-Length: 0\r\n\
-                  Cache-Control: no-store\r\n\
-                  Connection: close\r\n\r\n",
-                )
-                .await;
-            return Ok(());
+            // more from. It carries the CORS origin header like every other
+            // answer, so the panel can read the refusal and prompt.
+            return answer(
+                &mut stream,
+                401,
+                "",
+                "WWW-Authenticate: Bearer realm=\"molehill status\"\r\n",
+                head_only,
+            )
+            .await;
         }
 
         // Take the configured list once per request; a hot reload during the
@@ -755,10 +893,10 @@ async fn serve(
         let sessions = sessions.borrow().clone();
         let profiles = profiles.borrow().clone();
         match report(&sessions, &configured, &profiles).await {
-            Ok(body) => answer(&mut stream, 200, &body).await,
+            Ok(body) => answer(&mut stream, 200, &body, "", head_only).await,
             Err(e) => {
                 debug!("status API report failed: {e}");
-                answer(&mut stream, 503, "report unavailable").await
+                answer(&mut stream, 503, "report unavailable", "", head_only).await
             }
         }
     })
@@ -900,6 +1038,8 @@ fn service_reports(
             actual: ServiceActual {
                 state,
                 error: snapshot.and_then(|snapshot| snapshot.error.clone()),
+                local_failures: snapshot.map_or(0, |snapshot| snapshot.local_failures),
+                last_local_error: snapshot.and_then(|snapshot| snapshot.last_local_error.clone()),
             },
         });
     }
@@ -926,6 +1066,8 @@ fn service_reports(
             actual: ServiceActual {
                 state: snapshot.state,
                 error: snapshot.error.clone(),
+                local_failures: snapshot.local_failures,
+                last_local_error: snapshot.last_local_error.clone(),
             },
         });
     }
@@ -1027,9 +1169,37 @@ fn claim_reports(
     reports
 }
 
+/// The non-active states of one list, so `down` can be read apart from an
+/// intentional disablement.
+#[derive(Default)]
+struct NonActiveStates {
+    disabled: usize,
+    registering: usize,
+    rejected: usize,
+    disconnected: usize,
+}
+
+impl NonActiveStates {
+    fn count<'a>(states: impl Iterator<Item = &'a str>) -> Self {
+        let mut counts = Self::default();
+        for state in states {
+            match state {
+                "disabled" => counts.disabled += 1,
+                "registering" => counts.registering += 1,
+                "rejected" => counts.rejected += 1,
+                "disconnected" => counts.disconnected += 1,
+                // `active` is counted on its own; nothing else is a state this
+                // API writes.
+                _ => {}
+            }
+        }
+        counts
+    }
+}
+
 /// The counts a reader needs at a glance: how many services and claims are
-/// configured, active and down; how many lanes and pool tunnels exist against
-/// how many were asked for.
+/// configured, active and down (with the non-active states split out); how
+/// many lanes and pool tunnels exist against how many were asked for.
 fn summarize(
     services: &[ServiceReport],
     claims: &[ClaimReport],
@@ -1044,16 +1214,27 @@ fn summarize(
         .iter()
         .filter(|claim| claim.actual.state == "active" && claim.actual.lanes_live > 0)
         .count();
+    let services_non_active =
+        NonActiveStates::count(services.iter().map(|service| service.actual.state));
+    let claims_non_active = NonActiveStates::count(claims.iter().map(|claim| claim.actual.state));
     Summary {
         services: ServiceSummary {
             configured: services.len(),
             active: services_active,
             down: services.len().saturating_sub(services_active),
+            disabled: services_non_active.disabled,
+            registering: services_non_active.registering,
+            rejected: services_non_active.rejected,
+            disconnected: services_non_active.disconnected,
         },
         claims: ClaimSummary {
             configured: claims.len(),
             active: claims_active,
             down: claims.len().saturating_sub(claims_active),
+            disabled: claims_non_active.disabled,
+            registering: claims_non_active.registering,
+            rejected: claims_non_active.rejected,
+            disconnected: claims_non_active.disconnected,
             lanes_configured: claims
                 .iter()
                 .map(|claim| usize::from(claim.configured.lanes))
@@ -1165,35 +1346,57 @@ fn pool_reports(_answered_pools: &HashSet<String>) -> Vec<PoolReport> {
     Vec::new()
 }
 
-/// One fixed-shape HTTP response with CORS open, because the consumer this
-/// endpoint exists for is a browser panel that is not this origin.
-async fn answer(stream: &mut tokio::net::TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+/// The head of one fixed-shape HTTP response: status line, content headers and
+/// the headers every response carries.
+///
+/// `Access-Control-Allow-Origin` is on **every** response, the `401` and the
+/// `405` included, because the consumer this endpoint exists for is a browser
+/// panel that is not this origin: a panel cannot prompt for the token if it
+/// cannot read the refusal. `204` carries no content headers at all (a 204 has
+/// no body by definition).
+fn response_head(code: u16, body_len: usize, extra: &str) -> String {
     let reason = match code {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Service Unavailable",
     };
-    let json = code == 200;
-    let headers = format!(
-        "HTTP/1.1 {code} {reason}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n\r\n",
-        if json {
+    let content = if code == 204 {
+        String::new()
+    } else {
+        let content_type = if code == 200 {
             "application/json"
         } else {
             "text/plain"
-        },
-        body.len()
-    );
-    stream.write_all(headers.as_bytes()).await?;
-    if !body.is_empty() {
+        };
+        format!("Content-Type: {content_type}\r\nContent-Length: {body_len}\r\n")
+    };
+    format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         {content}\
+         {extra}\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n\r\n"
+    )
+}
+
+/// Write one response. `head_only` is a `HEAD` request: the headers (including
+/// the length the body would have had) are written and the body is not.
+async fn answer(
+    stream: &mut tokio::net::TcpStream,
+    code: u16,
+    body: &str,
+    extra: &str,
+    head_only: bool,
+) -> std::io::Result<()> {
+    let head = response_head(code, body.len(), extra);
+    stream.write_all(head.as_bytes()).await?;
+    if !head_only && code != 204 && !body.is_empty() {
         stream.write_all(body.as_bytes()).await?;
     }
     stream.shutdown().await
@@ -1229,6 +1432,8 @@ mod tests {
             local_addr: format!("{name}:8443"),
             state,
             error: None,
+            local_failures: 0,
+            last_local_error: None,
         }
     }
 
@@ -1375,6 +1580,8 @@ mod tests {
             local_addr: "web:8443".to_owned(),
             state: "active",
             error: None,
+            local_failures: 0,
+            last_local_error: None,
         };
         let services = service_reports(&configured, &[observed_service], &HashMap::new());
         assert!(
@@ -1404,57 +1611,76 @@ mod tests {
         assert_eq!(missing[0].configured.lanes, 2);
     }
 
+    /// One service report for the summary test: `enabled` decides the two
+    /// switch fields and whether a session is joined; `error` is the refusal
+    /// sentence a rejected service carries.
+    fn report(
+        name: &str,
+        state: &'static str,
+        enabled: bool,
+        error: Option<&str>,
+    ) -> ServiceReport {
+        ServiceReport {
+            name: name.to_owned(),
+            configured: ServiceConfigured {
+                kind: "tcp",
+                enabled,
+                profile_enabled: enabled,
+                profile: "default".to_owned(),
+                session: "server:2333".to_owned(),
+                session_id: enabled.then_some(0),
+                data_transport: "noise",
+                remote_addr: format!("{name}:8443"),
+                local_addr: Some(format!("{name}:8443")),
+            },
+            actual: ServiceActual {
+                state,
+                error: error.map(str::to_owned),
+                local_failures: 0,
+                last_local_error: None,
+            },
+        }
+    }
+
+    /// One claim report for the summary test.
+    fn claim_report(
+        name: &str,
+        state: &'static str,
+        configured: u16,
+        lanes_live: usize,
+        flows: usize,
+    ) -> ClaimReport {
+        ClaimReport {
+            name: name.to_owned(),
+            endpoint: format!("{name}:8443"),
+            configured: ClaimConfigured { lanes: configured },
+            actual: ClaimActual {
+                state,
+                lanes_live,
+                flows,
+                lanes: Vec::new(),
+            },
+        }
+    }
+
     #[test]
     fn the_summary_counts_down_services_and_pool_utilization() {
         let services = vec![
-            ServiceReport {
-                name: "up".to_owned(),
-                configured: ServiceConfigured {
-                    kind: "tcp",
-                    enabled: true,
-                    profile_enabled: true,
-                    profile: "default".to_owned(),
-                    session: "server:2333".to_owned(),
-                    session_id: Some(0),
-                    data_transport: "noise",
-                    remote_addr: "up:8443".to_owned(),
-                    local_addr: Some("up:8443".to_owned()),
-                },
-                actual: ServiceActual {
-                    state: "active",
-                    error: None,
-                },
-            },
-            ServiceReport {
-                name: "down".to_owned(),
-                configured: ServiceConfigured {
-                    kind: "tcp",
-                    enabled: true,
-                    profile_enabled: true,
-                    profile: "default".to_owned(),
-                    session: "server:2333".to_owned(),
-                    session_id: Some(0),
-                    data_transport: "noise",
-                    remote_addr: "down:8443".to_owned(),
-                    local_addr: Some("down:8443".to_owned()),
-                },
-                actual: ServiceActual {
-                    state: "disconnected",
-                    error: None,
-                },
-            },
+            report("up", "active", true, None),
+            report("down", "disconnected", true, None),
+            report("off", "disabled", false, None),
+            report("pending", "registering", true, None),
+            report(
+                "refused",
+                "rejected",
+                true,
+                Some("Port 8443 is already in use"),
+            ),
         ];
-        let claims = vec![ClaimReport {
-            name: "claim".to_owned(),
-            endpoint: "claim:8443".to_owned(),
-            configured: ClaimConfigured { lanes: 2 },
-            actual: ClaimActual {
-                state: "active",
-                lanes_live: 1,
-                flows: 4,
-                lanes: Vec::new(),
-            },
-        }];
+        let claims = vec![
+            claim_report("claim", "active", 2, 1, 4),
+            claim_report("off-claim", "disabled", 2, 0, 0),
+        ];
         let pools = vec![PoolReport {
             key: "session:server:2333".to_owned(),
             configured: PoolConfigured { size: 4 },
@@ -1485,12 +1711,18 @@ mod tests {
             pools: 1,
         }];
         let summary = summarize(&services, &claims, &pools, &sessions);
-        assert_eq!(summary.services.configured, 2);
+        assert_eq!(summary.services.configured, 5);
         assert_eq!(summary.services.active, 1);
-        assert_eq!(summary.services.down, 1);
-        assert_eq!(summary.claims.configured, 1);
+        assert_eq!(summary.services.down, 4);
+        assert_eq!(summary.services.disabled, 1);
+        assert_eq!(summary.services.registering, 1);
+        assert_eq!(summary.services.rejected, 1);
+        assert_eq!(summary.services.disconnected, 1);
+        assert_eq!(summary.claims.configured, 2);
         assert_eq!(summary.claims.active, 1);
-        assert_eq!(summary.claims.lanes_configured, 2);
+        assert_eq!(summary.claims.down, 1);
+        assert_eq!(summary.claims.disabled, 1);
+        assert_eq!(summary.claims.lanes_configured, 4);
         assert_eq!(summary.claims.lanes_live, 1);
         assert_eq!(summary.pools.live, 1);
         assert_eq!(summary.pools.tunnels_configured, 4);
@@ -1524,5 +1756,82 @@ mod tests {
         assert_eq!(summary.pools.tunnels_configured, 4);
         assert_eq!(summary.pools.tunnels_live, 0);
         assert_eq!(summary.pools.streams, 0);
+    }
+
+    /// A service's local-backend failures are counted and the latest sentence
+    /// is kept, so a dead backend that the visitor sees as an empty reply is
+    /// readable in `/status` while the service still says `active`.
+    #[test]
+    fn a_service_health_counts_failures_and_keeps_the_last_error() {
+        let health = ServiceHealth::new();
+        assert_eq!(health.snapshot().failures, 0);
+        assert!(health.snapshot().last_error.is_none());
+
+        health.note_failure("Failed to connect to 127.0.0.1:8080: Connection refused");
+        health.note_failure("Failed to connect to 127.0.0.1:8080: Connection refused");
+        let observed_health = health.snapshot();
+        assert_eq!(observed_health.failures, 2);
+        assert_eq!(
+            observed_health.last_error.as_deref(),
+            Some("Failed to connect to 127.0.0.1:8080: Connection refused")
+        );
+
+        let mut observed = snapshot("echo", "active");
+        observed.local_failures = observed_health.failures;
+        observed.last_local_error = observed_health.last_error;
+        let reports = service_reports(
+            &[configured("echo", "tcp", None)],
+            &[observed],
+            &HashMap::new(),
+        );
+        let actual = &reports[0].actual;
+        assert_eq!(actual.state, "active", "registration state is unchanged");
+        assert_eq!(actual.local_failures, 2);
+        assert_eq!(
+            actual.last_local_error.as_deref(),
+            Some("Failed to connect to 127.0.0.1:8080: Connection refused")
+        );
+    }
+
+    /// Every response carries the CORS origin header — the `401` and the `405`
+    /// included — the preflight names the methods and header a browser may
+    /// send, and a `204` carries no content headers.
+    #[test]
+    fn response_headers_cover_preflight_and_refusals() {
+        let report = response_head(200, 42, "");
+        assert!(report.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(report.contains("Content-Type: application/json\r\n"));
+        assert!(report.contains("Content-Length: 42\r\n"));
+        assert!(report.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(report.contains("Cache-Control: no-store\r\n"));
+        assert!(report.contains("X-Content-Type-Options: nosniff\r\n"));
+
+        let unauthorized = response_head(
+            401,
+            0,
+            "WWW-Authenticate: Bearer realm=\"molehill status\"\r\n",
+        );
+        assert!(unauthorized.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(unauthorized.contains("WWW-Authenticate: Bearer"));
+        assert!(
+            unauthorized.contains("Access-Control-Allow-Origin: *\r\n"),
+            "a panel must be able to read the refusal: {unauthorized}"
+        );
+
+        let refused = response_head(405, 0, ALLOW_HEADER);
+        assert!(refused.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(refused.contains("Allow: GET, HEAD, OPTIONS\r\n"));
+        assert!(refused.contains("Access-Control-Allow-Origin: *\r\n"));
+
+        let preflight = response_head(204, 0, PREFLIGHT_HEADERS);
+        assert!(preflight.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(preflight.contains("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
+        assert!(preflight.contains("Access-Control-Allow-Headers: Authorization\r\n"));
+        assert!(preflight.contains("Access-Control-Max-Age: 600\r\n"));
+        assert!(preflight.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(
+            !preflight.contains("\r\nContent-Length:") && !preflight.contains("\r\nContent-Type:"),
+            "a 204 has no body, so no content headers: {preflight}"
+        );
     }
 }

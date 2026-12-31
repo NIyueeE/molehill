@@ -124,12 +124,17 @@ pub(crate) const CAPACITY_WAIT: std::time::Duration = std::time::Duration::from_
 pub(crate) enum GrowReason {
     /// A tunnel was lost (or never came up) and the count is short.
     Repair,
+    /// The carrier mix was short of a carrier and the pool added a spare
+    /// tunnel for it. This is *optimisation convergence*, not repair: nothing
+    /// failed, and the reshape is damped by [`MixGate`].
+    Mix,
 }
 
 impl GrowReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Repair => "repair",
+            Self::Mix => "mix",
         }
     }
 }
@@ -141,12 +146,17 @@ pub(crate) enum ShrinkReason {
     /// says. Removal here is not a policy decision, and the repair tick
     /// replaces it — a pinned pool keeps its count.
     Dead,
+    /// The carrier mix gave a spare tunnel back: the over-represented carrier
+    /// had an idle tunnel and the target had moved. Optimisation convergence,
+    /// damped by [`MixGate`], never a failure.
+    Mix,
 }
 
 impl ShrinkReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Dead => "dead",
+            Self::Mix => "mix",
         }
     }
 }
@@ -276,6 +286,125 @@ pub(crate) const SPARE_MAX: usize = 2;
 /// the actuator it would drive is expensive (a tunnel handover, a fresh handshake
 /// and a drain).
 pub(crate) const CLASS_CONFIRMATIONS: u8 = 2;
+
+/// How long a changed carrier mix must persist before the pool resizes for it.
+///
+/// Stage boundaries can flip the observed traffic class twice in fifty
+/// milliseconds. Resizing on each sample made the pool give a tunnel back and
+/// immediately dial its replacement, which stalled new interactive pairings on
+/// the very path being measured. The first mix still applies at once; only
+/// changes after it are debounced.
+pub(crate) const MIX_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a mix target must hold before a *successful* reshape acts on it.
+///
+/// [`MIX_SETTLE`] debounces a target that keeps changing; it does not stop the
+/// pool from acting on each settled target in turn. Mixed HTTP carries both
+/// kinds of connection at once, so a service's class — and with it the pool's
+/// target — flips many times a minute: one download proves bulk at once, and
+/// sixteen small exchanges outvote it. Acting on every flip made the pool add a
+/// kernel tunnel and give a datagram tunnel back in a loop (issue #13: five
+/// 7 -> 8 -> 7 cycles in about three seconds). A target the gate has not
+/// accepted before must therefore hold for this long before the pool resizes
+/// for it. Failure repair never consults this: a dead tunnel is replaced at
+/// once.
+pub(crate) const MIX_DWELL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after a successful mix reshape the pool waits before acting on a
+/// *different* target.
+///
+/// The dwell alone bounds a target that keeps changing. This bounds the loop a
+/// target that settles long enough to be acted on and then changes back — the
+/// 7 -> 8 -> 7 of issue #13 — to one reshape per cooldown. The pool may still
+/// finish converging on the target it has accepted within the cooldown (up to
+/// [`SPARE_MAX`] spares, or the trims it owes), so a split that genuinely
+/// needs two tunnels reaches it in one convergence rather than over two
+/// cooldowns. Failure repair is not subject to it.
+pub(crate) const MIX_RESHAPE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// When a successful carrier-mix reshape may act on a target.
+///
+/// The gate sits in front of the two *optimisation* size changes — a spare
+/// tunnel added for the mix and an idle over-represented tunnel given back —
+/// and never in front of a repair. It is pure over an injected clock, so the
+/// policy can be tested without sleeping:
+///
+/// - a target the gate has not accepted before must hold for [`MIX_DWELL`];
+/// - a different target is not accepted until [`MIX_RESHAPE_COOLDOWN`] has
+///   passed since the last actual reshape;
+/// - the target it has accepted stays acceptable, so the pool finishes
+///   converging on it (both spares, or the trims it owes) without waiting;
+/// - the first target a pool ever has must hold for [`MIX_DWELL`] too: a single
+///   megabyte proof that flips one service's class is not a schedule for
+///   reshaping the pool until it has persisted.
+#[derive(Debug, Default)]
+pub(crate) struct MixGate {
+    /// The target the gate last accepted; `None` until a mix target appears.
+    accepted: Option<(usize, usize)>,
+    /// The target being watched for the dwell, and when it was first seen.
+    candidate: Option<(usize, usize)>,
+    candidate_since: Option<std::time::Instant>,
+    /// When a reshape last actually changed the pool's shape.
+    last_reshape_at: Option<std::time::Instant>,
+}
+
+impl MixGate {
+    /// A gate that has accepted nothing yet.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the current target and answer whether the pool may act on it now.
+    ///
+    /// `None` means the session has no mix to converge on (one kind of
+    /// service, or no evidence yet); it is never an acceptance, and it resets
+    /// the dwell of whatever candidate was being watched. The last accepted
+    /// target is kept: a target that flickers to `None` and straight back is
+    /// still the target the pool had already accepted.
+    pub(crate) fn allows(
+        &mut self,
+        target: Option<(usize, usize)>,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(target) = target else {
+            self.candidate = None;
+            self.candidate_since = None;
+            return false;
+        };
+        if self.accepted == Some(target) {
+            // The target is the one already accepted, so whatever other
+            // target was being watched has stopped being the observed one:
+            // its dwell starts over if it comes back.
+            self.candidate = None;
+            self.candidate_since = None;
+            return true;
+        }
+        if self.candidate != Some(target) {
+            self.candidate = Some(target);
+            self.candidate_since = Some(now);
+        }
+        let dwelled = self
+            .candidate_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= MIX_DWELL);
+        let cooled = self
+            .last_reshape_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= MIX_RESHAPE_COOLDOWN);
+        if dwelled && cooled {
+            self.accepted = Some(target);
+            return true;
+        }
+        false
+    }
+
+    /// Record that a successful reshape actually changed the pool's shape.
+    ///
+    /// The cooldown is anchored here rather than at acceptance: a target the
+    /// pool accepted but never had to act on costs nothing, so the next target
+    /// then needs only its own dwell.
+    pub(crate) fn note_reshape(&mut self, now: std::time::Instant) {
+        self.last_reshape_at = Some(now);
+    }
+}
 
 /// What one service has carried, and the class the pool reads from it.
 ///
@@ -726,6 +855,102 @@ mod tests {
         assert_eq!(
             order_placement(&order, &carriers, &[0, 1, 2], &[], None),
             Vec::<usize>::new()
+        );
+    }
+
+    /// A changed mix target needs a dwell, and a different target after a
+    /// reshape needs the cooldown — the two dampers behind issue #13.
+    #[test]
+    fn a_changed_mix_target_must_dwell_and_wait_out_the_cooldown() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut gate = MixGate::new();
+        // No mix (one kind of service, or no evidence): never a reshape.
+        assert!(!gate.allows(None, t0));
+        // The first target a session has must hold for the dwell too: one
+        // megabyte proof is not a schedule for reshaping the pool.
+        let accepted = Some((5, 2));
+        let other = Some((6, 1));
+        assert!(!gate.allows(accepted, t0));
+        assert!(
+            !gate.allows(
+                accepted,
+                t0 + MIX_DWELL.saturating_sub(Duration::from_millis(1))
+            ),
+            "one tick short of the dwell is still a candidate"
+        );
+        let accepted_at = t0 + MIX_DWELL;
+        assert!(
+            gate.allows(accepted, accepted_at),
+            "a target that holds for the dwell is accepted"
+        );
+        // The accepted target stays acceptable while the pool converges on it
+        // (both spares, or the trims it owes).
+        assert!(gate.allows(accepted, accepted_at + Duration::from_millis(50)));
+        // A different target is a candidate, not a decision, until it has held
+        // for the dwell; once a reshape has happened it needs the cooldown too.
+        let seen = accepted_at + Duration::from_millis(600);
+        assert!(
+            !gate.allows(other, seen),
+            "a new target is only a candidate"
+        );
+        gate.note_reshape(accepted_at);
+        assert!(
+            !gate.allows(other, seen + MIX_DWELL),
+            "the dwell is met but the cooldown since the reshape is not"
+        );
+        let cooled_at = accepted_at + MIX_RESHAPE_COOLDOWN;
+        assert!(
+            gate.allows(other, cooled_at),
+            "a target that holds through dwell and cooldown is accepted"
+        );
+        // A later target needs its own dwell again.
+        let third = Some((4, 3));
+        let t3 = cooled_at + Duration::from_millis(100);
+        assert!(!gate.allows(third, t3));
+        assert!(!gate.allows(
+            third,
+            t3 + MIX_DWELL.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(gate.allows(third, t3 + MIX_DWELL));
+    }
+
+    /// Deterministic mixed HTTP: the class flips every few hundred
+    /// milliseconds, so the debounced target flips faster than the dwell and no
+    /// second target ever holds. The old policy reshaped on every flip (issue
+    /// #13: five 7 -> 8 -> 7 cycles in about three seconds); the gate accepts
+    /// no second target at all.
+    #[test]
+    fn a_flickering_mix_target_never_gets_a_reshape() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut gate = MixGate::new();
+        let accepted = Some((5, 2));
+        assert!(!gate.allows(accepted, t0));
+        let accepted_at = t0 + MIX_DWELL;
+        assert!(gate.allows(accepted, accepted_at));
+        gate.note_reshape(accepted_at);
+        let mut last = accepted;
+        let mut changes = 0u32;
+        for i in 0..100u32 {
+            // One flip every 900 ms: slow enough to be observed as a target in
+            // its own right, far too fast to hold for the 2 s dwell.
+            let at = accepted_at + Duration::from_millis(u64::from(i) * 900);
+            let target = if i % 2 == 0 {
+                Some((6, 1))
+            } else {
+                Some((5, 2))
+            };
+            // Feed the gate on every flip: the debounced target really does
+            // alternate, so a target that is not held can never be accepted.
+            if gate.allows(target, at) && target != last {
+                changes += 1;
+                last = target;
+            }
+        }
+        assert_eq!(
+            changes, 0,
+            "a flickering target must never reshape the pool"
         );
     }
 }

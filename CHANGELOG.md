@@ -15,6 +15,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fallback to TCP is no longer visible only in the one `INFO` line that
   announced it. Additive to `schema_version` 1.
 
+- **`/status` answers browser preflights and `HEAD`.** A cross-origin browser
+  panel sends an `OPTIONS` preflight before a request carrying `Authorization`;
+  `/status` now answers it with `204` and `Access-Control-Allow-Methods` /
+  `Allow-Headers`, mirrors the `GET` headers for `HEAD` without the body, and
+  sends `Access-Control-Allow-Origin` on every response including `401` and
+  `405` (which also carries `Allow`). The bearer token is still required for
+  `GET` and `HEAD`.
+
+- **`/status` reports local-backend failures and splits non-active services.**
+  `services[].actual.local_failures` counts failed local connection attempts and
+  `last_local_error` names the last one; `summary.services` and
+  `summary.claims` keep `down = configured - active` and add `disabled`,
+  `registering`, `rejected` and `disconnected`. Additive to `schema_version` 1.
+
+- **A delivery guard for tunnels that are alive but delivering badly.** Under
+  60 % delivered, or at least 4 % re-sent with under 90 % delivered, over three
+  one-second windows, a pool moves its endpoint's carrier decision to TCP and
+  hands one tunnel over, at most once per 120 s cooldown.
+  `MOLEHILL_TUNNEL_CARRIER_RULE=1` adds the probe and supersedes the guard; a
+  forced carrier or a TCP pool stands it down.
+
+### Changed
+
+- **The carrier-mix policy no longer cycles the pool under mixed HTTP/HTTPS
+  traffic.** A mix target must hold for 2 s before the pool acts on it, a
+  different target waits out a 10 s reshape cooldown after a reshape, and a pool
+  converging on an accepted target keeps its spares until the target is reached
+  instead of bouncing between `count` and `count + 1`. Failure repair is never
+  delayed: a pool short of its count still dials at once.
+
+- **Pool size changes name their cause.** The pool timeline and its logs separate
+  failure handling (`+repair`, `-dead`) from carrier-mix convergence (`+mix`,
+  `-mix`).
+
+- **A configured status listener that cannot bind fails client startup**, with an
+  error naming `status.bind_addr`, instead of running without its configured
+  endpoint.
+
+- **The mhd window line reports `phase=open|additive|recover`, `loss_permille=`
+  and `datagram=`** (replacing `slow_start=`), and the 32 MiB socket-buffer
+  shortfall is logged once per process at `INFO` with the sysctls that lift the
+  clamp.
+
+### Fixed
+
+- **`mhd` data endpoints on IPv6 use the datagram carrier.** The lane socket is
+  bound to the peer's address family, so the default carrier establishes on
+  `[::1]` instead of falling back to TCP with `EAFNOSUPPORT`; a failed lane's
+  socket error now reaches the carrier's fallback line instead of only "the lane
+  is gone".
+
+- **`mhd` implements the documented path-MTU behaviour.** Each session reads
+  `IP_MTU`/`IPV6_MTU`, shrinks its datagram to fit (shrink-only, rechecked once a
+  second, `EMSGSIZE` handled), and sizes stream-frame chunking and pacing by that
+  datagram, so a 1 280-byte path no longer fragments.
+
+- **`mhd` recovers its congestion window after a loss** on delivery, RTT and
+  loss-share evidence instead of freezing at the first drop: the clean path is
+  unchanged, a single loss recovers in bounded round trips, heavy loss stays
+  additive, and the window is never cut.
+
+- **A transient server refusal is retried instead of being terminal.** A port
+  another service or process holds, the mhd listener racing a previous teardown,
+  or a transparent address another claim holds is retried with backoff (1 s
+  doubling to 30 s), and refused services are replayed on reconnect and on
+  `ServiceDropped`; a policy refusal stays terminal and reports once at `ERROR`.
+
+- **A reconnect leaves no old tunnel pools alive.** Pools are shut down when the
+  connection ends, persistent data channels release the pool after opening their
+  stream, and a closed pool is hidden from `live_pools` and `/status`, so old
+  pools cannot keep repairing with a stale session nonce or double-count tunnels
+  and streams.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

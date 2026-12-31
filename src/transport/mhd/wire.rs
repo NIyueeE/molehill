@@ -26,13 +26,30 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// The largest datagram this carrier sends.
+/// The largest datagram this carrier sends: the ceiling, and what every buffer
+/// is allocated for.
 ///
 /// 1400 bytes fits any path that carries IPv4 over a `PPPoE` link without
-/// fragmenting. The carrier does not discover the path MTU by probing here; a
-/// path that refuses a datagram makes the sender shrink (see the adapter), and
-/// that is cheaper than a probe round trip on every connection.
+/// fragmenting. A session starts here and **shrinks** to the kernel's path MTU
+/// (see [`clamp_mtu`] and the pump's probe), never grows; the per-session size
+/// drives stream-frame chunking and the pacer, so no datagram exceeds the path
+/// and the kernel has nothing to fragment.
 pub(crate) const MAX_DATAGRAM: usize = 1400;
+
+/// The IPv4 and IPv6 headers plus the UDP header: the bytes the path's IP packet
+/// adds on top of a mhd datagram, per family.
+pub(crate) const IPV4_UDP_HEADERS: usize = 20 + 8;
+pub(crate) const IPV6_UDP_HEADERS: usize = 40 + 8;
+
+/// The smallest datagram a shrink may produce: a stream frame's fixed part plus
+/// one byte of payload. A path smaller than this cannot carry the carrier at
+/// all, so a probe that reports one is ignored rather than obeyed.
+pub(crate) const MIN_DATAGRAM: usize = HEAD + ACK + STREAM + 1;
+
+/// The IPv6 minimum link MTU: every real path must carry it, which is what the
+/// carrier falls back to when the kernel answers a too-long send error and no
+/// probe value is available.
+pub(crate) const MIN_PATH_MTU: usize = 1280;
 
 const KIND_MASK: u8 = 0b0000_0111;
 const FLAG_ACK: u8 = 0b0000_1000;
@@ -97,7 +114,53 @@ pub(crate) const RESET: usize = 5;
 pub(crate) const DATAGRAM: usize = 4;
 
 /// The most stream bytes a reliable frame can carry.
+///
+/// This is the ceiling a full [`MAX_DATAGRAM`] carries. A session whose probe
+/// shrank its datagram chunks by [`stream_payload`] of the current size instead;
+/// the fixed-size buffers and the reserve constants stay at this worst case.
 pub(crate) const MAX_STREAM_PAYLOAD: usize = MAX_DATAGRAM - HEAD - ACK - STREAM;
+
+/// The most stream bytes a datagram of `datagram` bytes carries on the wire.
+///
+/// One definition of the header arithmetic for both the connection's chunking
+/// and its pacer: a packet of `datagram` is `HEAD + ACK + STREAM` bytes of
+/// framing plus this many payload bytes, and nothing may exceed it.
+pub(crate) const fn stream_payload(datagram: usize) -> usize {
+    datagram.saturating_sub(HEAD + ACK + STREAM)
+}
+
+/// The datagram size that fits a path of `path_mtu`, or `None` when the current
+/// size already fits — or the path is too small to carry the carrier at all.
+///
+/// Pure, so the arithmetic is testable without a shaped interface: a datagram of
+/// `m` bytes becomes an IP packet of `m + headers`, and the kernel fragments it
+/// when that exceeds the path MTU. Fragmentation is the failure this avoids:
+/// one lost fragment costs the whole datagram, so a 1 % fragment loss becomes
+/// about 2 % datagram loss on a path that needs two fragments. **Shrink-only**: a
+/// path larger than the current size answers `None`, so a route change cannot
+/// oscillate the segment size; a session that needs a bigger datagram starts a
+/// new one.
+pub(crate) fn clamp_mtu(current: usize, path_mtu: usize, ipv6: bool) -> Option<usize> {
+    let overhead = if ipv6 {
+        IPV6_UDP_HEADERS
+    } else {
+        IPV4_UDP_HEADERS
+    };
+    let fits = path_mtu.saturating_sub(overhead);
+    (fits >= MIN_DATAGRAM && fits < current).then_some(fits)
+}
+
+/// The datagram size assumed when the kernel refuses an oversized datagram and
+/// the probe has nothing better to say: the IPv6 minimum link MTU less the
+/// family's headers (1 232 for IPv6, 1 252 for IPv4).
+pub(crate) const fn minimum_path_datagram(ipv6: bool) -> usize {
+    let overhead = if ipv6 {
+        IPV6_UDP_HEADERS
+    } else {
+        IPV4_UDP_HEADERS
+    };
+    MIN_PATH_MTU - overhead
+}
 
 /// What a packet is for.
 ///
@@ -673,10 +736,6 @@ pub(crate) fn encode_stream(
     Some(total)
 }
 
-/// The plaintext a sealed packet may carry, which is the frame's payload minus
-/// the tag it has to hold.
-pub(crate) const MAX_SEALED_PAYLOAD: usize = MAX_STREAM_PAYLOAD - SEAL_TAG;
-
 /// Append one control packet (anything but a reliable stream frame) to `out`.
 ///
 /// These frames are at most a few dozen bytes, so they are encoded into a
@@ -1092,5 +1151,82 @@ mod tests {
             .is_none(),
             "a frame that would not fit must be refused, not truncated"
         );
+    }
+
+    /// The path-MTU clamp arithmetic, per family.
+    ///
+    /// Every row is a boundary a wrong constant would move: the default datagram
+    /// on a clean path, the 1280-byte IPv6 minimum (the path this exists for), a
+    /// path exactly the size of the current datagram, a jumbo path, and a path too
+    /// small to carry a stream frame at all. The IPv6 column is what the
+    /// `IPV6_MTU` probe feeds: its overhead is 48 bytes, not the IPv4 pair.
+    #[test]
+    fn clamp_mtu_fits_the_path_per_family() {
+        fn row(current: usize, path_mtu: usize, v4: Option<usize>, v6: Option<usize>) {
+            assert_eq!(
+                clamp_mtu(current, path_mtu, false),
+                v4,
+                "IPv4: {current} on a {path_mtu} path"
+            );
+            assert_eq!(
+                clamp_mtu(current, path_mtu, true),
+                v6,
+                "IPv6: {current} on a {path_mtu} path"
+            );
+        }
+
+        // A clean path: the default datagram fits (1400 + 28 / 48 <= 65536).
+        row(MAX_DATAGRAM, 65536, None, None);
+        // 1280: the IPv6 minimum every real path must carry.
+        row(
+            MAX_DATAGRAM,
+            1280,
+            Some(1280 - IPV4_UDP_HEADERS),
+            Some(1280 - IPV6_UDP_HEADERS),
+        );
+        // A path exactly the size of the datagram still fragments once the IP
+        // header is added, so it must shrink.
+        row(
+            MAX_DATAGRAM,
+            MAX_DATAGRAM,
+            Some(MAX_DATAGRAM - IPV4_UDP_HEADERS),
+            Some(MAX_DATAGRAM - IPV6_UDP_HEADERS),
+        );
+        // Too small to carry a stream frame: not our call to make — leave the
+        // engine alone rather than produce an unsendable size.
+        row(
+            MAX_DATAGRAM,
+            MIN_DATAGRAM + IPV4_UDP_HEADERS - 1,
+            None,
+            None,
+        );
+        // Never grows: a jumbo path leaves a session that already shrank.
+        row(1252, 9000, None, None);
+        // Both families' 1280 arithmetic against the shipped default: the IPv6
+        // minimum a v6 session must not exceed is 1 232.
+        assert_eq!(clamp_mtu(MAX_DATAGRAM, 1280, true), Some(1232));
+        assert_eq!(
+            clamp_mtu(MAX_DATAGRAM, 1280, false),
+            Some(1280 - IPV4_UDP_HEADERS)
+        );
+    }
+
+    /// The `EMSGSIZE` fallback is a datagram that always fits a 1280-byte path,
+    /// and the stream payload derived from the session's datagram stays positive.
+    #[test]
+    fn the_minimum_path_datagram_fits_the_smallest_real_mtu() {
+        for ipv6 in [false, true] {
+            let datagram = minimum_path_datagram(ipv6);
+            let overhead = if ipv6 {
+                IPV6_UDP_HEADERS
+            } else {
+                IPV4_UDP_HEADERS
+            };
+            assert_eq!(datagram + overhead, MIN_PATH_MTU);
+            assert!(datagram >= MIN_DATAGRAM);
+            assert!(stream_payload(datagram) > 0);
+        }
+        assert_eq!(minimum_path_datagram(false), 1252);
+        assert_eq!(minimum_path_datagram(true), 1232);
     }
 }

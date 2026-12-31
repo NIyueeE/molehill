@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use super::conn::Conn;
 use super::lane::{Shared, StreamIo};
 use super::recovery::Expiry;
-use super::wire::{MAX_DATAGRAM, ResetCode};
+use super::wire::ResetCode;
 
 /// The receive batch a dialing pump owns: Linux batches `recvmsg`, everywhere else
 /// one datagram per call.
@@ -48,11 +48,147 @@ impl Batch {
     }
 }
 
-/// Bind the local socket of a connection.
-pub(crate) async fn bind() -> std::io::Result<Arc<UdpSocket>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+/// Bind the local socket of a connection, in the **peer's** address family.
+///
+/// An IPv4 wildcard cannot reach an IPv6 peer: `send_to` answers `EAFNOSUPPORT`
+/// (os error 97), the pump dies, and a `[::1]` data endpoint fell back to TCP
+/// without ever trying the datagram carrier. The wildcard is therefore the
+/// peer's own family, which is the same shape `probe_path_mtu` binds.
+pub(crate) async fn bind(peer: SocketAddr) -> std::io::Result<Arc<UdpSocket>> {
+    let local = match peer {
+        SocketAddr::V4(_) => SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+        SocketAddr::V6(_) => SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    let socket = UdpSocket::bind(local).await?;
     tune_socket(&socket);
     Ok(Arc::new(socket))
+}
+
+/// How often a live lane re-reads the path MTU.
+///
+/// A session outlives the path it started on: a route change or a tunnel coming
+/// up under it can lower the MTU, and a datagram the path then has to fragment
+/// costs the whole datagram when one fragment is lost. Once a second is the
+/// documented cadence, and it sits on the pump's existing one-second tick — a
+/// lane with nothing to do pays nothing for it.
+const PATH_MTU_RECHECK: Duration = Duration::from_secs(1);
+
+/// The `IPV6_MTU` socket option, declared in-crate because `nix` ships no type
+/// for it (its `sockopt::IpMtu` is the IPv4 `IP_MTU`).
+///
+/// `nix`'s two exported macros supply the whole implementation without a single
+/// `unsafe` line here (the crate denies `unsafe_code`, and the one sanctioned FFI
+/// site is `transport::udp_batch`): [`sockopt_impl!`](nix::sockopt_impl)
+/// declares this marker type and its `GetSockOpt` impl, and
+/// [`getsockopt_impl!`](nix::getsockopt_impl) is the half it expands into, so both
+/// must be in scope. Linux-only, like the option and the `nix` dependency.
+#[cfg(target_os = "linux")]
+use nix::{getsockopt_impl, sockopt_impl};
+#[cfg(target_os = "linux")]
+sockopt_impl!(Ipv6Mtu, GetOnly, libc::IPPROTO_IPV6, libc::IPV6_MTU, u32);
+
+/// Read `IPV6_MTU` off `probe`: the kernel's current path MTU towards the
+/// address that socket is connected to.
+#[cfg(target_os = "linux")]
+fn ipv6_mtu_of(probe: &std::net::UdpSocket) -> Option<usize> {
+    let mtu = nix::sys::socket::getsockopt(probe, Ipv6Mtu).ok()?;
+    usize::try_from(mtu).ok()
+}
+
+/// The kernel's current path MTU towards `peer`, as it knows it today.
+///
+/// Per family: `getsockopt(IP_MTU)` for an IPv4 peer, `getsockopt(IPV6_MTU)` for
+/// an IPv6 one. A throwaway socket is connected to the peer and the option read
+/// off it: the MTU answers per *path*, so it needs a peer, and the session's own
+/// socket stays unconnected (the listener accepts any source). Three non-blocking
+/// syscalls on a socket that is closed immediately. On platforms without the
+/// dependency the probe answers `None` and the lane keeps the previous behaviour
+/// (kernel fragmentation).
+fn probe_path_mtu(local: Option<SocketAddr>, peer: SocketAddr) -> Option<usize> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (local, peer);
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Bind the probe to the session's own local address when it names one
+        // of the peer's family, so the option is read on the path the session
+        // actually uses; otherwise the wildcard of the peer's family.
+        let bind = match (local, peer) {
+            (Some(addr), _) if addr.is_ipv4() == peer.is_ipv4() => SocketAddr::new(addr.ip(), 0),
+            (_, SocketAddr::V4(_)) => SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+            (_, SocketAddr::V6(_)) => SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+        };
+        let probe = std::net::UdpSocket::bind(bind).ok()?;
+        probe.connect(peer).ok()?;
+        match peer {
+            SocketAddr::V4(_) => {
+                let mtu =
+                    nix::sys::socket::getsockopt(&probe, nix::sys::socket::sockopt::IpMtu).ok()?;
+                usize::try_from(mtu).ok()
+            }
+            SocketAddr::V6(_) => ipv6_mtu_of(&probe),
+        }
+    }
+}
+
+/// Shrink the session's datagram to fit the current path, answering whether it
+/// moved. Shrink-only: a larger path is ignored, so a route change cannot
+/// oscillate the segment size.
+fn shrink_to_path_mtu(shared: &Shared, local: Option<SocketAddr>, peer: SocketAddr) -> bool {
+    let Some(path_mtu) = probe_path_mtu(local, peer) else {
+        return false;
+    };
+    let current = shared.with(|conn| conn.max_datagram());
+    let Some(fits) = super::wire::clamp_mtu(current, path_mtu, peer.is_ipv6()) else {
+        return false;
+    };
+    let moved = shared.with(|conn| conn.set_datagram_size(fits));
+    if moved {
+        let lane = shared.with(|conn| conn.wire_id());
+        tracing::debug!(
+            lane,
+            path_mtu,
+            datagram = fits,
+            "mhd datagram shrank to fit the path MTU"
+        );
+    }
+    moved
+}
+
+/// Whether a send error is the kernel refusing an oversized datagram.
+///
+/// The answer is to shrink, not to end the lane: on a path that sets `DF` (or a
+/// platform that refuses the datagram instead of fragmenting it) a single
+/// oversized packet would otherwise take the whole session down.
+fn is_message_too_long(e: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        e.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Shrink the session to the IPv6 minimum path after an `EMSGSIZE`, answering
+/// whether the datagram moved. When it did not, the caller treats the error as
+/// fatal: there is no smaller datagram this carrier can send.
+fn shrink_after_emsgsize(shared: &Shared, peer: SocketAddr) -> bool {
+    let fits = super::wire::minimum_path_datagram(peer.is_ipv6());
+    let moved = shared.with(|conn| conn.set_datagram_size(fits));
+    if moved {
+        let lane = shared.with(|conn| conn.wire_id());
+        tracing::debug!(
+            lane,
+            datagram = fits,
+            "mhd datagram too large for the path; shrank to the 1280-byte path"
+        );
+    }
+    moved
 }
 
 /// The kernel buffer a lane asks for: 32 MiB absorbs the largest burst of a
@@ -61,6 +197,12 @@ pub(crate) async fn bind() -> std::io::Result<Arc<UdpSocket>> {
 /// still bounds what can be in flight, and a debug line is enough for a host
 /// that would rather keep its default.
 const WANTED_SOCKET_BUFFER: usize = 32 * 1024 * 1024;
+
+/// The socket-buffer shortfall is a property of the **host**, so it is reported
+/// once per process at `INFO` — the ask, what the kernel granted, and the sysctls
+/// that lift the clamp — and at `DEBUG` for every socket after: a four-lane pool
+/// tunes at least six sockets, and the same host line six times is noise.
+static SOCKET_BUFFERS_CLAMPED: crate::logging::RepeatNotice = crate::logging::RepeatNotice::new();
 
 /// What the last tuned socket was actually granted, `(receive, send)` in bytes,
 /// `0` until a socket is tuned.
@@ -110,12 +252,25 @@ fn tune_socket(socket: &UdpSocket) {
             GRANTED_BUFFERS.0.store(rx, Ordering::Relaxed);
             GRANTED_BUFFERS.1.store(tx, Ordering::Relaxed);
             if rx < WANTED_SOCKET_BUFFER || tx < WANTED_SOCKET_BUFFER {
-                tracing::debug!(
-                    rx,
-                    tx,
-                    wanted = WANTED_SOCKET_BUFFER,
-                    "mhd socket buffers were clamped below the request: a burst can overrun \
-                     them, and `net.core.rmem_max` / `wmem_max` is what lifts the clamp"
+                SOCKET_BUFFERS_CLAMPED.report(
+                    || {
+                        tracing::info!(
+                            rx,
+                            tx,
+                            wanted = WANTED_SOCKET_BUFFER,
+                            "mhd socket buffers were clamped below the request: a burst can \
+                             overrun them. Raise `net.core.rmem_max` / `net.core.wmem_max` to \
+                             lift the clamp; further occurrences are logged at debug level"
+                        );
+                    },
+                    || {
+                        tracing::debug!(
+                            rx,
+                            tx,
+                            wanted = WANTED_SOCKET_BUFFER,
+                            "mhd socket buffers were clamped below the request"
+                        );
+                    },
                 );
             } else {
                 tracing::trace!(rx, tx, "mhd socket buffers");
@@ -290,10 +445,11 @@ impl Staging {
 /// Once a second, the window itself: whether a lane that has fallen behind a
 /// clean path is growing or sitting on one.
 ///
-/// `slow_start` latches off at the first loss and never returns, so a lane read
-/// late in a shaping schedule is in congestion avoidance by construction, and the
-/// two numbers beside this flag are what say whether that is why its throughput is
-/// flat. The lane id is part of the line because four connections report
+/// `phase` is `open` until the first loss and `additive` after it, returning to
+/// exponential growth as `recover` only while the lane's evidence says the path
+/// is not queueing; `loss_permille` is the share the last full evidence sample
+/// saw. The numbers beside the phase are what say whether that is why a lane's
+/// throughput is flat. The lane id is part of the line because four connections report
 /// independently: without it the four series interleave and read as one that
 /// oscillates.
 #[expect(
@@ -313,7 +469,7 @@ fn report_window(shared: &Arc<Shared>) {
             return;
         }
         conn.note_window_reported(now);
-        let (cwnd, flight, slow_start, acked_since_growth) = conn.window_state();
+        let (cwnd, flight, phase, acked_since_growth) = conn.window_state();
         // Taken here rather than in a line of its own so the send/receive ledger and
         // the window describe one interval: a duplicate share computed over a
         // different second than the window it explains would be two measurements
@@ -445,7 +601,10 @@ fn report_window(shared: &Arc<Shared>) {
             // the wire (see `Conn::flight_and_buffered`).
             buffered,
             flight_packets,
-            slow_start,
+            phase = phase.as_str(),
+            // The loss share the recovery evidence judged, in permille: `1000`
+            // until a full window's worth of evidence exists.
+            loss_permille = conn.loss_permille(),
             acked_since_growth,
             // What this lane sent against what the peer confirmed, and why it
             // stopped: one field because they are read together and the line is
@@ -510,6 +669,9 @@ fn report_window(shared: &Arc<Shared>) {
             // would raise its own ceiling, and that feedback has to be visible
             // in the same line as the number it moves.
             ceiling,
+            // The session's current datagram size: a lane on a 1 280-byte path
+            // reports 1 232 here beside the ceiling it shrank from.
+            datagram = conn.max_datagram(),
             srtt_us = conn
                 .smoothed_rtt()
                 .map_or(0, |rtt| u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX)),
@@ -1137,6 +1299,11 @@ async fn wait(shared: &Arc<Shared>) -> Wake {
 }
 
 /// Start the pump for one connection that owns its socket.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pump pass is one sequence — pace, flush, drain, read, wait; \
+              splitting it separates the budget from the flush that spends it"
+)]
 pub(crate) fn spawn(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
@@ -1150,52 +1317,69 @@ pub(crate) fn spawn(
         let mut staging = Staging::new();
         // Once a second the pump asks the question a reader cannot answer about
         // itself: are there streams with bytes waiting and nobody polling them?
+        // The same tick re-reads the path MTU (see [`PATH_MTU_RECHECK`]).
         let mut starve_check = std::time::Instant::now();
         let mut pacer = Pacer::default();
+        let local = socket.local_addr().ok();
+        // **Before any application data is drained**: the first packet this lane
+        // builds must already fit the path, and a session outlives the path it
+        // started on (the once-a-second recheck is in `maintain`).
+        shrink_to_path_mtu(&shared, local, peer);
         loop {
             staging.clear();
-            maintain(&shared, &mut starve_check);
+            maintain(&shared, &mut starve_check, local, peer);
             // How fast this lane may post, and how much it may post at once: the
             // window over the round trip, spent from a token bucket. A lane with
             // nothing queued never reaches these numbers — `flush` builds nothing
             // and the pass costs one call — so the pace only shapes a lane that has
             // bytes to send.
-            let (rate, burst, spaced) = shared.with(|conn| {
+            let (rate, burst, spaced, datagram) = shared.with(|conn| {
                 (
                     conn.pacing_rate(),
                     conn.pacing_burst(),
                     conn.pacing_needed(),
+                    conn.max_datagram(),
                 )
             });
+            // The pacer's unit is the datagram the session actually sends, not
+            // the ceiling: a lane on a 1 280-byte path spends 1 232 bytes a
+            // packet, and a budget counted in 1 400 would under-post it.
+            let datagram = u64::try_from(datagram).unwrap_or(u64::MAX).max(1);
             let budget = if spaced {
                 pacer.take(std::time::Instant::now(), rate, burst)
             } else {
                 // A path with no queue: post whatever the window allows, exactly as
                 // the lane did before the pacer existed.
-                pacer.reset(MAX_DATAGRAM as u64 * SEND_RUN as u64);
-                MAX_DATAGRAM as u64 * SEND_RUN as u64
+                pacer.reset(datagram * SEND_RUN as u64);
+                datagram * SEND_RUN as u64
             };
-            if budget < MAX_DATAGRAM as u64 {
+            if budget < datagram {
                 // Short of a packet: the path has had all this lane may put on it
                 // for now. Wait for the next token **while still reading the
                 // socket** — the acknowledgements that refill the bucket arrive
                 // there — and **while still running the connection's own clock**, so
                 // a pacing wait can never be why a repair is late.
-                wait_for_token(&socket, &mut batch, &shared, peer, &pacer, rate).await;
+                wait_for_token(&socket, &mut batch, &shared, peer, &pacer, rate, datagram).await;
                 if shared.is_closed() {
                     shared.finish_close();
                     return;
                 }
                 continue;
             }
-            let limit = usize::try_from(budget / MAX_DATAGRAM as u64)
+            let limit = usize::try_from(budget / datagram)
                 .unwrap_or(SEND_RUN)
                 .clamp(1, SEND_RUN);
             let flushing = std::time::Instant::now();
             let (sent, bytes) = match flush(&socket, peer, &shared, &mut staging, limit).await {
                 Ok(posted) => posted,
                 Err(e) => {
+                    // An oversized datagram on a path that refuses to fragment is
+                    // a size problem, not a lane problem: shrink and try again.
+                    if is_message_too_long(&e) && shrink_after_emsgsize(&shared, peer) {
+                        continue;
+                    }
                     tracing::debug!("mhd pump stopped: {e}");
+                    shared.note_failure(format!("sending to {peer} failed: {e}"));
                     shared.close(ResetCode::Aborted);
                     return;
                 }
@@ -1227,7 +1411,8 @@ pub(crate) fn spawn(
                         let _ = conn.on_datagram(now, data);
                     });
                 }) => {
-                    if result.is_err() {
+                    if let Err(e) = result {
+                        shared.note_failure(format!("receiving failed: {e}"));
                         shared.close(ResetCode::Aborted);
                         return;
                     }
@@ -1271,12 +1456,14 @@ pub(crate) fn spawn(
 ///
 /// A stream with bytes waiting and nobody polling it, and a stream both directions
 /// have finished whose event will never come: neither has an owner left to notice
-/// (§4.439).
-fn maintain(shared: &Arc<Shared>, last: &mut Instant) {
+/// (§4.439). The same tick re-reads the path MTU, because a session outlives the
+/// path it started on.
+fn maintain(shared: &Arc<Shared>, last: &mut Instant, local: Option<SocketAddr>, peer: SocketAddr) {
     if last.elapsed() < Duration::from_secs(1) {
         return;
     }
     *last = Instant::now();
+    shrink_to_path_mtu(shared, local, peer);
     let now = Instant::now();
     let starved = shared.with(|conn| conn.starved_streams(now, Duration::from_secs(1)));
     shared.with(|conn| {
@@ -1297,9 +1484,10 @@ async fn wait_for_token(
     peer: SocketAddr,
     pacer: &Pacer,
     rate: u64,
+    datagram: u64,
 ) {
     let arriving = Arc::clone(shared);
-    let sleep = tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate));
+    let sleep = tokio::time::sleep(pacer.wait_for(datagram, rate));
     tokio::pin!(sleep);
     tokio::select! {
         result = receive(socket, batch, &PUMP_READ, |from, data| {
@@ -1311,7 +1499,8 @@ async fn wait_for_token(
                 let _ = conn.on_datagram(now, data);
             });
         }) => {
-            if result.is_err() {
+            if let Err(e) = result {
+                shared.note_failure(format!("receiving failed: {e}"));
                 shared.close(ResetCode::Aborted);
                 return;
             }
@@ -1354,6 +1543,11 @@ fn on_wake(shared: &Arc<Shared>, keep: Wake) -> bool {
 /// A pump that only sends: the listener owns the socket's receive side and
 /// routes each datagram to the connection it names, so an accepted lane must not
 /// read from it as well.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the send-only pump is the dialing pump's pass minus the receive arm; \
+              splitting it duplicates the budget and flush sequence"
+)]
 fn spawn_sender(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
@@ -1361,6 +1555,12 @@ fn spawn_sender(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut staging = Staging::new();
+        let local = socket.local_addr().ok();
+        // The accepted lane's socket belongs to the listener; its dispatcher
+        // routes the receive side, and this task owns the send side and the
+        // path-size check. Again before the first packet, then once a second.
+        shrink_to_path_mtu(&shared, local, peer);
+        let mut mtu_check = std::time::Instant::now();
         // One pass is `wait()` returning to the next `wait()`: everything this task
         // does between waking and going back to sleep.
         let mut pass_started: Option<std::time::Instant> = None;
@@ -1379,27 +1579,33 @@ fn spawn_sender(
                 shared.with(|conn| conn.note_gap(gap));
             }
             staging.clear();
+            if mtu_check.elapsed() >= PATH_MTU_RECHECK {
+                mtu_check = std::time::Instant::now();
+                shrink_to_path_mtu(&shared, local, peer);
+            }
             // The same bucket as the dialing pump: the listener's dispatcher keeps
             // the acknowledgements flowing, so a paced sender still learns its rate.
-            let (rate, burst, spaced) = shared.with(|conn| {
+            let (rate, burst, spaced, datagram) = shared.with(|conn| {
                 (
                     conn.pacing_rate(),
                     conn.pacing_burst(),
                     conn.pacing_needed(),
+                    conn.max_datagram(),
                 )
             });
+            let datagram = u64::try_from(datagram).unwrap_or(u64::MAX).max(1);
             let budget = if spaced {
                 pacer.take(std::time::Instant::now(), rate, burst)
             } else {
-                pacer.reset(MAX_DATAGRAM as u64 * SEND_RUN as u64);
-                MAX_DATAGRAM as u64 * SEND_RUN as u64
+                pacer.reset(datagram * SEND_RUN as u64);
+                datagram * SEND_RUN as u64
             };
-            if budget < MAX_DATAGRAM as u64 {
+            if budget < datagram {
                 // Nothing to spend: wait a token's worth, **and keep the connection's
                 // own clock**, because the retransmission timer is the only thing that
                 // produces the acknowledgement a stalled lane is waiting for. The
                 // dispatcher owns the receive side here, so there is no socket to read.
-                let sleep = tokio::time::sleep(pacer.wait_for(MAX_DATAGRAM as u64, rate));
+                let sleep = tokio::time::sleep(pacer.wait_for(datagram, rate));
                 tokio::pin!(sleep);
                 tokio::select! {
                     () = &mut sleep => {}
@@ -1412,14 +1618,18 @@ fn spawn_sender(
                 pass_started = Some(std::time::Instant::now());
                 continue;
             }
-            let limit = usize::try_from(budget / MAX_DATAGRAM as u64)
+            let limit = usize::try_from(budget / datagram)
                 .unwrap_or(SEND_RUN)
                 .clamp(1, SEND_RUN);
             let flushing = std::time::Instant::now();
             let (sent, bytes) = match flush(&socket, peer, &shared, &mut staging, limit).await {
                 Ok(posted) => posted,
                 Err(e) => {
+                    if is_message_too_long(&e) && shrink_after_emsgsize(&shared, peer) {
+                        continue;
+                    }
                     tracing::debug!("mhd sender stopped: {e}");
+                    shared.note_failure(format!("sending to {peer} failed: {e}"));
                     shared.close(ResetCode::Aborted);
                     return;
                 }
@@ -1554,6 +1764,14 @@ impl MhdLane {
         self.id
     }
 
+    /// The socket error the pump recorded when it ended this lane, if any.
+    ///
+    /// For the callers that report a failed open: `LaneError::Closed` says only
+    /// that the lane is gone, and this is the cause an operator can act on.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.shared.failure()
+    }
+
     /// This lane's own ARQ counters, for the end that reports them to its peer.
     ///
     /// The accepting end is the only caller: a client's pool judges a tunnel on
@@ -1575,7 +1793,9 @@ impl MhdLane {
         noise: Option<crate::config::NoiseConfig>,
         nonce: crate::protocol::Digest,
     ) -> std::io::Result<Arc<Self>> {
-        let socket = bind().await?;
+        let socket = bind(peer).await.map_err(|e| {
+            std::io::Error::new(e.kind(), format!("binding an mhd socket for {peer}: {e}"))
+        })?;
         // The **wire** id is the process's own, not the pool's label: `id` names
         // this lane in logs and pin accounting, while the number the peer keys
         // its table by must be unique across clients (see `next_wire_id`).
@@ -1618,7 +1838,16 @@ impl MhdLane {
         let lane = Self::dial(peer, id, noise, nonce).await?;
         let mut stream = crate::transport::multiplex::PoolLane::open_stream(&*lane)
             .await
-            .map_err(|e| anyhow::anyhow!("the mhd lane refused its opening stream: {e}"))?;
+            .map_err(|e| match lane.shared.failure() {
+                // The pump's own socket error is the reason the lane is gone;
+                // without it the fallback line names `Closed` and nothing that
+                // an operator could act on (`EAFNOSUPPORT` on an IPv6 endpoint
+                // was reported as "the lane is gone").
+                Some(why) => {
+                    anyhow::anyhow!("the mhd lane refused its opening stream: {e} ({why})")
+                }
+                None => anyhow::anyhow!("the mhd lane refused its opening stream: {e}"),
+            })?;
         stream.shutdown().await?;
         Ok(lane)
     }
@@ -3137,6 +3366,7 @@ mod tests {
         reason = "tests unwrap values they just constructed"
     )]
     use super::*;
+    use crate::transport::mhd::wire;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3348,6 +3578,159 @@ mod tests {
             Arc::strong_count(&socket),
             1,
             "and it must let go of the socket, or the port stays bound"
+        );
+    }
+
+    /// The dial socket binds the **peer's** address family.
+    ///
+    /// With an IPv4 wildcard, `send_to` to a `[::1]` peer answers
+    /// `EAFNOSUPPORT` (os error 97) and every mhd attempt on an IPv6 endpoint
+    /// fell back to TCP. The bound socket's own address is the proof that the
+    /// family follows the peer rather than a constant.
+    #[tokio::test]
+    async fn the_dial_socket_binds_the_peers_family() {
+        let v4 = bind("127.0.0.1:9".parse().unwrap()).await.unwrap();
+        assert!(
+            v4.local_addr().unwrap().is_ipv4(),
+            "an IPv4 peer gets an IPv4 dial socket"
+        );
+        let v6 = bind("[::1]:9".parse().unwrap()).await.unwrap();
+        assert!(
+            v6.local_addr().unwrap().is_ipv6(),
+            "an IPv6 peer gets an IPv6 dial socket: {}",
+            v6.local_addr().unwrap()
+        );
+    }
+
+    /// The IPv6 probe reads the **kernel**, not a constant: a connected UDP
+    /// socket on the v6 loopback reports the loopback's MTU through `IPV6_MTU`.
+    /// The value is host-dependent and is deliberately not asserted; what is
+    /// asserted is that an answer exists and is at least the IPv6 minimum link
+    /// MTU of 1280, the clamp's trigger on the bench cell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test asserts on values it just produced; a failed expect is the report"
+    )]
+    fn ipv6_probe_reads_the_kernel_path_mtu() {
+        use std::net::{Ipv6Addr, UdpSocket};
+
+        let probe = UdpSocket::bind(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0))
+            .expect("binding the v6 loopback is a prerequisite of this test");
+        probe
+            .connect(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9))
+            .expect("connecting a v6 UDP socket to the loopback");
+
+        let mtu = ipv6_mtu_of(&probe).expect("the kernel must answer IPV6_MTU on a v6 path");
+        assert!(
+            mtu >= 1280,
+            "IPV6_MTU answered {mtu}, below the IPv6 minimum link MTU of 1280 — \
+             the option is not reading a real path MTU"
+        );
+    }
+
+    /// **End-to-end proof that the path-MTU clamp fires on a shrunken v6 path.**
+    ///
+    /// The unit test above proves the probe reads the kernel; this one proves the
+    /// *session* acts on it: a real client/server mhd pair over `::1` must report
+    /// datagrams of `loopback_mtu - 48` (the IPv6 header plus UDP), instead of the
+    /// 1 400-byte default. Before the probe existed a session kept 1 400 and on a
+    /// 1 280-byte path every datagram became two IP fragments, one lost fragment
+    /// costing the whole datagram.
+    ///
+    /// The assertion is on the live sessions' own `max_datagram`, so it fails if
+    /// the pump never runs the probe, and it covers both ends — the client that
+    /// dials and the server that accepts. It lives beside the pump because the
+    /// sessions it inspects are private to this module.
+    ///
+    /// `lo` has a 65 536-byte MTU by default, where the default datagram already
+    /// fits and the expectation would be vacuous — so this **fails loudly**
+    /// instead, telling the reader to run it inside a network namespace:
+    ///
+    /// ```text
+    /// sudo unshare -n bash -c 'ip link set lo up; ip link set lo mtu 1280; \
+    ///   ip -6 addr add ::1/128 dev lo 2>/dev/null; \
+    ///   cargo test --lib transport::mhd::pump::tests::ipv6_path_mtu_clamps_on_a_shrunk_loopback -- --ignored --nocapture'
+    /// ```
+    ///
+    /// The `unshare -n` is deliberate: the host's own `lo` must never be reshaped.
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs a small-MTU v6 loopback: run it via sudo unshare -n (see the doc comment)"]
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test asserts on values it just produced; a failed expect is the report"
+    )]
+    async fn ipv6_path_mtu_clamps_on_a_shrunk_loopback() {
+        use std::net::Ipv6Addr;
+
+        let loopback_mtu = probe_path_mtu(None, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9))
+            .expect("the v6 loopback must answer the path-MTU probe");
+        let expected = loopback_mtu - wire::IPV6_UDP_HEADERS;
+        assert!(
+            expected < wire::MAX_DATAGRAM,
+            "this test needs a shrunken v6 loopback to mean anything: lo reports an MTU \
+             of {loopback_mtu}, so the engine's {} byte default already fits. Run it \
+             inside a network namespace:\n  \
+             sudo unshare -n bash -c 'ip link set lo up; ip link set lo mtu 1280; \
+             ip -6 addr add ::1/128 dev lo 2>/dev/null; \
+             cargo test --lib transport::mhd::pump::tests::ipv6_path_mtu_clamps_on_a_shrunk_loopback -- --ignored --nocapture'",
+            wire::MAX_DATAGRAM
+        );
+
+        let mut listener = MhdListener::bind("[::1]:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr();
+        assert!(addr.is_ipv6(), "the listener must be on the v6 loopback");
+        let dialer = MhdLane::dial(addr, 31, None, [6u8; crate::protocol::HASH_WIDTH_IN_BYTES])
+            .await
+            .unwrap();
+        let mut client = dialer.open_channel().await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"shrink me")
+            .await
+            .unwrap();
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("accept timed out")
+            .expect("the listener closed");
+        let mut server = accepted.wait_stream().await.unwrap();
+        let mut selector = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut server, &mut selector)
+            .await
+            .unwrap();
+        let mut got = vec![0u8; b"shrink me".len()];
+        tokio::io::AsyncReadExt::read_exact(&mut server, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(&got, b"shrink me");
+
+        // Both pumps probe before their first pass; the accepted lane's probe
+        // runs in its sender pump, which starts when the listener admits it.
+        // Poll briefly so the assertion is about the session's state and not
+        // about which task the scheduler ran first.
+        for _ in 0..100 {
+            let client_moved = dialer.shared.with(|conn| conn.max_datagram()) == expected;
+            let server_moved = accepted.shared.with(|conn| conn.max_datagram()) == expected;
+            if client_moved && server_moved {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            dialer.shared.with(|conn| conn.max_datagram()),
+            expected,
+            "the client session's datagram must shrink to the v6 path (loopback MTU \
+             {loopback_mtu} - {} header bytes = {expected}); {} means the probe did not run",
+            wire::IPV6_UDP_HEADERS,
+            wire::MAX_DATAGRAM
+        );
+        assert_eq!(
+            accepted.shared.with(|conn| conn.max_datagram()),
+            expected,
+            "the server session's datagram must shrink to the v6 path (loopback MTU \
+             {loopback_mtu} - {} header bytes = {expected})",
+            wire::IPV6_UDP_HEADERS
         );
     }
 }

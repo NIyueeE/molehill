@@ -418,6 +418,10 @@ struct ServiceSlot {
     /// What this client's transparent device can take. `None` for every
     /// forwarding service.
     transparent_capabilities: Option<crate::protocol::TransparentCapabilities>,
+    /// Local-backend failure counters for `/status`, shared with the data
+    /// channels that forward to the backend and are the tasks that see a dead
+    /// one.
+    health: Arc<crate::status::ServiceHealth>,
 }
 
 impl ServiceSlot {
@@ -851,23 +855,30 @@ impl Client {
         self.sync_status_configured();
 
         // The optional status API: one read-only listener the sessions answer.
-        // Off unless `[client.status]` exists; the live session table is empty
-        // without it, so spawning the task anyway would only cost a dead
-        // select arm — and one condition here reads clearer than a feature
-        // flag there.
-        let status_task = self.config.status.clone().map(|status| {
-            let sessions = self.status_sessions.subscribe();
-            let shutdown = shutdown_rx.resubscribe();
-            let configured = self.status_configured.subscribe();
-            let profiles = self.status_profiles.subscribe();
-            tokio::spawn(async move {
-                if let Err(e) =
-                    crate::status::run(status, shutdown, sessions, configured, profiles).await
-                {
-                    error!("status API stopped: {e:#}");
-                }
-            })
-        });
+        // Off unless `[client.status]` exists. The listener is bound **here**,
+        // before the task is spawned, so a bind failure fails startup: a
+        // `/status` flag cannot report a listener that never bound, and a
+        // process that keeps running without its configured metrics endpoint
+        // looks healthy to an orchestrator.
+        let status_task = match self.config.status.clone() {
+            Some(status) => {
+                let listener = crate::status::bind(&status).await?;
+                let sessions = self.status_sessions.subscribe();
+                let shutdown = shutdown_rx.resubscribe();
+                let configured = self.status_configured.subscribe();
+                let profiles = self.status_profiles.subscribe();
+                Some(tokio::spawn(async move {
+                    if let Err(e) = crate::status::run(
+                        status, listener, shutdown, sessions, configured, profiles,
+                    )
+                    .await
+                    {
+                        error!("status API stopped: {e:#}");
+                    }
+                }))
+            }
+            None => None,
+        };
 
         // Wait for the shutdown signal
         loop {
@@ -1013,6 +1024,7 @@ impl Client {
             data,
             channels,
             transparent_capabilities,
+            health: Arc::new(crate::status::ServiceHealth::new()),
         }));
         self.services
             .insert(name, ServiceLocation { session: key, id });
@@ -1191,6 +1203,9 @@ struct RunDataChannelArgs {
     carrier: Arc<CarrierChoice>,
     socket_opts: SocketOpts,
     service: ClientServiceConfig,
+    /// The service's local-backend failure counters, shared with the session's
+    /// `/status` view. Every data channel of the service holds this same cell.
+    health: Arc<crate::status::ServiceHealth>,
     /// Mints this service session's data-channel ids: the key the UDP pin
     /// accounting uses to name the tunnel a peer's route ends on.
     #[cfg(feature = "multiplex")]
@@ -1828,7 +1843,10 @@ async fn connect_direct_channel(args: &RunDataChannelArgs) -> Result<ClientStrea
             let stream = lane
                 .open_channel()
                 .await
-                .map_err(|e| anyhow!("the mhd lane refused a stream: {e}"))?;
+                .map_err(|e| match lane.failure() {
+                    Some(why) => anyhow!("the mhd lane refused a stream: {e} ({why})"),
+                    None => anyhow!("the mhd lane refused a stream: {e}"),
+                })?;
             Ok::<_, anyhow::Error>(MhdChannel {
                 _lane: lane,
                 stream,
@@ -2001,6 +2019,15 @@ impl Tunnels {
     fn pool(&self) -> &TunnelPool {
         match self {
             Tunnels::Yamux(pool) => pool,
+        }
+    }
+
+    /// Stop the pool this handle refers to: drain its tunnels and end its
+    /// maintenance, so a pool belonging to a connection that is gone cannot
+    /// keep repairing with that connection's session nonce.
+    fn shutdown(&self) {
+        match self {
+            Tunnels::Yamux(pool) => pool.shutdown(),
         }
     }
 }
@@ -2177,7 +2204,7 @@ fn channel_stats() -> &'static std::sync::Arc<ChannelStats> {
 )]
 async fn run_mux_data_channel(
     args: &Arc<RunDataChannelArgs>,
-    tunnel: &Tunnels,
+    tunnel: Tunnels,
     stripe: Option<StripeOpen>,
     started_us: u64,
     queued_at: std::time::Instant,
@@ -2197,7 +2224,7 @@ async fn run_mux_data_channel(
     let stream = match stripe {
         Some(request) => tokio::time::timeout(
             crate::common::constants::PROLOGUE_BUDGET,
-            open_stripe_stream(args, tunnel, request),
+            open_stripe_stream(args, &tunnel, request),
         )
         .await
         .map_err(|_| {
@@ -2522,6 +2549,11 @@ impl tokio::io::AsyncWrite for ClientDataChannel {
 /// announces a striped channel registers the stream in its group here, and
 /// the registrar of the group's last stripe dials the local service once
 /// and forwards the whole group (see [`crate::stripe`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one channel's four forwarding commands, each with its own validation and \
+              the move/continuation handshake; splitting is a refactor for its own commit"
+)]
 async fn forward_data_channel(
     mut conn: ClientDataChannel,
     service: &ClientServiceConfig,
@@ -2536,11 +2568,19 @@ async fn forward_data_channel(
         )
     )]
     lane: Option<LaneId>,
-    pool: Option<&Tunnels>,
+    // **Over the channel's opening only**, deliberately: a persistent channel
+    // (a UDP worker) used to carry a `Tunnels` clone for its whole life, which
+    // kept a pool from a previous session alive after a reconnect — its tasks
+    // and keeper then repaired with the old session nonce. The pool is consumed
+    // by the one branch that needs it beyond the open (a stripe group's
+    // keeper); every other arm drops it before it awaits the traffic.
+    pool: Option<Tunnels>,
 ) -> Result<()> {
     let sock_opts = SocketOpts::for_service();
     match read_data_cmd(&mut conn).await? {
         DataChannelCmd::StartForwardUdp => {
+            #[cfg(feature = "multiplex")]
+            release_pool(pool);
             if service.service_type != ServiceType::Udp {
                 bail!("Expect UDP traffic. Please check the configuration.")
             }
@@ -2612,9 +2652,11 @@ async fn forward_data_channel(
                              refusing to open a second one"
                         );
                     }
-                    let local = TcpStream::connect(&done.local_addr)
-                        .await
-                        .with_context(|| format!("Failed to connect to {}", done.local_addr))?;
+                    let local = TcpStream::connect(&done.local_addr).await.map_err(|e| {
+                        anyhow::Error::new(LocalBackendFailure {
+                            message: format!("Failed to connect to {}: {e}", done.local_addr),
+                        })
+                    })?;
                     done.sock_opts.apply(&local);
                     let (read, write) = local.into_split();
                     (read, ClientDest::Here(write))
@@ -2641,7 +2683,13 @@ async fn forward_data_channel(
                         std::sync::Arc::clone(&control.hand_back),
                     );
                     drop(task);
-                    spawn_group_keeper(group, done.local_addr.clone(), control, pool, service_id);
+                    spawn_group_keeper(
+                        group,
+                        done.local_addr.clone(),
+                        control,
+                        pool.as_ref(),
+                        service_id,
+                    );
                 } else {
                     crate::stripe::spawn_group_tagged(
                         read,
@@ -2652,8 +2700,12 @@ async fn forward_data_channel(
                     );
                 }
             }
+            #[cfg(feature = "multiplex")]
+            release_pool(pool);
         }
         DataChannelCmd::StartForwardTransparent(wire) => {
+            #[cfg(feature = "multiplex")]
+            release_pool(pool);
             if service.service_type != ServiceType::Transparent {
                 bail!("Expect transparent traffic. Please check the configuration.")
             }
@@ -2858,13 +2910,14 @@ async fn establish_tunnels(
                 )
                 .await;
                 match attempt {
-                    Ok(established) if !established.is_empty() => {
+                    Ok((established, _)) if !established.is_empty() => {
                         choice.reached_mhd();
                         (Carrier::Mhd, dialer, established)
                     }
-                    Ok(_) => {
-                        if !choice.on_mhd_failure("no mhd session came up") {
-                            bail!("no mhd session came up, and the carrier is forced");
+                    Ok((_, failure)) => {
+                        let why = failure.unwrap_or_else(|| "no mhd session came up".to_owned());
+                        if !choice.on_mhd_failure(&why) {
+                            bail!("{why}, and the carrier is forced");
                         }
                         let (dialer, initial) = tcp_pool_start(dial, target, key).await?;
                         (Carrier::Tcp, dialer, initial)
@@ -2917,7 +2970,9 @@ async fn establish_tunnels(
     )))
 }
 
-/// Dial the pool's tunnels, concurrently, and hand back the ones that came up.
+/// Dial the pool's tunnels, concurrently, and hand back the ones that came up,
+/// plus the first failure's reason when any dial failed (the carrier fallback
+/// names what actually went wrong instead of a generic sentence).
 ///
 /// A partial result is not a failure: the pool repairs what is missing (its
 /// dialer is the same closure), and a service that cannot reach *any* tunnel
@@ -2929,10 +2984,13 @@ async fn establish_initial(
     target: usize,
     key: &str,
     carrier: Carrier,
-) -> Vec<(
-    std::sync::Arc<dyn PoolLane>,
-    tokio::sync::watch::Sender<bool>,
-)> {
+) -> (
+    Vec<(
+        std::sync::Arc<dyn PoolLane>,
+        tokio::sync::watch::Sender<bool>,
+    )>,
+    Option<String>,
+) {
     let mut dials = tokio::task::JoinSet::new();
     for _ in 0..target {
         let dial = Arc::clone(dialer);
@@ -2940,16 +2998,21 @@ async fn establish_initial(
     }
     let mut initial = Vec::with_capacity(target);
     let mut failures = 0usize;
+    let mut first_failure: Option<String> = None;
     while let Some(joined) = dials.join_next().await {
         match joined {
             Ok(Ok(tunnel)) => initial.push(tunnel),
             Ok(Err(e)) => {
                 failures += 1;
-                debug!(pool = %key, carrier = carrier.as_str(), "tunnel establishment failed: {e}");
+                let why = format!("{e:#}");
+                debug!(pool = %key, carrier = carrier.as_str(), "tunnel establishment failed: {why}");
+                first_failure.get_or_insert(why);
             }
             Err(e) => {
                 failures += 1;
+                let why = format!("tunnel establishment panicked: {e}");
                 debug!(pool = %key, carrier = carrier.as_str(), "tunnel establishment panicked: {e}");
+                first_failure.get_or_insert(why);
             }
         }
     }
@@ -2961,7 +3024,7 @@ async fn establish_initial(
             "some of the pool's tunnels did not come up; the pool will repair them"
         );
     }
-    initial
+    (initial, first_failure)
 }
 
 /// The closure a pool calls to add a tunnel.
@@ -3105,7 +3168,7 @@ async fn tcp_pool_start(
     )>,
 )> {
     let dialer = dial.dialer().await?;
-    let initial = establish_initial(&dialer, target, key, Carrier::Tcp).await;
+    let (initial, _) = establish_initial(&dialer, target, key, Carrier::Tcp).await;
     Ok((dialer, initial))
 }
 
@@ -3183,6 +3246,8 @@ fn udp_buffer_size(s: &ClientServiceConfig) -> usize {
 struct UdpForwardParams {
     local_addr: String,
     buffer_size: usize,
+    /// Local-backend failure counters for `/status` (the service's own cell).
+    health: Arc<crate::status::ServiceHealth>,
 }
 
 /// One remote peer's forwarding state.
@@ -3307,7 +3372,12 @@ impl UdpHub {
         let socket = match udp_connect(&me.params.local_addr).await {
             Ok(s) => s,
             Err(e) => {
-                debug!("Failed to connect to the local UDP service: {e:#}");
+                let error = format!(
+                    "Failed to connect to the local UDP service at {}: {e:#}",
+                    me.params.local_addr
+                );
+                debug!("{error}");
+                me.params.health.note_failure(error);
                 return;
             }
         };
@@ -3617,18 +3687,42 @@ async fn run_udp_forwarder(
 /// channel registers with it, and every remote peer keeps one local
 /// forwarder socket regardless of which channel carries it (session
 /// affinity, see `UdpHub`). TCP services get `None`.
-fn build_udp_hub(service: &ClientServiceConfig, pins: Arc<Pins>) -> Option<Arc<UdpHub>> {
+fn build_udp_hub(
+    service: &ClientServiceConfig,
+    pins: Arc<Pins>,
+    health: Arc<crate::status::ServiceHealth>,
+) -> Option<Arc<UdpHub>> {
     match service.service_type {
         ServiceType::Udp => Some(Arc::new(UdpHub::new(
             UdpForwardParams {
                 local_addr: service.local_addr.clone(),
                 buffer_size: udp_buffer_size(service),
+                health,
             },
             pins,
         ))),
         ServiceType::Tcp | ServiceType::Transparent => None,
     }
 }
+
+/// A visitor connection could not be opened to the service's local backend.
+///
+/// A typed error so the data-channel task that holds the service's `/status`
+/// counters can recognise and count it after the forwarding path has returned
+/// it: the visitor sees a closed connection, the log line stays `DEBUG`, and
+/// until this counter existed the operator had nothing at all.
+#[derive(Debug)]
+struct LocalBackendFailure {
+    message: String,
+}
+
+impl std::fmt::Display for LocalBackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LocalBackendFailure {}
 
 /// Spawn one requested data channel: a stream off the tunnel pool when the
 /// service multiplexes its data plane, a fresh transport connection
@@ -3698,16 +3792,26 @@ fn spawn_data_channel(
             let group = stripe.map_or(0, |request| request.group);
             #[cfg(not(feature = "multiplex"))]
             let group = 0;
+            let health = Arc::clone(&args.health);
             let res = {
                 #[cfg(feature = "multiplex")]
                 match tunnel {
-                    Some(t) => run_mux_data_channel(&args, &t, stripe, started_us, queued_at).await,
+                    Some(t) => run_mux_data_channel(&args, t, stripe, started_us, queued_at).await,
                     None => run_data_channel(args, group).await,
                 }
                 #[cfg(not(feature = "multiplex"))]
                 run_data_channel(args, group).await
             };
             if let Err(e) = res.with_context(|| "Failed to run the data channel") {
+                // A visitor whose connection could not reach the local backend
+                // is counted on the service for `/status`; the visitor only sees
+                // an empty reply and the log line below is DEBUG.
+                if let Some(failure) = e
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<LocalBackendFailure>())
+                {
+                    health.note_failure(failure.to_string());
+                }
                 // One visitor connection's life, and its end: the log line for
                 // a dead local service is this one, so the level has to be the
                 // per-connection one. A *failed request* is visible to the
@@ -3846,6 +3950,25 @@ async fn wait_for_heartbeat(timeout: Option<Duration>) {
     }
 }
 
+/// Sleep until a transiently refused service is due for its next registration
+/// attempt, or forever when no service is waiting.
+async fn wait_for_service_retry(at: Option<Instant>) {
+    match at {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Release a data channel's tunnel-pool handle before the channel awaits its
+/// traffic. The parameter is taken by value so the clone really is dropped: a
+/// persistent channel (a UDP worker) that kept it would hold the pool of a
+/// previous session open after a reconnect. A build without `multiplex` has no
+/// pool to release (the placeholder is zero-sized), so it calls nothing here.
+#[cfg(feature = "multiplex")]
+fn release_pool(pool: Option<Tunnels>) {
+    drop(pool);
+}
+
 /// One service as its session holds it.
 struct ServiceEntry {
     slot: Box<ServiceSlot>,
@@ -3854,6 +3977,17 @@ struct ServiceEntry {
     /// Kept for the status answer so an operator can see why a service is
     /// down without reading the log from startup.
     last_error: Option<String>,
+    /// When a *transient* refusal is retried; `None` unless the service is
+    /// [`ServiceState::Rejected`] for a condition that can clear on its own.
+    ///
+    /// A policy refusal leaves this `None`: no retry can satisfy `allow_ports`
+    /// or enable a server feature, so only a reconnect (a server restart or a
+    /// relaxed policy) or a config reload replays it.
+    retry_at: Option<Instant>,
+    /// Consecutive transient refusals in this outage: the index into the
+    /// retry backoff. Reset when the service becomes active, when a reconnect
+    /// replays it, and when a `ServiceDropped` asks for it again.
+    retry_attempts: u32,
 }
 
 /// The lifecycle of one service inside its session (D2): a service the server
@@ -3864,9 +3998,49 @@ enum ServiceState {
     /// Registered: the server bound the public endpoint and this side keeps
     /// its configured data channels open.
     Active(Box<ActiveService>),
-    /// The server refused the registration. Terminal for this service: only a
-    /// human can fix the config or the server's `allow_ports`.
+    /// The server refused the registration. A **policy** refusal is terminal
+    /// until something replays it (a reconnect, which brings a server that may
+    /// have restarted with a wider policy, or a `ServiceDropped`, or a config
+    /// reload); a **transient** refusal — a bind conflict or an address another
+    /// service still claims — is retried with backoff through
+    /// [`ServiceEntry::retry_at`].
     Rejected,
+}
+
+/// How long a transiently refused service waits before its first retry.
+///
+/// The server's own `bind_with_retry` already absorbs a five-second teardown
+/// race before it answers a refusal, so this is the *client's* pace after a
+/// settled refusal, not a second server-side grace window.
+const SERVICE_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// The cap of that backoff: a port somebody else holds stays refused, and the
+/// operator reads it from the status error rather than from a log flood.
+const SERVICE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The wait before retry `attempts` (1-based): 1, 2, 4, 8, 16, 30, 30, ...
+fn service_retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    SERVICE_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(SERVICE_RETRY_MAX)
+}
+
+/// Whether a server refusal names a condition that can clear without this
+/// client's configuration changing, so a retry is worth scheduling.
+///
+/// The wire carries the server's own sentence (`Ack::RegisterRejected(String)`),
+/// not a class, so the client classifies on what the server said. Only the
+/// conditions known to clear are listed: a port another service or process
+/// holds, the mhd listener's bind racing the previous server's teardown, and a
+/// transparent address another registration still claims. Everything else is
+/// policy — `allow_ports`, a missing `[server.transparent]`, a device the
+/// operator has to prepare — and retrying a policy refusal forever would hide
+/// the one thing the operator has to fix.
+fn rejection_is_retryable(reason: &str) -> bool {
+    reason.contains("is already in use")
+        || reason.contains("is already claimed by another transparent service")
+        || reason.contains("Failed to bind the mhd data listener")
 }
 
 /// The lanes one carrier's claims hold, and the allocator that moves them.
@@ -5578,6 +5752,34 @@ struct ClientSession {
     carriers: HashMap<String, Arc<crate::transport::carrier::CarrierChoice>>,
 }
 
+/// One service as the status answer states it: the slot's configured shape
+/// beside the session's registration state, the server's refusal reason and the
+/// local-backend failure counters the service's data channels write.
+fn service_status_snapshot(
+    entry: &ServiceEntry,
+    remote_addr: &str,
+) -> crate::status::ServiceSnapshot {
+    let service = &entry.slot.service;
+    let health = entry.slot.health.snapshot();
+    crate::status::ServiceSnapshot {
+        name: service.name.clone(),
+        kind: crate::status::kind_name(service.service_type),
+        profile: service.profile().name.clone(),
+        session: remote_addr.to_owned(),
+        data_transport: entry.slot.transport.kind(),
+        remote_addr: service.remote_bind_addr.clone(),
+        local_addr: service.local_addr.clone(),
+        state: match entry.state {
+            ServiceState::Registering => "registering",
+            ServiceState::Active(_) => "active",
+            ServiceState::Rejected => "rejected",
+        },
+        error: entry.last_error.clone(),
+        local_failures: health.failures,
+        last_local_error: health.last_error,
+    }
+}
+
 impl ClientSession {
     /// Drive the session until the client shuts it down, reconnecting with the
     /// usual backoff after a *retryable* failure.
@@ -5599,11 +5801,19 @@ impl ClientSession {
 
         loop {
             self.health.attempting();
-            match self
+            let outcome = self
                 .run()
                 .await
-                .with_context(|| "Failed to run the control session")
-            {
+                .with_context(|| "Failed to run the control session");
+            // **The pools belong to the connection that ran.** However `run`
+            // ended, the tunnels it built carry its session nonce and the next
+            // connection will issue a new one: shut them down now rather than
+            // leave a stale pool repairing with a nonce the server refuses
+            // until the reconnect sweep happens to clear the map. A data
+            // channel of the old session may still hold a handle for a moment;
+            // the closed pool refuses opens and is hidden from `live_pools`.
+            self.shutdown_pools();
+            match outcome {
                 Ok(()) => {
                     // `run` returns `Ok` only after the shutdown signal broke
                     // its loop, so there is nothing left to reconnect for.
@@ -5725,6 +5935,10 @@ impl ClientSession {
         }
 
         loop {
+            // The earliest transiently refused service is due for a retry, if
+            // any. Recomputed every iteration so the timer follows a retry's
+            // new backoff and a service that became active drops out.
+            let next_retry = self.next_service_retry();
             tokio::select! {
                 cmd = read_control_cmd(&mut rd, &mut frame) => match cmd? {
                     // A visitor needs a channel for that service.
@@ -5814,6 +6028,8 @@ impl ClientSession {
                                 slot,
                                 state: ServiceState::Registering,
                                 last_error: None,
+                                retry_at: None,
+                                retry_attempts: 0,
                             },
                         );
                         self.register(id, &nonce, &mut rd, &mut wr).await?;
@@ -5853,6 +6069,8 @@ impl ClientSession {
                                         slot: entry.slot,
                                         state: ServiceState::Registering,
                                         last_error: None,
+                                        retry_at: None,
+                                        retry_attempts: 0,
                                     },
                                 );
                                 self.register(id, &nonce, &mut rd, &mut wr).await?;
@@ -5887,6 +6105,16 @@ impl ClientSession {
                 Some((service, group)) = self.refuse_rx.recv() => {
                     write_session_cmd(&mut wr, &SessionCmd::ChannelRefused(service, group)).await?;
                 }
+                // A service refused for a condition that can clear (a bind
+                // conflict, a claim another registration held) is due for its
+                // next attempt. `none` means no service is waiting: the future
+                // is pending and this branch never fires.
+                () = wait_for_service_retry(next_retry) => {
+                    for id in self.due_service_retries() {
+                        self.register(id, &nonce, &mut rd, &mut wr).await?;
+                        self.drain_dropped(&nonce, &mut rd, &mut wr).await?;
+                    }
+                }
                 _ = &mut self.shutdown_rx => break,
             }
         }
@@ -5896,36 +6124,81 @@ impl ClientSession {
     }
 
     /// A reconnect starts from nothing: the server has forgotten every service
-    /// of this session, so they all go back to `Registering` — a service the
-    /// server once refused stays refused — and the ids to re-register come
-    /// back in order.
+    /// of this session, so they all go back to `Registering` — including a
+    /// service the server once refused, because that verdict belonged to the
+    /// server (or its policy) this session just left — and the ids to
+    /// re-register come back in order.
     ///
     /// The tunnel pools go with the connection they were built on: their
     /// tunnels carry the *previous* session nonce and died with it, so a pool
     /// kept across a reconnect can only refuse streams, and its growth would be
-    /// rejected as a stale nonce. Each service builds a fresh pool when it
-    /// re-activates.
+    /// rejected as a stale nonce. They are **shut down**, not merely forgotten:
+    /// a data channel of the old session may still hold a handle, and a pool
+    /// that kept repairing would do so with the stale nonce. Each service builds
+    /// a fresh pool when it re-activates.
     fn services_to_reregister(&mut self) -> Vec<ServiceId> {
         if let Ok(mut rebuilt) = self.rebuilt_at.lock() {
             rebuilt.clear();
         }
-        #[cfg(feature = "multiplex")]
-        self.pools.clear();
+        self.shutdown_pools();
         for entry in self.services.values_mut() {
-            if !matches!(entry.state, ServiceState::Rejected) {
-                entry.state = ServiceState::Registering;
-                entry.last_error = None;
-            }
+            entry.state = ServiceState::Registering;
+            entry.last_error = None;
+            entry.retry_at = None;
+            entry.retry_attempts = 0;
         }
+        let mut ids: Vec<ServiceId> = self.services.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The earliest instant a transiently refused service is due for its next
+    /// registration attempt, if any service is waiting.
+    fn next_service_retry(&self) -> Option<Instant> {
+        self.services
+            .values()
+            .filter_map(|entry| entry.retry_at)
+            .min()
+    }
+
+    /// Move every service whose retry is due back into `Registering` and
+    /// return its id in order. The backoff index is kept, so an attempt that is
+    /// refused again backs off further; becoming active resets it.
+    fn due_service_retries(&mut self) -> Vec<ServiceId> {
+        let now = Instant::now();
         let mut ids: Vec<ServiceId> = self
             .services
-            .iter()
-            .filter(|(_, e)| matches!(e.state, ServiceState::Registering))
-            .map(|(id, _)| *id)
+            .iter_mut()
+            .filter(|(_, entry)| entry.retry_at.is_some_and(|at| at <= now))
+            .map(|(id, entry)| {
+                entry.retry_at = None;
+                entry.last_error = None;
+                entry.state = ServiceState::Registering;
+                *id
+            })
             .collect();
         ids.sort_unstable();
         ids
     }
+
+    /// Stop every tunnel pool this session holds: see [`Tunnels::shutdown`].
+    /// The pools are keyed by endpoint and transport, and a reconnect rebuilds
+    /// them for its own nonce.
+    #[cfg(feature = "multiplex")]
+    fn shutdown_pools(&mut self) {
+        for (key, tunnel) in self.pools.drain() {
+            debug!(pool = %key, "shutting down the session's tunnel pool");
+            tunnel.shutdown();
+        }
+    }
+
+    /// A build without `multiplex` holds no pool.
+    #[cfg(not(feature = "multiplex"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the multiplex build's same method drains the session's pools; one call site keeps one shape"
+    )]
+    fn shutdown_pools(&mut self) {}
 
     /// The session handshake: the hello that names the session, the server's
     /// v4 answer, and the ack that declares the server's heartbeat cadence.
@@ -6006,24 +6279,7 @@ impl ClientSession {
         let services = self
             .services
             .values()
-            .map(|entry| {
-                let service = &entry.slot.service;
-                crate::status::ServiceSnapshot {
-                    name: service.name.clone(),
-                    kind: crate::status::kind_name(service.service_type),
-                    profile: service.profile().name.clone(),
-                    session: self.remote_addr.clone(),
-                    data_transport: entry.slot.transport.kind(),
-                    remote_addr: service.remote_bind_addr.clone(),
-                    local_addr: service.local_addr.clone(),
-                    state: match entry.state {
-                        ServiceState::Registering => "registering",
-                        ServiceState::Active(_) => "active",
-                        ServiceState::Rejected => "rejected",
-                    },
-                    error: entry.last_error.clone(),
-                }
-            })
+            .map(|entry| service_status_snapshot(entry, &self.remote_addr))
             .collect();
 
         #[cfg(mh_l3_client)]
@@ -6125,6 +6381,8 @@ impl ClientSession {
                             slot,
                             state: ServiceState::Registering,
                             last_error: None,
+                            retry_at: None,
+                            retry_attempts: 0,
                         },
                     );
                 }
@@ -6174,20 +6432,48 @@ impl ClientSession {
         match self.await_verdict(rd).await? {
             Ack::Ok => {}
             Ack::RegisterRejected(reason) => {
-                // Per-service and terminal: the session and the siblings are
-                // untouched, and a retry would only spam the server.
+                // Per-service: the session and the siblings are untouched (D2).
                 // The reason is the server's own sentence and names what it
                 // refused for (`allow_ports`, the missing `[server.transparent]`
-                // switch, a claimed address, ...), so the advice stays generic:
-                // this end cannot know which policy answered.
-                error!(
-                    "Server rejected service {name}: {reason}. Giving up on that service; fix \
-                     what the reason names — in the client config or in the server's policy — \
-                     then reload."
-                );
-                if let Some(entry) = self.services.get_mut(&id) {
-                    entry.state = ServiceState::Rejected;
-                    entry.last_error = Some(reason.clone());
+                // switch, a port conflict, ...), so this end classifies it: a
+                // condition that can clear is retried with backoff, a policy
+                // refusal is terminal until a reconnect or a reload replays it.
+                let retryable = rejection_is_retryable(&reason);
+                let Some(entry) = self.services.get_mut(&id) else {
+                    debug!(
+                        service = %name,
+                        "the server rejected service {name} after this end dropped it: {reason}"
+                    );
+                    return Ok(());
+                };
+                entry.last_error = Some(reason.clone());
+                entry.state = ServiceState::Rejected;
+                if !retryable {
+                    entry.retry_at = None;
+                    error!(
+                        "Server rejected service {name}: {reason}. This is a policy refusal: \
+                         giving up on that service until a reconnect or a config reload; fix \
+                         what the reason names — in the client config or in the server's \
+                         policy — then reload."
+                    );
+                    return Ok(());
+                }
+                entry.retry_attempts = entry.retry_attempts.saturating_add(1);
+                let attempts = entry.retry_attempts;
+                let delay = service_retry_backoff(attempts);
+                entry.retry_at = Some(Instant::now() + delay);
+                if attempts == 1 {
+                    warn!(
+                        "Server rejected service {name}: {reason}. The condition can clear on \
+                         the server; retrying in {delay:?} (backoff caps at {}s).",
+                        SERVICE_RETRY_MAX.as_secs()
+                    );
+                } else {
+                    debug!(
+                        service = %name,
+                        attempts,
+                        "Server rejected service {name} again: {reason}. Retrying in {delay:?}."
+                    );
                 }
                 return Ok(());
             }
@@ -6625,7 +6911,8 @@ impl ClientSession {
                 carrier: Arc::clone(&choice),
                 socket_opts: SocketOpts::for_service(),
                 service: slot.service.clone(),
-                udp: build_udp_hub(&slot.service, pins),
+                health: Arc::clone(&slot.health),
+                udp: build_udp_hub(&slot.service, pins, Arc::clone(&slot.health)),
                 #[cfg(all(feature = "multiplex", feature = "mhd", feature = "noise"))]
                 noise: slot.data.noise.clone(),
                 #[cfg(feature = "multiplex")]
@@ -6656,6 +6943,8 @@ impl ClientSession {
                 slot,
                 state: ServiceState::Active(Box::new(active)),
                 last_error: None,
+                retry_at: None,
+                retry_attempts: 0,
             },
         );
         Ok(())
@@ -6881,15 +7170,17 @@ impl ClientSession {
             debug!("The server dropped unknown service {id}");
             return Ok(());
         };
-        if matches!(entry.state, ServiceState::Rejected) {
-            return Ok(());
-        }
-        // Drop the old data plane with the old registration: its tunnels are
-        // pinned to a listener that no longer exists, and re-registering
-        // rebuilds both.
+        // A dropped registration is replayed whatever this end last saw: an
+        // active service lost its listener, and a refused one gets the new
+        // answer of the server that is still holding the session — a policy or
+        // a port conflict can be gone by now. Drop the old data plane with the
+        // old registration: its tunnels are pinned to a listener that no longer
+        // exists, and re-registering rebuilds both.
         debug!(service = %entry.slot.service.name, "Service dropped by the server, re-registering");
         entry.state = ServiceState::Registering;
         entry.last_error = None;
+        entry.retry_at = None;
+        entry.retry_attempts = 0;
         self.register(id, nonce, rd, wr).await?;
         self.note_rebuilt(id);
         Ok(())
@@ -6933,6 +7224,14 @@ impl ClientSession {
             write_session_cmd(wr, &SessionCmd::Deregister(id)).await?;
         }
         Ok(())
+    }
+}
+
+/// A session that is dropped has ended: nothing may keep its pools repairing
+/// with a session nonce the server has forgotten.
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.shutdown_pools();
     }
 }
 
@@ -7130,6 +7429,52 @@ mod tests {
         assert_eq!(order, vec!["api", "dns", "ssh", "web"]);
     }
 
+    /// Only a refusal whose condition can clear on its own is retried. The
+    /// wire carries the server's sentence, not a class, so these are the exact
+    /// shapes the server emits for a port conflict, a racing mhd listener and
+    /// a held transparent claim — and the policy sentences that must stay
+    /// terminal so the operator's error is not buried under retries.
+    #[test]
+    fn a_refusal_is_retried_only_when_its_condition_can_clear() {
+        for transient in [
+            "Port 8080 is already in use",
+            "Address 10.0.0.1:80 is already claimed by another transparent service on this \
+             server",
+            "Failed to bind the mhd data listener at 0.0.0.0:2333: Address already in use (os \
+             error 98)",
+        ] {
+            assert!(
+                rejection_is_retryable(transient),
+                "a condition that can clear must be retried: {transient:?}"
+            );
+        }
+        for policy in [
+            "Port 80 rejected: not covered by the server's `allow_ports` whitelist",
+            "Port 80 rejected: dynamic registration is disabled on this server (`allow_ports` \
+             is not configured)",
+            "This server does not serve transparent (L3) services: `[server.transparent]` is \
+             not configured",
+            "Service web declared transparent capabilities but is not a transparent service",
+            "Failed to prepare the TUN device: no such device",
+        ] {
+            assert!(
+                !rejection_is_retryable(policy),
+                "a policy refusal is terminal, not retried: {policy:?}"
+            );
+        }
+    }
+
+    /// A transient refusal's wait doubles to a cap, so a port another process
+    /// keeps holds retries to one per half minute instead of a dial storm.
+    #[test]
+    fn a_transient_refusal_backs_off_and_caps() {
+        let secs: Vec<u64> = (1..=8)
+            .map(|n| service_retry_backoff(n).as_secs())
+            .collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(service_retry_backoff(99).as_secs(), 30);
+    }
+
     /// A transparent task reports the old data plane's death after a local
     /// rebuild has already registered its replacement. That report is stale;
     /// one for a data plane that failed later is not.
@@ -7285,7 +7630,12 @@ mod tests {
         // without them. `Default` is the one spelling that fits both builds
         // (and the one the `unit_arg` lint accepts).
         let pins: Arc<Pins> = Arc::default();
-        let hub = build_udp_hub(&service, pins).expect("a UDP service must build a hub");
+        let hub = build_udp_hub(
+            &service,
+            pins,
+            Arc::new(crate::status::ServiceHealth::new()),
+        )
+        .expect("a UDP service must build a hub");
 
         // The queue `run_data_channel_for_udp` creates for one channel's
         // writer, with nobody draining it: a writer parked on a closed window.
