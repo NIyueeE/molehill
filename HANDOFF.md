@@ -442,9 +442,16 @@ the next step for whoever takes it on.
   the age deadline plus the 1 ms timer tick on a 1 ms-clamped loopback RTT,
   unchanged by the gate fix and the cell a delivery-time detector would have to
   beat. New test `a_small_packet_flow_is_not_a_flood` pins both sides (a clean
-  small-packet sample does not pace; a payload flood still does). `transport`
-  is not part of the sweep, so the release record will not carry these numbers;
-  the benchmarks page's carrier-cost section is where they belong if published.
+  small-packet sample does not pace; a payload flood still does).
+  **Under loss the carrier's own tail beats the kernel's**: `transport` on
+  `loss1` (10 ms delay, 1 % loss, 64-byte request/response) reads first-byte
+  p99 **42.10-42.37 ms** (reuse and fresh; p50 20.13 ms; stream errors 0;
+  fresh open p99 12-17 µs) against raw TCP's **245.9-247.6 ms** — a lone lost
+  segment waits the TCP RTO there — and a fresh raw TCP connect under that
+  loss reads open p99 1.048-1.053 s (the cell hit its 120 s budget after 1 695
+  of the 4 000 requests, none failed; mhd completed all 4 000). `transport` is not part
+  of the sweep, so the release record will not carry these numbers; the
+  benchmarks page's carrier-cost section is where they belong if published.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

@@ -131,7 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fifth of requests paid 1.1 ms. The gate compares posted payload with
   delivered payload now. On the `transport` cell — the carrier against a raw
   TCP socket on the same path — the first-byte p99 went from 1.15-2.25 ms to
-  71-86 µs (p50 56 µs; the raw TCP control's p99 is 21-37 µs).
+  71-86 µs (p50 56 µs; the raw TCP control's p99 is 21-37 µs). On a lossy path
+  (10 ms delay, 1 % loss) a lone lost request is re-sent after about one round
+  trip: first-byte p99 42.1-42.4 ms against raw TCP's 246-248 ms, which waits
+  its retransmission timeout for the same loss (a fresh TCP connect there reads
+  1.05 s).
 
 - **`mhd` data endpoints on IPv6 use the datagram carrier.** The lane socket is
   bound to the peer's address family, so the default carrier establishes on
