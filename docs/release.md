@@ -117,8 +117,17 @@ only third-party runtime dependency is the optional `plot` extra.
    release that keeps the dialect must see both directions **forward** (old
    server with new client, new server with old client), with an unknown dialect
    refused locally on both servers.
-2. `just bench peers fetch` — fetch/refresh the peer binaries (cached per
-   release; `--peer-dir` overrides `~/tmp/bench-peers`).
+2. `just bench peers check`, then `just bench peers fetch` — refresh the peer
+   binaries to their **latest stable GitHub release** (never a source build;
+   cached per release; `--peer-dir` overrides `~/tmp/bench-peers`). `check`
+   compares each installed peer with its repository's latest release without
+   downloading and exits non-zero when one is missing or older, so a sweep
+   cannot start from a stale cache; `fetch` downloads the newest release and
+   prints the resolved versions. The versions used travel in the results meta
+   (`method.peer_versions`), and the gate's comparability check includes that
+   record: a peer that moved since the previous release makes the two records
+   non-comparable, so the gate runs without `--baseline` and the new record
+   becomes the next baseline (record that in CHANGELOG.md and HANDOFF.md).
 3. `just bench --profile sweep --binary target/release/molehill \
    --out benches/records/results-bench-vX.Y.Z.json`
    — run the sweep. **The profile's arm list is the requirement**: a run whose
@@ -183,10 +192,11 @@ only third-party runtime dependency is the optional `plot` extra.
 
    **A method-changing release is a re-baseline release.** When the change
    touches the method's code (`bench/src/bench/`'s engine modules, the
-   adapters or the probes), the published record is not comparable with the
-   previous tag by construction: run this gate **without `--baseline`**, then
-   record in `CHANGELOG.md` and `HANDOFF.md` that the new record is the next
-   baseline. The gate's absolute half (coverage, endpoint invariant, SLO,
+   adapters or the probes), or a peer moves to a newer release (the resolved
+   versions are part of the method record), the published record is not
+   comparable with the previous tag by construction: run this gate **without
+   `--baseline`**, then record in `CHANGELOG.md` and `HANDOFF.md` that the new
+   record is the next baseline. The gate's absolute half (coverage, endpoint invariant, SLO,
    drift, wedge, ramp) still applies; only the regression half has nothing to
    compare against, and the release notes say so instead of implying a
    comparison that the fingerprints would refuse.

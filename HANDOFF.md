@@ -54,7 +54,7 @@
 | version / dialect | `1.2.0` in `Cargo.toml` (**prepared, not released**; `b2ab8c7`); wire **6.1** — v1.2.0 changes no wire, so v1.1.0 and v1.2.0 are compatible; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone, and a v6.0 peer is refused in both directions |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. **v1.2.0's sweep is pending** (not yet measured); peers fetched 2026-12-31 resolved frp 0.73.0 where v1.1.0's record used 0.72.1, so the gate's comparability rule decides whether v1.1.0 can serve as a baseline pair. The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
+| release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. **v1.2.0's sweep is pending** (not yet measured); peers fetched 2026-12-31 resolved frp 0.73.0 where v1.1.0's record used 0.72.1, and the new `just bench peers check` tooling lives in the hashed `targets/peers/fetch.py`, so the v1.2.0 record is expected to be a re-baseline (gate without `--baseline`). The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
 | release notes | **`[Unreleased]` carries the v1.2.0 work; no dated `[1.2.0]` section exists yet.** The release commit moves it to `## [1.2.0] - <tag day>` and leaves `[Unreleased]` empty; `[1.1.0] - 2026-12-29` remains the latest dated section, and `githooks/changelog-notes 1.1.0` still extracts its notes |
 | release | **v1.1.0 published 2026-12-29** (release run 52544577245 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.1.0` and `:latest` at the same index digest, crates.io `molehill-rathole` 1.1.0). **v1.0.0 published 2026-12-14** (run 49337798462, same three channels). **v1.2.0 not released** — prepared; the sweep and the human's tag push are pending |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
@@ -479,8 +479,13 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 - **Peer binaries live in `~/tmp/bench-peers`.** `just bench peers fetch`
   resolves each tool's *latest* GitHub release and records what it loaded in
   `meta.method.peer_versions`, so the version line in a result is evidence rather
-  than configuration. On 2026-12-29 that is frp 0.72.1, rathole 0.5.0 and nps
-  0.26.10; rathole's releases follow the project's move to `rathole-org/rathole`.
+  than configuration. `just bench peers check` makes the same comparison without
+  downloading and exits non-zero when an installed peer is not its repository's
+  latest release — run it (then `fetch` if needed) before a sweep; the resolved
+  versions are part of the method record, so a peer that moved is a re-baseline.
+  On 2026-12-31 that is frp 0.73.0, rathole 0.5.0 and nps 0.26.10 (v1.1.0's record
+  used frp 0.72.1); rathole's releases follow the project's move to
+  `rathole-org/rathole`.
 
 **Current gate evidence (v1.2.0 tree, then the v1.1 tree's release evidence)**
 

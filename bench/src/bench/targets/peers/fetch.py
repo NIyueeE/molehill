@@ -3,7 +3,8 @@
 A peer is cached together with a marker naming the release that was resolved;
 the marker is the only name a tool that prints no version can be recorded by,
 and `describe_version`'s fallback. A tool already at the newest release is left
-alone, so a run normally needs no network.
+alone, so a run normally needs no network. `check` makes the same comparison
+without downloading: the pre-sweep step that refuses a stale cache.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ def _cached(tool: str, version: str, peer_dir: Path) -> bool:
 
 def _fetch_frp(peer_dir: Path, arch: str) -> str:
     """frp's tarball: a versioned directory plus a stable `frp` symlink."""
-    repo = "fatedier/frp"
+    repo = _REPOS["frp"]
     version, assets = _latest_release(repo)
     if _cached("frp", version, peer_dir):
         print(f"frp: cached {version}")
@@ -110,7 +111,7 @@ def _fetch_frp(peer_dir: Path, arch: str) -> str:
 
 def _fetch_rathole(peer_dir: Path, arch: str) -> str:
     """rathole's zip: one binary at the archive root, moved into place."""
-    repo = "rathole-org/rathole"
+    repo = _REPOS["rathole"]
     version, assets = _latest_release(repo)
     if _cached("rathole", version, peer_dir):
         print(f"rathole: cached {version}")
@@ -149,7 +150,7 @@ def _fetch_nps(peer_dir: Path, arch: str) -> str:
     to the executable, and the server needs the shipped `conf/` files it reads
     its registries from.
     """
-    version, assets = _latest_release("ehang-io/nps")
+    version, assets = _latest_release(_REPOS["nps"])
     if _cached("nps", version, peer_dir):
         print(f"nps: cached {version}")
         return version
@@ -183,6 +184,60 @@ def _fetch_nps(peer_dir: Path, arch: str) -> str:
 #: until a smoke run caught it).
 _FETCHERS = {"frp": _fetch_frp, "rathole": _fetch_rathole, "nps": _fetch_nps}
 
+#: Tool -> the GitHub repository its releases come from. One table so `check`
+#: resolves the same repository `fetch` downloads from.
+_REPOS = {
+    "frp": "fatedier/frp",
+    "rathole": "rathole-org/rathole",
+    "nps": "ehang-io/nps",
+}
+
+
+def _installed(tool: str, peer_dir: Path) -> str | None:
+    """The release a tool was installed from, or `None` when it is missing."""
+    roles = PEERS[tool].binaries(None, peer_dir).roles
+    if not all(path.exists() for path in roles.values()):
+        return None
+    try:
+        return (peer_dir / f".{tool}-release-version").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def check(peer_dir: Path, tools: list[str] | None = None) -> list[str]:
+    """Report each installed peer against its repository's latest release.
+
+    Nothing is downloaded: the newest release's tag is compared with the
+    version the installed marker names, so the pre-sweep step can refuse a
+    stale cache without changing it. Prints one line per tool and a verdict;
+    returns the tools that are not at the latest release (empty when every one
+    is current).
+    """
+    wanted = list(tools) if tools else list(PEERS)
+    unknown = sorted(set(wanted) - set(PEERS))
+    if unknown:
+        raise SystemExit(f"unknown peer tool(s): {unknown}; known: {sorted(PEERS)}")
+    stale: list[str] = []
+    for tool in wanted:
+        latest, _assets = _latest_release(_REPOS[tool])
+        have = _installed(tool, peer_dir)
+        if have == latest:
+            print(f"{tool}: {have} (latest)")
+            continue
+        stale.append(tool)
+        if have is None:
+            print(f"{tool}: not installed (latest is {latest})")
+        else:
+            print(f"{tool}: {have} -> {latest} (outdated)")
+    if stale:
+        print(
+            f"peers: {len(stale)} of {len(wanted)} not at their latest release; "
+            "run `just bench peers fetch`"
+        )
+    else:
+        print("peers: all at their latest release")
+    return stale
+
 
 def fetch(peer_dir: Path, tools: list[str] | None = None) -> list[str]:
     """Install the newest GitHub release of each requested tool in `peer_dir`.
@@ -206,19 +261,30 @@ def fetch(peer_dir: Path, tools: list[str] | None = None) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`bench peers fetch [--peer-dir DIR] [tool ...]`."""
+    """`bench peers fetch|check [--peer-dir DIR] [tool ...]`."""
     parser = argparse.ArgumentParser(
         prog="bench peers",
-        description="the reference-tool peers: install their newest releases",
+        description="the reference-tool peers: install or check their newest releases",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     fetch_cmd = sub.add_parser("fetch", help="download the newest release binaries")
-    fetch_cmd.add_argument(
-        "tools", nargs="*", help=f"any of {', '.join(PEERS)} (default: all)"
+    check_cmd = sub.add_parser(
+        "check", help="report whether each installed peer is its newest release"
     )
-    fetch_cmd.add_argument(
-        "--peer-dir", type=Path, default=DEFAULT_PEER_DIR, help="where to install"
-    )
+    for command in (fetch_cmd, check_cmd):
+        command.add_argument(
+            "tools", nargs="*", help=f"any of {', '.join(PEERS)} (default: all)"
+        )
+        command.add_argument(
+            "--peer-dir", type=Path, default=DEFAULT_PEER_DIR, help="where to install"
+        )
     args = parser.parse_args(argv)
+    if args.command == "check":
+        try:
+            stale = check(args.peer_dir, args.tools or None)
+        except (OSError, ValueError) as e:
+            print(f"peers: cannot resolve the latest releases ({e})")
+            return 2
+        return 1 if stale else 0
     fetch(args.peer_dir, args.tools or None)
     return 0

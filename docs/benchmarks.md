@@ -920,7 +920,8 @@ sudo -n just bench
 sudo -n just bench --profile dev --aa
 
 # the release sweep: six arms (the tool-free control first), two-leg schedule, ramp, half-close
-just bench peers fetch
+just bench peers check   # is every installed peer its repository's latest release?
+just bench peers fetch   # install/refresh the latest release binaries
 sudo -n just bench --profile sweep --out benches/records/results-bench-vX.Y.Z.json
 
 # one condition, the whole workload (a shape question in minutes)
@@ -936,9 +937,11 @@ sudo -n just bench --arm id=l3-deep,txqueuelen=20000
 
 `just bench doctor` states what this host can and cannot measure before a run
 has to find out (root, `/dev/net/tun`, iperf3, the peer binaries). The peer
-binaries come from `just bench peers fetch`: the latest GitHub release assets,
-never built from source, with the resolved versions recorded in the results
-meta.
+binaries come from `just bench peers fetch`: the latest stable GitHub release
+assets, never built from source, with the resolved versions recorded in the
+results meta (`method.peer_versions`). `just bench peers check` compares the
+installed peers with their repositories' latest releases without downloading
+and exits non-zero when one is stale or missing — the step before a sweep.
 
 ## Reading a result
 
@@ -2033,7 +2036,8 @@ On a Linux host with `iperf3`, `tc` and root (see `just bench-deps`):
 
 ```bash
 just bench doctor                      # is this host ready?
-just bench peers fetch                 # the reference tools' release binaries
+just bench peers check                 # are the installed peers their latest release?
+just bench peers fetch                 # install/refresh the reference tools' release binaries
 sudo -n just bench --profile dev --aa  # a change, measured
 just bench plot ~/tmp/bench-*.json     # its charts and tables
 ```

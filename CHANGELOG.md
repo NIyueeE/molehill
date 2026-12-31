@@ -49,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints `lanes=<n>` for a claim instead of the forwarding profile's
   `tunnels=4`.
 
+- **`just bench peers check` reports whether each installed peer is its
+  repository's latest release.** It compares the cached peers with GitHub's
+  latest release without downloading and exits non-zero when one is stale or
+  missing; `just bench peers fetch` installs the newest release. A release
+  sweep starts with `check` then `fetch`, and because the resolved versions are
+  part of the method record (`method.peer_versions`), a peer that moved since
+  the previous record is a re-baseline: the gate runs without `--baseline`.
+
 ### Changed
 
 - **The carrier-mix policy no longer cycles the pool under mixed HTTP/HTTPS

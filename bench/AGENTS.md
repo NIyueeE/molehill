@@ -17,6 +17,12 @@ The rules that bite:
   gate re-checks that invariant on every throughput sample.
 - **A record needs provenance**: a committed revision and a freshly built
   binary, with the run's method fingerprint written before its first sample.
+- **A sweep starts from refreshed peers**: `just bench peers check` (non-zero
+  when an installed peer is not its repository's latest release) and then
+  `just bench peers fetch` before a release sweep. The resolved versions are
+  part of the method record (`method.peer_versions`), so a peer that moved
+  since the previous record makes the two records non-comparable — a
+  re-baseline, recorded in CHANGELOG.md and HANDOFF.md.
 - **A peer is an adapter plus a `PEERS` row** in `src/bench/targets/`, never
   a runner branch.
 - **The engine hash** covers everything the engine runs; `runner.py` declares
@@ -26,6 +32,7 @@ The rules that bite:
 - The python gates (`just py-lint`, `just py-typecheck`; config in
   `pyproject.toml`) run in the commit chain, and they cover `tools/` too.
 
-Commands: `just bench list`, `just bench doctor`, `just bench peers fetch`,
+Commands: `just bench list`, `just bench doctor`, `just bench peers check`,
+`just bench peers fetch`,
 `just bench run --profile sweep --out ~/tmp/<name>.json`, `just bench gate FILE`,
 `just bench plot FILE`, `just bench-selfcheck`.

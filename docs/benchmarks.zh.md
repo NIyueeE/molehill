@@ -726,7 +726,8 @@ sudo -n just bench
 sudo -n just bench --profile dev --aa
 
 # the release sweep: six arms (the tool-free control first), two-leg schedule, ramp, half-close
-just bench peers fetch
+just bench peers check   # is every installed peer its repository's latest release?
+just bench peers fetch   # install/refresh the latest release binaries
 sudo -n just bench --profile sweep --out benches/records/results-bench-vX.Y.Z.json
 
 # one condition, the whole workload (a shape question in minutes)
@@ -742,8 +743,10 @@ sudo -n just bench --arm id=l3-deep,txqueuelen=20000
 
 `just bench doctor` 会在一轮运行不得不自己去发现之前,就把这台主机能测什么、不
 能测什么说清楚(root、`/dev/net/tun`、iperf3、各对端二进制)。对端二进制来自
-`just bench peers fetch`:取自 GitHub 最新 release 产物,绝不从源码构建,解析出的版
-本记录在结果 meta 里。
+`just bench peers fetch`:取自 GitHub 最新稳定 release 产物,绝不从源码构建,解析出
+的版本记录在结果 meta(`method.peer_versions`)里。`just bench peers check` 不下载
+任何东西,只把已装对端和各仓库的最新 release 比较,有缺失或过期时以非零退出——这
+就是 sweep 之前的那一步。
 
 ## 怎么读一次结果
 
@@ -1516,7 +1519,8 @@ UDP 服务的数据报上限是**服务**的属性,不是阶段日程的属性,�
 
 ```bash
 just bench doctor                      # is this host ready?
-just bench peers fetch                 # the reference tools' release binaries
+just bench peers check                 # are the installed peers their latest release?
+just bench peers fetch                 # install/refresh the reference tools' release binaries
 sudo -n just bench --profile dev --aa  # a change, measured
 just bench plot ~/tmp/bench-*.json     # its charts and tables
 ```
