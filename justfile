@@ -147,6 +147,24 @@ test-fast:
 primitives:
     cargo test --release --test primitives_test -- --ignored --nocapture
 
+# The ignored mhd loopback cost diagnostic: a direction alarm in seconds, no root.
+[group('test')]
+mhd-cost:
+    cargo test --lib transport::mhd::pump::lane_tests::a_bulk_stream_costs_what_the_bench_measures -- --ignored --nocapture
+
+# The ignored netns test: the mhd path-MTU clamp on a 1 280-byte v6 loopback.
+[group('test')]
+test-netns:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unshare -n bash -c '
+        set -euo pipefail
+        ip link set lo up
+        ip link set lo mtu 1280
+        ip -6 addr replace ::1/128 dev lo
+        cargo test --lib transport::mhd::pump::tests::ipv6_path_mtu_clamps_on_a_shrunk_loopback -- --ignored --nocapture
+    '
+
 # Check every feature combination — the CI `features` job; needs cargo-hack.
 [group('test')]
 powerset:

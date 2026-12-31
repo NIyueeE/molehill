@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints `lanes=<n>` for a claim instead of the forwarding profile's
   `tunnels=4`.
 
+- **`just mhd-cost` and `just test-netns` run the two ignored mhd diagnostics.**
+  `mhd-cost` prices a bulk stream on loopback (Gbit/s and cpu-s/Gbit) as a
+  seconds-long direction alarm for the engine's per-byte cost; `test-netns`
+  runs the path-MTU clamp test in a fresh network namespace with a 1 280-byte
+  v6 loopback, so the host's own `lo` is never reshaped.
+
 - **`just bench peers check` reports whether each installed peer is its
   repository's latest release.** It compares the cached peers with GitHub's
   latest release without downloading and exits non-zero when one is stale or

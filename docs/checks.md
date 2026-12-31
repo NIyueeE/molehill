@@ -212,7 +212,10 @@ then the transparent test targets),
 own checks, also in the pre-commit gate), `just bench-deps` (iperf3 + iproute2
 on the benchmark host), `just primitives` (the data path's primitive cost
 table: copy, allocation, the record layer's AEAD — a table, not an assertion),
-`just container` (scratch image), and `just interop`
+`just mhd-cost` (the ignored mhd loopback cost diagnostic: Gbit/s and
+cpu-s/Gbit, a direction alarm in seconds), `just test-netns` (the ignored
+network-namespace tests: the mhd path-MTU clamp on a 1 280-byte v6 loopback,
+in a fresh netns), `just container` (scratch image), and `just interop`
 (the interop matrix, below). The performance model's own commands are
 `just bench <verb>`, in the section below.
 

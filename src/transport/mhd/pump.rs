@@ -3274,10 +3274,10 @@ mod lane_tests {
     /// shaping, so it says how much the engine costs per byte and nothing about
     /// a real path. What it is for is the direction — a change that doubles the
     /// per-byte cost shows up here in seconds, and the bench that would prove a
-    /// regression takes minutes and root.
+    /// regression takes minutes and root. Run it with `just mhd-cost`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "a diagnostic, not a gate: run it with --ignored"]
+    #[ignore = "a diagnostic, not a gate: run it with `just mhd-cost`"]
     async fn a_bulk_stream_costs_what_the_bench_measures() {
         /// This process's user and system CPU time, in seconds.
         ///
@@ -3655,8 +3655,9 @@ mod tests {
     /// ```
     ///
     /// The `unshare -n` is deliberate: the host's own `lo` must never be reshaped.
+    /// `just test-netns` runs this exact sequence in a fresh network namespace.
     #[cfg(target_os = "linux")]
-    #[ignore = "needs a small-MTU v6 loopback: run it via sudo unshare -n (see the doc comment)"]
+    #[ignore = "needs a small-MTU v6 loopback: run it with `just test-netns`"]
     #[tokio::test]
     #[expect(
         clippy::expect_used,

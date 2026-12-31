@@ -603,8 +603,9 @@ is the ceiling. The `EMSGSIZE` shrink, like the probe, exists on Linux alone. A 
 build (60 bytes) is ignored rather than obeyed, and the per-lane window line
 prints the session's current `datagram`. The `#[ignore]`d netns test
 `ipv6_path_mtu_clamps_on_a_shrunk_loopback` asserts that both ends of a live pair
-on a 1 280-byte loopback land on 1 232 bytes; it needs `unshare -n` and fails
-loudly where the loopback was not shrunk.
+on a 1 280-byte loopback land on 1 232 bytes; `just test-netns` runs it in a
+fresh network namespace (it needs `unshare -n`) and it fails loudly where the
+loopback was not shrunk.
 
 ### What a mhd lane does with its own rate
 
