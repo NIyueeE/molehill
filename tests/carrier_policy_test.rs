@@ -81,8 +81,16 @@ async fn echo_once(addr: &str, bytes: usize) -> Result<()> {
         Ok::<_, std::io::Error>(got)
     });
     let (written, read) = tokio::join!(writer, reader);
-    written??;
     let got = read??;
+    // The echo's contract is that every byte came back. A write-side error
+    // *after* the last byte — a broken pipe on `shutdown` once the peer has
+    // closed, seen on a macOS runner — does not change that, so the read side
+    // decides first. A truncated echo still fails: `got < bytes` falls through
+    // to the writer's error and then to the byte-count assertion.
+    if got == bytes {
+        return Ok(());
+    }
+    written??;
     ensure!(got == bytes, "the echo returned {got} of {bytes} bytes");
     Ok(())
 }
