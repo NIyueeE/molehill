@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MOLEHILL_TUNNEL_CARRIER_RULE=1` adds the probe and supersedes the guard; a
   forced carrier or a TCP pool stands it down.
 
+- **Release archives carry working README links and a checksum recipe.**
+  `tools/release_readme.py` rewrites the README relative links to the tag's
+  absolute URLs in both the release workflow and the macOS arm64 action, and the
+  release page documents `SHA256SUMS` verification.
+
+- **Container image metadata.** The image carries OCI labels and a `HEALTHCHECK`
+  on `molehill --version`; the deployment page states the no-shell exec limit and
+  that there is no server health endpoint.
+
+- **`--check` shows a transparent claim's lane budget.** The effective view
+  prints `lanes=<n>` for a claim instead of the forwarding profile's
+  `tunnels=4`.
+
 ### Changed
 
 - **The carrier-mix policy no longer cycles the pool under mixed HTTP/HTTPS
@@ -70,6 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A client may declare zero services.** Omitting `[client.services]` or
   writing it empty is valid, so removing the last service is expressible and
   hot-reloadable.
+
+- **README and guide claims match the shipped defaults.** One connection is one
+  stream on one tunnel; mhd lanes carry native streams; only client services
+  hot-reload (`tunnels`, carrier, `data_enable` and L3 config restart the
+  instance); the capacity is `tunnels x 56` streams (224 at 4, 448 at 8); the
+  v1.0->v1.1 migration guide maps the profile-level keys. Deployment guidance
+  drops the non-existent proxy example, corrects the bridge Compose client key
+  to `control_addr`, documents 600 permissions with rootless Podman
+  `--userns=keep-id` and the SIGTERM/SIGINT shutdown contract, and corrects the
+  image size to ~1.7 MiB.
+
+- **Benchmark pages mark their superseded readings in place**, and the
+  2026-11-19 mhd loss cells (0.74 vs 2.10 and 0.11 vs 0.13 Gbit/s) are marked as
+  predating the mhd window-recovery rule and not re-measured since.
 
 ### Fixed
 
@@ -125,6 +152,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A Noise handshake from a client key absent from `[server.clients]` leaves one
   rate-limited server `WARN`** (no key material) instead of only `DEBUG`.
+
+- **Release: `publish-crate` waits for the GitHub Release and GHCR jobs**, so a
+  crate cannot publish for a tag whose archives were not validated.
+
+- **Documentation corrections**: the deleted `src/common/forward.rs` is gone from
+  the file map, the pairing wait reads two 5-second budgets, `--check <config>`
+  examples carry the path, and the auto-detect systemd unit is noted as unable
+  to run a combined config.
 
 ### Security
 

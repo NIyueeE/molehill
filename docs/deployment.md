@@ -194,27 +194,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 ```
 
-### Connect through a proxy
-
-```toml
-# client.toml
-config_version = 2
-
-[client.identities.home]
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
-
-[client.servers.edge]
-control_addr = "127.0.0.1:2333"
-identity = "home"
-
-noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
-
-[client.services.foo1]
-server = "edge"
-local_addr = "127.0.0.1:80"
-remote_bind_addr = "0.0.0.0:5202"
-```
-
 ### iperf3 test services
 
 Forward a local iperf3 server over both TCP and UDP:
@@ -544,7 +523,8 @@ to create the device or assign an address, it needs `ip` on `PATH` and
 Two consequences of the daemon creating the device: a setting that belongs to
 the device at creation time comes from `net.ipv4.conf.default.*`, so set
 `net.ipv4.conf.default.rp_filter=0` and `net.ipv4.conf.all.rp_filter=0` before
-starting (the client refuses a device whose reverse-path filter is on), and
+starting (a new device inherits `default.rp_filter`, which is `2` on most
+distributions, and the client refuses any non-zero value on the device), and
 routes that name the device are applied after it appears — the same ordering
 the macOS and Windows recipes already have. A device the daemon creates gets
 MTU 1400; create it yourself before starting if the path wants another MTU,
@@ -729,6 +709,13 @@ the capability implicitly, and the units below carry the
 `AmbientCapabilities=` line (commented out) for a unit that runs as another
 user.
 
+SIGTERM and SIGINT both shut the process down cleanly: it stops accepting,
+closes control sessions and listeners, and exits 0; in-flight visitor
+connections are not drained — they are cut when the sessions close. The units
+therefore need no `KillSignal=`: systemd's default SIGTERM is handled. (Releases
+before v1.2.0 handled SIGINT only; `KillSignal=SIGINT` was the workaround and is
+no longer needed.)
+
 ```ini
 # molehills@.service - one server instance per config: systemctl enable molehills@app1 --now
 [Unit]
@@ -791,7 +778,10 @@ Both units are templates; two variants cover the rest:
   (`ExecStart=/usr/bin/molehill -s /etc/molehill/molehill.toml`).
 - **Auto-detect mode** — `molehill@.service` omits `-s` / `-c` and lets the
   binary detect the mode from the config content
-  (`ExecStart=/usr/bin/molehill /etc/molehill/%i.toml`).
+  (`ExecStart=/usr/bin/molehill /etc/molehill/%i.toml`). It cannot run a file
+  that carries both `[server]` and `[client]`: the binary refuses to guess
+  between two modes, so use `molehills@.service` / `molehillc@.service` for
+  that file (or write the flag in the unit).
 
 With root (assuming `molehill` in `/usr/bin` and configs under
 `/etc/molehill/app1.toml`):
@@ -821,10 +811,18 @@ Multiple instances: add another config (`app2.toml`) and enable
 ## Container
 
 The official image `ghcr.io/niyueee/molehill:latest` is a single static
-musl binary on `scratch` (~1.2 MiB), runs as non-root UID 1000 and contains
+musl binary on `scratch` (~1.7 MiB), runs as non-root UID 1000 and contains
 **no configuration** — mount your own `server.toml` / `client.toml`
 read-only at `/app/server.toml` (or `/app/client.toml`) and pass its name
 as the command-line argument.
+
+The image carries OCI labels (title, description, source, version, revision and
+licence) and a `HEALTHCHECK` that runs `/app/molehill --version`. That is a
+liveness check of the binary only: molehill has no server health endpoint, and
+the `scratch` image has no shell, so the check cannot test a listener or the
+forwarding path. A client's own health is its status API, on its own listener.
+`docker exec … sh` does not work either; the binary's own flags (`--version`,
+`--check <config>`, `--show-config <config>`) are the inspection surface.
 
 ```bash
 docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
@@ -839,8 +837,14 @@ want reproducible upgrades.
 
 Two consequences of running as UID 1000:
 
-- The mounted config must be readable by UID 1000 — `chmod 644` it (or
-  `chown 1000`), otherwise the container exits with a permission error.
+- The mounted config must be readable by UID 1000. Keep it at `600` on the
+  host — it holds Noise private keys — and make the container's UID its owner:
+  with Docker, `chown 1000:1000 server.toml`; with rootless Podman, run the
+  container with `--userns=keep-id` (`userns_mode: keep-id` in Compose,
+  `UserNS=keep-id` in the Quadlet) so its UID is your host user, and leave the
+  file owned by you at `600`. Rootless Podman's default mapping sends container
+  UID 1000 to a subordinate host UID, so a host `chown 1000` does not grant
+  access there; add `:Z` to the volume on an SELinux host.
 - Under **host** networking the process cannot bind ports below 1024 (the
   host's `ip_unprivileged_port_start`, normally 1024, applies), so every
   `remote_bind_addr` and the control/data listeners need ports ≥ 1024. Under
@@ -884,7 +888,8 @@ the server — `"2333:2333"` for the control channel and the TCP data plane,
 `"2333:2333/udp"` for the mhd data plane (the carrier the data plane tries
 first) and one entry per exposed service (e.g. `"5202:5202"`) —
 and point the client at the compose DNS name with
-`default_addr = "molehill-server:2333"`.
+`control_addr = "molehill-server:2333"` in its `[client.servers.<name>]`
+profile.
 
 Podman Quadlet — a `.container` file turns the image into a systemd
 service (root: copy to `/etc/containers/systemd/`, `daemon-reload`,
@@ -918,10 +923,19 @@ The client variant is the same file with
 `Volume=/etc/molehill/client.toml:/app/client.toml:ro` and
 `Exec=client.toml`.
 
+The image handles SIGTERM (and SIGINT) as the systemd units do: it stops
+accepting, closes sessions and listeners, and exits 0; in-flight visitor
+connections are cut, not drained. Docker's and Podman's default stop signal is
+SIGTERM, so no `stop_signal` / `StopSignal=` override is needed (releases before
+v1.2.0 handled SIGINT only, where `stop_signal: SIGINT` was the workaround).
+
 ## Runtime threads
 
 A molehill process runs its I/O on a Tokio runtime sized to `min(8, available
 cores)` worker threads; `TOKIO_WORKER_THREADS` overrides that count.
+
+The default stays at **eight even on a host with more cores**; raising it is a
+setting to measure on your own path, not a default to assume (see below).
 
 The trade is between latency and CPU, and the default takes latency. Fewer
 threads can reduce CPU usage: an idle worker still looks for work, so extra
@@ -942,14 +956,15 @@ are the limit.
 
 - The **server** must be reachable from the Internet: `server.control.bind_addr`, `server.data.bind_addr` (when set) and every registered `remote_bind_addr` need inbound access (open the ports in the firewall or port-forward them on the public server). Add the matching **UDP** port as well: the data plane tries mhd, so the mhd listener binds `server.data.bind_addr` — the control port by default — and TCP plus UDP coexist on that port number.
 - The **client** only needs outbound access to `server.control.bind_addr` (and the data endpoint when it differs; TCP, plus UDP for the mhd data plane); no inbound port is required behind the NAT.
+- There is no dialing proxy: the client connects to `control_addr` directly, and a config that writes a proxy key is refused at startup (see [Configuration](./configuration.md#transports)).
 - Running in a container: the image runs as UID 1000 and cannot bind ports below 1024 — see [Container](#container) for the port and config-permission consequences.
 - `[client.servers.<name>].control_addr` must use the same port as `server.control.bind_addr` unless the server moved its control listener.
 
 ## Security
 
 - The Noise key pair is the client identity: a client can connect only if its static public key is a `[server.clients.<name>].public_key` on the server. There is no shared control token to set or rotate; to revoke a client, remove its entry and give the host a new key pair.
-- `allow_ports` is your authorization boundary: only list what clients genuinely need. Without it, the server exposes nothing regardless of what clients request.
-- Status API bearer tokens (`[client.status].token`, `[transparent.status].token`) are tokens; keep them long and random (`molehill --gen-token`). They are masked (`MASKED`) in logs.
-- The config file contains private keys and status tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`). Keys and tokens are masked (`MASKED`) in logs.
+- `allow_ports` is your authorization boundary: only list what clients genuinely need. Without it, the server exposes nothing regardless of what clients request; `molehill --check`/`--show-config` warn when the list is empty.
+- Status API bearer tokens (`[client.status].token`, `[transparent.status].token`) are tokens; keep them long and random (`molehill --gen-token` makes a 64-character one). Load refuses a token shorter than 8 characters or containing whitespace, and `molehill --check`/`--show-config` warn below 32 characters. They are masked (`MASKED`) in logs.
+- The config file contains private keys and status tokens in plain text, so restrict its permissions (e.g. `chmod 600 config.toml`); `molehill --check`/`--show-config` warn when the file is readable by group or other. Keys and tokens are masked (`MASKED`) in logs.
 - Use `data_enable = true` when traffic traverses untrusted networks; `false` leaves data channels plain. The control channel is always Noise.
 - Noise private keys are secrets too.

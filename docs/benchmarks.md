@@ -1211,7 +1211,7 @@ to two).
 | `mode` | `"direct"` | raw single-stream throughput; one physical tunnel per stream (FD / port / NAT cost scales with stream count) |
 | `tunnels` | `1` | one tunnel for everything: no aggregation and one retransmit domain shared by every stream (loopback 8-stream aggregate 9.2 vs 19.5 Gbit/s at four tunnels; loss5 head-of-line max 2.5 s vs 1.6 s; and on the pinned pool's own cells 8 flows read 3.34 Gbit/s on `loss1` against 5.92 at two) |
 | `tunnels` | `4` (default) | aggregates beyond one flow (loss1 8-str 12.3 vs 4.5 Gbit/s) and isolates head-of-line blocking (rtt10 max gap 80.6 vs 100.1 ms at one tunnel); yamux ceiling `count × 64` concurrent connections, `count × 56` after placement's own ceiling |
-| `tunnels` | `8+` | ~512 concurrent connections (8 tunnels × 64 yamux streams); 8 physical tunnels per service (NAT mappings ×8), and on a clean jumbo path 22.81 Gbit/s against 12.85 at one |
+| `tunnels` | `8+` | ~448 concurrent connections (8 tunnels × 56 placed streams; the engine cap is 64 per tunnel); 8 physical tunnels per profile (NAT mappings ×8), and on a clean jumbo path 22.81 Gbit/s against 12.85 at one |
 | `carrier` (forced) | `mhd` (default) | the carrier the product chooses for itself on a path that carries UDP, and the one the `cost` metric is quoted for: `cpu_s_per_gbit` 0.65 against TCP's 0.48 on the same cell. `MOLEHILL_DATA_CARRIER=mhd` pins it, which also makes the pool's carrier rule inert |
 | `carrier` (forced) | `tcp` | the fallback when UDP is blocked or throttled: `MOLEHILL_DATA_CARRIER=tcp` pins it for an arm that needs the fallback's own numbers rather than the path that produces it |
 | transport | `"plain"` | 10.0 / 19.5 Gbit/s (1 / 8 streams) on loopback |
@@ -1220,6 +1220,9 @@ to two).
 | striping | a group of four channels (the measured arm set `stripe_count = 4`; the key is gone — a group starts at one, and its width is not decided by another visitor's history, see [internals.md](internals.md#data-channel-striping)) | a single long-lived connection stops being bounded by one tunnel flow: 1-stream throughput +48.7 % on loopback, at the cost of a reorder buffer, +8.7 % RSS and +40.8 % CPU (per-frame CPU is halved, because the frames spread over four driver tasks) |
 
 ### The L3 data path: what limits it (2026-10-10, this model)
+
+**Dated:** the 2026-10-16 offload fix changed what this section's packet-size
+reading means; read the postscript below before quoting it.
 
 The transparent path carries **packets**, where the forwarding path carries
 bytes: a claim hands every IP packet to the device, so the cost is per packet
@@ -1404,6 +1407,9 @@ directional at the percent level the two files' floors resolve.
 
 ### Where mhd wins, and where it loses (2026-11-19)
 
+**Superseded in part** by the 2026-12-07 run below: the clean tail, the
+lossy-tail win and the `loss5` parity do not reproduce there.
+
 The carrier comparison gives a different answer for each path condition. Each
 run uses the same binary and one arm for three rounds, with one
 `MOLEHILL_DATA_CARRIER` pin, **the condition imposed on the leg the carrier
@@ -1416,6 +1422,10 @@ instrumentation switches.
 | `loss1` | 10 ms + 1 % loss | **22.7 ms** | 247 ms | 0.74 | **2.10** | **mhd** on the tail, TCP on throughput |
 | `loss5` | 100 ms + 5 % loss | **288 ms** | 1 096 ms | 0.11 | **0.13** | **mhd** on the tail, parity on throughput |
 
+**The `loss1` and `loss5` throughput rows (0.74 against 2.10; 0.11 against 0.13 Gbit/s) predate the mhd
+window-recovery rule described in [internals](internals.md#multiplexing) and have not been re-measured since;
+read them as the pre-change baseline, not the current carrier.**
+
 On a path that loses packets, mhd removes the kernel's retransmission penalty from
 small flows — **the interactive tail is 11× tighter at 1 % loss and 3.8× at 5 %** — and it carries **less bulk than
 TCP at both**; on a path that loses nothing, TCP wins every axis.
@@ -1427,8 +1437,8 @@ against 1.34 ms (`clean`), **24.8 against 49.3** (1 % loss) and **206 against 86
 
 **What it costs.** On the clean bulk cell mhd spends **1.46× the CPU per carried Gbit** (0.70 against 0.48
 CPU-seconds) and **3.2× the resident memory** (54 against 17 MiB). On the 1 %-loss cell it carries a third of the
-bytes and spends **3.7× the CPU per Gbit** (1.62 against 0.44), because the window stops opening after the first
-loss: [internals](internals.md#multiplexing) states that defect and the eight mechanisms that failed to move it.
+bytes and spends **3.7× the CPU per Gbit** (1.62 against 0.44); those readings predate the mhd window-recovery
+rule described in [internals](internals.md#multiplexing), and the loss cells have not been re-measured since.
 
 **Two method details affect these rows.** An earlier version of this table imposed every condition
 but `clean` on the **visitor** leg — the path the carrier does not cross — so it priced a visitor-side impairment
@@ -1460,6 +1470,9 @@ you which carrier to run: the product decides at runtime, falling back to TCP wh
 and `MOLEHILL_DATA_CARRIER` exists to separate the two for exactly this measurement.
 
 ### The same comparison on this tree (2026-12-07)
+
+**Superseded for the shipping default** by the 2026-12-08 and 2026-12-10 runs
+below: this table's default column predates the drain-point move.
 
 The table above was measured before the carrier's own repair deadlock was fixed,
 and two of its conclusions no longer hold. Re-measured as **three arms of one
@@ -1614,6 +1627,9 @@ What this table does **not** say, and the next reader must not overlook:
 
 ### Against a pinned carrier, in one run (2026-12-10, this model)
 
+**The paired acceptance run; the published release record is the 2026-12-29
+sweep below.**
+
 The tables above compare the move against the kill switch. The question a
 reader actually asks is whether the scheduler beats simply pinning the faster
 carrier, so this run puts three arms on one rotation: the shipping default, the
@@ -1672,6 +1688,10 @@ revision `v1.0.0-16-g7bbc4cc`, clean tree, fingerprint `988260eca3999060`, 171
 measured triples. `just bench gate` reports **PASS** without a baseline, and
 this record is the next one. `just bench plot <record> --markdown` prints these
 tables in full, per leg.
+
+The timeline's bulk spine is **four** streams (`streams: 4` in the record), so
+the published bulk figure is a four-connection aggregate; `bulk-1` is the
+scenario that prices one flow.
 
 **Interactive p99 (ms), visitor leg** — the path the visitor's own connection
 crosses. Every degraded stage is shaped, so no winner is marked in those columns;
@@ -2001,7 +2021,7 @@ your own host.
   with `clean#2` of another: the return stage — the recovery axis — is judged
   against the baseline's *return*, not against its fresh start.
 - **The tunnel pool is pinned, so its size *is* a setting.** A build
-  establishes the server profile's `tunnels` connections at service start and
+  establishes the server profile's `tunnels` connections at session start and
   keeps them (a dead one is repaired). The `MOLEHILL_POOL_STATS` line reports
   the configured `count` beside the live `size`: a `size` below `count` is a
   pool whose repair is being refused, and an arm's width is a method parameter

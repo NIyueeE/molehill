@@ -44,14 +44,14 @@ molehill 通过一台有公网 IP 的服务器，把 NAT 后设备上的服务�
 ## 特性
 
 - **透明（L3）客户端：NAT 后的设备拥有自己的公网 IP。** Linux 与 macOS 两端都支持；Windows 可做服务端，Windows 客户端请跑在 WSL2 里。`[transparent]` 表是一种独立的运行模式：服务端不绑定任何端口，把整个 IP 包路由进隧道，由客户端自己的内核应答访客——因此后端看到的是访客的真实源地址，TCP 保持端到端语义，服务端完全不持有该连接的 socket 与按流状态。全程不做地址转换,IPv4 与 IPv6 都承载。它下沉到转发路径所用的同一套引擎,因此协议与数据面是共用的。守护进程自己不安装路由：Linux 上它连接你创建的 TUN 设备；macOS 与 Windows 上它创建临时设备，因为这两个平台没有等价的持久设备，而路由、转发与防火墙规则仍归运维方。是否提供 L3 是**服务端运维方**的决定（`[server.transparent]`），没有它，认领会在查看任何设备之前被策略拒绝。各平台配方与所需权限见[配置文档](./docs/configuration.zh.md#透明l3服务)与[部署文档](./docs/deployment.zh.md#透明l3服务)。
-- **高吞吐** —— 与 frp、rathole、nps 在同一主机、同一方法下实测;已发布的数字见[下文](#基准测试)。
+- **高吞吐** —— 与 frp、rathole、nps 在同一主机、同一方法下实测;已发布的数字见[下文](#基准测试)。已发布的 bulk 数字是多条并发连接的聚合(阶段时间线里是四条 bulk 流):单条连接只是某条隧道上的一条流,因此单流用不到池的聚合能力。
 - **小二进制** —— `minimal` profile 构建的客户端二进制为 **1.84 MiB**、嵌入式特性集为 **2.55 MiB**(2026-10-17 实测,见[构建指南](docs/build-guide.md))。
 - **客户端声明服务** —— 服务端不需要逐服务配置:客户端声明要暴露的内容(包括公网端口),服务端通过 `allow_ports` 白名单执行策略。客户端的 Noise 静态密钥就是它的身份:服务端按公钥授权每个客户端。
-- **多服务端、profile 与身份** —— `[client.identities.<name>]` 与 `[client.servers.<name>]` 是同级表:服务命名一个服务端 profile,profile 拥有自己的控制/数据端点、身份、池宽度、重连/心跳策略、carrier 偏好与数据加密。服务端授权命名的 `[server.clients.<name>]` 条目,每个都有自己的 Noise 公钥与可选的端口白名单。profile 的 `enabled = false` 可以摘除那台服务器而不删除它的服务。每份配置都带 `config_version = 2`;`molehill --check` 显示生效映射。
-- **多路复用** —— 转发服务的每个数据通道都作为 yamux 流跑在一个固定隧道池（服务端 profile 的 `tunnels`,默认 4）的某条隧道上——省去每条连接的握手、减少文件描述符，吞吐超越单条 TCP 流并隔离队头阻塞（丢段只停滞自己的隧道）。池在服务启动时建立、永不按负载调整大小（死亡的隧道会被修复）；数据面本身跑在 mhd 上（feature `mhd`），——mhd 会话建立不起来时回退到 TCP，想分开测两条路径时用 `MOLEHILL_DATA_CARRIER` 强制其一。透明（L3）认领是唯一不做多路复用的形态——它的通道**就是**它的载体连接,由车道预算分配,并随各认领流量的起落互相出借(`[transparent.data].lend`);profile 选项见[配置文档](./docs/configuration.zh.md)。
+- **多服务端、profile 与身份** —— `[client.identities.<name>]` 与 `[client.servers.<name>]` 是同级表:服务命名一个服务端 profile,profile 拥有自己的控制/数据端点、身份、池宽度、重连/心跳策略、carrier 偏好与数据加密。服务端授权命名的 `[server.clients.<name>]` 条目,每个都有自己的 Noise 公钥与可选的端口白名单。profile 的 `enabled = false` 可以摘除那台服务器而不删除它的服务。每份配置都带 `config_version = 2`;`molehill --check <config>` 显示生效映射。
+- **多路复用** —— 转发服务在每个服务端 profile 上共用一个固定隧道池(`tunnels`,默认 4),每个数据通道是某条隧道里的一条流:TCP 隧道上是 yamux 流,mhd lane 上是 mhd 自己的流。这省去每条连接的握手、减少文件描述符;并发连接分散到整个池上,因此聚合超过单条 TCP 流并隔离队头阻塞(丢段只停滞自己的隧道)。单条连接只是某条隧道上的一条流——配对时条带宽度固定为 1——所以单流用不到池的聚合能力,而池的流上限由该 profile 上的所有服务共享(见[配置文档](./docs/configuration.zh.md#多路复用multiplex-特性))。池在会话启动时建立、永不按负载调整大小(死亡的隧道会被修复);数据面本身跑在 mhd 上(feature `mhd`),——mhd 会话建立不起来时回退到 TCP,想分开测两条路径时用 `MOLEHILL_DATA_CARRIER` 强制其一。透明(L3)认领是唯一不做多路复用的形态——它的通道**就是**它的载体连接,由车道预算分配,并随各认领流量的起落互相出借(`[transparent.data].lend`);profile 选项见[配置文档](./docs/configuration.zh.md)。
 - **安全性** —— Noise 密钥对就是客户端的身份:两端都知道对方的 X25519 静态公钥,未列出的客户端密钥得不到会话,`allow_ports` 白名单限制客户端可暴露的端口。控制通道始终使用固定 KK 握手的 Noise,明文控制段会被拒绝,因为它会把每条数据通道鉴权所用的凭证暴露给路径上的任何人。两端没有密钥对就拒绝启动(`molehill --genkey`)。每台主机一对密钥,没有 PKI,也没有 CA。某个 *profile* 的数据通道或一条 L3 lane 在载荷自带加密时仍可走明文(`data_enable = false`)。
 - **可选的状态 API** —— 一个需要 bearer token 的 `GET /status`,跑在自己的监听地址上,以 JSON 回答"这个客户端正在承载什么",供面板或脚本读取。bearer token 是配置里唯一的 token(`molehill --gen-token` 打印一个)。见[配置文档](./docs/configuration.zh.md)。
-- **热重载** —— 支持配置文件热重载，动态添加或移除端口转发服务。
+- **热重载** —— 支持配置文件热重载，动态添加、移除或修改客户端的转发服务。profile 的 `tunnels`、carrier 与数据加密设置,以及透明(L3)客户端的配置,属于实例级:改动它们会重启客户端实例。
 
 ## 基准测试
 
@@ -128,6 +128,8 @@ half-close 格:control、`molehill`(两种架构)与 rathole 返回 **65 536 字
 ## 快速开始
 
 从 [release](https://github.com/NIyueeE/molehill/releases) 页面下载二进制,或者[从源码编译](docs/build-guide.md)以获得其他平台或更小的二进制。
+
+每个 release 都在归档旁边发布 `SHA256SUMS`;运行前请先校验:`grep <archive> SHA256SUMS | sha256sum -c -`(Linux;macOS 用 `shasum -a 256 -c -`,Windows 用 `Get-FileHash`)。
 
 与 frp 一样,服务定义都在客户端;服务端只设置策略(被授权客户端的公钥,以及 `allow_ports` 白名单)。
 

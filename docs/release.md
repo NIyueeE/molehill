@@ -236,6 +236,12 @@ own scatter.
    including both macOS architectures), not the release's — re-running it here
    duplicated CI and turned platform flakes into release blockers. The 32-bit
    `embedded` artifacts have no native runner and are cross-checked in CI.
+   **An archive carries only the binary, `LICENSE` and the two READMEs**, so
+   both packaging steps (the build matrix and `.github/actions/macos-arm64/`)
+   call `tools/release_readme.py` to rewrite the READMEs' relative links to the
+   tag's absolute URLs (pages on the GitHub blob view, images on the raw view)
+   before copying them in: the archive has no `docs/` or `assets/` beside it,
+   and a dead link in a downloaded README is worse than a long one.
    **The arm64 macOS leg is its own job because GitHub's arm64 pool does not
    guarantee capacity**: a job whose runner never arrives is cancelled before it
    starts, so the workflow repeats that attempt once (`cancelled` only — an
@@ -247,18 +253,27 @@ own scatter.
    all archives, and a `SHA256SUMS` — never edit the notes by hand. One
    archive per matrix leg is required: a missing one fails the job before the
    release is created, so a partial checksum list is never published.
+   Users verify a download against that file (the command is in the README
+   Quickstart): `grep <archive> SHA256SUMS | sha256sum -c -`, or
+   `shasum -a 256 -c -` on macOS.
 4. **GHCR**: publishes the multi-arch scratch image
    (`ghcr.io/niyueee/molehill:<tag>` and `:latest`) from the musl artifacts,
-   then smoke-tests it. **Both tags ride one package version**, so removing a
+   then smoke-tests it. The image carries OCI labels (version and revision come
+   from the workflow's build args) and a `--version` `HEALTHCHECK`, and the
+   smoke test asserts both as well as `--help`. **Both tags ride one package
+   version**, so removing a
    release's images removes `latest` with them, and the packages API cannot point
    a tag at an existing version — `latest` then waits for the next real release.
    Deleting a version needs a token with `read:packages` and `delete:packages`
    (`gh auth refresh -h github.com -s read:packages,delete:packages`); the web
    package settings page needs no token at all.
 5. **crates.io**: publishes `molehill-rathole` using the `CRATES_IO_API_TOKEN`
-   secret. It runs beside the release rather than before it: a crates.io
-   failure leaves the binaries and the image published, and the job is
-   idempotent on a re-tag or a re-run.
+   secret. It is **ordered behind both publish jobs** (`needs: [artifacts,
+   release, docker]`): the asset-set and checksum validation runs in the
+   `release` job, so publishing the crate beside it could leave a crate version
+   for a tag whose archives were never proven (upstream #491's partial
+   release). A crates.io failure still leaves the binaries and the image
+   published, and the job is idempotent on a re-tag or a re-run.
    **A replaced token can be checked without publishing anything.** `crates.io`
    refuses `/api/v1/me` to anything but a browser, so the honest probe is an
    authorised call that cannot change state: yank a version that does not exist
@@ -276,6 +291,19 @@ own scatter.
    the token carries `publish-new`/`publish-update` is only proven by the first
    real publish, which is why a renewed secret wants a re-tag while the version
    is still unpublished rather than after it.
+
+### Verifying a download, and why there is no signature yet
+
+`SHA256SUMS` proves the archive you downloaded is the one the release page
+lists. It does **not** prove who built it: the checksum is published by the same
+workflow as the archives, so a compromised release credential could publish a
+matching pair. The next step is GitHub artifact attestation
+(`actions/attest-build-provenance`, with `id-token: write` and
+`attestations: write` on the release job) and/or a detached signature with a key
+held outside the repository. Both add a new pinned action and a key-rotation
+procedure, so the recommendation is to do that as its own change after v1.2.0,
+not inside the docs/release-hygiene work; until then the release page is the
+trust anchor and `SHA256SUMS` is the integrity check.
 
 ## Withdrawing a published release
 

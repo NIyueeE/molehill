@@ -16,9 +16,9 @@
 
 In client mode, molehill groups its configured services by the named `[client.servers.<name>]` profile each service names with `server = "<name>"`. Every group dials **one control session** — the Noise KK handshake with the profile's host identity is the authentication — and registers its services on it. The profile also names the host Noise identity (`[client.identities.<name>]`) the session dials with and the server's public key (`noise.public_key` on the profile). The server owns no service configuration: each `Register` carries the service's name, type and public endpoint (`remote_bind_addr`), and the server validates it against the matching client identity's policy before exposing anything — that client's `allow_ports` whitelist (or the server's default), the declared data-plane carrier (which only decides whether the mhd listener is opened), and port conflicts (which surface as precise rejections because the bind precedes the ack). The user-facing rules and error messages are in [Configuration](configuration.md).
 
-On success the server binds the endpoint and starts serving visitors. On failure it answers `RegisterRejected` for **that registration alone**: the client reports the exact reason once and stops that service, while the session and the services beside it keep running. A registration carries no pool size — the channel pool is the client's own concern (see "Forwarding").
+On success the server binds the endpoint and starts serving visitors. On failure it answers `RegisterRejected` for **that registration alone** — the session and the services beside it keep running. The reason is the server's own sentence, and the client classifies it because the wire carries no rejection class: a condition that can clear on its own (a port another service holds, the mhd listener racing the previous teardown, a transparent address another claim still holds) is retried with backoff (1 s, doubling to 30 s; one `WARN`, then `DEBUG` per attempt), while a policy refusal (`allow_ports`, a missing `[server.transparent]`, a device the operator must prepare) stops the service and is reported once at `ERROR`. A refused service is replayed on a reconnect and on `ServiceDropped` — the server's policy may have changed underneath it — and the client never reloads itself to retry. A registration carries no pool size — the channel pool is the client's own concern (see "Forwarding").
 
-A session reconnects on its own after a retryable failure (a dead connection, a timeout), drops the tunnel pools it had built on the old connection (their tunnels carry that session's nonce, so the new server refuses them as stale) and re-registers everything it carries, each service building the pool it needs. A graceful server shutdown ends the sessions it was serving — service listeners, pools and tunnels together — rather than leaving them bound until the process exits. One failure is terminal for the session instead, because only a human can fix it: the server is older than the client's protocol version (it closes the connection without answering the hello, or answers in another dialect). An unauthorized key fails in the handshake itself and the server logs the refusal; the client never gets a session.
+A session reconnects on its own after a retryable failure (a dead connection, a timeout), **shuts the tunnel pools down** it built on the old connection and re-registers everything it carries — including a service the server had refused, because that verdict belonged to the old session — each service building the pool it needs. Shutting a pool down drains its tunnels (dropping each entry's shutdown sender ends its driver), stops its maintenance tick, and hides it from `live_pools`: an old data-channel task may hold a handle for a moment, and a closed pool takes no new opens, so a pool from a previous session can neither repair with the stale nonce nor appear as a second pool. A graceful server shutdown ends the sessions it was serving — service listeners, pools and tunnels together — rather than leaving them bound until the process exits. One failure is terminal for the session instead, because only a human can fix it: the server is older than the client's protocol version (it closes the connection without answering the hello, or answers in another dialect). An unauthorized key fails in the handshake itself and the server logs the refusal; the client never gets a session.
 
 ## Authentication
 
@@ -26,7 +26,7 @@ A session has one authentication: the Noise KK handshake's static key match. The
 
 **Session nonce.** The server sends a random 32-byte nonce in its hello, and the client answers `Ack::SessionOk { heartbeat_interval_secs }` after the handshake. The nonce is not an authentication credential for the session — the Noise key match already is — but it is the data plane's credential: a data channel or tunnel authenticates by sending it back, and the server refuses a channel whose nonce belongs to a session it no longer holds.
 
-**Service registration.** Every `Register` carries the service's name, type and endpoint, and is validated against the matched client's `allow_ports` scope (or the server's default) before the endpoint is bound. A rejected registration costs that service alone — the session and its siblings keep running — and the rejection names the policy that refused it. There is no per-service token or credential digest.
+**Service registration.** Every `Register` carries the service's name, type and endpoint, and is validated against the matched client's `allow_ports` scope (or the server's default) before the endpoint is bound. A rejected registration costs that service alone — the session and its siblings keep running — and the reason carries what refused it: a policy refusal is terminal until the session is replayed, while a transient one (a bind conflict, a held claim) is retried by the client with backoff (see "Startup and registration"). There is no per-service token or credential digest.
 
 ### Protocol versions
 
@@ -104,7 +104,7 @@ Each group has its own identity. A visitor's channel used to be anonymous: the c
 
 A registration carries no channel count, so the client owns its channels: a UDP service opens **one** data channel as soon as the registration is accepted — its `max_udp_workers` (default 2, clamp 1..=64) is the ceiling, not a count, and the server asks for another only when its queues are under pressure — a TCP service opens none, and either opens one more for every `CreateDataChannelFor` — or, for a striped visitor, for every `CreateDataChannelForStripe`, which names the stripe group and the stripe's place in it. New channels are also requested on demand: per visitor for TCP, and for a UDP channel that dies, so the set keeps its size and never passes the ceiling (see "The tunnel pool").
 
-The server's accept loop hands every visitor to its own pairing task, so one visitor's wait for a data channel costs that visitor and nothing else, and the accept loop keeps accepting. The pairing wait is a budget that re-requests rather than giving up, and a visitor the client refuses for the whole budget is shed — its socket closed, one failed request — while the service and its other visitors keep going. The number of pairings in flight at once is bounded (`MAX_CONCURRENT_VISITORS`, 128), which is what keeps a wedged service from growing unbounded tasks: each in-flight pairing owns one visitor socket and one data channel, and the listeners' backlog keeps the rest. A visitor whose channel request the client cannot answer — the pool at its placement ceiling — used to hold the accept loop for the whole 25-second budget, so every visitor behind it queued unanswered and the k-th one was shed a full budget after the first; measured, that is a service parked behind one visitor (`tests/pool_test.rs`, `one_unanswerable_visitor_does_not_park_the_service`). A stripe group's gather is the one pairing that stays atomic: its K channels are consumed all-or-none under a lock, so concurrent visitors cannot interleave two gathers' channels.
+The server's accept loop hands every visitor to its own pairing task, so one visitor's wait for a data channel costs that visitor and nothing else, and the accept loop keeps accepting. The pairing wait is a budget that re-requests rather than giving up — two 5-second waits, 10 s in all — and a visitor the client refuses for the whole budget is shed — its socket closed, one failed request — while the service and its other visitors keep going. The number of pairings in flight at once is bounded (`MAX_CONCURRENT_VISITORS`, 128), which is what keeps a wedged service from growing unbounded tasks: each in-flight pairing owns one visitor socket and one data channel, and the listeners' backlog keeps the rest. A visitor whose channel request the client cannot answer — the pool at its placement ceiling — used to hold the accept loop for the whole 25-second budget it then had, so every visitor behind it queued unanswered and the k-th one was shed a full budget after the first; measured, that is a service parked behind one visitor (`tests/pool_test.rs`, `one_unanswerable_visitor_does_not_park_the_service`). A stripe group's gather is the one pairing that stays atomic: its K channels are consumed all-or-none under a lock, so concurrent visitors cannot interleave two gathers' channels.
 
 A data-channel open the client's pool refuses (every tunnel at the stream ceiling, or a growth the server's valve refuses) fails that one visitor, and the condition is reported once per process on the client — INFO the first time, then DEBUG — so an operator can see a pool that is out of capacity instead of a stream of indistinguishable per-connection failures.
 
@@ -128,7 +128,7 @@ A group the server abandons before forwarding it — the visitor gave up or the 
 
 The gather asks for its channels *before* its first wait, because a
 registration opens none itself: the tunnel pool's tunnels are established at
-service start, so a gather that
+session start, so a gather that
 waited for channels nobody was told to open would simply time out. What it asks *with* is the
 whole of the stripe-group change: instead of K plain `CreateDataChannelFor`
 requests (which the client cannot tell from K unrelated visitors, so their
@@ -144,17 +144,17 @@ the whole budget is shed like any other visitor, which is the one pairing that
 stays atomic: its K channels are consumed all-or-none under a lock, so
 concurrent visitors cannot interleave two gathers' channels.
 
-Three things follow from the arithmetic: the visitor's throughput ceiling is the sum of its channels' ceilings (a single stream is no longer capped by one tunnel), its in-flight window is the sum of the channels' windows, and each channel's framing work is driven by its own task. The cost is the reorder buffering (bounded by the engine's per-stream window plus one reorder queue per direction) and one data-channel wire addition — the striped command rides *after* the unchanged `StartForward*` commands, and channels that do not carry it keep the unstriped path's bytes, so the yamux wire format is untouched. Striping applies to TCP services; UDP keeps its one-channel-per-peer shape, where session affinity is the stronger constraint.
+Three things follow from the arithmetic: the visitor's throughput ceiling is the sum of its channels' ceilings (at the shipped width of one a group has one channel, so this is the single-flow case; the sum is only realised when the benchmark-only `MOLEHILL_STRIPE_COUNT` widens a group), its in-flight window is the sum of the channels' windows, and each channel's framing work is driven by its own task. The cost is the reorder buffering (bounded by the engine's per-stream window plus one reorder queue per direction) and one data-channel wire addition — the striped command rides *after* the unchanged `StartForward*` commands, and channels that do not carry it keep the unstriped path's bytes, so the yamux wire format is untouched. Striping applies to TCP services; UDP keeps its one-channel-per-peer shape, where session affinity is the stronger constraint.
 
 ### The tunnel pool
 
-A pool is the client's unit of connection management. One control session owns one pool per data endpoint and data transport, keyed `session:<data-endpoint>:<data-transport>`: services of the session that speak the same transport draw on the same connections, while plain and Noise profiles of one session each get their own pool because a pool's encryption is fixed when it is built and `data_enable` is per profile. The session owns it, so dropping one service never tears the pool down. The data endpoint is part of the key because two endpoints cannot share a tunnel; the **carrier is not**, because the carrier is a property of the tunnels, not of the group: one pool holds tunnels of both carriers when its session's traffic asks for both (the mix below), so two pools on one key would only be two answers to the same question.
+A pool is the client's unit of connection management. One control session owns one pool per data endpoint and data transport, keyed `session:<data-endpoint>:<data-transport>`: services of the session that speak the same transport draw on the same connections, while plain and Noise profiles of one session each get their own pool because a pool's encryption is fixed when it is built and `data_enable` is per profile. The session owns it, so dropping one service never tears the pool down. The data endpoint is part of the key because two endpoints cannot share a tunnel; the **carrier is not**, because the carrier is a property of the tunnels, not of the group: one pool holds tunnels of both carriers when its session's traffic asks for both (the mix below), so two pools on one key would only be two answers to the same question. A pool lives as long as the connection that built it: when that session stops or reconnects the client shuts it down, draining its tunnels and stopping its repair tick, and the registry `live_pools` reads omits it from then on.
 
 **Placement** is least-loaded-first: each open takes the tunnel with the fewest established streams plus reserved-but-unfinished opens, and the round-robin cursor only breaks ties. A stripe group's channels arrive as back-to-back requests that *name the group*: the client reserves, for each stripe, a tunnel the group does not already hold — a preference with a floor, so a group wider than the pool still forwards by sharing. Two further preferences ride on top, and both are *floors rather than constraints* — the walk falls through every tunnel in turn, so a pool that cannot satisfy one serves the open exactly as it would have:
 
 - **a bulk service's streams take the kernel carrier's tunnels** and **a conversational service's take a tunnel that no bulk stream occupies**, so an interactive request is queued behind nothing but its own service's traffic. Which carrier a service belongs on is not a key: the pool reads a class from what each service carried — one observation per megabyte a channel crosses (bulk), one per channel that ends under 64 KiB (an exchange) — eight observations to a reading, two agreeing readings to a decision, and a service nobody has watched stays where the pool already rides. A group's byte threshold wakes its reader when it is crossed instead of being polled, so an idle long-lived connection holds no timer.
 
-**The pool's own carrier mix follows the same class**, one step coarser: a session that carries both kinds splits the tunnels in proportion to what each kind carried, with the kernel carrier never taking all of them; a session whose *every* service is bulk moves the pool to the kernel carrier, keeping one datagram tunnel warm; and a session whose services are conversational (or unwatched) keeps the endpoint's preference, because the datagram carrier is already what that preference names. The mix moves one tunnel at a time — it holds up to two spare tunnels on the short carrier (`SPARE_MAX`), then gives an over-represented carrier's idle tunnel back — so nothing that is carrying traffic is ever removed; while the mix changes a stream stays on the tunnel it started on, and a pool that cannot give a tunnel back settles up to two over its configured count rather than dropping a flow. (The drain-point move described above can move one bulk visitor connection; it is not the mix.) After the first mix, a changed target must persist for **500 ms** before the pool resizes: a stage boundary can flip the observed class twice in fifty milliseconds, and trimming one carrier immediately before dialing the other stalled the interactive pairing the next stage was about to measure. A **forced** carrier (`MOLEHILL_DATA_CARRIER`) puts the whole policy aside — the mix and the bulk-only move alike: that switch is a measurement arm or an operator's answer, and both would be lies if the policy overrode them. A profile pinned to `carrier = "tcp"` stands the policy down the same way for that server. A pool that added the other carrier's tunnels under a pin was a measurement defect, not a feature (HANDOFF-archive.md §4.514).
+**The pool's own carrier mix follows the same class**, one step coarser: a session that carries both kinds splits the tunnels in proportion to what each kind carried, with the kernel carrier never taking all of them; a session whose *every* service is bulk moves the pool to the kernel carrier, keeping one datagram tunnel warm; and a session whose services are conversational (or unwatched) keeps the endpoint's preference, because the datagram carrier is already what that preference names. The mix moves one tunnel at a time — it holds up to two spare tunnels on the short carrier (`SPARE_MAX`), then gives an over-represented carrier's idle tunnel back — so nothing that is carrying traffic is ever removed; while the mix changes a stream stays on the tunnel it started on, and a pool that cannot give a tunnel back settles up to two over its configured count rather than dropping a flow. (The drain-point move described above can move one bulk visitor connection; it is not the mix.) After the first mix, a changed target must persist for **500 ms** before the pool resizes: a stage boundary can flip the observed class twice in fifty milliseconds, and trimming one carrier immediately before dialing the other stalled the interactive pairing the next stage was about to measure. A **forced** carrier (`MOLEHILL_DATA_CARRIER`) puts the whole policy aside — the mix and the bulk-only move alike: that switch is a measurement arm or an operator's answer, and both would be lies if the policy overrode them. A profile pinned to `carrier = "tcp"` stands the policy down the same way for that server. Reshaping for the mix is *optimisation*, and it is damped on its own clock. A target must hold for **2 s** (`MIX_DWELL`) before the pool acts on it — one megabyte's class proof is not a schedule — and after a reshape a *different* target waits out a **10 s** cooldown (`MIX_RESHAPE_COOLDOWN`), so ordinary mixed traffic, whose class flips many times a minute, no longer drives tunnel churn (issue #13's five `7 -> 8 -> 7` cycles in three seconds). Inside one accepted target the pool keeps converging without waiting: it may hold up to `SPARE_MAX` spares, and while the short carrier is still owed a tunnel it keeps them rather than giving an over-represented tunnel back — a pool converting several tunnels stays wide and settles to its count once the split is reached, instead of bouncing `7 -> 8 -> 7` mid-conversion. Failure repair is outside all of this: a pool short of its count dials at once, with no dwell and no cooldown. A size change's cause is carried in its reason — `+repair` for a lost tunnel replaced, `+mix` for a spare added, `-mix` for an idle spare given back, `-dead` for a dead tunnel reaped — in the `MOLEHILL_POOL_STATS` timeline and the `reason` field of each `pool-stats:` line. A pool that added the other carrier's tunnels under a pin was a measurement defect, not a feature (HANDOFF-archive.md §4.514).
 
 A weighted score was deliberately not used: placement is a scheduling decision inside one client, and the S1 telemetry below is what would justify a smarter rule.
 
@@ -172,6 +172,8 @@ The rule differences two samples a second apart. A tunnel that **stops deliverin
 
 Beside it, and **on by default** because it needs neither volume nor a window of traffic, is the **death rule**: tunnels that die while carrying traffic are counted, and two inside 30 s — or three inside two minutes, the same verdict for a path that degrades at one tunnel every forty seconds rather than collapsing — move the endpoint's decision to TCP. It costs no handover — the tunnels it convicts are already gone, so the repair that follows simply dials the other carrier — and it is the one carrier decision whose evidence separates the two classes cleanly on this workload: over the `chatty` timelines the policed stage lost 2-13 tunnels, while the 5 %-loss stage and the clean stages either side lost none. `MOLEHILL_TUNNEL_DEATH_RULE=0` turns it off. On the policed timeline it fires within a second of the point the fallback would, because the fallback's own trigger is the same death arriving as a failed dial; what it is for is the shape where repairs keep **succeeding** on a path that keeps killing tunnels, which is a pool that would otherwise re-dial a losing carrier indefinitely.
 
+Beside both is the **delivery guard**, and it is **on by default**: it is the safety net for a tunnel that is *alive but delivering badly* — no death, no failed dial, and no stream long enough to reach the 4 MiB drain-point move. Once a second it differences the same peer health counters and reuses the carrier rule's measured verdicts: a tunnel that delivered under 60 % of what the peer handed it, or that re-sent at least 4 % of its datagrams while delivering under 90 %, for three consecutive windows. Its action is bounded three ways: the endpoint's carrier decision moves to TCP through `CarrierChoice::prefer` (held for `SWITCH_COOLDOWN`), **one** tunnel is handed over through the handover above, and the guard does nothing further for a `SWITCH_COOLDOWN`, so a path that stays bad is not drained tunnel by tunnel. It never probes and never moves a TCP tunnel back; `MOLEHILL_TUNNEL_CARRIER_RULE=1` supersedes it (the rule runs the same verdicts plus the probe), as do a forced carrier and a pool already on TCP.
+
 `MOLEHILL_TUNNEL_CARRIER_RULE=1` switches the rule on; it is **off by default** because no measurement has shown it improving a cell. On the `chatty` workload under a 1 250 packets/s policer the fallback moves the pool to TCP within seconds, before a verdict confirms; on a 5 %-loss leg a short-connection load collapses on mhd before the rule has the volume it requires (HANDOFF.md, "the carrier-policy validation"). `MOLEHILL_TUNNEL_CARRIER_RULE=0` switches it off ([configuration.md](configuration.md#diagnostics-switches-opt-in)); the hatch is independent of it.
 
 The pool answers oversubscription by sharing tunnels. Placement refuses a tunnel at `TUNNEL_STREAM_CEILING` (56 of the engine's 64, counting reserved-but-unfinished opens as well as established ones), so the pool's ceiling is `count × 56` streams. An open that finds every tunnel at the ceiling waits briefly (`CAPACITY_WAIT`, 250 ms) for a stream to retire and is then refused with a typed error — a failure the operator can act on by raising `tunnels`, rather than a silently degraded pool. The sizing guidance and the measurements behind it are in [Benchmarks](benchmarks.md#what-each-configuration-choice-costs-per-decision-measurements).
@@ -188,7 +190,7 @@ Three UDP invariants ride along:
 
 The **S1 observation** is opt-in and aggregated, so a normal run stays silent and a measured run stays readable:
 
-- `MOLEHILL_POOL_STATS=1` — one INFO line per live pool per second: the pool's key, carrier, size, configured count, live streams, pinned peers, the per-tunnel `streams/pending/pinned` triple, and the timeline of size changes with their reason (`+repair`, `-dead`).
+- `MOLEHILL_POOL_STATS=1` — one INFO line per live pool per second: the pool's key, carrier, size, configured count, live streams, pinned peers, the per-tunnel `streams/pending/pinned` triple, and the timeline of size changes with their reason (`+repair`, `+mix`, `-mix`, `-dead`).
 - `MOLEHILL_PLACEMENT_STATS=1` — one INFO line per second per process aggregating that interval's placements: how many, how many fell back, the candidate and chosen load sums, `mean_spread` (the average gap between the best and the worst candidate — what a smarter rule could have won, and the number the S2 decision reads), and the open latency's mean and maximum. INFO like every other switch in the family: the switch is the consent, so no extra log level is needed.
 
 `MOLEHILL_MUX_STATS=1` (the framing counters) is unchanged and independent.
@@ -215,7 +217,7 @@ the addresses match, otherwise `[server.data].bind_addr`. From then on:
 - `CreateDataChannelFor` no longer dials a fresh TCP(+Noise) connection; the client simply opens a new stream on the lane, and the stream's prologue names the service it carries.
 - On an `mhd` lane the stream is the carrier's own: byte offsets, a connection-wide acknowledgement bitmap and credit live in `src/transport/mhd/`, with no yamux and no record layer between the visitor's bytes and the lane's packet scheduler. A lane's first stream runs a Noise KK handshake; its secret becomes the lane root, and every later stream on that lane derives its own key from `(root, direction, stream id)` — so one stream still cannot read another's bytes and a reordering still cannot desynchronise a counter, while a later stream starts without a handshake at all. Forward secrecy is now per lane on this carrier and per connection on TCP. On a TCP lane the stream is a yamux stream over the Noise-wrapped connection, as before.
 
-The cost is the unit of authentication. A lane must let its receiver authenticate each datagram alone, so its cipher runs once per 1 399-byte packet. The current per-decision measurement in [Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19) owns the clean-path CPU, memory and throughput readings; the historical seal-floor runs remain in [HANDOFF-archive.md](../HANDOFF-archive.md) §4.522–§4.530. `MOLEHILL_MHD_SEAL=0` does not remove the cost, it **moves** it: without the lane root a later stream falls back to its own handshake and is sealed as records.
+The cost is the unit of authentication. A lane must let its receiver authenticate each datagram alone, so its cipher runs once per packet — 1 400 bytes at the ceiling, less once the path MTU shrank the datagram. The current per-decision measurement in [Benchmarks](benchmarks.md#where-mhd-wins-and-where-it-loses-2026-11-19) owns the clean-path CPU, memory and throughput readings; the historical seal-floor runs remain in [HANDOFF-archive.md](../HANDOFF-archive.md) §4.522–§4.530. `MOLEHILL_MHD_SEAL=0` does not remove the cost, it **moves** it: without the lane root a later stream falls back to its own handshake and is sealed as records.
   A later stream on a registered lane also says so on the wire (`DERIVED_REGISTERED_SELECTOR`, `0x04`):
   sealing a stream means there is no handshake to carry the hello, so without that byte every open waited for an
   acknowledgement the plain path had already stopped waiting for — one round trip per channel, measured at
@@ -241,25 +243,27 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   reordered behind it and one datagram costs one datagram to send again. What this fixed was measured: a
   long-lived interactive stream stopped for **105 seconds** when one bulk reader stalled, and a 20 Mbit/s rate
   step read p99 4 946 ms against the control arm's 502 until the timer was keyed the same way.
-- A lane's window grows additively after its first loss. Until the path drops something, every acknowledged
-  byte buys a byte of window, so the flight doubles per round trip; the first loss ends that phase **for good**,
-  and from there the window grows by one packet per `cwnd` worth of acknowledged bytes — about 65 KB/s on a 20 ms
-  path, where the 5 MiB ceiling that path implies is then never reached. Nothing cuts the window on a loss — the
-  loss is repaired, not charged to it. Two consequences follow, and both are measured on the leg the carrier
-  crosses. A **repair is admitted outside the window**, so a lane that is losing packets carries a flight several
-  times its `cwnd` — measured at 2.3 MB against a 1.1 MB window on a 1 %-loss 20 ms path. And the lane then
-  carries much less than the path could: the same cell gives **0.73 Gbit/s against the TCP carrier's 1.94**, and a
-  5 %-loss 100 ms path **0.108 against 0.133** (ten-second samples, three rounds, one carrier pinned per run). The
-  first of those two is the window freezing wherever the first drop landed: 1.1 MB of window, 1 906 refused writes
-  a second and 3.4 MB queued with nothing to carry it. That is an open defect, and eight mechanisms have failed to
-  move it: the seven in `HANDOFF-archive.md` §4.249–§4.279, and an eighth that ended the growth phase on a standing queue
-  rather than on a loss — which bought 66 % on the 5 %-loss cell and cost 16 % interactive failures on a rotating
-  path, so it was reverted (HANDOFF-archive.md §4.501). The readings do not identify the growth rule as wrong. They show that
-  **nothing above the window decides a rate**, so every attempt to make the window play that part trades one cell
-  against another. The per-lane window line carries the numbers that price it: `sent` against `ack`, `rep` as the
-  share of what left that was a range already sent, `late` for acknowledgements that landed after the lane had
-  declared the packet lost, and `refus`/`stop` for the bound or budget that ended the passes. A controller is
-  written only if those say the window is the limit (`HANDOFF-archive.md` §4.179–§4.180).
+- A lane's window never closes on a loss, and it does not freeze where the first drop landed either. Three phases:
+  the clean path's **open** phase, in which every acknowledged byte buys a byte of window (the flight doubles per
+  round trip); the **additive** phase a loss moves it to, one payload per window acknowledged; and **recover**, in
+  which the lane probes upward exponentially again on evidence that the window, not the path, is the limit. A
+  threshold loss — three packets behind the largest — is what reordering looks like and is never charged to the
+  window; the evidence, not the loss declaration, decides when exponential growth returns. The evidence is
+  re-read on every acknowledgement: no queue in the round trip (`pacing_needed` — the smoothed round trip at its
+  minimum and the socket not posting twice what the peer confirms), the writer refused by the window itself
+  rather than by credit or the buffer, and a declared-lost share under 15 % of the last window's worth of
+  confirmed plus lost bytes (a lane starts at 100 % because it has no sample yet). Heavy loss therefore stays
+  additive, and no phase ever cuts the window: a loss is repaired by retransmission, not charged to the pipe. A
+  **repair is admitted outside the window**, so a lane that is losing packets carries a flight several times its
+  `cwnd` — measured at 2.3 MB against a 1.1 MB window on a 1 %-loss 20 ms path. The per-lane window line carries
+  the phase (`phase=open|additive|recover`) and `loss_permille` beside the numbers that price it: `sent` against
+  `ack`, `rep` as the share of what left that was a range already sent, `late` for acknowledgements that landed
+  after the lane had declared the packet lost, and `refus`/`stop` for the bound or budget that ended the passes.
+  The loss cells have **not** been re-measured under this rule: the 1 %-loss reading (0.73 Gbit/s against the TCP
+  carrier's 1.94) and the 5 %-loss one (0.108 against 0.133) were taken under the old first-loss latch
+  (`HANDOFF-archive.md` §4.501), and the A/B sweep the release record needs is still owed. What the code now
+  guarantees is the shape: a clean path is unchanged, a single loss recovers in bounded round trips, heavy loss
+  stays additive without collapsing the window.
 
 - A lane's recovery is its own, and it is deliberately small. Every packet
   that carried stream data schedules an acknowledgement, and so does every credit
@@ -575,30 +579,44 @@ Each session therefore reads the kernel's path MTU (`getsockopt(IP_MTU)` on a
 throwaway socket connected to the peer, or `getsockopt(IPV6_MTU)` for an IPv6
 one — an option `nix` does not name, so the crate declares `Ipv6Mtu` itself with
 that crate's `sockopt_impl!` macro and no `unsafe`) and shrinks its datagram
-size to fit, before the pump drains any application data and again once a second,
-because a session outlives the path it started on. The size is **shrink-only**: a
-later probe reporting a larger path is ignored, so a route change cannot
-oscillate the segment size, and a session that needs a bigger datagram starts a
-new session.
+size to fit, before the pump drains any application data and again once a second
+while the lane is awake (and before the first pass after any longer idle), because a session outlives the path it started on. The
+size is **shrink-only**: a later probe reporting a larger path is ignored, so a
+route change cannot oscillate the segment size, and a session that needs a bigger
+datagram starts a new session. A path that refuses an oversized datagram outright
+(`EMSGSIZE`, where `DF` is in force or a platform refuses instead of fragmenting)
+is handled the same way on Linux: the session shrinks to the 1280-byte path's datagram
+(1 232 bytes for IPv6, 1 252 for IPv4) and carries on rather than ending the lane.
+The session's size is what drives the things that depend on it: stream frames
+chunk at that size (a sealed frame one tag smaller), and the pacer's token budget
+is spent in datagrams of that size. The fixed buffers and the reserve constants
+stay at the engine's 1 400-byte ceiling.
 
 Two limits worth knowing: the probe answers only on Linux, the one platform
 where the dependency it needs is declared — elsewhere a session keeps the
 previous behaviour and relies on kernel fragmentation, which is also what an
 oversized datagram does on any path whose MTU cannot be read; and the size is
 never *grown*, so there is no configurable MTU: the engine's 1400-byte default
-is the ceiling.
+is the ceiling. The `EMSGSIZE` shrink, like the probe, exists on Linux alone. A probe that answers below the smallest frame the carrier can
+build (60 bytes) is ignored rather than obeyed, and the per-lane window line
+prints the session's current `datagram`. The `#[ignore]`d netns test
+`ipv6_path_mtu_clamps_on_a_shrunk_loopback` asserts that both ends of a live pair
+on a 1 280-byte loopback land on 1 232 bytes; it needs `unshare -n` and fails
+loudly where the loopback was not shrunk.
 
 ### What a mhd lane does with its own rate
 
 Three bounds decide how fast one lane puts bytes on its wire, and they are
 products of the path rather than constants chosen for the fastest one.
 
-**The window** (`cwnd`) is grown by acknowledgements and never cut on a *threshold*
+**The window** (`cwnd`) is grown by acknowledgements in the phases above (open,
+additive, recover) and is never cut — neither on a threshold loss nor on a timer
 loss: three packets behind the largest is what reordering looks like, and halving
-for it would throttle a lane that lost nothing. Its ceiling scales with the path
-(`WINDOW_FLOOR` × measured minimum round trip, capped at `MAX_CWND`), so a short
-path cannot be given a deep standing queue, and it is the *minimum* round trip that
-sets it — a ceiling derived from a queued estimate raises itself.
+for it would throttle a lane that lost nothing. The recovery evidence, not the
+loss declaration, decides when exponential growth returns. Its ceiling scales with
+the path (`WINDOW_FLOOR` × measured minimum round trip, capped at `MAX_CWND`), so
+a short path cannot be given a deep standing queue, and it is the *minimum* round
+trip that sets it — a ceiling derived from a queued estimate raises itself.
 
 **The rate** is spent by a pacer in the pump. On a path with no queue it posts
 from a token bucket at the larger of `cwnd / srtt` and 5/4 of the rate its
@@ -630,10 +648,13 @@ to drain.
 buffer that was given: Linux clamps both to `net.core.rmem_max` / `wmem_max`,
 which a stock host leaves at 208 KiB — a hundred and fifty times smaller than
 the ask — and reports success. The carrier therefore reads the granted pair back
-after setting it (`src/transport/mhd/pump.rs`), logs it once when it fell short,
+after setting it (`src/transport/mhd/pump.rs`), logs it once per process at
+`INFO` when it fell short,
 and exposes it to the tests as `mhd_socket_buffers()`, which the integration
 suite prints beside a truncated visitor: whether a burst had room, or was
 dropped into a quarter-megabyte queue, is otherwise invisible from a log.
+The 265 MiB four-lane RSS cell is a workload-dependent upper bound, not the
+default footprint — a local 10 s / 8-flow probe peaked at about 15 MiB.
 
 Two rules keep one stream from owning a lane. A stream that has posted
 `REPAIR_LIMIT` repairs with **no byte of its own frontier confirmed** stops being

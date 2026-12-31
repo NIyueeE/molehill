@@ -12,7 +12,7 @@ name: macOS arm64 build
 # `actions/checkout` stays in the calling job: the release needs full history
 # (`git describe` feeds the build metadata) and CI does not, and a build step
 # has no business deciding what was checked out.
-description: Build and smoke-test the macOS arm64 leg.
+description: Build, smoke-test and (for a release) package the macOS arm64 leg.
 
 inputs:
   target:
@@ -86,9 +86,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        name="molehill-${{ inputs.package-tag }}-${{ inputs.target }}"
+        tag="${{ inputs.package-tag }}"
+        name="molehill-${tag}-${{ inputs.target }}"
         mkdir -p "$name"
         cp "target/${{ inputs.target }}/release/${{ inputs.exe }}" "$name/"
+        # Same rewrite as the build matrix's Package step: the archive has no
+        # docs/ or assets/, so relative README links would dead-end.
+        PY="$(command -v python3 || command -v python)"
+        "$PY" tools/release_readme.py "$tag" README.md README.zh.md
         cp LICENSE README.md README.zh.md "$name/"
         tar czf "${name}.tar.gz" "$name"
 

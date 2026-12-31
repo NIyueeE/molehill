@@ -241,7 +241,14 @@ jobs:
           mkdir -p "$name"
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "$name/"
           # A release artifact carries its licence and both READMEs: fail here
-          # rather than publish an archive without them.
+          # rather than publish an archive without them. The archive has no
+          # docs/ or assets/ beside it, so rewrite the READMEs' relative links
+          # to the tag's absolute URLs (pages on the blob view, images on raw)
+          # before copying them in; a dead link in a downloaded README is worse
+          # than a long one. The macOS arm64 leg packages in
+          # .github/actions/macos-arm64/action.yml and calls the same script.
+          PY="$(command -v python3 || command -v python)"
+          "$PY" tools/release_readme.py "$tag" README.md README.zh.md
           cp LICENSE README.md README.zh.md "$name/"
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             powershell -Command "Compress-Archive -Path '$name' -DestinationPath '${name}.zip'"
@@ -517,23 +524,37 @@ jobs:
           push: true
           platforms: linux/amd64, linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
       - name: Smoke test pushed container image
         run: |
           set -euo pipefail
           docker pull --platform linux/amd64 ghcr.io/niyueee/molehill:${{ github.ref_name }}
           docker run --rm ghcr.io/niyueee/molehill:${{ github.ref_name }} --help
+          labels=$(docker image inspect ghcr.io/niyueee/molehill:${{ github.ref_name }} --format '{{json .Config.Labels}}')
+          grep -q 'org.opencontainers.image.version' <<<"$labels"
+          grep -q 'org.opencontainers.image.revision' <<<"$labels"
+          health=$(docker image inspect ghcr.io/niyueee/molehill:${{ github.ref_name }} --format '{{json .Config.Healthcheck}}')
+          grep -q 'molehill' <<<"$health"
           docker buildx imagetools inspect ghcr.io/niyueee/molehill:${{ github.ref_name }}
 
   publish-crate:
     name: Publish to crates.io
-    needs: artifacts
+    # Ordered behind BOTH publish jobs, not just `artifacts`: the asset-set and
+    # checksum validation runs in `release` (the GitHub Release is created from
+    # the validated set), so a crate published beside it could exist for a
+    # release whose archives were never proven -- upstream #491's partial
+    # release. `docker` is included for the same reason: the three channels of
+    # one tag should not disagree about whether the tag shipped.
+    needs: [artifacts, release, docker]
     # **Not the implicit `success()`.** A dependent job's default `if` reads
     # every *transitive* need, and the retry jobs are skipped whenever the
     # first arm64 attempt succeeds -- which silently skipped this job too, so a
     # release whose arm64 build worked first time published nothing. Measured on
     # the v1.0.0 run (2026-12-11): every leg green, `every artifact built`
     # green, and all three publish jobs `skipped` in 0 s.
-    if: ${{ always() && needs.artifacts.result == 'success' }}
+    if: ${{ always() && needs.artifacts.result == 'success' && needs.release.result == 'success' && needs.docker.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

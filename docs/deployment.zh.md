@@ -190,27 +190,6 @@ private_key = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=" # example key # sec
 public_key = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=" # example key # security-scan:allow documentation example key
 ```
 
-### 通过代理连接
-
-```toml
-# client.toml
-config_version = 2
-
-[client.identities.home]
-private_key = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=" # example key # security-scan:allow documentation example key
-
-[client.servers.edge]
-control_addr = "127.0.0.1:2333"
-identity = "home"
-
-noise.public_key = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=" # example key # security-scan:allow documentation example key
-
-[client.services.foo1]
-server = "edge"
-local_addr = "127.0.0.1:80"
-remote_bind_addr = "0.0.0.0:5202"
-```
-
 ### iperf3 测试服务
 
 同时以 TCP 和 UDP 转发本地 iperf3 服务:
@@ -504,7 +483,8 @@ Enabled`。
 
 设备由守护进程创建带来两个后果:属于"创建时"的设备设置要写进
 `net.ipv4.conf.default.*`——启动前设好 `net.ipv4.conf.default.rp_filter=0` 与
-`net.ipv4.conf.all.rp_filter=0`,否则客户端会拒绝它刚创建设备;而引用设备的
+`net.ipv4.conf.all.rp_filter=0`(新设备继承的 `default.rp_filter` 在多数发行版上是
+`2`,客户端会拒绝设备上任何非零值);而引用设备的
 路由要在设备出现之后再应用,这正是 macOS 与 Windows 配方已有的顺序。守护进程
 创建的设备使用 MTU 1400;如果路径需要别的 MTU,请在启动前自己创建设备,守护进程
 会原样使用。
@@ -675,6 +655,11 @@ WSL2 实例需要与上面 Linux 配方相同的前置条件。
 不需要该能力运行,并按策略拒绝 L3 注册。root 隐含具备;以其他用户运行的
 单元请使用下面单元里那行(默认注释掉的)`AmbientCapabilities=`。
 
+SIGTERM 与 SIGINT 都会让进程干净退出:停止接受新连接,关闭控制会话与监听器,并以
+0 退出;正在传输的访客连接**不会排空**——会话关闭时它们被直接切断。因此这些单元
+不需要 `KillSignal=`:systemd 默认的 SIGTERM 已被处理。(v1.2.0 之前的版本只处理
+SIGINT,`KillSignal=SIGINT` 是当时的变通做法,现在不再需要。)
+
 ```ini
 # molehills@.service - 每个配置一个服务端实例:systemctl enable molehills@app1 --now
 [Unit]
@@ -732,7 +717,9 @@ WantedBy=multi-user.target
   固定配置文件:`molehills.service` / `molehillc.service`
   (`ExecStart=/usr/bin/molehill -s /etc/molehill/molehill.toml`)。
 - **自动判断模式**——`molehill@.service` 不带 `-s` / `-c`,由二进制根据配置
-  内容判断模式(`ExecStart=/usr/bin/molehill /etc/molehill/%i.toml`)。
+  内容判断模式(`ExecStart=/usr/bin/molehill /etc/molehill/%i.toml`)。它无法运行
+  同时带 `[server]` 与 `[client]` 的文件:二进制拒绝在两个模式之间猜测,这种文件
+  请用 `molehills@.service` / `molehillc@.service`(或在单元里写出标志)。
 
 root 方式(假设 `molehill` 在 `/usr/bin`,配置在
 `/etc/molehill/app1.toml`):
@@ -762,9 +749,16 @@ systemctl --user enable molehills@app1 --now
 ## 容器
 
 官方镜像 `ghcr.io/niyueee/molehill:latest` 是 `scratch` 上的单个静态
-musl 二进制(约 1.2 MiB),以非 root UID 1000 运行,**不含任何配置**——把
+musl 二进制(约 1.7 MiB),以非 root UID 1000 运行,**不含任何配置**——把
 自己的 `server.toml` / `client.toml` 只读挂载到 `/app/server.toml`
 (或 `/app/client.toml`),把文件名作为命令行参数传入。
+
+镜像带有 OCI 标签(标题、描述、来源、版本、修订与许可证),以及一个运行
+`/app/molehill --version` 的 `HEALTHCHECK`。那只是对二进制是否可执行的存活检查:
+molehill 没有服务端健康端点,`scratch` 镜像也没有 shell,所以该检查无法测试监听器或
+转发路径。客户端自己的健康状态是它独立监听地址上的状态 API。`docker exec … sh`
+同样不可用;检查入口是二进制自己的标志(`--version`、`--check <config>`、
+`--show-config <config>`)。
 
 ```bash
 docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
@@ -778,8 +772,13 @@ docker run -v /etc/molehill/server.toml:/app/server.toml:ro \
 
 以 UID 1000 运行带来两个后果:
 
-- 挂载进去的配置文件必须对 UID 1000 可读——`chmod 644`(或 `chown 1000`),
-  否则容器会以权限错误退出。
+- 挂载进去的配置文件必须对 UID 1000 可读。宿主机上请保持 `600`(里面有 Noise
+  私钥),并让容器的 UID 成为它的属主:用 Docker 时 `chown 1000:1000 server.toml`;
+  用 rootless Podman 时给容器加 `--userns=keep-id`(Compose 里
+  `userns_mode: keep-id`,Quadlet 里 `UserNS=keep-id`),让它的 UID 就是你的宿主
+  用户,文件保持归你所有、权限 `600`。rootless Podman 的默认映射会把容器 UID 1000
+  映到宿主机的一个从属 UID,所以那里 `chown 1000` 不起作用;SELinux 主机上再给卷加
+  `:Z`。
 - **host** 网络下进程无法绑定 1024 以下的端口(生效的是宿主机的
   `ip_unprivileged_port_start`,通常是 1024),所以所有 `remote_bind_addr`
   以及 control/data 监听端口都要 ≥ 1024。bridge 网络下容器自己的 netns
@@ -819,8 +818,8 @@ services:
 `network_mode: host`,并给服务端加上 `ports:`——`"2333:2333"` 用于控制通道与
 TCP 数据面,`"2333:2333/udp"` 用于 mhd 数据面(数据面会优先尝试的 carrier),
 再加每个对外暴露的服务端口(如 `"5202:5202"`);
-客户端则通过 compose 的 DNS 名访问服务端,即
-`default_addr = "molehill-server:2333"`。
+客户端则通过 compose 的 DNS 名访问服务端:在它的 `[client.servers.<name>]`
+profile 里写 `control_addr = "molehill-server:2333"`。
 
 Podman Quadlet——`.container` 文件把镜像变成 systemd 服务(root:复制到
 `/etc/containers/systemd/`,`daemon-reload`,`systemctl enable --now
@@ -852,10 +851,18 @@ WantedBy=multi-user.target
 `Volume=/etc/molehill/client.toml:/app/client.toml:ro` 与
 `Exec=client.toml` 换掉。
 
+镜像对 SIGTERM(与 SIGINT)的处理和 systemd 单元一致:停止接受新连接,关闭会话与
+监听器,并以 0 退出;正在传输的访客连接被切断,而不是排空。Docker 与 Podman 的
+默认停止信号就是 SIGTERM,所以不需要 `stop_signal` / `StopSignal=` 覆盖(v1.2.0
+之前的版本只处理 SIGINT,那时才需要 `stop_signal: SIGINT` 这个变通)。
+
 ## 运行时线程
 
 molehill 进程的 I/O 跑在 Tokio 运行时上,工作线程数为 `min(8, 可用核数)`;
 环境变量 `TOKIO_WORKER_THREADS` 可以覆盖它。
+
+**即使主机核数更多,默认仍是八条**;往上调是需要在你自己路径上测量的设置,
+不是可以默认假定的值(见下文)。
 
 这是延迟与 CPU 之间的取舍,默认取延迟。线程越少,CPU 用量可能越低:空闲的
 工作线程仍会去找活干,于是多出来的线程可能把时间花在别的线程已经在搬运的字节上。
@@ -877,6 +884,8 @@ CPU 时,可以再往上调。
   `server.data.bind_addr`,默认就是控制端口,同一端口号上 TCP 与 UDP 并存。
 - **客户端**只需要到 `server.control.bind_addr` 的出站访问(数据端点不同时
   也包括它;TCP,数据面的 mhd 还包括 UDP);NAT 后不需要任何入站端口。
+- 没有拨号代理:客户端直接连接 `control_addr`,配置里写了代理键会在启动时被拒绝
+  (见[配置文档](./configuration.zh.md#传输层))。
 - 容器部署:镜像以 UID 1000 运行,无法绑定 1024 以下的端口——端口与配置
   文件权限的后果见[容器](#容器)。
 - `[client.servers.<name>].control_addr` 必须与 `server.control.bind_addr` 使用相同的
@@ -886,9 +895,9 @@ CPU 时,可以再往上调。
 
 - Noise 密钥对就是客户端身份:只有静态公钥出现在服务端某个 `[server.clients.<name>].public_key` 上的客户端才能连接。没有需要设置或轮换的共享控制 token;要撤销一个客户端,删掉它的条目,并给那台主机换一对新密钥。
 - `allow_ports` 是你的授权边界:只列出客户端真正需要的端口。没有它,无论
-  客户端请求什么,服务端都不会暴露任何东西。
-- 状态 API 的 bearer token(`[client.status].token`、`[transparent.status].token`)才是 token;要长而随机(用 `molehill --gen-token` 生成)。日志中它们被掩码显示(`MASKED`)。
-- 配置文件以明文包含私钥与状态 token,请限制其权限(如 `chmod 600 config.toml`)。
+  客户端请求什么,服务端都不会暴露任何东西;列表为空时 `molehill --check`/`--show-config` 会给出警告。
+- 状态 API 的 bearer token(`[client.status].token`、`[transparent.status].token`)才是 token;要长而随机(`molehill --gen-token` 生成 64 个字符)。加载时会拒绝短于 8 个字符或含空白的值,`molehill --check`/`--show-config` 在少于 32 个字符时给出警告。日志中它们被掩码显示(`MASKED`)。
+- 配置文件以明文包含私钥与状态 token,请限制其权限(如 `chmod 600 config.toml`);文件对 group/other 可读时 `molehill --check`/`--show-config` 会给出警告。
   密钥与 token 在日志中被掩码显示(`MASKED`)。
 - 流量穿越不受信任的网络时使用 `data_enable = true`;`false` 会让数据通道走明文。控制通道永远是 Noise。
 - Noise 私钥同样是机密。
