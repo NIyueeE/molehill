@@ -156,6 +156,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Release: `publish-crate` waits for the GitHub Release and GHCR jobs**, so a
   crate cannot publish for a tag whose archives were not validated.
 
+- **`just interop` covers a same-dialect previous release.** The matrix reads
+  the peer's release from its `--version` output, asserts real forwarding in
+  both directions when old and new share a dialect (v1.1.0 with v1.2.0, both
+  v6.1), and keeps the cross-dialect refusal assertions for
+  `MOLEHILL_OLD_TAG=v1.0.0`.
+
 - **Documentation corrections**: the deleted `src/common/forward.rs` is gone from
   the file map, the pairing wait reads two 5-second budgets, `--check <config>`
   examples carry the path, and the auto-detect systemd unit is noted as unable

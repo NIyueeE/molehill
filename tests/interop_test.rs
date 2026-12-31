@@ -1,5 +1,4 @@
-//! Interoperability matrix: this build against the binary of the previous
-//! release.
+//! Interoperability matrix: this build against the binary of a released peer.
 //!
 //! Every other test in this suite compiles *both* ends from today's tree, so
 //! none of them can see a wire-format break: a change that makes this build
@@ -19,48 +18,60 @@
 //!
 //! "Loudly" is why the cases below are `#[ignore]`d: libtest captures a passing
 //! test's output, so a printed skip notice would be invisible in a plain
-//! `cargo test` — but the summary line is not captured, and it now reads
-//! `3 ignored`. Anyone reading a green run sees that the matrix did not run.
+//! `cargo test` — but the summary line is not captured, and it still counts the
+//! matrix cases as ignored. Anyone reading a green run sees that the matrix did
+//! not run.
 //!
-//! Three cases, in the order a break would be caught:
+//! The peer's release decides the expectation. The test reads the old binary's
+//! own `Build Version:` line (`--version`) and looks that version up in the
+//! schema and dialect tables below:
 //!
-//! 1. an old server **refuses** the new client's dialect and says nothing else
-//!    — and the refusal is local to that connection: the same old server
-//!    process still forwards for a client of its own version, and the new
-//!    client reports *why* instead of retrying forever;
-//! 2. the new server **refuses** the old client's dialect (a release serves
-//!    one dialect, so there is nothing on the other side to serve it) — and
-//!    the refusal is local: the same server process still forwards for a
-//!    client of its own version;
-//! 3. an old server rejects an *unknown dialect* cleanly and keeps serving
-//!    (it closes that one connection instead of hanging, crashing, or taking
-//!    the listener down with it).
+//! - **Same dialect** (v1.1.0 and this build both speak v6.1) — compatibility.
+//!   No wire format changed, so a rolling upgrade depends on the two versions
+//!   forwarding for each other: old server with new client, and new server with
+//!   old client, each carrying a real round trip.
+//! - **Different dialect** (`MOLEHILL_OLD_TAG=v1.0.0` pins a release other than
+//!   the previous one; its v6.0 is one this build refuses) — refusal. A release
+//!   serves one dialect, so each side must refuse the other on the connection it
+//!   happens on, in both directions, while the refusing process keeps serving a
+//!   peer of its own version.
 //!
-//! Only case 2 is a forwarding case now: every release moves the dialect both
-//! ends speak and drops the one before, so a matrix that claimed old-to-new
-//! forwarding in either direction would hide exactly the break it exists to
-//! catch. Case 2 therefore proves the direction that changed — the new server
-//! refuses the dialect it no longer serves, says so on the connection it
-//! happens on, and keeps its listener — while cases 1 and 3 prove that the old
-//! server's own refusals are local. Both halves of the break being announced is
-//! what makes the upgrade path visible: an operator running mixed versions sees
-//! *why* the connection died rather than a retry loop.
+//! Four cases, in the order a break would be caught:
 //!
-//! The matrix's peer is the previous *release*, which speaks the dialect this
-//! build no longer serves; the raw hello in case 2 is that dialect's
-//! well-formed control hello.
+//! 1. old server with new client: same-dialect forwards; different-dialect the
+//!    old server closes on the new client's hello, the new client reports *why*
+//!    instead of retrying forever, and the same old server still forwards for a
+//!    client of its own version (for a different-dialect peer that client is
+//!    the released binary itself);
+//! 2. new server with old client: same-dialect forwards; different-dialect the
+//!    new server refuses a well-formed hello in the old dialect and keeps
+//!    serving a client of its own version;
+//! 3. an old server rejects an *unknown dialect* (v99.0) cleanly and keeps
+//!    serving;
+//! 4. a new server rejects an unknown dialect cleanly and keeps serving.
+//!
+//! Cases 3 and 4 run in both modes: no release speaks v99.0, and a refusal has
+//! to stay local to its connection instead of hanging, crashing, or taking the
+//! listener down with it.
+//!
+//! The version tables, not a probe of the handshake, decide which mode a case
+//! is in: a binary prints its version but not its dialect, and inferring
+//! "different dialect" from a failed handshake would turn a same-dialect
+//! forwarding break into a passing refusal case — the exact failure this matrix
+//! exists to catch. Add a row to `SCHEMAS` or `DIALECTS` when a release changes
+//! a schema or the wire.
 //!
 //! The configs are written in each side's own schema, because a release may
 //! move a table between two tags and a released-side config written with the
 //! other side's key fails to start — which the test would then report as an
 //! interop failure instead of the config error it is. This build requires
 //! `config_version = 2`: the server needs `[server.clients.<name>]` and the
-//! client needs a host identity and a server profile. The previous release
-//! still reads the version-1 schema, so both the server and client configs
-//! are written per side (`server_config` / `client_config` take `old`).
-//! Collapsing the two into one string is what would make the matrix fail to
-//! start the released binary, which reads as an interop failure rather than
-//! the config error it is.
+//! client needs a host identity and a server profile. A v1.0.x peer still reads
+//! the version-1 schema, so both the server and client configs are written per
+//! side (`server_config` / `client_config` take the schema). Collapsing the two
+//! into one string is what would make the matrix fail to start the released
+//! binary, which reads as an interop failure rather than the config error it
+//! is.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -76,12 +87,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use molehill_rathole::CURRENT_PROTO_VERSION;
+
 /// The freshly built binary of this tree. Cargo builds it for this target and
 /// hands over its path, so the test can never run a stale `target/release`
 /// leftover.
 const NEW_BIN: &str = env!("CARGO_BIN_EXE_molehill");
 
-/// Shared by both ends; the config is generated per case.
+/// The shared control token of the version-1 schema, written by both ends of a
+/// v1.0.x pair; schema 2 carries none.
 const TOKEN: &str = "interop_token";
 
 /// Generous: this covers process start, control-channel auth, registration and
@@ -105,15 +119,103 @@ const CONTROL_HELLO_LEN: usize = 1 + 2 + 32;
 /// v99.0.
 const UNKNOWN_VERSION: [u8; 2] = [99, 0];
 
-/// The dialect the previous release speaks; this build serves its own alone.
-const OLD_PROTO_VERSION: [u8; 2] = [6, 0];
+/// A release version read from the old binary's `Build Version:` line.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+impl Version {
+    const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// `1.2.0` — the shape `Build Version:` prints. A pre-release or build
+    /// suffix is rejected rather than guessed at: the peer is a release asset.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        parts.next().is_none().then_some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Which config schema a release reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Schema {
+    V1,
+    V2,
+}
+
+impl Schema {
+    const fn number(self) -> u8 {
+        match self {
+            Schema::V1 => 1,
+            Schema::V2 => 2,
+        }
+    }
+}
+
+/// The config schema this build reads; a release that raises it updates this
+/// constant and adds its row to `SCHEMAS`.
+const CURRENT_SCHEMA: Schema = Schema::V2;
+
+/// The config schema each release line reads: schema 2 arrived with v1.1.0, and
+/// v1.0.x is the last line on schema 1. Sorted oldest first, and the newest row
+/// at or below the peer's version wins; a peer older than every row is refused
+/// loudly rather than given a guessed schema.
+const SCHEMAS: &[(Version, Schema)] = &[
+    (Version::new(1, 0, 0), Schema::V1),
+    (Version::new(1, 1, 0), Schema::V2),
+];
+
+/// The wire dialect each release line speaks, read off each tag's
+/// `CURRENT_PROTO_VERSION` (AGENTS.md §5). Sorted oldest first, newest row at
+/// or below the peer's version; a release with no wire change shares its
+/// predecessor's row, and a release that changes the wire adds one.
+const DIALECTS: &[(Version, [u8; 2])] = &[
+    (Version::new(1, 0, 0), [6, 0]),
+    (Version::new(1, 1, 0), [6, 1]),
+];
+
+/// This build's dialect as the two bytes a control hello carries.
+fn current_dialect() -> [u8; 2] {
+    let version = CURRENT_PROTO_VERSION;
+    [version.major, version.minor]
+}
+
+/// The row whose release line is the newest at or below `version`.
+fn at_or_below<T: Copy>(table: &[(Version, T)], version: Version) -> Option<T> {
+    table
+        .iter()
+        .filter(|(since, _)| *since <= version)
+        .max_by_key(|(since, _)| *since)
+        .map(|(_, value)| *value)
+}
 
 /// The control channel's Noise keys, written per schema.
 ///
-/// Both ends need their own private key and the peer's public key. The released
-/// schema writes the server's `local_private_key` and the client's
-/// `remote_public_key`; the current schema writes each side's `private_key`
-/// and the peer's `public_key`. It is a test pair, published here on purpose:
+/// Both ends need their own private key and the peer's public key. The
+/// version-1 schema writes the server's `local_private_key` and the client's
+/// `remote_public_key`; schema 2 writes each side's `private_key` and the
+/// peer's `public_key`. It is a test pair, published here on purpose:
 /// it guards nothing, and a reader must be able to reproduce the matrix. A
 /// deployment generates its own with `molehill --genkey`.
 const NOISE_SERVER_PRIVATE: &str = "kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=";
@@ -121,31 +223,138 @@ const NOISE_SERVER_PUBLIC: &str = "mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg="
 const NOISE_CLIENT_PRIVATE: &str = "8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=";
 const NOISE_CLIENT_PUBLIC: &str = "zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=";
 
-/// The old release binary, or `None` when the environment did not provide one.
-fn old_bin() -> Option<PathBuf> {
-    let raw = std::env::var("MOLEHILL_OLD_BIN").ok()?;
-    if raw.trim().is_empty() {
-        return None;
+/// The released peer as its own binary reports it, plus the schema and dialect
+/// the tables assign to that release line.
+struct OldPeer {
+    bin: PathBuf,
+    version: Version,
+    schema: Schema,
+    dialect: [u8; 2],
+}
+
+impl OldPeer {
+    fn same_dialect(&self) -> bool {
+        self.dialect == current_dialect()
     }
-    let path = PathBuf::from(raw);
-    if path.is_file() {
-        return Some(path);
+
+    /// The peer and the mode this run asserts, for a case's opening line.
+    fn describe(&self) -> String {
+        let mode = if self.same_dialect() {
+            "same dialect, forwarding is the contract"
+        } else {
+            "different dialect, refusal is the contract"
+        };
+        format!(
+            "peer {} reports v{} (schema {}, dialect v{}.{}); {mode}",
+            self.bin.display(),
+            self.version,
+            self.schema.number(),
+            self.dialect[0],
+            self.dialect[1]
+        )
     }
-    eprintln!("MOLEHILL_OLD_BIN={} is not a file", path.display());
-    None
+}
+
+/// Read the peer's `Build Version:` line and map its version to the schema and
+/// dialect the matrix expects from that release line.
+///
+/// The line is the labelled one `--version` prints; `-V` prints only the build
+/// identifier. A peer that prints nothing readable, is older than every table
+/// row, or is newer than this build fails loudly — the matrix was asked to test
+/// a released peer and must not guess what it is.
+///
+/// The same-version check guards the table's one blind spot: a binary reporting
+/// this tree's own version is this release line, so it has to speak this build's
+/// dialect, and a mismatch means a wire change landed in place without a
+/// `DIALECTS` row.
+fn probe_old(bin: PathBuf) -> OldPeer {
+    let output = Command::new(&bin)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {} --version: {e}", bin.display()));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let raw = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Build Version:"))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} --version printed no `Build Version:` line (exit {}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+                bin.display(),
+                output.status
+            )
+        })
+        .trim();
+    let version = Version::parse(raw).unwrap_or_else(|| {
+        panic!(
+            "{} --version printed an unreadable Build Version {raw:?}:\n--- stdout ---\n{stdout}",
+            bin.display()
+        )
+    });
+
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|| {
+        panic!(
+            "this build's CARGO_PKG_VERSION {:?} is not X.Y.Z",
+            env!("CARGO_PKG_VERSION")
+        )
+    });
+    assert!(
+        version <= current,
+        "the interop matrix compares this build (v{current}) against an older release, \
+         but {} reports v{version}: pass an older MOLEHILL_OLD_BIN",
+        bin.display()
+    );
+    let schema = at_or_below(SCHEMAS, version).unwrap_or_else(|| {
+        panic!(
+            "{} reports v{version}, which has no row in SCHEMAS (this matrix knows v1.0.0 \
+             and later); add the release's schema to tests/interop_test.rs",
+            bin.display()
+        )
+    });
+    let dialect = at_or_below(DIALECTS, version).unwrap_or_else(|| {
+        panic!(
+            "{} reports v{version}, which has no row in DIALECTS (this matrix knows v1.0.0 \
+             and later); add the release's dialect to tests/interop_test.rs",
+            bin.display()
+        )
+    });
+    assert!(
+        version != current || dialect == current_dialect(),
+        "DIALECTS maps v{version} to v{}.{}, but this build reports v{version} and speaks \
+         v{}.{}: update DIALECTS when a wire change lands in place",
+        dialect[0],
+        dialect[1],
+        current_dialect()[0],
+        current_dialect()[1]
+    );
+    OldPeer {
+        bin,
+        version,
+        schema,
+        dialect,
+    }
 }
 
 /// The old peer, or a printed explanation of why nothing ran.
 ///
-/// The `#[ignore]`s make a plain `cargo test` report `3 ignored`; this guard
-/// covers the other door — `--include-ignored` without the variable — where a
-/// silent `return` would look exactly like a pass.
-fn skip(test: &str) -> Option<PathBuf> {
-    if let Some(p) = old_bin() {
-        Some(p)
-    } else {
-        eprintln!(
-            "\n\
+/// The `#[ignore]`s make a plain `cargo test` report the matrix cases as
+/// ignored; this guard covers the other door — `--include-ignored` without the
+/// variable — where a silent `return` would look exactly like a pass. A variable
+/// that is set but points at no usable binary is a failure, not a skip.
+fn skip(test: &str) -> Option<OldPeer> {
+    match std::env::var("MOLEHILL_OLD_BIN") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let path = PathBuf::from(raw);
+            assert!(
+                path.is_file(),
+                "MOLEHILL_OLD_BIN={} is not a file; run `just interop` or unset the variable",
+                path.display()
+            );
+            Some(probe_old(path))
+        }
+        _ => {
+            eprintln!(
+                "\n\
              ============================================================\n\
              SKIPPED: {test}\n\
              MOLEHILL_OLD_BIN is unset, so there is no old peer to test\n\
@@ -153,8 +362,9 @@ fn skip(test: &str) -> Option<PathBuf> {
              \n    just interop\n\n\
              (it fetches the previous release and sets the variable).\n\
              ============================================================\n"
-        );
-        None
+            );
+            None
+        }
     }
 }
 
@@ -186,14 +396,14 @@ fn spawn_echo_backend(port: u16) {
 
 /// The server's config, written for the side that reads it.
 ///
-/// `old` selects the released schema: the previous release (v1.0.0) writes a
-/// version-1 `[server]` with `default_token` and the peer's `public_key`
-/// inside `[server.noise]`; this build requires `config_version = 2` and
+/// `schema` selects the released schema: v1.0.x writes a version-1 `[server]`
+/// with `default_token` and the client's `public_key` inside `[server.noise]`;
+/// schema 2 (v1.1.0 and this build) requires `config_version = 2` and
 /// `[server.clients.<name>]`, with no shared token. A release that moves a
 /// table rewrites this function, and a config error that reads as an interop
 /// failure is the signal that it did.
-fn server_config(control: u16, exposed: u16, old: bool) -> String {
-    if old {
+fn server_config(control: u16, exposed: u16, schema: Schema) -> String {
+    if schema == Schema::V1 {
         format!(
             "[server]\n\
              default_token = \"{TOKEN}\"\n\
@@ -227,13 +437,13 @@ fn server_config(control: u16, exposed: u16, old: bool) -> String {
 
 /// The client's config, written for the side that reads it.
 ///
-/// `old` selects the released schema: v1.0.0's client is `[client]` with
-/// `default_token`, `[client.control].default_addr` and `[client.noise]`; this
-/// build requires `config_version = 2`, a host identity and a server profile,
-/// and the service names that profile. Neither side of the new schema carries
-/// a control token.
-fn client_config(control: u16, exposed: u16, backend: u16, old: bool) -> String {
-    if old {
+/// `schema` selects the released schema: v1.0.x's client is `[client]` with
+/// `default_token`, `[client.control].default_addr` and `[client.noise]`;
+/// schema 2 (v1.1.0 and this build) requires `config_version = 2`, a host
+/// identity and a server profile, and the service names that profile. Neither
+/// side of schema 2 carries a control token.
+fn client_config(control: u16, exposed: u16, backend: u16, schema: Schema) -> String {
+    if schema == Schema::V1 {
         format!(
             "[client]\n\
              default_token = \"{TOKEN}\"\n\
@@ -458,286 +668,340 @@ fn wait_for_log(case: &mut Case, index: usize, needle: &str) -> Result<(), Strin
     ))
 }
 
-/// 1. An old server cannot serve the new client's dialect — and says so by
-///    closing, while the new client reports the mismatch instead of retrying.
+/// Send a well-formed control hello in `dialect` and assert the server refuses
+/// it by closing the connection with no answer.
 ///
-/// This case inverted when the client moved past the old server's dialect: the
-/// old server reads the newer version, fails its version check and closes
-/// without a reply. A silent retry loop against it would be the dangerous shape
-/// (the client looks healthy while its services are invisible), so the
-/// assertion is on the *message*: the client must name the version mismatch.
-/// The refusal also has to be local: the same server process then serves a
-/// client of its own version, which is the strongest statement that the dialect
-/// broke and not the listener.
-#[test]
-#[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
-fn old_server_refuses_new_client_and_says_so() {
-    let Some(old) = skip("old_server_refuses_new_client_and_says_so") else {
-        return;
-    };
-    println!(
-        "matrix: old server ({}) + new client ({NEW_BIN})",
-        old.display()
-    );
-    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
-    let mut case = Case::new("old-server-new-client");
-    case.exposed = exposed;
-
-    let server_cfg = case.write(
-        "server-old.toml",
-        &server_config(control, case.exposed, true),
-    );
-    let old_client_cfg = case.write(
-        "client-old.toml",
-        &client_config(control, case.exposed, backend, true),
-    );
-    let new_client_cfg = case.write(
-        "client-new.toml",
-        &client_config(control, case.exposed, backend, false),
-    );
-    // Release the reservations only after every config is written: the echo
-    // backend and the two children bind these ports.
-    drop(held);
-    spawn_echo_backend(backend);
-    case.spawn("server", &old, "--server", &server_cfg);
-    case.spawn("client", Path::new(NEW_BIN), "--client", &new_client_cfg);
-
-    // The client is process 1. It must not need the exposed port to exist: the
-    // registration never happens, so this waits on the message alone.
-    // The client names *its own* dialect, which moves with the wire version;
-    // pinning a number here would fail on every bump for no reason.
-    let speaks = format!("protocol v{}", molehill_rathole::CURRENT_PROTO_VERSION);
-    if let Err(e) = wait_for_log(&mut case, 1, &speaks) {
-        let msg = format!(
-            "the new client never reported the protocol mismatch: {e}\n\
-             --- server log (tail) ---\n{}",
-            case.procs[0].tail()
-        );
-        case.fail(&msg);
-    }
-    case.assert_alive();
-
-    // Local to that connection: the same old server still forwards for a client
-    // of the version it knows. The old binary is both ends here, which is why
-    // this half needs no new-client cooperation at all.
-    case.spawn("old-client", &old, "--client", &old_client_cfg);
-    if let Err(e) = wait_for_forwarding(&mut case) {
-        let msg = format!(
-            "one refused dialect took the old server's service down: {e}\n\
-             --- server log (tail) ---\n{}\n--- old client log (tail) ---\n{}",
-            case.procs[0].tail(),
-            case.procs[2].tail()
-        );
-        case.fail(&msg);
-    }
-    case.cleanup();
-}
-
-/// 2. The new server refuses the previous release's dialect — the refusal is
-///    the contract, and it has to be local: the same process then forwards for
-///    a client of its own version.
-///
-/// A release serves one dialect; keeping the previous one alive only for an old
-/// peer is exactly the kind of compatibility that has to be *announced* rather
-/// than assumed, so the case pins the refusal and the listener's survival. What
-/// is asserted is the refusal's shape — no answer to the dialect it does not
-/// serve, and a client of its own version still served by the same process —
-/// which is what a reader of this matrix needs to know.
-#[test]
-#[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
-fn new_server_refuses_old_client_and_keeps_serving() {
-    let Some(old) = skip("new_server_refuses_old_client_and_keeps_serving") else {
-        return;
-    };
-    println!(
-        "matrix: new server ({NEW_BIN}) + old client ({})",
-        old.display()
-    );
-    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
-    let mut case = Case::new("new-server-old-client");
-    case.exposed = exposed;
-
-    let server_cfg = case.write(
-        "server-new.toml",
-        &server_config(control, case.exposed, false),
-    );
-    let client_cfg = case.write(
-        "client-new.toml",
-        &client_config(control, case.exposed, backend, false),
-    );
-    drop(held);
-    spawn_echo_backend(backend);
-    // The new server first.
-    case.spawn("server", Path::new(NEW_BIN), "--server", &server_cfg);
-
-    // Wait for the control listener before speaking to it, then drive it with
-    // a well-formed control hello in the previous release's dialect, which
-    // this server no longer serves.
-    let control_addr = SocketAddr::from(([127, 0, 0, 1], control));
-    let deadline = Instant::now() + STARTUP;
-    let mut conn = loop {
-        if let Ok(c) = TcpStream::connect_timeout(&control_addr, Duration::from_secs(2)) {
-            break c;
-        }
-        case.assert_alive();
-        if Instant::now() >= deadline {
-            let msg = format!(
-                "the new server never listened on {control_addr}\n--- server log (tail) ---\n{}",
-                case.procs[0].tail()
-            );
-            case.fail(&msg);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
+/// `what` names the input in failure messages. A refusal is EOF or a reset: a
+/// peer that answers with a command, or waits for more bytes, has not refused
+/// anything.
+fn assert_refused(case: &mut Case, conn: &mut TcpStream, dialect: [u8; 2], what: &str) {
     let mut hello = Vec::with_capacity(1 + CONTROL_HELLO_LEN);
     hello.push(PLAIN_SELECTOR);
     hello.push(0); // variant tag: ControlChannelHello
-    hello.extend(OLD_PROTO_VERSION); // the dialect this server does not serve
+    hello.extend(dialect);
     hello.extend([0x42u8; 32]); // the digest that dialect would authenticate
     assert_eq!(hello.len(), 1 + CONTROL_HELLO_LEN, "the hello layout moved");
     conn.write_all(&hello).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
 
-    // The refusal is a closed connection with no answer: the reader cannot
-    // parse a hello whose version it does not serve, so nothing comes back.
     let mut buf = [0u8; 64];
     match conn.read(&mut buf) {
         Ok(0) => {}
-        Ok(n) => {
-            let msg = format!(
-                "the new server answered the old dialect's hello with {n} bytes: {:?}",
-                &buf[..n]
-            );
-            case.fail(&msg);
-        }
+        Ok(n) => case.fail(&format!(
+            "the server answered {what} with {n} bytes: {:?}",
+            &buf[..n]
+        )),
         Err(e)
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
             ) => {}
-        Err(e) => {
+        Err(e) => case.fail(&format!(
+            "the server left {what} hanging ({e:?}) instead of refusing it"
+        )),
+    }
+}
+
+/// Wait for a server's control listener and return a connection to it.
+///
+/// `label` names the server in the failure message; the server is process 0.
+fn connect_control(case: &mut Case, control: u16, label: &str) -> TcpStream {
+    let addr = SocketAddr::from(([127, 0, 0, 1], control));
+    let deadline = Instant::now() + STARTUP;
+    loop {
+        if let Ok(conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            return conn;
+        }
+        case.assert_alive();
+        if Instant::now() >= deadline {
             let msg = format!(
-                "the new server left the old dialect's hello hanging ({e:?}) instead of refusing it"
+                "{label} never listened on {addr}\n--- server log (tail) ---\n{}",
+                case.procs[0].tail()
             );
             case.fail(&msg);
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
 
-    // The refusal was local: a client of the server's own version forwards
-    // through the same process.
-    case.assert_alive();
-    case.spawn("new-client", Path::new(NEW_BIN), "--client", &client_cfg);
-    if let Err(e) = wait_for_forwarding(&mut case) {
-        let msg = format!(
-            "one refused dialect took the new server's service down: {e}\n\
-             --- server log (tail) ---\n{}",
-            case.procs[0].tail()
+/// Wait for forwarding and, on failure, print the named processes' logs.
+///
+/// A timeout message alone does not say which end failed to start or register;
+/// `log_indices` names the processes worth reading.
+fn require_forwarding(case: &mut Case, context: &str, log_indices: &[usize]) {
+    let Err(e) = wait_for_forwarding(case) else {
+        return;
+    };
+    let mut msg = vec![format!("{context}: {e}")];
+    for &index in log_indices {
+        msg.push(format!(
+            "\n--- {} log (tail) ---\n{}",
+            case.procs[index].name,
+            case.procs[index].tail()
+        ));
+    }
+    case.fail(&msg.join(""));
+}
+
+/// Announce the peer and the mode the case is about to assert.
+fn announce(role: &str, old: &OldPeer) {
+    println!("matrix: {role}; {}", old.describe());
+}
+
+/// 1. An old server with a new client.
+///
+/// Same dialect: this release changed no wire format, so the old server must
+/// forward for the new client — a rolling upgrade depends on it. Different
+/// dialect: the old server cannot serve the new client's dialect, so it closes
+/// without a reply, and the new client must report the mismatch instead of
+/// retrying into the void.
+///
+/// Local either way: the same old server process then forwards for a client of
+/// its own version. With different dialects that witness is the released binary
+/// itself; with one dialect it is the new client that just failed, so a
+/// same-dialect failure fails here rather than being excused.
+#[test]
+#[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
+fn old_server_meets_new_client() {
+    let Some(old) = skip("old_server_meets_new_client") else {
+        return;
+    };
+    announce("old server + new client", &old);
+    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
+    let mut case = Case::new("old-server-new-client");
+    case.exposed = exposed;
+
+    let server_cfg = case.write(
+        "server-old.toml",
+        &server_config(control, case.exposed, old.schema),
+    );
+    let old_client_cfg = case.write(
+        "client-old.toml",
+        &client_config(control, case.exposed, backend, old.schema),
+    );
+    let new_client_cfg = case.write(
+        "client-new.toml",
+        &client_config(control, case.exposed, backend, CURRENT_SCHEMA),
+    );
+    // Release the reservations only after every config is written: the echo
+    // backend and the two children bind these ports.
+    drop(held);
+    spawn_echo_backend(backend);
+    case.spawn("server", &old.bin, "--server", &server_cfg);
+    case.spawn("client", Path::new(NEW_BIN), "--client", &new_client_cfg);
+
+    if old.same_dialect() {
+        require_forwarding(
+            &mut case,
+            "the two versions speak the same dialect and must forward, but the new client \
+             got nothing through the old server",
+            &[0, 1],
         );
-        case.fail(&msg);
+        case.assert_alive();
+    } else {
+        // The client is process 1. It must not need the exposed port to exist:
+        // the registration never happens, so this waits on the message alone.
+        // The client names *its own* dialect, which moves with the wire version;
+        // pinning a number here would fail on every bump for no reason.
+        let speaks = format!("protocol v{CURRENT_PROTO_VERSION}");
+        if let Err(e) = wait_for_log(&mut case, 1, &speaks) {
+            let msg = format!(
+                "the new client never reported the protocol mismatch: {e}\n\
+                 --- server log (tail) ---\n{}",
+                case.procs[0].tail()
+            );
+            case.fail(&msg);
+        }
+        case.assert_alive();
+
+        // Local to that connection: the same old server still forwards for a
+        // client of the version it knows. The old binary is both ends here,
+        // which is why this half needs no new-client cooperation at all.
+        case.spawn("old-client", &old.bin, "--client", &old_client_cfg);
+        require_forwarding(
+            &mut case,
+            "one refused dialect took the old server's service down",
+            &[0, 2],
+        );
     }
     case.cleanup();
 }
 
-/// 3. An unknown dialect is refused on that connection alone.
+/// 2. A new server with an old client.
 ///
-/// A protocol break has two halves, and only one of them is about forwarding:
-/// the peer that does not understand the new grammar must *say so* — close the
-/// connection with an error — instead of hanging on a partial read, dying, or
-/// dropping its listener. This case drives the old server with a well-formed
-/// control hello carrying a version that did not exist when it was built, then
-/// proves the same process still serves a valid client. When this cycle
-/// introduces a new hello variant, its bytes are the more interesting input
-/// here; the version field is the part that stays unknown to every older build.
+/// Same dialect: the old client must be able to register its service with the
+/// new server and forward through it. Different dialect: the new server refuses
+/// a well-formed control hello in the old dialect — a release serves one
+/// dialect, so there is nothing on the other side to serve it — and the same
+/// process still forwards for a client of its own version.
+#[test]
+#[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
+fn new_server_meets_old_client() {
+    let Some(old) = skip("new_server_meets_old_client") else {
+        return;
+    };
+    announce("new server + old client", &old);
+    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
+    let mut case = Case::new("new-server-old-client");
+    case.exposed = exposed;
+
+    let server_cfg = case.write(
+        "server-new.toml",
+        &server_config(control, case.exposed, CURRENT_SCHEMA),
+    );
+    let old_client_cfg = case.write(
+        "client-old.toml",
+        &client_config(control, case.exposed, backend, old.schema),
+    );
+    let new_client_cfg = case.write(
+        "client-new.toml",
+        &client_config(control, case.exposed, backend, CURRENT_SCHEMA),
+    );
+    drop(held);
+    spawn_echo_backend(backend);
+    case.spawn("server", Path::new(NEW_BIN), "--server", &server_cfg);
+
+    if old.same_dialect() {
+        case.spawn("old-client", &old.bin, "--client", &old_client_cfg);
+        require_forwarding(
+            &mut case,
+            "the two versions speak the same dialect, so a new server must serve an old \
+             client, but the round trip failed",
+            &[0, 1],
+        );
+        case.assert_alive();
+    } else {
+        let mut conn = connect_control(&mut case, control, "the new server");
+        assert_refused(
+            &mut case,
+            &mut conn,
+            old.dialect,
+            "a well-formed hello in the old dialect",
+        );
+        drop(conn);
+
+        // The refusal was local: a client of the server's own version forwards
+        // through the same process.
+        case.assert_alive();
+        case.spawn(
+            "new-client",
+            Path::new(NEW_BIN),
+            "--client",
+            &new_client_cfg,
+        );
+        require_forwarding(
+            &mut case,
+            "one refused dialect took the new server's service down",
+            &[0, 1],
+        );
+    }
+    case.cleanup();
+}
+
+/// 3. An old server rejects an unknown dialect cleanly and keeps serving.
+///
+/// No release speaks v99.0. A peer that does not understand the version in a
+/// hello must close that connection instead of hanging on a partial read, dying,
+/// or dropping its listener. The same process then forwards for a client of its
+/// own version.
 #[test]
 #[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
 fn old_server_rejects_unknown_dialect_and_survives() {
     let Some(old) = skip("old_server_rejects_unknown_dialect_and_survives") else {
         return;
     };
+    announce("old server + unknown dialect", &old);
     let ([control, exposed, backend], held) = common::ports::reserve::<3>();
     let mut case = Case::new("old-server-unknown-dialect");
     case.exposed = exposed;
 
     let server_cfg = case.write(
         "server-old.toml",
-        &server_config(control, case.exposed, true),
+        &server_config(control, case.exposed, old.schema),
     );
     let client_cfg = case.write(
         "client-old.toml",
-        &client_config(control, case.exposed, backend, true),
+        &client_config(control, case.exposed, backend, old.schema),
     );
     drop(held);
     spawn_echo_backend(backend);
-    case.spawn("server", &old, "--server", &server_cfg);
+    case.spawn("server", &old.bin, "--server", &server_cfg);
 
-    // Wait for the control listener before speaking to it.
-    let control_addr = SocketAddr::from(([127, 0, 0, 1], control));
-    let deadline = Instant::now() + STARTUP;
-    let mut conn = loop {
-        if let Ok(c) = TcpStream::connect_timeout(&control_addr, Duration::from_secs(2)) {
-            break c;
-        }
-        case.assert_alive();
-        if Instant::now() >= deadline {
-            let msg = format!(
-                "the old server never listened on {control_addr}\n--- server log (tail) ---\n{}",
-                case.procs[0].tail()
-            );
-            case.fail(&msg);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let mut conn = connect_control(&mut case, control, "the old server");
+    assert_refused(&mut case, &mut conn, UNKNOWN_VERSION, "an unknown dialect");
+    drop(conn);
 
-    let mut hello = Vec::with_capacity(1 + CONTROL_HELLO_LEN);
-    hello.push(PLAIN_SELECTOR);
-    hello.push(0); // variant tag: ControlChannelHello
-    hello.extend(UNKNOWN_VERSION);
-    hello.extend([0u8; 32]); // the digest the version would have authenticated
-    assert_eq!(hello.len(), 1 + CONTROL_HELLO_LEN, "the hello layout moved");
-    conn.write_all(&hello).unwrap();
-    conn.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-
-    // A refusal is a closed connection: EOF or a reset. A peer that waits for
-    // more bytes, or answers with a command, has not refused anything.
-    let mut buf = [0u8; 64];
-    match conn.read(&mut buf) {
-        Ok(0) => {}
-        Ok(n) => {
-            let msg = format!(
-                "the old server answered an unknown dialect with {n} bytes: {:?}",
-                &buf[..n]
-            );
-            case.fail(&msg);
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-            ) => {}
-        Err(e) => {
-            let msg = format!(
-                "the old server left an unknown dialect hanging ({e:?}) instead of refusing it"
-            );
-            case.fail(&msg);
-        }
-    }
-
-    // The refusal must be local to that connection: the same process still
-    // has to serve a client that speaks the dialect it knows. That client is
-    // the old binary itself — the new client speaks a dialect this server has
-    // just been shown to refuse (case 1), so it cannot be the witness here.
+    // The refusal must be local to that connection: the same process still has
+    // to serve a client that speaks the dialect it knows.
     case.assert_alive();
-    case.spawn("old-client", &old, "--client", &client_cfg);
-    if let Err(e) = wait_for_forwarding(&mut case) {
-        let msg = format!(
-            "one unknown dialect took the old server's service down: {e}\n\
-             --- server log (tail) ---\n{}",
-            case.procs[0].tail()
-        );
-        case.fail(&msg);
-    }
+    case.spawn("old-client", &old.bin, "--client", &client_cfg);
+    require_forwarding(
+        &mut case,
+        "one unknown dialect took the old server's service down",
+        &[0, 1],
+    );
     case.cleanup();
+}
+
+/// 4. A new server rejects an unknown dialect cleanly and keeps serving.
+///
+/// The same assertion on today's listener: a peer whose version this build does
+/// not serve gets a closed connection, not a hang or a crash, and the same
+/// process still forwards for a client of its own dialect.
+#[test]
+#[ignore = "interop: needs MOLEHILL_OLD_BIN (run: just interop)"]
+fn new_server_rejects_unknown_dialect_and_survives() {
+    let Some(old) = skip("new_server_rejects_unknown_dialect_and_survives") else {
+        return;
+    };
+    announce("new server + unknown dialect", &old);
+    let ([control, exposed, backend], held) = common::ports::reserve::<3>();
+    let mut case = Case::new("new-server-unknown-dialect");
+    case.exposed = exposed;
+
+    let server_cfg = case.write(
+        "server-new.toml",
+        &server_config(control, case.exposed, CURRENT_SCHEMA),
+    );
+    let client_cfg = case.write(
+        "client-new.toml",
+        &client_config(control, case.exposed, backend, CURRENT_SCHEMA),
+    );
+    drop(held);
+    spawn_echo_backend(backend);
+    case.spawn("server", Path::new(NEW_BIN), "--server", &server_cfg);
+
+    let mut conn = connect_control(&mut case, control, "the new server");
+    assert_refused(&mut case, &mut conn, UNKNOWN_VERSION, "an unknown dialect");
+    drop(conn);
+
+    // The refusal must be local to that connection: the same process still has
+    // to serve a client that speaks the dialect it knows.
+    case.assert_alive();
+    case.spawn("new-client", Path::new(NEW_BIN), "--client", &client_cfg);
+    require_forwarding(
+        &mut case,
+        "one unknown dialect took the new server's service down",
+        &[0, 1],
+    );
+    case.cleanup();
+}
+
+/// The version→schema/dialect mapping without a peer binary: a wrong row would
+/// make a same-dialect break read as an expected refusal, so pin the lines the
+/// matrix relies on and the loud refusal of a version below them.
+#[test]
+fn release_table_maps_known_lines() {
+    let v = |text: &str| Version::parse(text).unwrap();
+    assert_eq!(at_or_below(SCHEMAS, v("1.0.0")), Some(Schema::V1));
+    assert_eq!(at_or_below(SCHEMAS, v("1.0.9")), Some(Schema::V1));
+    assert_eq!(at_or_below(SCHEMAS, v("1.1.0")), Some(Schema::V2));
+    assert_eq!(at_or_below(SCHEMAS, v("1.2.0")), Some(Schema::V2));
+    assert_eq!(at_or_below(DIALECTS, v("1.0.0")), Some([6, 0]));
+    assert_eq!(at_or_below(DIALECTS, v("1.1.0")), Some([6, 1]));
+    assert_eq!(at_or_below(DIALECTS, v("1.2.0")), Some([6, 1]));
+    assert_eq!(at_or_below(DIALECTS, v("0.11.2")), None);
+    assert_eq!(Version::parse("1.1"), None);
+    assert_eq!(Version::parse("1.1.0-rc1"), None);
 }

@@ -42,19 +42,21 @@ layer"). v6.1 removes the control-plane shared token: no `Auth` message, no
 match authorizes the session and every service on it. Everything above the
 carrier — the selector byte, the session handshake, the service prologue, the
 striping frames, the UDP framing — is what v5.2 had. (0.8–0.9 spoke v3, 0.10
-v4, 0.11.0 v5.0, 0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0; each dialect was dropped
-by the release that followed it.) The rule — a dialect
-is defined by a
-release, its number moves with the tag that introduces it, and no two tags are
-compatible — lives in AGENTS.md §5; what it means on the wire is here: the
-reader checks a three-byte prefix (variant tag plus the two version bytes)
-before it waits for the digest, so a peer from another dialect is refused
-instead of hanging on a hello of a different width. A server that does not
-serve the client's version closes the connection instead of answering, and the
-client turns that into a terminal error naming the likely cause (a server older
-than the client) rather than a retry loop. A *client* older than the server is
-refused the same way, so upgrading means upgrading both ends, in either order,
-with one refused connection telling you which side is behind.
+v4, 0.11.0 v5.0, 0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1; a release
+that changes the wire takes the next number, and one that changes nothing on it
+keeps its predecessor's — v1.2.0 keeps v6.1, so v1.1.0 and v1.2.0 interoperate.)
+The rule — a dialect is a `major.minor` number, the releases with the same wire
+share it, the number moves with the tag that introduces a wire change, and a
+peer from another dialect is refused — lives in AGENTS.md §5; what it means on
+the wire is here: the reader checks a three-byte prefix (variant tag plus the
+two version bytes) before it waits for the digest, so a peer from another
+dialect is refused instead of hanging on a hello of a different width. A server
+that does not serve the client's version closes the connection instead of
+answering, and the client turns that into a terminal error naming the likely
+cause (a server older than the client) rather than a retry loop. A *client* of
+another dialect is refused the same way, so upgrading across a wire change
+means upgrading both ends, in either order, with one refused connection telling
+you which side is behind.
 
 ### The record layer
 

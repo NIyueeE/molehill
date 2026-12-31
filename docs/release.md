@@ -14,12 +14,13 @@ v0.5.0 — and has been numbered independently since.
 that line.
 
 The **wire protocol** has its own `major.minor` number, and it moves with the
-release line: it changes with the tag that introduces it, and no two tags are
-compatible. A change to either half is a new dialect, not a compatible
-extension: 0.11.1 speaks v5.1, which deliberately breaks 0.11.0's v5.0 in a
-patch release, and 0.11.2 speaks v5.2. The rule, the current dialect and the
-release line are in
-AGENTS.md §5; the wire consequences are in
+release line: a change takes the next number with the tag that introduces it,
+and a peer whose number differs is not compatible. Two releases that change
+nothing on the wire share a number and interoperate (0.8.x and 0.9.x are both
+v3; 1.1.0 and 1.2.0 are both v6.1). A change to either half is a new dialect,
+not a compatible extension: 0.11.1 speaks v5.1, which deliberately breaks
+0.11.0's v5.0 in a patch release, and 0.11.2 speaks v5.2. The rule, the current
+dialect and the release line are in AGENTS.md §5; the wire consequences are in
 [internals.md](internals.md), "Protocol versions".
 
 ## Release notes: CHANGELOG.md is the single source
@@ -110,9 +111,12 @@ only third-party runtime dependency is the optional `plot` extra.
    ([checks.md](checks.md#outside-the-chain-the-interop-matrix-just-interop)):
    this build against the previous release's binary. A wire-format change first
    meets a real old peer here, and nowhere else, so run it **before** the sweep
-   — it is seconds. What it asserts is that both cross-version directions
-   **refuse** each other on the connection it happens on, and that the refusing
-   process keeps serving a peer of its own version.
+   — it is seconds. A release that changes the dialect must see both
+   cross-version directions **refuse** each other on the connection it happens
+   on, with the refusing process still serving a peer of its own version; a
+   release that keeps the dialect must see both directions **forward** (old
+   server with new client, new server with old client), with an unknown dialect
+   refused locally on both servers.
 2. `just bench peers fetch` — fetch/refresh the peer binaries (cached per
    release; `--peer-dir` overrides `~/tmp/bench-peers`).
 3. `just bench --profile sweep --binary target/release/molehill \

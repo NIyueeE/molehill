@@ -235,19 +235,21 @@ is the voice contract for writing it.
   v0.6.0, where molehill forked from
   [rathole](https://github.com/rapiz1/rathole) (upstream's last release was
   v0.5.0), and has been numbered independently since. Never renumber.
-- **The wire protocol version moves with the release line, and no two tags are
-  compatible.** A dialect is `major.minor`; a change to either half is a new
-  dialect, never a compatible extension. It changes *with* the tag that
+- **The wire protocol version moves with the release line, and no two dialects
+  are compatible.** A dialect is `major.minor`; a change to either half is a
+  new dialect, never a compatible extension. It changes *with* the tag that
   introduces it, and `SUPPORTED_PROTO_VERSIONS` is the current dialect alone —
-  a peer from another tag is refused on the connection it happens on, in both
-  directions, and upgrading means upgrading both ends. Two releases share a
-  number when their wire is the same (0.8.x and 0.9.x are both v3). While a
+  a peer from another dialect is refused on the connection it happens on, in
+  both directions, and upgrading means upgrading both ends. Two releases share
+  a number when their wire is the same (0.8.x and 0.9.x are both v3; 1.1.0 and
+  1.2.0 are both v6.1) and those tags are compatible with each other; tags with
+  different numbers are not. While a
   dialect's release is still in development its commands may be extended **in
   place** under that number; once the tag exists, the next change is the next
   number. The line so far: 0.6 v1, 0.7 v2, 0.8–0.9 v3, 0.10 v4, 0.11.0 v5.0,
-  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1 — each read off its tag's
-  `CURRENT_PROTO_VERSION`; each dialect is fixed by its tag, and the next
-  change is the next number. v5.1 deliberately breaks the v5.0 wire in a patch
+  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1, 1.2.0 v6.1 — each read off
+  its tag's `CURRENT_PROTO_VERSION`; each dialect is fixed by the tags that
+  share it, and the next change is the next number. v5.1 deliberately breaks the v5.0 wire in a patch
   release (the two-byte version and the transparent frame-format negotiation);
   `5.1` is a dialect label, not a SemVer-compatible minor. v6.0 is the
   carrier's own dialect: the

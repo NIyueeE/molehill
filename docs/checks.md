@@ -227,20 +227,33 @@ protocol.
 
 `bench/src/bench/harnesses/interop.py` (run as `just bench interop`) downloads the
 newest release (asset for this host, cached under `~/tmp/interop`;
-`MOLEHILL_OLD_TAG=vX.Y.Z` skips the release listing), prints
-`MOLEHILL_OLD_BIN=…`, and the recipe hands that to
-`cargo test --test interop_test`. Three cases, all of them about a refusal
-being *local*: an old server refuses the new client's dialect, a new server
-refuses the old client's dialect (a release serves one dialect), and an old server
-refuses an unknown dialect — each on that connection alone, while the same
-process keeps serving a client of its own version.
+`MOLEHILL_OLD_TAG=vX.Y.Z` skips the release listing and pins a release other
+than the previous one), prints `MOLEHILL_OLD_BIN=…`, and the recipe hands that to
+`cargo test --test interop_test`. The test reads the peer's own `Build Version:`
+line (`--version`) and looks its release up in a schema/dialect table, so the
+four cases cover both kinds of release:
+
+- **Same dialect** — the previous release keeps this build's dialect (v1.1.0
+  and v1.2.0 both speak v6.1): compatibility. Nothing on the wire changed, so
+  the two versions must forward for each other in both directions (old server
+  with new client, new server with old client), and each server must refuse an
+  unknown dialect (v99.0) on that connection alone while keeping its listener.
+- **Different dialect** — `MOLEHILL_OLD_TAG=v1.0.0` pins a peer whose v6.0 this
+  build refuses: refusal. Each side refuses the other on the connection it
+  happens on — the old server closes on the new client and the new client says
+  why instead of retrying, the new server closes on the old dialect's hello —
+  while the refusing process keeps serving a peer of its own version.
+
+A peer version outside the table fails the matrix loudly instead of having a
+mode guessed for it.
 
 It is **not** part of `just check` or CI: it needs network access and a GitHub
 release asset, and a CI runner has neither the previous release nor a reason to
 trust one. It is a local and pre-release step — `docs/release.md` lists it in
 the tag ritual, and `tests/interop_test.rs` **skips loudly** (never silently)
-when `MOLEHILL_OLD_BIN` is unset, so a plain `cargo test` stays honest about
-what it did not check.
+when `MOLEHILL_OLD_BIN` is unset: the cases are `#[ignore]`d, so a plain
+`cargo test` reports them as ignored. That keeps a plain `cargo test` honest
+about what it did not check.
 
 ### Transparent-L3 acceptance (`just l3-accept`)
 

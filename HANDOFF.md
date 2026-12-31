@@ -93,8 +93,10 @@ Binding constraints, all still in force:
   to 6.1 with that removal (schema 2 is unchanged).
 - **Wire changes require the next dialect**; dialects 6.0 and 6.1 are released
   and fixed, so the next change is dialect 6.2. `just interop` proves a peer of
-  another dialect refuses on the connection it happens on, in both directions.
-  No two tags are compatible; a dialect is `major.minor`.
+  another dialect refuses on the connection it happens on, in both directions,
+  and that a peer of the same dialect (v1.1.0 and v1.2.0, both 6.1) forwards in
+  both. Tags sharing a number are compatible; no two dialects are; a dialect is
+  `major.minor`.
 - `Carrier::{Tcp, Mhd}`, the `"mhd"` wire tag, the `unsafe` rules, the permission
   boundary, TCP fallback, the L3/UDP forwarding semantics, the log budget
   (`tests/log_budget_test.rs`) and the serial test convention are all fixed.
@@ -484,7 +486,8 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 
 | gate | result |
 |---|---|
-| v1.2.0 tree | `just check` **green** on 2026-12-31 at `b2ab8c7` (the version bump; the work is `217e36a`, `7435587`, `aa14d25`): 543 lib tests (2 ignored) and every integration test binary, including the eight new ones, clippy three times, ruff/pyright, docs alignment, bench selfcheck 1 240 checks, secret scan, audit/deny/outdated; the two feature-leg test builds compile. `just bench gate` and `just tag-check` await the sweep; `just interop` is being extended for the same-dialect previous release (v1.1.0 speaks 6.1 and schema 2) |
+| v1.2.0 tree | `just check` **green** on 2026-12-31 at `b2ab8c7` (the version bump; the work is `217e36a`, `7435587`, `aa14d25`): 543 lib tests (2 ignored) and every integration test binary, including the eight new ones, clippy three times, ruff/pyright, docs alignment, bench selfcheck 1 240 checks, secret scan, audit/deny/outdated; the two feature-leg test builds compile. `just bench gate` and `just tag-check` await the sweep; `just interop` is green against v1.1.0 and v1.0.0 (next row) |
+| `just interop` (v1.2.0) | **green** on 2026-12-31 — 5 passed against v1.1.0 (same dialect: forwarding both ways; an unknown dialect refused locally on both servers) and 5 passed with `MOLEHILL_OLD_TAG=v1.0.0` (different dialect: refusal both ways). The matrix reads the peer's release from its `--version` output and maps it to a schema/dialect row |
 | `just check` (v1.1) | **green** on the v1.1 tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
 | `just interop` | **green** on `81889c0`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
