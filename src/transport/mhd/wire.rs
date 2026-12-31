@@ -23,7 +23,7 @@
 //!
 //! All integers are little-endian.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// The largest datagram this carrier sends: the ceiling, and what every buffer
@@ -320,25 +320,41 @@ impl Ack {
 
 /// The receiver's view of what has arrived: one acknowledgement under construction.
 ///
-/// `below` is the cumulative frontier — every number unter it has arrived — and
+/// `below` is the cumulative frontier — every number below it has arrived — and
 /// `gaps` remembers the numbers above it that arrived out of order, so the
-/// frontier can walk forward as holes are filled. The set is bounded: a peer more
-/// than [`AckSet::AHEAD`] packets ahead of a hole has that data re-sent rather
-/// than remembered, which costs one round trip on a path that bad and no memory
-/// at all on a path that is not.
+/// frontier can walk forward as holes are filled. Those numbers are kept as
+/// **runs** (start to end, inclusive), not one entry per number: after a single
+/// lost packet every number behind it is out of order, and a set that stored
+/// them one at a time gave up after [`AckSet::AHEAD`] numbers — pinning the
+/// frontier at that hole for the connection's life, so the only evidence left to
+/// the sender was the 64-bit bitmap, two runs, and one stream's byte prefix per
+/// acknowledgement. Under a wide flight that re-sent a third of the wire.
+/// A run covers any contiguous stretch in one entry; the bound is on *runs*,
+/// which is what loss actually produces, and the bound is far above the number
+/// a lossy flight of a few thousand packets reaches.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AckSet {
     largest: Option<u32>,
     bits: u64,
     /// Every number below this has arrived.
     below: u32,
-    /// Numbers above `below` that arrived out of order.
-    gaps: BTreeSet<u32>,
+    /// Runs of received numbers above `below`, keyed by the run's first number
+    /// and carrying its last number inclusive. Runs never touch or overlap, and
+    /// every key is greater than `below`.
+    gaps: BTreeMap<u32, u32>,
 }
 
 impl AckSet {
-    /// How many out-of-order numbers one receiver may remember.
-    const AHEAD: usize = 256;
+    /// How many out-of-order **runs** one receiver may remember.
+    ///
+    /// A run is a hole's worth of memory: a 1 %-loss flight with nine thousand
+    /// packets has about ninety of them, and this bound is two orders above
+    /// that. When it is reached the new number is not remembered, so the
+    /// frontier stalls at it — but the sender has no acknowledgement for that
+    /// number, repairs it in place, and the retransmission fills the hole and
+    /// moves the frontier on. The old bound was on numbers and one loss reached
+    /// it, after which the frontier never moved again.
+    const AHEAD: usize = 4096;
 
     /// Start the frontier just below the wrap, for a test that walks the numbers through it.
     #[cfg(test)]
@@ -354,11 +370,11 @@ impl AckSet {
         if number < self.below {
             return false;
         }
-        let mut fresh = true;
-        match self.largest {
+        let fresh = match self.largest {
             None => {
                 self.largest = Some(number);
                 self.bits = 0;
+                true
             }
             Some(largest) if number > largest => {
                 let gap = number - largest;
@@ -367,6 +383,7 @@ impl AckSet {
                     self.bits |= 1u64 << (gap - 1);
                 }
                 self.largest = Some(number);
+                true
             }
             Some(largest) => {
                 let behind = largest - number;
@@ -375,20 +392,68 @@ impl AckSet {
                 }
                 if behind <= 64 {
                     let bit = 1u64 << (behind - 1);
-                    fresh = self.bits & bit == 0;
+                    let fresh = self.bits & bit == 0;
                     self.bits |= bit;
+                    fresh
+                } else {
+                    !self.remembers(number)
+                }
+            }
+        };
+        if number == self.below {
+            self.below = self.below.wrapping_add(1);
+            while let Some((&start, &end)) = self.gaps.first_key_value() {
+                if start > self.below {
+                    break;
+                }
+                self.gaps.remove(&start);
+                self.below = end.saturating_add(1);
+            }
+        } else {
+            self.remember(number);
+        }
+        fresh
+    }
+
+    /// Whether this number is already remembered above the frontier.
+    fn remembers(&self, number: u32) -> bool {
+        self.gaps
+            .range(..=number)
+            .next_back()
+            .is_some_and(|(_, &end)| end >= number)
+    }
+
+    /// Remember one received number above the frontier, merging it into the
+    /// run it touches on either side. A new run past the bound is dropped.
+    fn remember(&mut self, number: u32) {
+        let before = self
+            .gaps
+            .range(..=number)
+            .next_back()
+            .and_then(|(&start, &end)| {
+                (end >= number || end.saturating_add(1) == number).then_some((start, end))
+            });
+        let after = self.gaps.range(number..).next().and_then(|(&start, &end)| {
+            (start == number || start == number.saturating_add(1)).then_some((start, end))
+        });
+        match (before, after) {
+            (Some((start, end)), Some((next, next_end))) => {
+                self.gaps.remove(&next);
+                self.gaps.insert(start, end.max(number).max(next_end));
+            }
+            (Some((start, end)), None) => {
+                self.gaps.insert(start, end.max(number));
+            }
+            (None, Some((next, next_end))) => {
+                self.gaps.remove(&next);
+                self.gaps.insert(next.min(number), next_end.max(number));
+            }
+            (None, None) => {
+                if self.gaps.len() < Self::AHEAD {
+                    self.gaps.insert(number, number);
                 }
             }
         }
-        if number == self.below {
-            self.below = self.below.wrapping_add(1);
-            while self.gaps.remove(&self.below) {
-                self.below = self.below.wrapping_add(1);
-            }
-        } else if self.gaps.len() < Self::AHEAD {
-            self.gaps.insert(number);
-        }
-        fresh
     }
 
     /// Every number below this has arrived.
@@ -433,18 +498,22 @@ impl AckSet {
     /// Only numbers more than 64 behind `largest` qualify: everything nearer is
     /// already in `bits`, and repeating it here would spend the eight bytes on
     /// what the peer can already read. The runs come out of `gaps`, which holds
-    /// exactly the numbers above `below` that arrived out of order, in order.
+    /// exactly the numbers above `below` that arrived out of order, as runs.
     fn build_runs(&self, largest: u32) -> [ReceivedRun; 2] {
         let mut best = [ReceivedRun::default(); 2];
-        let mut start: Option<u32> = None;
-        let mut last = 0u32;
-        let consider = |start: u32, end: u32, best: &mut [ReceivedRun; 2]| {
+        // Numbers more than 64 behind `largest` are the ones `bits` cannot name.
+        let limit = largest.saturating_sub(65);
+        for (&start, &end) in &self.gaps {
+            if start > limit {
+                break;
+            }
+            let end = end.min(limit);
             let len = end - start + 1;
             let (Ok(len), Ok(behind)) = (u16::try_from(len), u16::try_from(largest - end)) else {
-                return;
+                continue;
             };
             if len == 0 || behind == 0 {
-                return;
+                continue;
             }
             let run = ReceivedRun { behind, len };
             if run.len > best[0].len {
@@ -453,26 +522,6 @@ impl AckSet {
             } else if run.len > best[1].len {
                 best[1] = run;
             }
-        };
-        for &number in &self.gaps {
-            if largest.saturating_sub(number) <= 64 {
-                continue;
-            }
-            match start {
-                Some(_) if number == last.saturating_add(1) => last = number,
-                Some(from) => {
-                    consider(from, last, &mut best);
-                    start = Some(number);
-                    last = number;
-                }
-                None => {
-                    start = Some(number);
-                    last = number;
-                }
-            }
-        }
-        if let Some(from) = start {
-            consider(from, last, &mut best);
         }
         best
     }
@@ -1085,6 +1134,44 @@ mod tests {
             block,
             "the two encoders and the decoder agree on the run layout"
         );
+    }
+
+    /// The receiver remembers a whole flight, not the first few hundred numbers
+    /// above the frontier.
+    ///
+    /// The old set kept out-of-order numbers one at a time and gave up after
+    /// 256 of them. One lost packet makes every later number out of order, so a
+    /// flight wider than 256 numbers had its later numbers forgotten: the two
+    /// runs reported to the peer could only name what was inside the first 256,
+    /// and the rest could only be re-sent. Runs are memory-efficient, so a
+    /// whole flight fits and a run thousands of numbers behind the largest is
+    /// still named.
+    #[test]
+    fn a_run_thousands_of_numbers_behind_the_largest_is_named() {
+        // A hole at 0 and another at 3000, everything else delivered.
+        let mut set = AckSet::default();
+        for number in (1..=6000u32).filter(|number| *number != 3000) {
+            set.insert(number);
+        }
+        let block = set.packet().unwrap();
+        assert_eq!(block.largest, 6000);
+        assert_eq!(block.below, 0, "the frontier stops at the first hole");
+        assert!(
+            block.contains(5999) && block.contains(4500),
+            "the run above the second hole is named: {block:?}"
+        );
+        assert!(
+            block.contains(1) && block.contains(2999),
+            "and so is the run between the two holes: {block:?}"
+        );
+        assert!(!block.contains(0) && !block.contains(3000));
+
+        // Filling the first hole moves the frontier to the second, and filling
+        // that one crosses the whole flight in one acknowledgement.
+        assert!(set.insert(0));
+        assert_eq!(set.below(), 3000, "the frontier crosses the first run");
+        assert!(set.insert(3000));
+        assert_eq!(set.below(), 6001, "and the second run when its hole fills");
     }
 
     /// Anything this carrier did not write is rejected, never guessed at.

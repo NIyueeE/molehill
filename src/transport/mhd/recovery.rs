@@ -256,6 +256,21 @@ impl Recovery {
     pub(crate) fn min_rtt(&self) -> Option<Duration> {
         self.rtt.min
     }
+
+    /// The same, without the one-millisecond floor the timers use.
+    ///
+    /// For the window's bandwidth-delay product only (see `Rtt::raw_min`).
+    pub(crate) fn raw_min_rtt(&self) -> Option<Duration> {
+        self.rtt.raw_min
+    }
+
+    /// The age at which a small-flight record is declared lost, with the
+    /// timer's granularity: the deadline a small flight's loss detection arms
+    /// when it has a round-trip sample.
+    #[cfg(test)]
+    pub(crate) fn small_loss_deadline(&self) -> Duration {
+        self.rtt.small_loss_delay() + GRANULARITY
+    }
 }
 
 /// The round-trip estimate.
@@ -277,6 +292,17 @@ pub(crate) struct Rtt {
     /// four times the good mode's with the same bulk rate, and 98 of its 183
     /// seconds above 60 ms against the good mode's 8.
     pub(crate) min: Option<Duration>,
+    /// The smallest sample ever seen **before** the one-millisecond floor.
+    ///
+    /// Only the bandwidth-delay product in `Conn::window_ceiling` reads this.
+    /// A loopback path answers in tens of microseconds and the floored
+    /// estimate reports a millisecond, twenty times the product; deriving the
+    /// window from the floored number is what once put a two-mebibyte window on
+    /// a fifty-microsecond path. The floor stays for every timer — a zero
+    /// round trip would declare every packet lost the moment an
+    /// acknowledgement arrived — but a window sized to a path's actual
+    /// bandwidth-delay product needs the actual length.
+    raw_min: Option<Duration>,
 }
 
 /// The floor under any round-trip sample and the reordering window.
@@ -291,10 +317,12 @@ const GRANULARITY: Duration = Duration::from_millis(1);
 
 impl Rtt {
     fn sample(&mut self, sample: Duration) {
+        let raw = sample;
         let sample = sample.max(GRANULARITY);
         self.latest = Some(sample);
         // The smallest ever seen, which is the path and nothing else.
         self.min = Some(self.min.map_or(sample, |min| min.min(sample)));
+        self.raw_min = Some(self.raw_min.map_or(raw, |min| min.min(raw)));
         match self.smoothed {
             None => {
                 self.smoothed = Some(sample);
@@ -861,18 +889,20 @@ impl Recovery {
         // says a handshake datagram is among the losses, and that is small
         // whatever else this connection is carrying.
         let small = self.live <= SMALL_FLIGHT_PACKETS || opening_lost;
-        // **A small record does not climb the ladder.** The lane's flight is wide
-        // when it carries bulk, so `small` above cannot see the interactive packet
-        // inside it; when one is in flight the timer is the path's own round trip
-        // and nothing is multiplied onto it, because re-sending one datagram that
-        // nothing can be reordered behind costs a duplicate and no more
-        // (`HANDOFF-archive.md` §4.311).
-        let small_record = self.small_live > 0;
-        let rto = if small_record && !small {
-            self.rtt.rto(true)
-        } else {
-            self.rtt.rto(small).saturating_mul(1u32 << backoff.min(10))
-        };
+        // **A small record inside a wide lane is the age rule's business, not
+        // the RTO's.** A lane carrying bulk is always wide, so `small` above
+        // cannot see the interactive packet inside it; the timer used to give
+        // that case the cheap 20 ms RTO, which is *shorter* than the 9/8-round-
+        // trip age bound: the timer then fired before the age rule could name
+        // anything, found nothing stale, and probed one record — every RTO,
+        // for every record in turn. Measured on the `loss1@tunnel` diagnostic
+        // of 2026-12-31: ~1 000 probes a second on an idle lane and a repair
+        // share of 78 % on the client. The small record's bound is already
+        // the path's own round trip in the age rule, so the same result is
+        // reached without a probe: the deadline is `base + bound`, with the
+        // bound chosen per record (see below). The RTO is what is left for a
+        // path that has gone silent.
+        let rto = self.rtt.rto(small).saturating_mul(1u32 << backoff.min(10));
         // A small flight's backoff stops at the wide timer. Without this a lane
         // waiting for its first sample climbs 20, 40, ... 2 560 ms, and the SUM
         // of those steps — 5.1 s — is what a stream open then waits, against the
@@ -891,10 +921,43 @@ impl Recovery {
         // what a late acknowledgement lands on, and its range is what a repair
         // re-sends. `live == 0` with records still in the table therefore arms
         // from the oldest of them.
-        let base = self
-            .oldest_data_time()
-            .unwrap_or_else(|| self.lost.first().map_or(now, |&(at, _)| at));
-        self.timer = Some(base + rto);
+        let (base, base_small) = match self.oldest_data() {
+            Some((at, small)) => (at, small),
+            None => (self.lost.first().map_or(now, |&(at, _)| at), false),
+        };
+        // **The timer is the loss-detection deadline, not only the RTO.** The
+        // age rule below declares whatever is older than the reordering window;
+        // arming only at the retransmission timeout (a 200 ms floor) meant that
+        // rule first ran at 200 ms, when everything older than 9/8 of the round
+        // trip was stale at once: a wide lane declared tens of thousands of
+        // packets lost in one firing and the wire carried their repairs
+        // (measured 2026-12-31, `loss1@tunnel`: 13-21k timer declarations a
+        // second against ~300 from the three-packet threshold, repairs 10-13 %
+        // of the bytes sent). A packet's age is what the rule reads, so the
+        // deadline is that age; the RTO keeps its job for a path that has gone
+        // silent, and the loss deadline is only used while nothing is
+        // unanswered (`backoff` zero), so a silent lane still climbs the
+        // exponential ladder instead of firing at every record's age.
+        let loss = {
+            // The bound is the one the age rule below will read for this record:
+            // a small record (or an opening) is judged on the path's own round
+            // trip, a wide one on 9/8 of it. It must be the same bound, or the
+            // timer can fire before its own record is stale — which is how the
+            // probe storm happened: the cheap RTO fired at 20 ms, the wide age
+            // bound was 22.5 ms, the firing found nothing stale and probed a
+            // record instead.
+            let small_flight = base_small || opening_lost;
+            let bound = if small_flight {
+                self.rtt.small_loss_delay()
+            } else {
+                self.rtt.loss_delay()
+            };
+            // One millisecond past the bound: the age rule is strict (`>`), and
+            // a timer landing exactly on the bound would fire before an
+            // acknowledgement arriving at that instant and find nothing stale.
+            base + bound + GRANULARITY
+        };
+        self.timer = Some(if backoff == 0 { loss } else { base + rto });
     }
 
     /// Fold one acknowledgement block in.
@@ -1048,6 +1111,22 @@ impl Recovery {
 
     /// The timer fired: answer why, and what to send again.
     pub(crate) fn on_timeout(&mut self, now: Instant) -> (Expiry, Vec<Sent>) {
+        // **An early call is not a timeout.** The pump calls this whenever its
+        // own wake timer fires, and while a stream is open that timer is capped
+        // at a millisecond for read polling (`READ_POLL` in `pump.rs`); the
+        // connection's own deadline is usually later. Treating the early call as
+        // a firing completed the storm: "nothing stale" was read as a silent
+        // path, so the oldest record was taken and re-sent as a probe — one per
+        // millisecond — and the backoff climbed on a lane that was answering
+        // every packet. Measured 2026-12-31 at `loss1@tunnel`: ~1 000 probes a
+        // second on an idle lane, a client repair share of 78 % and 10-13 % on
+        // the bulk side. The call is harmless and cheap to ignore; the timer is
+        // re-read by the pump's next wait.
+        if let Some(due) = self.timer
+            && now < due
+        {
+            return (Expiry::Loss, Vec::new());
+        }
         self.timer = None;
         self.reap(now);
         if self.live == 0 {
@@ -1093,10 +1172,16 @@ impl Recovery {
             })
             .map(|(number, _)| *number)
             .collect();
-        if stale.is_empty() {
-            // Nothing is past the reordering window yet: the timer fired early, so
-            // this is a probe of a silent path.
-            //
+        // **A firing with nothing heard since the last is a probe.** The age
+        // rule declares what has crossed its bound (below); but a path that has
+        // said nothing since the previous firing is not answering, and
+        // re-declaring everything that ages would re-send the flight once per
+        // bound for as long as the silence lasts. One range probes it and the
+        // backoff climbs, so a genuinely dead path is ended by `DEAD_LINK` and
+        // the silence floor instead. The same branch is taken when the timer
+        // fires with nothing stale at all.
+        if stale.is_empty() || self.silent > 1 {
+            // **One range, not the flight**
             // **One range, not the flight** (`HANDOFF-archive.md` §4.126). A probe exists to
             // elicit an acknowledgement, and one new number does that: the peer's
             // block answers it, the frontier moves, and the rest of the flight is
@@ -1166,10 +1251,15 @@ impl Recovery {
     /// then time out a hole inside it, and the earlier attempts to do so either
     /// stormed the latency cells or cost the bulk cell sixty per cent.
     pub(crate) fn oldest_data_time(&self) -> Option<Instant> {
+        self.oldest_data().map(|(at, _)| at)
+    }
+
+    /// The oldest live record carrying stream data, with its small-flight flag.
+    fn oldest_data(&self) -> Option<(Instant, bool)> {
         self.in_flight
             .values()
             .find(|sent| sent.lost_at.is_none() && sent.range.is_some_and(|r| r.len > 0))
-            .map(|sent| sent.time)
+            .map(|sent| (sent.time, sent.small))
     }
 
     /// How long the oldest data packet has been outstanding.
@@ -1788,24 +1878,45 @@ mod tests {
         );
     }
 
-    /// The cell RACK needs: a flight of three, its **middle** packet lost.
+    /// The pump calls the timeout path on every wake, and a wake before the
+    /// deadline must change nothing.
     ///
-    /// §12.5 of the plan says RACK may not be re-attempted before a cell exists "where a
-    /// stream keeps two or three packets in flight". This is that cell, and it exists to
-    /// measure the current rule rather than to justify a change:
+    /// `MhdPump::wait` caps its sleep at a millisecond while a stream is open
+    /// (the read poll), and the wake calls `on_timeout` unconditionally. Before
+    /// this, that early call was read as a firing: "nothing stale" became a
+    /// probe of the oldest record, one per millisecond, and the backoff climbed
+    /// on a lane that was answering every packet.
+    #[test]
+    fn a_timeout_before_its_deadline_changes_nothing() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        send_one(&mut recovery, start, 0);
+        let due = recovery.poll_timeout().unwrap();
+        let (expiry, lost) = recovery.on_timeout(start + Duration::from_millis(1));
+        assert!(lost.is_empty(), "nothing is declared before the deadline");
+        assert!(
+            matches!(expiry, Expiry::Loss),
+            "and the call is not a probe either"
+        );
+        assert_eq!(recovery.in_flight(), 1, "the record is still tracked");
+        assert_eq!(
+            recovery.poll_timeout(),
+            Some(due),
+            "the deadline is unchanged"
+        );
+    }
+
+    /// A flight of three with its **middle** packet lost: the age threshold,
+    /// not the acknowledgement's later evidence, is what declares it.
     ///
-    /// - the later packet's acknowledgement **is** evidence that the middle one is gone —
-    ///   it was sent after it and arrived;
-    /// - the rule ignores that evidence, because `on_ack` declares a loss only on the
-    ///   three-later-packet threshold and a flight of three has one later packet;
-    /// - so the declaration waits for the clock, and the clock's floor on a wide flight
-    ///   is [`MIN_RTO`].
-    ///
-    /// The number this pins is the gap between the two: evidence at 10 ms, declaration no
-    /// earlier than the timer — 20 ms on the cheap floor a one-packet flight gets, and
-    /// `MIN_RTO` (200 ms) the moment the flight is wider. RACK-shaped detection would
-    /// anchor on the arrival of the later packet instead, which is what a candidate
-    /// would have to beat and what a re-opened plan would pre-register against.
+    /// The later packet's acknowledgement **is** evidence that the middle one
+    /// is gone — it was sent after it and arrived. The rule ignores that
+    /// evidence: `on_ack` declares a loss only on the three-later-packet
+    /// threshold, and a flight of three has one later packet. The clock names
+    /// it, at 9/8 of the round trip plus the timer's granularity after its
+    /// send. That deadline is what this test pins; RACK-shaped detection would
+    /// anchor on the arrival of the later packet instead, which is earlier,
+    /// and is what a candidate would have to beat.
     #[test]
     fn a_middle_packet_of_three_in_flight_waits_for_the_clock_despite_later_evidence() {
         let start = Instant::now();
@@ -1844,19 +1955,18 @@ mod tests {
             "only the lost packet's record is still held, and nothing has named it"
         );
 
-        // Only the clock can name it now, and it names it later than the evidence — on
-        // the *cheap* floor, because a flight of one is a small flight. On a wide flight
-        // the same declaration would wait for `MIN_RTO` instead.
-        let soon = recovery.poll_timeout();
-        assert!(
-            soon.is_some_and(|at| at >= start + MIN_RTO_SMALL_FLIGHT),
-            "the timer is never earlier than the small-flight floor: {soon:?}"
+        // Only the clock can name it now, and it names it later than the
+        // evidence: the age threshold is 9/8 of the round trip the 10 ms
+        // acknowledgement sampled, plus the timer's granularity. The timer
+        // used to be the retransmission timeout's 200 ms floor here.
+        let deadline = start + recovery.rtt.loss_delay() + GRANULARITY;
+        assert_eq!(
+            recovery.poll_timeout(),
+            Some(deadline),
+            "the timer is the age threshold, and it is later than the evidence"
         );
-        assert!(
-            soon.is_some_and(|at| at > start + Duration::from_millis(10)),
-            "and it is later than the acknowledgement that carried the evidence: {soon:?}"
-        );
-        let (expiry, resent) = recovery.on_timeout(start + MIN_RTO);
+        assert!(deadline > start + Duration::from_millis(10));
+        let (expiry, resent) = recovery.on_timeout(deadline);
         assert!(
             matches!(expiry, Expiry::Loss),
             "a shallow flight's hole is a loss, not a probe of a silent path"
@@ -1916,6 +2026,9 @@ mod tests {
     fn a_re_sent_opening_takes_the_cheap_timer_on_a_busy_lane() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
+        // A measured path: the age bound is 9/8 of the round trip, so the
+        // timer is close even with a wide flight ahead of the opening.
+        recovery.seed_rtt(Duration::from_millis(10));
         for step in 1u64..=16 {
             let number = recovery.next_number();
             recovery.on_sent(start, number, Some(range(step * 100)), false, false, false);
@@ -1930,8 +2043,8 @@ mod tests {
             .saturating_duration_since(at);
         assert!(
             waited < MIN_RTO,
-            "an opening cleared from a busy lane must use the cheap floor, \
-             but it armed the wide one: {waited:?}"
+            "an opening cleared from a busy lane must not wait the wide RTO, \
+             but it armed it: {waited:?}"
         );
     }
 
@@ -1962,10 +2075,11 @@ mod tests {
     fn the_timer_is_never_later_than_a_latest_anchored_probe_would_be() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
-        // An old hole and a fresh packet behind it.
-        let _old = send_one(&mut recovery, start, 0);
+        // An old hole and a fresh packet behind it, both small records: this is
+        // the case whose age bound (the path's own round trip) is the shortest.
+        recovery.on_sent(start, 0, Some(range(0)), false, false, true);
         let latest = start + Duration::from_millis(30);
-        let _newest = send_one(&mut recovery, latest, 100);
+        recovery.on_sent(latest, 1, Some(range(100)), false, false, true);
         recovery.arm(latest, false);
         let deadline = recovery.poll_timeout().unwrap();
 
@@ -1988,17 +2102,32 @@ mod tests {
     fn a_probe_re_sends_one_range_not_the_flight() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
-        let first = send_one(&mut recovery, start, 0);
-        for step in 1u64..3 {
-            send_one(&mut recovery, start, step * 100);
+        // A long measured path and a wide opening: the opening's deadline is the
+        // path's own round trip (100 ms), shorter than the wide age bound
+        // (112.5 ms), so this firing finds nothing stale and is a probe.
+        recovery.seed_rtt(Duration::from_millis(100));
+        for step in 0..4u32 {
+            recovery.on_sent(
+                start,
+                step,
+                Some(range(u64::from(step) * 100)),
+                true,
+                false,
+                false,
+            );
         }
-        assert_eq!(recovery.in_flight(), 3);
+        assert_eq!(recovery.in_flight(), 4);
+        let due = recovery.poll_timeout().unwrap();
+        assert_eq!(
+            due.saturating_duration_since(start),
+            Duration::from_millis(100) + GRANULARITY,
+            "an opening is armed on the path's own round trip"
+        );
 
-        // Fired before anything is past the reordering window: a probe, not a loss.
-        let (expiry, probed) = recovery.on_timeout(start + Duration::from_millis(1));
+        let (expiry, probed) = recovery.on_timeout(due);
         assert!(
             matches!(expiry, Expiry::Timeout),
-            "an early timer is a probe"
+            "a firing with nothing stale probes"
         );
         assert_eq!(
             probed.len(),
@@ -2006,11 +2135,11 @@ mod tests {
             "a probe re-sends one range; it offered {}",
             probed.len()
         );
-        assert_eq!(probed[0].number, first, "and it is the oldest");
+        assert_eq!(probed[0].number, 0, "and it is the oldest");
         assert_eq!(
             recovery.in_flight(),
-            2,
-            "the other two stay tracked, to be retired by the answer to the probe"
+            3,
+            "the other records stay tracked, to be retired by the answer to the probe"
         );
     }
 
@@ -2179,16 +2308,18 @@ mod tests {
         assert_eq!(recovery.in_flight(), 0);
     }
 
-    /// One packet in flight gets the cheap floor: a stream opening on a lane
-    /// that has already measured its round trip must not wait 200 ms for a lost
-    /// handshake packet.
+    /// A small flight is declared lost on the path's own round trip: the age
+    /// threshold is the path, with none of the 9/8 reordering allowance and
+    /// none of the wide floor.
     ///
-    /// This is the measured defect the floor exists for: `open_channel` cost
+    /// This is the measured defect the arming exists for: `open_channel` cost
     /// 502 ms against a 4 µs hello and a 0.2-1.7 ms acknowledgement on the same
     /// lane. A lane carrying bulk has samples, so its estimate is milliseconds —
-    /// and the wide floor turned that into the whole timer.
+    /// and the retransmission timeout turned that into the whole wait. With no
+    /// sample at all the cheap floor stands in for the path, and that case is
+    /// asserted beside it.
     #[test]
-    fn a_small_flight_retransmits_in_twenty_milliseconds() {
+    fn a_small_flight_is_declared_lost_on_the_paths_own_round_trip() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
         // One round trip, so the estimate is a real one: two milliseconds.
@@ -2209,22 +2340,41 @@ mod tests {
             "an empty flight has no timer"
         );
 
-        // The opening packet of the next stream: one packet, estimate 2 ms.
+        // The opening packet of the next stream: one small record, estimate 2 ms.
         let sent_at = start + Duration::from_millis(3);
-        send_one(&mut recovery, sent_at, 100);
+        let opening = recovery.next_number();
+        recovery.on_sent(sent_at, opening, Some(range(100)), false, false, true);
         let deadline = recovery.poll_timeout().unwrap();
         assert_eq!(
             deadline.saturating_duration_since(sent_at),
-            MIN_RTO_SMALL_FLIGHT,
-            "a single handshake packet waits the cheap floor, not the wide one"
+            recovery.rtt.small_loss_delay() + GRANULARITY,
+            "a single handshake packet is declared on the path's own round trip"
+        );
+
+        // With no sample the path is not known, and the cheap floor is the
+        // deadline instead of the 333 ms initial timer.
+        let mut fresh = Recovery::new();
+        fresh.on_sent(start, 0, Some(range(200)), false, false, true);
+        assert_eq!(
+            fresh
+                .poll_timeout()
+                .unwrap()
+                .saturating_duration_since(start),
+            MIN_RTO_SMALL_FLIGHT + GRANULARITY,
+            "a sample-less small flight keeps the cheap floor"
         );
     }
 
-    /// A burst keeps the wide floor: that is the case every `MIN_RTO` A/B
-    /// measured, and the reason the cheap floor is scoped to a small flight
-    /// rather than applied to the connection.
+    /// A wide flight is declared on the age threshold, and a firing that finds
+    /// nothing stale falls back to the wide retransmission timeout.
+    ///
+    /// The age threshold is what the loss rule reads, so it is what the timer
+    /// arms: 9/8 of the round trip plus the granularity. Arming the RTO
+    /// instead ran that rule first at 200 ms, when the whole age window was
+    /// stale at once — measured 2026-12-31 at `loss1@tunnel`: 13-21k timer
+    /// declarations a second against ~300 from the three-packet threshold.
     #[test]
-    fn a_wide_flight_keeps_the_two_hundred_millisecond_floor() {
+    fn a_wide_flight_arms_the_age_threshold_and_falls_back_to_the_wide_rto() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
         let first = send_one(&mut recovery, start, 0);
@@ -2239,14 +2389,26 @@ mod tests {
         );
 
         let sent_at = start + Duration::from_millis(3);
-        for offset in 0..=SMALL_FLIGHT_PACKETS {
+        // Four packets: one probe leaves three in flight, past the small-flight
+        // limit, so the retransmission timeout used next is the wide one.
+        for offset in 0..=(SMALL_FLIGHT_PACKETS + 1) {
             send_one(&mut recovery, sent_at, 100 + offset as u64 * 100);
         }
         let deadline = recovery.poll_timeout().unwrap();
         assert_eq!(
             deadline.saturating_duration_since(sent_at),
-            MIN_RTO,
-            "one packet past the small-flight limit is a burst, and keeps the wide floor"
+            recovery.rtt.loss_delay() + GRANULARITY,
+            "the deadline is the age side of the loss rule"
+        );
+        // At that deadline the oldest records are past their bound and are
+        // declared lost, not probed: the timer is the loss deadline, and a
+        // firing before it is ignored as part of the pump's read poll.
+        let (expiry, lost) = recovery.on_timeout(deadline);
+        assert_eq!(expiry, Expiry::Loss, "the age rule names the loss");
+        assert_eq!(
+            lost.len(),
+            4,
+            "every live record past the bound is declared in one firing"
         );
     }
 
@@ -2260,9 +2422,21 @@ mod tests {
         let deadline = recovery.poll_timeout().unwrap();
         assert_eq!(
             deadline.saturating_duration_since(start),
-            SMALL_FLIGHT_INITIAL_RTO,
-            "a lone packet on a sample-less lane is a handshake, and gets the \
-             cheap timer"
+            INITIAL_RTO.saturating_mul(9) / 8 + GRANULARITY,
+            "a wide record on a sample-less lane errs late, because re-sending it \
+             costs its width"
+        );
+        // The opening is the exception: one datagram a peer drops by offset is
+        // the whole cost, so a sample-less small flight gets the cheap timer.
+        let mut opening = Recovery::new();
+        opening.on_sent(start, 0, Some(range(0)), true, false, true);
+        assert_eq!(
+            opening
+                .poll_timeout()
+                .unwrap()
+                .saturating_duration_since(start),
+            MIN_RTO_SMALL_FLIGHT + GRANULARITY,
+            "a sample-less small flight gets the cheap timer"
         );
     }
 
@@ -2277,7 +2451,7 @@ mod tests {
     fn a_small_flights_ladder_stops_at_the_wide_timer() {
         let start = Instant::now();
         let mut recovery = Recovery::new();
-        send_one(&mut recovery, start, 0);
+        recovery.on_sent(start, 0, Some(range(0)), true, false, true);
         let mut now = start;
         let mut waits = Vec::new();
         for _ in 0..9 {
@@ -2299,7 +2473,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(waits[0], MIN_RTO_SMALL_FLIGHT, "the first step is cheap");
+        assert_eq!(
+            waits[0],
+            MIN_RTO_SMALL_FLIGHT + GRANULARITY,
+            "the first step is cheap"
+        );
         assert!(
             waits.iter().all(|wait| *wait <= INITIAL_RTO),
             "no step may exceed the wide timer: {waits:?}"
@@ -2323,7 +2501,7 @@ mod tests {
         let deadline = recovery.poll_timeout().unwrap();
         assert_eq!(
             deadline.saturating_duration_since(start),
-            INITIAL_RTO,
+            INITIAL_RTO.saturating_mul(9) / 8 + GRANULARITY,
             "an unmeasured burst errs late, because re-sending it costs its width"
         );
     }

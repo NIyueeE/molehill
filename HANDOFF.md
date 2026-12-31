@@ -345,6 +345,43 @@ the next step for whoever takes it on.
   (`bound=false` in the window trace). `loss5@tunnel`, `clean` and the
   `mtu1280` cells are **not re-measured**; the delivery guard is unmeasured as
   a cell. The v1.2.0 release sweep is the first record that will carry them.
+- **The loss path and the window now follow the path; the ACK format is the
+  next structural limit (2026-12-31, `loss1@tunnel` diagnostics).** Three more
+  changes landed after the evidence fixes above, each with a unit test:
+  - **The timer is armed at the loss deadline** (9/8 of the round trip after
+    the oldest live record; the path's own round trip for a small flight) and
+    **ignores a call before its deadline**. The pump calls `on_timeout` on every
+    millisecond read-poll wake while a stream is open; a call that early was
+    read as a silent path, so the oldest record was probed and re-sent once per
+    millisecond, and that was the "repair storm" in both directions. The
+    exponential RTO is now what a firing the peer answered nothing to falls back
+    to. Measured before: the client's repair share was 59-75 % of what it sent;
+    after the early-call guard in the final diagnostic it is 4.6-9.0 %.
+  - **The receiver's out-of-order memory is runs**, not a set of 256 numbers:
+    one loss makes every later number out of order and overflowed the set, after
+    which the two runs an ACK carries could name only the first 256. Runs keep a
+    whole flight, so the runs name arrivals anywhere in it and the frontier can
+    cross a reordered hole.
+  - **The window ceiling is now `max(fixed, 2 x delivered BDP)`**, capped at
+    `MAX_CWND`, with the unclamped minimum RTT for the product. The fixed term
+    (256 KiB per millisecond) is 2.1 Gbit/s at any round trip: on the 20 ms
+    `loss1` leg the lane sat at exactly its 5 242 880 B ceiling. After, `cwnd`
+    reaches the 16 777 216 B cap.
+  **Measured** (same binary, pinned mhd, `stage`/`cost`, `loss1@tunnel`,
+  2 rounds, `MOLEHILL_MHD_STATS=1`, host load ~2 so diagnostics and not release
+  evidence): **2.81 / 3.27 Gbit/s** (1.81-1.86 s/Gbit, 5.2-5.8 cores) against
+  **1.26 / 1.52 / 0.52** before these three changes and pinned TCP
+  **5.63-5.73 Gbit/s** (0.40-0.43 s/Gbit). No collapse in the final rounds; an
+  intermediate build still produced one 0.09 Gbit/s round, which the early-call
+  guard removed. **What remains is the acknowledgement format**: the ACK carries
+  a 64-number bitmap, two runs and one stream's byte prefix, and a packet number
+  cannot be re-sent because it is the AEAD nonce (`cipher.rs`), so a frontier
+  pinned by the first lost number makes most of a wide flight unreportable: the
+  timer re-declares, ~13-18 % of the server's bytes are repairs and ~18 % of
+  acknowledgements land after a declaration. Widening the ACK (a range list) or
+  decoupling the nonce from the number is a **wire change** — a new dialect, not
+  in v1.2.0's scope. `loss5@tunnel`, `clean`, `mtu1280` and the delivery guard
+  are still unmeasured as cells; the sweep is owed.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

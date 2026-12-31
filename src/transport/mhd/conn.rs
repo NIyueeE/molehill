@@ -3601,7 +3601,35 @@ impl Conn {
             .checked_div(WINDOW_REFERENCE)
             .unwrap_or(1)
             .max(1);
-        WINDOW_FLOOR.saturating_mul(hops).min(MAX_CWND)
+        let fixed = WINDOW_FLOOR.saturating_mul(hops);
+        // **And the path's own bandwidth-delay product.** The fixed term is
+        // 256 KiB per millisecond of round trip, which is 2.1 Gbit/s: on a
+        // 20 ms path it caps the window at 5 MiB and the lane at 2.1 Gbit/s
+        // however clean the path is. Measured 2026-12-31 at `loss1@tunnel`:
+        // the pinned-mhd lane sat exactly at `cwnd = 5 242 880` with the
+        // recovery phase active and `bound` true, delivering ~1.6 Gbit/s while
+        // the kernel carrier on the same path delivered 5.6 — the window, not
+        // loss recovery, was the ceiling. Twice the demonstrated bandwidth-
+        // delay product is the standard headroom (one BDP in flight, one for
+        // the probe's next flight); the queue test in `recovery_evidence` and
+        // the pacer still stop growth when a queue appears, and `MAX_CWND`
+        // still bounds the window. The **unclamped** minimum round trip is what
+        // makes this safe on a loopback path, whose true product can be tens of
+        // microseconds while the timer's floored estimate reads a millisecond:
+        // sizing a window from the floored number is what once put two
+        // mebibytes on a fifty-microsecond path and slowed every handshake.
+        let raw = self
+            .recovery
+            .raw_min_rtt()
+            .unwrap_or(smoothed)
+            .max(Duration::from_micros(100));
+        let rtt_us = u64::try_from(raw.as_micros()).unwrap_or(u64::MAX);
+        let bdp = self
+            .delivery
+            .saturating_mul(rtt_us)
+            .checked_div(1_000_000)
+            .unwrap_or(u64::MAX);
+        fixed.max(bdp.saturating_mul(2)).min(MAX_CWND)
     }
 
     /// The datagram size this session currently sends, in bytes.
@@ -5955,6 +5983,59 @@ mod tests {
             ceiling_at(Duration::from_secs(10)),
             MAX_CWND,
             "no path gets more than the absolute cap"
+        );
+    }
+
+    /// The ceiling also follows the path's demonstrated bandwidth-delay product,
+    /// and its minimum round trip is the unclamped one.
+    ///
+    /// The fixed term is 256 KiB per millisecond — 2.1 Gbit/s at any round trip —
+    /// so a lane on a clean 20 ms path stopped at a 5 MiB window: pinned-mhd at
+    /// `loss1@tunnel` sat exactly at `cwnd = 5 242 880` with the recovery phase
+    /// active, delivering 1.6 Gbit/s while the kernel carrier delivered 5.6.
+    /// Twice the delivered product lets the window follow the path, and the
+    /// unclamped minimum keeps a loopback path's true product from being
+    /// multiplied by the timer's one-millisecond floor.
+    #[test]
+    fn the_window_ceiling_follows_the_delivered_bandwidth_delay_product() {
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        assert_eq!(
+            link.a.window_ceiling(),
+            20 * WINDOW_FLOOR,
+            "before any delivery the fixed term is the ceiling"
+        );
+        // 300 MB/s over 20 ms is a 6 MB product; two of them is 12 MB.
+        link.a.delivery = 300_000_000;
+        assert_eq!(
+            link.a.window_ceiling(),
+            12_000_000,
+            "the ceiling follows twice the delivered product"
+        );
+        link.a.delivery = 10_000_000_000;
+        assert_eq!(
+            link.a.window_ceiling(),
+            MAX_CWND,
+            "and the absolute cap still holds"
+        );
+
+        // A loopback path measured at 50 µs: the timers still see the 1 ms
+        // floor, but the window's product uses the raw sample, floored at the
+        // 100 µs the product takes. At 5 GB/s that is a 500 KB product and a
+        // 1 MB ceiling — the floored 1 ms would read ten megabytes and put
+        // that window on a fifty-microsecond path.
+        let mut loopback = Link::new();
+        loopback.a.seed_rtt(Duration::from_micros(50));
+        assert_eq!(
+            loopback.a.window_ceiling(),
+            WINDOW_FLOOR,
+            "the shortest path is still floored at one floor"
+        );
+        loopback.a.delivery = 5_000_000_000;
+        assert_eq!(
+            loopback.a.window_ceiling(),
+            1_000_000,
+            "the product is the path's own, not the timer's floored estimate"
         );
     }
 
@@ -8761,8 +8842,10 @@ mod tests {
         let deadline = link.a.poll_timeout().unwrap();
         assert_eq!(
             deadline.saturating_duration_since(start),
-            crate::transport::mhd::recovery::MIN_RTO_SMALL_FLIGHT,
-            "one packet in flight is a handshake, not a burst"
+            link.a.recovery.small_loss_deadline(),
+            "one packet in flight is declared on the path's own round trip, with \
+             none of the 9/8 reordering allowance: nothing can be reordered \
+             behind it"
         );
 
         let mut waited = Duration::ZERO;
@@ -9081,18 +9164,24 @@ mod tests {
         for _ in 0..64 {
             let _ = conn.poll_transmit(now, &mut buf);
         }
-        let _ = conn.on_timeout(now + Duration::from_millis(500));
+        let mut at = conn
+            .poll_timeout()
+            .unwrap_or(now + Duration::from_millis(500));
         let mut repaired = 0usize;
         for _ in 0..4_000 {
             // The peer is alive: it acknowledged just now, which is the fact the
             // budget must not outrank.
             conn.last_ack_at = Some(Instant::now());
             let before = conn.streams[&stream.id].repairs_sent;
-            if conn
-                .poll_transmit(now + Duration::from_millis(600), &mut buf)
-                .is_none()
-            {
-                let _ = conn.on_timeout(now + Duration::from_millis(600));
+            if conn.poll_transmit(at, &mut buf).is_none() {
+                // Advance to the connection's own deadline; a firing before it
+                // is the pump's read poll, not a timeout.
+                at = conn
+                    .poll_timeout()
+                    .map_or(at + Duration::from_millis(200), |due| {
+                        due.max(at + Duration::from_millis(1))
+                    });
+                let _ = conn.on_timeout(at);
                 continue;
             }
             if conn.streams[&stream.id].repairs_sent > before {

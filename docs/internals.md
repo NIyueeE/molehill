@@ -273,9 +273,21 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   end builds next and a packet carrying only an acknowledgement takes no packet
   number (it can never leave a hole in the peer's number frontier). Loss is
   declared by a three-packet threshold or by a reorder window measured from the
-  peer's frontier, whichever names it first; a probe timeout re-sends **one**
-  oldest range rather than the flight, so a probe cannot multiply what is in
-  flight. While a stream is live the pump wakes at most a millisecond apart — that
+  peer's frontier, whichever names it first. The timer is armed at that window's
+  deadline — 9/8 of the round trip after the oldest unacknowledged record, the
+  path's own round trip for a small flight — so the age rule runs when its
+  evidence does, instead of first running at the retransmission timeout and
+  finding the whole window stale at once. A firing then declares what has crossed
+  its bound; one that finds nothing stale, or that follows a firing the peer
+  answered nothing to, re-sends **one** oldest range as a probe and climbs the
+  exponential retransmission timeout, so a silent path is probed once per RTO
+  and a probe cannot multiply what is in flight. A call before the connection's
+  own deadline changes nothing: the pump calls the timeout path on every
+  millisecond read-poll wake while a stream is open. The receiver remembers
+  out-of-order numbers as **runs**, so the two runs an acknowledgement carries
+  can name arrivals anywhere in the flight rather than only the first few
+  hundred numbers above the frontier. While a stream is live
+  the pump wakes at most a millisecond apart — that
   is what keeps the worst fresh-stream open at 2.6 ms instead of 21.5, at a cost of
   about 2 % of a core per idle lane — and it sleeps on a timer when every stream
   has ended. Stream ids are monotonic: the minter skips an id a live stream still
@@ -616,10 +628,17 @@ products of the path rather than constants chosen for the fastest one.
 additive, recover) and is never cut — neither on a threshold loss nor on a timer
 loss: three packets behind the largest is what reordering looks like, and halving
 for it would throttle a lane that lost nothing. The recovery evidence, not the
-loss declaration, decides when exponential growth returns. Its ceiling scales with
-the path (`WINDOW_FLOOR` × measured minimum round trip, capped at `MAX_CWND`), so
-a short path cannot be given a deep standing queue, and it is the *minimum* round
-trip that sets it — a ceiling derived from a queued estimate raises itself.
+loss declaration, decides when exponential growth returns. Its ceiling is the
+larger of two products of the path, capped at `MAX_CWND`: `WINDOW_FLOOR` per
+millisecond of measured minimum round trip — 2.1 Gbit/s at any round trip, and
+what keeps a short path from being given a deep standing queue — and **twice the
+delivered bandwidth-delay product**, `2 × delivery × raw minimum round trip`.
+The second term is what lets a lane follow a fast path; the first alone caps it
+at 2.1 Gbit/s however clean the path is. The product uses the *unclamped*
+minimum round trip: the timers keep their one-millisecond floor, but a window
+sized from that floor would be twenty times the real product on a
+fifty-microsecond loopback path. Both terms read the *minimum* estimate, never
+the queued one, so a queue cannot raise its own ceiling.
 
 **The rate** is spent by a pacer in the pump. On a path with no queue it posts
 from a token bucket at the larger of `cwnd / srtt` and 5/4 of the rate its

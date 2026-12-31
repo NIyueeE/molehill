@@ -141,6 +141,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmations, the admission is a refusal count plus the unsent backlog
   judged when the phase is entered, and the no-queue evidence is the RTT alone.
 
+- **The `mhd` loss timer fires at the loss deadline it measures, not only at
+  the retransmission timeout.** A packet's age bound (9/8 of the round trip, or
+  the path's own round trip for a small flight) is what the age rule reads, so
+  the timer is armed there; it becomes the exponential retransmission timeout
+  only after a firing the peer answered nothing to, and a call that arrives
+  before the connection's own deadline — the pump calls the timeout path on
+  every millisecond read-poll wake while a stream is open — changes nothing.
+  Before, a 200 ms timeout fired once and declared the whole stale window lost
+  (13-21k declarations a second on a 1 %-loss lane), and the early calls were
+  read as a silent path: the oldest record was probed and re-sent once per
+  millisecond.
+
+- **The `mhd` receiver remembers out-of-order numbers as runs.** One lost
+  packet makes every later number out of order, and the set that stored them one
+  at a time gave up after 256 numbers — after which the two runs an
+  acknowledgement carries could only name what was inside that first window.
+  Runs keep a whole flight in a few entries, so the runs name arrivals anywhere
+  in it and the frontier can cross a reordered hole when it arrives.
+
+- **The `mhd` congestion window follows the delivered bandwidth-delay
+  product.** Its ceiling was `WINDOW_FLOOR` per millisecond of round trip —
+  2.1 Gbit/s at any round trip — so a clean 20 ms path stopped at a 5 MiB
+  window while the kernel carrier on the same path delivered more than three
+  times as much. The ceiling is now the larger of that floor and twice the
+  delivered bandwidth-delay product, capped at `MAX_CWND`, and the product uses
+  the unclamped minimum round trip so a loopback path's window is not sized
+  from the timers' one-millisecond floor.
+
 - **A server hot reload that cannot bind keeps the running instance.** The
   replacement's listeners are preflighted before the old instance stops, a
   replacement that fails before its listeners are ready rolls back to the
