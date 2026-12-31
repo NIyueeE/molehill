@@ -9,6 +9,10 @@
 //!   stream by bytes lets a loss hold up exactly one stream.
 //! - **A 64-bit acknowledgement bitmap** instead of a segment list: one
 //!   u32/u64 pair says what arrived below the largest packet seen.
+//! - **A packet number names a record; a salt names the transmission.** A
+//!   retransmission re-uses the record's number — so the receiver's cumulative
+//!   frontier can pass the hole it left — and carries a fresh 64-bit nonce salt
+//!   in its header; the AEAD nonce is that salt, never the number.
 //! - **One reliable frame class and two connection-level ones.** A stream frame
 //!   for what must arrive (every data channel and the control path), a credit
 //!   frame for the connection-wide send allowance, and a reset for a stream that
@@ -44,7 +48,7 @@ pub(crate) const IPV6_UDP_HEADERS: usize = 40 + 8;
 /// The smallest datagram a shrink may produce: a stream frame's fixed part plus
 /// one byte of payload. A path smaller than this cannot carry the carrier at
 /// all, so a probe that reports one is ignored rather than obeyed.
-pub(crate) const MIN_DATAGRAM: usize = HEAD + ACK + STREAM + 1;
+pub(crate) const MIN_DATAGRAM: usize = HEAD + SALT + ACK + STREAM + 1;
 
 /// The IPv6 minimum link MTU: every real path must carry it, which is what the
 /// carrier falls back to when the kernel answers a too-long send error and no
@@ -79,21 +83,34 @@ pub(crate) const SEAL_TAG: usize = 16;
 
 /// flags + connection id + packet number.
 pub(crate) const HEAD: usize = 9;
+/// The one-time nonce salt a numbered packet carries.
+///
+/// **The number names the data; the salt names the transmission.** A packet
+/// number is what an acknowledgement names and what the cumulative frontier
+/// counts, so a retransmission has to carry the number of the record it
+/// re-sends or the frontier can never pass the hole (see `Recovery::on_resend`).
+/// The AEAD needs a nonce that never repeats under a key, which a reused number
+/// cannot give — so the nonce is this per-transmission salt, and a
+/// retransmission takes a fresh one. It is eight bytes on every numbered
+/// (stream) packet: 0.6 % of a full datagram, and worth it for a frontier that
+/// moves again.
+pub(crate) const SALT: usize = 8;
 /// largest + frontier + bitmap + the stream prefix block + two received runs.
 ///
 /// The last twelve bytes are the receiver's own stream frontier: which stream
 /// it last took bytes for, and how many of that stream's bytes it now holds
 /// without a hole. They exist because the packet-number frontier above cannot
-/// carry that fact. A number that was lost is never retransmitted under the
-/// same number, so a single real drop stops `below` for the life of the
-/// connection; everything that scrolls out of the 64-bit window is then
-/// declared lost, its recovery record is eventually forgotten, and the
-/// acknowledgement it would have carried lands nowhere. The stream's send
-/// buffer then waits on a frontier that can never move — measured at 6.7 GiB
-/// resident in a forty-second cell. A byte prefix is monotonic across losses,
-/// duplicates and reordering, so it is the one field a stalled number frontier
-/// cannot corrupt. It rides every packet, which costs twelve bytes: 0.86 % of a
-/// full datagram.
+/// carry that fact: a number names a record, and the frontier says nothing
+/// about which stream's bytes arrived. They were load-bearing before v6.2, when
+/// a lost number was never re-sent under the same number and so a single real
+/// drop stopped `below` for the connection's life: everything that scrolled
+/// out of the 64-bit window was declared lost, its recovery record was
+/// eventually forgotten, and the stream's send buffer waited on a frontier that
+/// could never move — measured at 6.7 GiB resident in a forty-second cell. A
+/// byte prefix is monotonic across losses, duplicates and reordering, so it is
+/// the one field a stalled number frontier cannot corrupt; it still retires
+/// records the number path has not reached. It rides every packet, which costs
+/// twelve bytes: 0.86 % of a full datagram.
 ///
 /// The last eight bytes are **two received runs**, and they exist because the
 /// sixty-four-bit bitmap cannot name anything older. A hole that the bitmap
@@ -118,7 +135,7 @@ pub(crate) const DATAGRAM: usize = 4;
 /// This is the ceiling a full [`MAX_DATAGRAM`] carries. A session whose probe
 /// shrank its datagram chunks by [`stream_payload`] of the current size instead;
 /// the fixed-size buffers and the reserve constants stay at this worst case.
-pub(crate) const MAX_STREAM_PAYLOAD: usize = MAX_DATAGRAM - HEAD - ACK - STREAM;
+pub(crate) const MAX_STREAM_PAYLOAD: usize = MAX_DATAGRAM - HEAD - SALT - ACK - STREAM;
 
 /// The most stream bytes a datagram of `datagram` bytes carries on the wire.
 ///
@@ -126,7 +143,7 @@ pub(crate) const MAX_STREAM_PAYLOAD: usize = MAX_DATAGRAM - HEAD - ACK - STREAM;
 /// and its pacer: a packet of `datagram` is `HEAD + ACK + STREAM` bytes of
 /// framing plus this many payload bytes, and nothing may exceed it.
 pub(crate) const fn stream_payload(datagram: usize) -> usize {
-    datagram.saturating_sub(HEAD + ACK + STREAM)
+    datagram.saturating_sub(HEAD + SALT + ACK + STREAM)
 }
 
 /// The datagram size that fits a path of `path_mtu`, or `None` when the current
@@ -627,10 +644,12 @@ pub(crate) fn encode(
     buf: &mut [u8],
     id: u32,
     number: u32,
+    salt: u64,
     ack: Option<Ack>,
     frame: Frame<'_>,
 ) -> Option<usize> {
-    let head = HEAD + ack.map_or(0, |_| ACK);
+    let numbered = matches!(frame, Frame::Stream { .. });
+    let head = HEAD + if numbered { SALT } else { 0 } + ack.map_or(0, |_| ACK);
     let total = head + frame.extra();
     if total > buf.len() || total > MAX_DATAGRAM {
         return None;
@@ -651,6 +670,10 @@ pub(crate) fn encode(
     buf[1..5].copy_from_slice(&id.to_le_bytes());
     buf[5..9].copy_from_slice(&number.to_le_bytes());
     let mut at = HEAD;
+    if numbered {
+        buf[at..at + SALT].copy_from_slice(&salt.to_le_bytes());
+        at += SALT;
+    }
     if let Some(block) = ack {
         buf[at..at + 4].copy_from_slice(&block.largest.to_le_bytes());
         buf[at + 4..at + 8].copy_from_slice(&block.below.to_le_bytes());
@@ -723,6 +746,7 @@ pub(crate) fn encode_stream(
     out: &mut Vec<u8>,
     id: u32,
     number: u32,
+    salt: u64,
     ack: Option<Ack>,
     range: StreamRange,
     sealed: bool,
@@ -733,7 +757,7 @@ pub(crate) fn encode_stream(
         fin,
         len,
     } = range;
-    let head = HEAD + ack.map_or(0, |_| ACK);
+    let head = HEAD + SALT + ack.map_or(0, |_| ACK);
     // A sealed payload carries its tag inside the datagram, so the room it needs
     // is `len` plus the tag — reserving here is what keeps the encoder from
     // producing a packet the far end would have to truncate.
@@ -757,6 +781,7 @@ pub(crate) fn encode_stream(
     out[start] = flags;
     out[start + 1..start + 5].copy_from_slice(&id.to_le_bytes());
     out[start + 5..start + 9].copy_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&salt.to_le_bytes());
     if let Some(block) = ack {
         out.extend_from_slice(&block.largest.to_le_bytes());
         out.extend_from_slice(&block.below.to_le_bytes());
@@ -798,7 +823,7 @@ pub(crate) fn encode_control(
     frame: Frame<'_>,
 ) -> Option<usize> {
     let mut scratch = [0u8; MAX_DATAGRAM];
-    let len = encode(&mut scratch, id, number, ack, frame)?;
+    let len = encode(&mut scratch, id, number, 0, ack, frame)?;
     out.extend_from_slice(&scratch[..len]);
     Some(len)
 }
@@ -808,8 +833,11 @@ pub(crate) fn encode_control(
 pub(crate) struct Packet<'a> {
     /// Which connection.
     pub(crate) id: u32,
-    /// The packet's number, which is what an acknowledgement names.
+    /// The packet's number, which is what an acknowledgement names. A
+    /// retransmission re-sends the range under the same number.
     pub(crate) number: u32,
+    /// The one-time AEAD nonce salt of this transmission (see [`SALT`]).
+    pub(crate) salt: u64,
     /// Whether the number repeats another packet's and must not be acknowledged
     /// (see [`FLAG_UNNUMBERED`]).
     pub(crate) unnumbered: bool,
@@ -885,6 +913,14 @@ pub(crate) fn decode(buf: &[u8]) -> Result<Packet<'_>, Malformed> {
     let id = bytes(1..5)?;
     let number = bytes(5..9)?;
     let mut at = HEAD;
+    let salt = if flags & FLAG_UNNUMBERED == 0 {
+        let slice = buf.get(at..at + SALT).ok_or(Malformed)?;
+        let array: [u8; 8] = slice.try_into().map_err(|_| Malformed)?;
+        at += SALT;
+        u64::from_le_bytes(array)
+    } else {
+        0
+    };
     let ack = if flags & FLAG_ACK != 0 {
         let block = decode_ack(buf, at)?;
         at += ACK;
@@ -949,6 +985,7 @@ pub(crate) fn decode(buf: &[u8]) -> Result<Packet<'_>, Malformed> {
     Ok(Packet {
         id,
         number,
+        salt,
         unnumbered: flags & FLAG_UNNUMBERED != 0,
         sealed,
         ad,
@@ -973,7 +1010,7 @@ mod tests {
         ack: Option<Ack>,
         frame: Frame<'_>,
     ) -> Packet<'a> {
-        let len = encode(buf, id, number, ack, frame).unwrap();
+        let len = encode(buf, id, number, 0, ack, frame).unwrap();
         assert!(len <= MAX_DATAGRAM);
         decode(&buf[..len]).unwrap()
     }
@@ -1032,7 +1069,7 @@ mod tests {
         let data = [7u8; 1200];
         let frame = Frame::Datagram { id: 9, data: &data };
         let mut buf = [0u8; MAX_DATAGRAM];
-        let written = encode(&mut buf, 1, 424_242, None, frame).unwrap();
+        let written = encode(&mut buf, 1, 424_242, 0, None, frame).unwrap();
         assert!(
             buf[0] & FLAG_UNNUMBERED != 0,
             "a datagram frame must not consume a packet number"
@@ -1056,6 +1093,7 @@ mod tests {
             &mut buf,
             1,
             1,
+            0,
             None,
             Frame::Stream {
                 id: 1,
@@ -1065,7 +1103,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(len, HEAD + STREAM + 5);
+        assert_eq!(len, HEAD + SALT + STREAM + 5);
         let packet = decode(&buf[..len]).unwrap();
         assert_eq!(packet.ack, None);
     }
@@ -1127,7 +1165,7 @@ mod tests {
             "the run names exactly the numbers that arrived"
         );
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let len = encode(&mut buf, 1, 1, Some(block), Frame::None).unwrap();
+        let len = encode(&mut buf, 1, 1, 0, Some(block), Frame::None).unwrap();
         let decoded = decode(&buf[..len]).unwrap();
         assert_eq!(
             decoded.ack.unwrap(),
@@ -1174,6 +1212,27 @@ mod tests {
         assert_eq!(set.below(), 6001, "and the second run when its hole fills");
     }
 
+    /// A packet number may be sent more than once; a fresh salt makes each
+    /// transmission's nonce unique (see `SALT` and `Recovery::on_resend`).
+    #[test]
+    fn a_number_sent_twice_carries_a_fresh_salt() {
+        let mut first = [0u8; MAX_DATAGRAM];
+        let mut second = [0u8; MAX_DATAGRAM];
+        let frame = || Frame::Stream {
+            id: 1,
+            offset: 0,
+            fin: false,
+            data: b"abc",
+        };
+        let a_len = encode(&mut first, 1, 7, 11, None, frame()).unwrap();
+        let b_len = encode(&mut second, 1, 7, 12, None, frame()).unwrap();
+        let a = decode(&first[..a_len]).unwrap();
+        let b = decode(&second[..b_len]).unwrap();
+        assert_eq!(a.number, b.number, "the record's number is reused");
+        assert_ne!(a.salt, b.salt, "the transmission's salt is fresh");
+        assert_eq!(a.frame, b.frame, "and the range is the same");
+    }
+
     /// Anything this carrier did not write is rejected, never guessed at.
     #[test]
     fn malformed_datagrams_are_rejected() {
@@ -1184,6 +1243,7 @@ mod tests {
             &mut buf,
             1,
             1,
+            0,
             None,
             Frame::Stream {
                 id: 1,
@@ -1211,6 +1271,7 @@ mod tests {
             &mut buf,
             1,
             1,
+            0,
             Some(Ack::default()),
             Frame::Stream {
                 id: 1,
@@ -1227,6 +1288,7 @@ mod tests {
                 &mut buf,
                 1,
                 1,
+                0,
                 Some(Ack::default()),
                 Frame::Stream {
                     id: 1,

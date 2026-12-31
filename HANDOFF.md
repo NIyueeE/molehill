@@ -28,9 +28,12 @@
 > `--version`); status (CORS preflight and HEAD, local-backend failure counters,
 > split non-active summary counts); the upstream rathole ports (bounded
 > unauthenticated ingress #508/#324, symlink-aware watcher #359, `publish-crate`
-> ordering #491); and the P2 docs/release-hygiene pass. No wire change: v1.2.0
-> keeps dialect 6.1, so v1.1.0 and v1.2.0 are wire-compatible and the interop
-> matrix gains a same-dialect mode (tests/interop_test.rs).
+> ordering #491); and the P2 docs/release-hygiene pass. v1.2.0 speaks dialect
+> **6.2**: the mhd loss fixes need a packet number to be re-sendable, so the
+> AEAD nonce moved to a per-transmission salt in the header. v1.1.0 (6.1) is
+> therefore refused in both directions; the interop matrix's same-dialect
+> branch has no released peer in this cycle and the refusal cases cover v1.1.0
+> and v1.0.0.
 >
 > **What remains open** is §4's list — the P0-1 loss cells are unit-tested but
 > **not re-measured**, the delivery guard is unmeasured, the scheduler gaps
@@ -51,7 +54,7 @@
 |---|---|
 | branch | `main` tracks the v1.2.0 work; **`v1.1.0` is tagged at `50796a6`**, with `v1.0.0` at `05d548c` before it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
-| version / dialect | `1.2.0` in `Cargo.toml` (**prepared, not released**; `b2ab8c7`); wire **6.1** — v1.2.0 changes no wire, so v1.1.0 and v1.2.0 are compatible; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone, and a v6.0 peer is refused in both directions |
+| version / dialect | `1.2.0` in `Cargo.toml` (**prepared, not released**; `b2ab8c7`); wire **6.2** — the salt/nonce change, so v1.1.0 (6.1) and v1.0.0 (6.0) are refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.2 alone |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
 | release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. **v1.2.0's sweep is pending** (not yet measured); peers fetched 2026-12-31 resolved frp 0.73.0 where v1.1.0's record used 0.72.1, and the new `just bench peers check` tooling lives in the hashed `targets/peers/fetch.py`, so the v1.2.0 record is expected to be a re-baseline (gate without `--baseline`). The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
@@ -90,13 +93,19 @@ Binding constraints, all still in force:
   control plane carries no shared token: the Noise static key pair
   is the client identity and `[server.clients.<name>]` authorizes a public key
   and a port scope; the only tokens are status API bearer tokens. The wire moved
-  to 6.1 with that removal (schema 2 is unchanged).
+  to 6.1 with that removal (schema 2 is unchanged). v6.2 decouples the mhd
+  carrier's AEAD nonce from its packet number: every numbered packet carries a
+  64-bit salt (fresh per transmission) that is the nonce, and a retransmission
+  re-uses the record's number so the receiver's cumulative frontier can pass a
+  hole. Eight more header bytes on stream packets; control channel unchanged.
+  The user approved the wire change for 1.2.0 ("a minor upgrade; as long as it
+  improves or does not regress").
 - **Wire changes require the next dialect**; dialects 6.0 and 6.1 are released
-  and fixed, so the next change is dialect 6.2. `just interop` proves a peer of
-  another dialect refuses on the connection it happens on, in both directions,
-  and that a peer of the same dialect (v1.1.0 and v1.2.0, both 6.1) forwards in
-  both. Tags sharing a number are compatible; no two dialects are; a dialect is
-  `major.minor`.
+  and fixed, and 1.2.0 carries 6.2. `just interop` proves a peer of another
+  dialect refuses on the connection it happens on, in both directions, and that
+  a peer of the same dialect forwards in both (the branch stays for the next
+  patch release; no released peer shares 6.2 yet). Tags sharing a number are
+  compatible; no two dialects are; a dialect is `major.minor`.
 - `Carrier::{Tcp, Mhd}`, the `"mhd"` wire tag, the `unsafe` rules, the permission
   boundary, TCP fallback, the L3/UDP forwarding semantics, the log budget
   (`tests/log_budget_test.rs`) and the serial test convention are all fixed.
@@ -378,10 +387,37 @@ the next step for whoever takes it on.
   cannot be re-sent because it is the AEAD nonce (`cipher.rs`), so a frontier
   pinned by the first lost number makes most of a wide flight unreportable: the
   timer re-declares, ~13-18 % of the server's bytes are repairs and ~18 % of
-  acknowledgements land after a declaration. Widening the ACK (a range list) or
-  decoupling the nonce from the number is a **wire change** — a new dialect, not
-  in v1.2.0's scope. `loss5@tunnel`, `clean`, `mtu1280` and the delivery guard
-  are still unmeasured as cells; the sweep is owed.
+  acknowledgements land after a declaration. **That gap was then closed in
+  1.2.0 at the user's direction (dialect 6.2):** the AEAD nonce moved to a
+  per-transmission 64-bit salt and a repair re-sends under its record's number,
+  so the frontier passes a hole and the whole flight below it retires (below,
+  and the wide-lossy-flight unit test). `loss5@tunnel`, `clean`, `mtu1280` and
+  the delivery guard are still unmeasured as cells; the sweep is owed.
+- **The wire change landed: 1.2.0 is dialect 6.2.** The AEAD nonce is a
+  64-bit per-transmission salt every numbered packet carries; a repair re-sends
+  the **finish and the data** under the record's own number, so the receiver's
+  cumulative frontier walks past the hole and retires every record below it.
+  Karn's rule had to come with it: a re-sent record's acknowledgement is not a
+  round-trip sample (the peer may be answering the original copy; the first
+  cut sampled the time since the re-send, dragged `min_rtt` to the floor, which
+  pinned the window ceiling at 256 KiB and collapsed the cell to 0.009-0.11
+  Gbit/s). Measured on the diagnostic (pinned mhd, `loss1@tunnel`,
+  `stage`/`cost`, 2 rounds, load ~2, `MOLEHILL_MHD_STATS=1`): **2.80 / 4.90
+  Gbit/s, 1.05-1.07 s/Gbit** (wire 1.09-1.10 bytes per visitor byte), repairs
+  **3.7-4.6 %** of the bytes sent, late acknowledgements **1.6-2.7 %**, and the
+  frontier ends at the head of the flight (`last_ack_below` within a few
+  thousand of `largest`). The same run before the wire change (v12k) read
+  2.81 / 3.27 Gbit/s at 1.81-1.86 s/Gbit with 13-18 % repairs and ~18 % late.
+  A second pair ran while another session's job held the host (load 6-9):
+  1.24 / 0.64 Gbit/s with the same healthy counters (repairs 4-11 %, late
+  ≤2 %, frontier moving), and the clean pair under load 11 read mhd **7.92
+  Gbit/s** (0.94 s/Gbit) against TCP **13.42** (0.61) — no clean regression is
+  readable across that noise (v1.1.0's record had 8.85 against 13.85 under its
+  own conditions), so the sweep owns the clean number. Unit tests: a wide
+  lossy flight keeps its frontier (repairs <10 %, timer share <10 %, frontier
+  at the head), a lost opening is re-sent under its number, the salt round
+  trip, the AckSet run test, and Karn's rule. `just interop` 5/5 against
+  v1.1.0 and 5/5 with `MOLEHILL_OLD_TAG=v1.0.0` (both are refusal modes now).
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
@@ -544,7 +580,7 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
 | gate | result |
 |---|---|
 | v1.2.0 tree | `just check` **green** on 2026-12-31 at `b2ab8c7` (the version bump; the work is `217e36a`, `7435587`, `aa14d25`): 543 lib tests (2 ignored) and every integration test binary, including the eight new ones, clippy three times, ruff/pyright, docs alignment, bench selfcheck 1 240 checks, secret scan, audit/deny/outdated; the two feature-leg test builds compile. `just bench gate` and `just tag-check` await the sweep; `just interop` is green against v1.1.0 and v1.0.0 (next row) |
-| `just interop` (v1.2.0) | **green** on 2026-12-31 — 5 passed against v1.1.0 (same dialect: forwarding both ways; an unknown dialect refused locally on both servers) and 5 passed with `MOLEHILL_OLD_TAG=v1.0.0` (different dialect: refusal both ways). The matrix reads the peer's release from its `--version` output and maps it to a schema/dialect row |
+| `just interop` (v1.2.0) | **green** on 2026-12-31 (v6.2 build) — 5 passed against v1.1.0 (v6.1: different dialect, refused both ways, unknown dialect refused locally on both servers) and 5 passed with `MOLEHILL_OLD_TAG=v1.0.0` (v6.0: refusal both ways). The matrix reads the peer's release from its `--version` output and maps it to a schema/dialect row; the same-dialect forwarding branch has no released peer in this cycle |
 | issue #14 acceptance | **run 2026-12-31** on the deterministic items: `mhd_default_test` 1, `carrier_policy_test` 1, `client_lifecycle_test` 4 (two added after the pass: empty-services hot reload, policy-refusal replay), `server_lifecycle_test` 2, `config_check_test` 11, `status_diag_test` 6, `watcher_symlink_test` 1, `server_ingress_test` 3, `transport::mhd` 158 (2 ignored), `transport::multiplex` 49, `transport::pool` 12, `transparent` 113, regressions (hot_reload 2, log_budget 2, startup_failure 4, status_api 4), interop 5 + 5, `check-docs`, the release-README rewrite; `just mhd-cost` (1.360 cpu-s/Gbit loopback) and `just test-netns` (1232-byte v6 sessions) run. **Item 1 (loss cells, A/A) and the veth/fragmentation half of item 3 are not measured** — pending a quiet host |
 | `just check` (v1.1) | **green** on the v1.1 tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |

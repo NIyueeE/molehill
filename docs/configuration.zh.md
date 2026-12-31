@@ -317,10 +317,10 @@ service 块:服务名不同、`local_addr` 相同，各自有自己的 `remote_b
 就能一次只轮换一台服务器的授权条目，并让其他边的密钥保持有效，但避不开客户端重启。
 
 **协议升级。** 一个客户端一次只说一种方言。在 1-N 部署里，客户端和全部 N 台服务器
-必须运行同一种方言(当前是 v6.1；v6.0，包括 v1.0.0，两个方向都会被拒绝)。没有
-混合版本服务路径:在一个窗口内升级服务器和客户端，确认每个二进制报告同一构建版本
-(`molehill --version`)，并且(若客户端启用了状态 API)`/status` 报告
-`protocol_version` 为 `6.1`，然后确认各个 profile 重新连上。
+必须运行同一种方言(当前是 v6.2；v6.1，包括 v1.1.0，以及 v6.0，包括 v1.0.0，两个
+方向都会被拒绝)。没有混合版本服务路径:在一个窗口内升级服务器和客户端，确认每个
+二进制报告同一构建版本(`molehill --version`)，并且(若客户端启用了状态 API)
+`/status` 报告 `protocol_version` 为 `6.2`，然后确认各个 profile 重新连上。
 
 **资源。** 每个活跃会话会建立自己的固定隧道池。默认 `tunnels = 4` 时，N 个不共享
 会话的活跃转发 profile 意味着客户端上有 N 条控制连接和 4N 条配置的载体连接，另外
@@ -1056,7 +1056,7 @@ profile 没有条目。`carrier` 是当前选定的 carrier(`mhd` 或 `tcp`);`pr
   "schema_version": 1,
   "version": "1.1.0",
   "commit": "v1.1.0",
-  "protocol_version": "6.1",
+  "protocol_version": "6.2",
   "uptime_s": 1234,
   "summary": {
     "services": { "configured": 2, "active": 1, "down": 1, "disabled": 0, "registering": 0, "rejected": 0, "disconnected": 0 },
@@ -1265,7 +1265,7 @@ systemd 单元以及容器 / compose / Quadlet 部署见[部署与示例](./depl
 |---|---|
 | `Server rejected service <name>: Port N rejected ... allow_ports` | 请求的 `remote_bind_addr` 端口未在服务端白名单中,或服务端禁用了动态注册。这是策略性拒绝:服务保持 `rejected`,直到一次重连(服务端在更宽策略下重启)或配置重载重新播放它。修复 `allow_ports` 并重启服务端,或重载客户端。 |
 | `Port N is already in use` | 服务端上另一个服务(或程序)占用了该端口。客户端把该拒绝视为临时性的,并以退避重试(1 秒,翻倍到 30 秒),所以端口一旦释放,服务会自行变为 active——不需要重启客户端或重载配置。如果它一直不释放,换一个 `remote_bind_addr` 端口。 |
-| `Protocol version mismatched ... Please update` | 一端运行的是不说本构建方言 **v6.1** 的 molehill(1.0.0 服务 v6.0,更早的版本各有自己的方言)。v6.0 对端——包括 v1.0.0 的一端——会在事故发生的连接上被拒绝,两个方向都一样;请两端一起升级。 |
+| `Protocol version mismatched ... Please update` | 一端运行的是不说本构建方言 **v6.2** 的 molehill(v1.1.0 服务 v6.1,v1.0.0 服务 v6.0,更早的版本各有自己的方言)。另一种方言的对端会在事故发生的连接上被拒绝,两个方向都一样;请两端一起升级。 |
 | 客户端在服务端的 hello 始终不到达后停止并报出自己的协议版本 | 服务端早于本构建:它读到版本号、自己的版本检查失败并关闭该连接。请先升级服务端,或运行与服务端版本相同的客户端。 |
 | 客户端记下 `Failed to do noise handshake`;服务端以 `WARN` 记录一次 `Refused a Noise handshake: the client key is not in any [server.clients] entry`(之后的失败为 `DEBUG`) | 客户端的 Noise 身份不是该服务端上的某个 `[server.clients.<name>].public_key`,或它的私钥不是其中之一的另一半。在 `[server.clients.<name>]` 条目中授权客户端公钥;Noise 密钥就是客户端的全部身份——没有 token 需要匹配。 |
 | 服务端日志出现 `Refused an ingress connection: 256 handshakes are pending (or one peer holds 64)` | 服务端正处于未认证 TCP 握手待定的上限:某个对端一直没完成握手,或发生了洪泛。连接会在 accept 时关闭。这是拒绝服务防护边界,不是容量上限——见[服务端入站限制](#服务端入站限制)。 |

@@ -26,15 +26,16 @@
 //! own `Build Version:` line (`--version`) and looks that version up in the
 //! schema and dialect tables below:
 //!
-//! - **Same dialect** (v1.1.0 and this build both speak v6.1) — compatibility.
-//!   No wire format changed, so a rolling upgrade depends on the two versions
-//!   forwarding for each other: old server with new client, and new server with
-//!   old client, each carrying a real round trip.
-//! - **Different dialect** (`MOLEHILL_OLD_TAG=v1.0.0` pins a release other than
-//!   the previous one; its v6.0 is one this build refuses) — refusal. A release
-//!   serves one dialect, so each side must refuse the other on the connection it
-//!   happens on, in both directions, while the refusing process keeps serving a
-//!   peer of its own version.
+//! - **Same dialect** (a release that shares this build's dialect, e.g. a
+//!   patch release after a dialect landed) — compatibility. No wire format
+//!   changed, so a rolling upgrade depends on the two versions forwarding for
+//!   each other: old server with new client, and new server with old client,
+//!   each carrying a real round trip.
+//! - **Different dialect** (v1.1.0 speaks v6.1 and this build v6.2; `MOLEHILL_OLD_TAG`
+//!   pins a release other than the previous one) — refusal. A release serves one
+//!   dialect, so each side must refuse the other on the connection it happens
+//!   on, in both directions, while the refusing process keeps serving a peer of
+//!   its own version.
 //!
 //! Four cases, in the order a break would be caught:
 //!
@@ -193,6 +194,7 @@ const SCHEMAS: &[(Version, Schema)] = &[
 const DIALECTS: &[(Version, [u8; 2])] = &[
     (Version::new(1, 0, 0), [6, 0]),
     (Version::new(1, 1, 0), [6, 1]),
+    (Version::new(1, 2, 0), [6, 2]),
 ];
 
 /// This build's dialect as the two bytes a control hello carries.
@@ -1000,7 +1002,7 @@ fn release_table_maps_known_lines() {
     assert_eq!(at_or_below(SCHEMAS, v("1.2.0")), Some(Schema::V2));
     assert_eq!(at_or_below(DIALECTS, v("1.0.0")), Some([6, 0]));
     assert_eq!(at_or_below(DIALECTS, v("1.1.0")), Some([6, 1]));
-    assert_eq!(at_or_below(DIALECTS, v("1.2.0")), Some([6, 1]));
+    assert_eq!(at_or_below(DIALECTS, v("1.2.0")), Some([6, 2]));
     assert_eq!(at_or_below(DIALECTS, v("0.11.2")), None);
     assert_eq!(Version::parse("1.1"), None);
     assert_eq!(Version::parse("1.1.0-rc1"), None);

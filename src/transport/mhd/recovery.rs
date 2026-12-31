@@ -169,6 +169,13 @@ pub(crate) struct SentRange {
 }
 
 /// One packet on the wire, kept until it is acknowledged or declared lost.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent one-bit facts of one record — a small flight, an \
+              opening, a repair, a re-send under the same number; each is read \
+              by a different rule and none implies another, so an enum or a \
+              bitset would cost more than the bytes it saves"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sent {
     /// Its packet number.
@@ -209,6 +216,16 @@ pub(crate) struct Sent {
     /// admission uses, so a repair storm cannot starve the stream it is repairing
     /// (`HANDOFF-archive.md` §4.292).
     pub(crate) repair: bool,
+    /// Whether this record has been **sent again under the same number**.
+    ///
+    /// The packet number is a record's identity, so a retransmission re-uses it
+    /// and the peer may answer with an acknowledgement of the *original* that is
+    /// already in flight. Sampling the round trip from that answer would read a
+    /// fraction of the path (the old copy was sent long ago; the new time is
+    /// now) and collapse the minimum the window is sized from — observed as a
+    /// ceiling pinned at the 256 KiB floor on a 20 ms path. Karn's rule: a
+    /// re-sent record's acknowledgement is not a round-trip sample.
+    resent: bool,
 }
 
 #[cfg(test)]
@@ -228,6 +245,7 @@ impl Sent {
             small: false,
             opening: false,
             repair: false,
+            resent: false,
         }
     }
 }
@@ -846,6 +864,7 @@ impl Recovery {
             small,
             opening,
             repair,
+            resent: false,
         };
         if let Some(range) = range {
             self.flight_bytes += u64::from(range.len);
@@ -863,6 +882,112 @@ impl Recovery {
         // opening must get the cheap floor here as well, because this is the call
         // that arms the timer for the *retransmission* after a timeout.
         self.arm(now, opening);
+    }
+
+    /// Re-send a record under the packet number it already has.
+    ///
+    /// **The number names the data; the salt names the transmission.** A
+    /// retransmission that took a fresh number would leave the original number
+    /// missing in the receiver's frontier for ever, so the cumulative
+    /// acknowledgement could never pass it: after the first lost packet the only
+    /// evidence left would be the 64-number bitmap, two runs and one stream's
+    /// byte prefix per acknowledgement, and a wide flight would be re-sent from
+    /// its own timer. Re-using the number lets the receiver mark it arrived and
+    /// move the frontier past the hole, retiring every record below it whatever
+    /// stream it carried (the AEAD nonce is a fresh per-transmission salt, see
+    /// `wire::SALT`).
+    ///
+    /// Three cases, and the middle one is what a spurious loss declaration
+    /// makes common:
+    ///
+    /// - the record is **lost**: it is put back in flight under its old number,
+    ///   with the new send time;
+    /// - it is **still live**: a copy is already outstanding, so its age — the
+    ///   timer's and loss detection's subject — is left alone, and the
+    ///   retransmission adds nothing to the flight totals;
+    /// - it is **gone**: a late acknowledgement or the peer's byte prefix
+    ///   retired it while the repair was queued. The number is still the one
+    ///   the receiver has a gap at, and the bytes may still be worth sending
+    ///   (the receiver drops a duplicate by offset, and the bytes are not
+    ///   secret to a peer that has them), so the record is put back under that
+    ///   number. Sending it as a fresh number here is exactly how a frontier
+    ///   is pinned for the connection's life.
+    pub(crate) fn on_resend(
+        &mut self,
+        now: Instant,
+        number: u32,
+        range: SentRange,
+        opening: bool,
+        small: bool,
+    ) {
+        if let Some(entry) = self.in_flight.get(number).copied() {
+            if entry.lost_at.is_none() {
+                // A copy is already outstanding; its age is the one the timer
+                // reasons about. It has now been sent twice, so its answer is
+                // not an RTT sample (see `Sent::resent`).
+                if let Some(record) = self.in_flight.get_mut(number) {
+                    record.resent = true;
+                }
+                return;
+            }
+            if let Some(at) = entry.lost_at {
+                self.lost.remove(&(at, number));
+            }
+            if let Some(record) = self.in_flight.get_mut(number) {
+                record.lost_at = None;
+                record.time = now;
+                record.repair = true;
+                record.resent = true;
+                self.live = self.live.saturating_add(1);
+                if record.small {
+                    self.small_live = self.small_live.saturating_add(1);
+                }
+                if let Some(range) = record.range {
+                    self.flight_bytes = self.flight_bytes.saturating_add(u64::from(range.len));
+                    self.repair_flight_bytes = self
+                        .repair_flight_bytes
+                        .saturating_add(u64::from(range.len));
+                }
+            }
+            self.arm(now, false);
+            return;
+        }
+        let sent = Sent {
+            number,
+            time: now,
+            range: Some(range),
+            lost_at: None,
+            small,
+            opening,
+            repair: true,
+            resent: true,
+        };
+        self.flight_bytes = self.flight_bytes.saturating_add(u64::from(range.len));
+        self.repair_flight_bytes = self
+            .repair_flight_bytes
+            .saturating_add(u64::from(range.len));
+        self.in_flight.insert(number, sent);
+        self.note_index_added(&sent);
+        self.live = self.live.saturating_add(1);
+        if small {
+            self.small_live = self.small_live.saturating_add(1);
+        }
+        self.arm(now, opening);
+    }
+
+    /// Drop every record, as the reaper does once a lost record's hold has run
+    /// out. Tests use it to construct the state the stalled-prefix rescue exists
+    /// for: a range the peer has not acknowledged and no record covers.
+    #[cfg(test)]
+    pub(crate) fn forget_all(&mut self) {
+        self.in_flight.clear();
+        self.stream_ranges.clear();
+        self.lost.clear();
+        self.live = 0;
+        self.small_live = 0;
+        self.flight_bytes = 0;
+        self.repair_flight_bytes = 0;
+        self.timer = None;
     }
 
     fn arm(&mut self, now: Instant, opening_lost: bool) {
@@ -973,6 +1098,13 @@ impl Recovery {
         // would never grow.
         let mut newest: Option<(u32, Instant)> = None;
         let mut note = |sent: &Sent| {
+            // Karn's rule: a re-sent record's acknowledgement may be answering
+            // the original copy, which was sent a whole path ago; its "sample"
+            // would be the time since the re-send and would drag the minimum
+            // round trip (and with it the window ceiling) down to the floor.
+            if sent.resent {
+                return;
+            }
             if newest.is_none_or(|(number, _)| sent.number > number) {
                 newest = Some((sent.number, sent.time));
             }
@@ -1875,6 +2007,54 @@ mod tests {
         assert!(
             resent.iter().any(|packet| packet.number == sent[3]),
             "and it is the tail that goes back on the wire"
+        );
+    }
+
+    /// A re-sent record's acknowledgement is not a round-trip sample.
+    ///
+    /// The number is the record's identity, so a retransmission re-uses it and
+    /// the peer's answer may be answering the *original* copy (sent a whole path
+    /// ago). Sampling the round trip from that would read the time since the
+    /// re-send — a fraction of the path — and drag the minimum the window is
+    /// sized from down to the floor (observed: a ceiling pinned at 256 KiB on a
+    /// 20 ms path, and the cell collapsed). Karn's rule: re-sent, no sample.
+    #[test]
+    fn a_re_sent_records_acknowledgement_is_not_a_round_trip_sample() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        recovery.seed_rtt(Duration::from_millis(20));
+        let number = recovery.next_number();
+        recovery.on_sent(start, number, Some(range(0)), false, false, false);
+        assert!(
+            recovery
+                .declare_lost(start + Duration::from_millis(1), number)
+                .is_some(),
+            "the record is declared lost"
+        );
+        let resent_at = start + Duration::from_millis(100);
+        recovery.on_resend(resent_at, number, range(0), false, false);
+        let acked = recovery.on_ack(
+            resent_at + Duration::from_millis(5),
+            Ack {
+                largest: number,
+                below: number + 1,
+                bits: 0,
+                ..Ack::default()
+            },
+        );
+        assert!(
+            acked.newly.iter().any(|sent| sent.number == number),
+            "the acknowledgement retires the record"
+        );
+        assert_eq!(
+            recovery.smoothed_rtt(),
+            Some(Duration::from_millis(20)),
+            "the re-sent record's answer is not a round-trip sample"
+        );
+        assert_eq!(
+            recovery.min_rtt(),
+            Some(Duration::from_millis(20)),
+            "and it does not lower the path's minimum"
         );
     }
 

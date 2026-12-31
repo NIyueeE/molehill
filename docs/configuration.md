@@ -372,11 +372,12 @@ edges' keys valid, but they do not avoid the client restart.
 
 **Protocol upgrades.** A client speaks one dialect at a time. In a 1-N
 deployment the client and all N servers must run the same dialect (currently
-v6.1; v6.0, including v1.0.0, is refused in both directions). There is no
-mixed-version serving path: upgrade the servers and the client in one window,
-check that every binary reports the same build (`molehill --version`) and,
-where the client's status API is enabled, that `/status` reports
-`protocol_version` `6.1`; then verify that the profiles reconnect.
+v6.2; v6.1, including v1.1.0, and v6.0, including v1.0.0, are refused in both
+directions). There is no mixed-version serving path: upgrade the servers and
+the client in one window, check that every binary reports the same build
+(`molehill --version`) and, where the client's status API is enabled, that
+`/status` reports `protocol_version` `6.2`; then verify that the profiles
+reconnect.
 
 **Resources.** Each active session establishes its own pinned tunnel pool.
 With the default `tunnels = 4`, N active forwarding profiles that do not share
@@ -1243,7 +1244,7 @@ comes up. A build without a carrier choice reports an empty list.
   "schema_version": 1,
   "version": "1.1.0",
   "commit": "v1.1.0",
-  "protocol_version": "6.1",
+  "protocol_version": "6.2",
   "uptime_s": 1234,
   "summary": {
     "services": { "configured": 2, "active": 1, "down": 1, "disabled": 0, "registering": 0, "rejected": 0, "disconnected": 0 },
@@ -1432,7 +1433,7 @@ the peer's public key beside your private key.
 |---|---|
 | `Server rejected service <name>: Port N rejected ... allow_ports` | The requested `remote_bind_addr` port is not whitelisted on the server, or the server has dynamic registration disabled. This is a policy refusal: the service stays `rejected` until a reconnect (a server restart with a wider policy) or a config reload replays it. Fix `allow_ports` and restart the server, or reload the client. |
 | `Port N is already in use` | Another service (or another program) holds that port on the server. The client treats the refusal as transient and retries with backoff (1 s, doubling to 30 s), so the service becomes active on its own once the port is free — no client restart or config reload needed. If it never frees, pick a different `remote_bind_addr` port. |
-| `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak this build's dialect, **v6.1** (1.0.0 serves v6.0, and every older release its own dialect). A v6.0 peer — including a v1.0.0 end — is refused on the connection it happens on, in either direction; upgrade both ends together. |
+| `Protocol version mismatched ... Please update` | One side runs a molehill that does not speak this build's dialect, **v6.2** (v1.1.0 serves v6.1, v1.0.0 serves v6.0, and every older release its own dialect). A peer of another dialect is refused on the connection it happens on, in either direction; upgrade both ends together. |
 | The client stops naming its protocol after a server's hello never arrives | The server is older than this build: it reads the version, fails its own check and closes that connection. Upgrade the server first, or run a client of the server's version. |
 | `Failed to do noise handshake` on the client; the server logs one `WARN` `Refused a Noise handshake: the client key is not in any [server.clients] entry` (later failures at `DEBUG`) | The client's Noise identity is not a `[server.clients.<name>].public_key` on that server, or its private key is not the half of one. Authorize the client's public key in a `[server.clients.<name>]` entry; the Noise key is the whole client identity — there is no token to match. |
 | `Refused an ingress connection: 256 handshakes are pending (or one peer holds 64)` in the server log | The server is holding its maximum unauthenticated TCP handshakes: a peer that never finishes its handshake, or a flood. The connection is closed at accept. This is a DoS bound, not a capacity limit — see [Server ingress limits](#server-ingress-limits). |

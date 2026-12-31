@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The wire dialect is 6.2: a packet number is no longer the AEAD nonce.**
+  `mhd` retransmissions re-send under the record's own packet number so the
+  receiver's cumulative frontier can pass a lost packet and retire everything
+  below it; the AEAD nonce is now a 64-bit salt that every numbered packet
+  carries in its header, fresh for each transmission. Every stream packet is
+  eight bytes longer; the control channel and registration are unchanged. A
+  v6.1 peer (v1.1.0) is refused in both directions: upgrade both ends together.
+
 - **The carrier-mix policy no longer cycles the pool under mixed HTTP/HTTPS
   traffic.** A mix target must hold for 2 s before the pool acts on it, a
   different target waits out a 10 s reshape cooldown after a reshape, and a pool
@@ -141,6 +149,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmations, the admission is a refusal count plus the unsent backlog
   judged when the phase is entered, and the no-queue evidence is the RTT alone.
 
+- **A lost `mhd` packet no longer pins the cumulative acknowledgement
+  frontier.** A repair re-sends under its record's own packet number, with a
+  fresh AEAD salt, so the receiver's frontier walks past the hole and retires
+  every record below it whatever stream carried it; a lost finish does the same.
+  A re-sent record's acknowledgement is not used as a round-trip sample (Karn's
+  rule), so the minimum the window is sized from cannot be dragged to the floor.
+
 - **The `mhd` loss timer fires at the loss deadline it measures, not only at
   the retransmission timeout.** A packet's age bound (9/8 of the round trip, or
   the path's own round trip for a small flight) is what the age rule reads, so
@@ -209,11 +224,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Release: `publish-crate` waits for the GitHub Release and GHCR jobs**, so a
   crate cannot publish for a tag whose archives were not validated.
 
-- **`just interop` covers a same-dialect previous release.** The matrix reads
-  the peer's release from its `--version` output, asserts real forwarding in
-  both directions when old and new share a dialect (v1.1.0 with v1.2.0, both
-  v6.1), and keeps the cross-dialect refusal assertions for
-  `MOLEHILL_OLD_TAG=v1.0.0`.
+- **`just interop` follows the release's dialect.** The matrix reads the peer's
+  release from its `--version` output and maps it to a dialect: a peer that
+  shares this build's dialect must forward in both directions, and one from
+  another dialect must be refused in both. v1.2.0 speaks 6.2, so v1.1.0 (6.1)
+  and v1.0.0 (6.0) are both refusal cases now; the forwarding branch stays for
+  the next release that shares a dialect. Add a `DIALECTS` row when a release
+  changes the wire.
 
 - **Documentation corrections**: the deleted `src/common/forward.rs` is gone from
   the file map, the pairing wait reads two 5-second budgets, `--check <config>`

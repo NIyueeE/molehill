@@ -12,10 +12,13 @@
 //! - **A key belongs to one stream, one direction.** The derivation mixes the
 //!   stream id and the direction, so two streams' keys differ even though they
 //!   share a root, and the two directions of one stream differ too.
-//! - **A packet number is a nonce, once.** The packet number comes from the
-//!   carrier's own sequence, which never repeats within a connection, and a
-//!   retransmission carries a **new** number — so a nonce is never reused with
-//!   the same key.
+//! - **A transmission gets a nonce, once.** The nonce is the 64-bit salt the
+//!   packet header carries (see `wire::SALT`), fresh for every transmission —
+//!   including a retransmission, which re-uses the packet **number** of the
+//!   record it re-sends so the receiver's cumulative frontier can pass the
+//!   hole, but takes a new salt. The number names the data; the salt names the
+//!   transmission. A nonce is therefore never reused under the key, and a
+//!   number may be.
 //! - **The header is the associated data.** A packet's stream id, number and
 //!   length are authenticated but not encrypted, so a packet cannot be moved to
 //!   another stream, replayed under another number, or truncated.
@@ -119,16 +122,16 @@ impl StreamCipher {
         aead.map(|aead| Self { aead })
     }
 
-    /// The nonce one packet uses: its own number, which the header carries.
+    /// The nonce one transmission uses: the salt its header carries.
     ///
     /// A real nonce rather than a counter this end keeps, because the counter
     /// *is* the packet number — which the carrier already guarantees is unique
     /// per connection and never reused for a retransmission. A local counter
     /// would have to stay in step with what the peer sees, and the first
     /// reordering bug would desynchronise it.
-    fn nonce(packet: u64) -> Nonce {
+    fn nonce(salt: u64) -> Nonce {
         let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&packet.to_be_bytes());
+        nonce[4..].copy_from_slice(&salt.to_be_bytes());
         Nonce::assume_unique_for_key(nonce)
     }
 
@@ -137,10 +140,10 @@ impl StreamCipher {
     /// `ad` is the packet header, authenticated but not encrypted. The caller
     /// owns the layout — this writes nothing outside `plain` — which is what
     /// keeps the whole path `unsafe`-free.
-    pub(super) fn seal(&self, packet: u64, ad: &[u8], plain: &mut [u8]) -> Option<[u8; TAG]> {
+    pub(super) fn seal(&self, salt: u64, ad: &[u8], plain: &mut [u8]) -> Option<[u8; TAG]> {
         let tag = self
             .aead
-            .seal_in_place_separate_tag(Self::nonce(packet), Aad::from(ad), plain)
+            .seal_in_place_separate_tag(Self::nonce(salt), Aad::from(ad), plain)
             .ok()?;
         let mut out = [0u8; TAG];
         out.copy_from_slice(tag.as_ref());
@@ -156,7 +159,7 @@ impl StreamCipher {
     /// datagram on the sealed data path.
     pub(super) fn open_into(
         &self,
-        packet: u64,
+        salt: u64,
         ad: &[u8],
         cipher: &[u8],
         tag: &[u8],
@@ -171,7 +174,7 @@ impl StreamCipher {
         out.extend_from_slice(tag);
         let len = self
             .aead
-            .open_in_place(Self::nonce(packet), Aad::from(ad), out)
+            .open_in_place(Self::nonce(salt), Aad::from(ad), out)
             .ok()?
             .len();
         out.truncate(len);
@@ -181,15 +184,9 @@ impl StreamCipher {
     /// Open `cipher` into a fresh buffer. Tests only; the data path passes a
     /// reusable buffer to [`Self::open_into`].
     #[cfg(test)]
-    pub(super) fn open(
-        &self,
-        packet: u64,
-        ad: &[u8],
-        cipher: &[u8],
-        tag: &[u8],
-    ) -> Option<Vec<u8>> {
+    pub(super) fn open(&self, salt: u64, ad: &[u8], cipher: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        self.open_into(packet, ad, cipher, tag, &mut out)?;
+        self.open_into(salt, ad, cipher, tag, &mut out)?;
         Some(out)
     }
 }

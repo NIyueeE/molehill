@@ -283,7 +283,12 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   exponential retransmission timeout, so a silent path is probed once per RTO
   and a probe cannot multiply what is in flight. A call before the connection's
   own deadline changes nothing: the pump calls the timeout path on every
-  millisecond read-poll wake while a stream is open. The receiver remembers
+  millisecond read-poll wake while a stream is open. **A packet number names a
+  record; a salt names the transmission.** A retransmission — of data or of a
+  finish — re-sends its bytes under the record's own number, with a fresh
+  64-bit salt for the AEAD nonce, so the receiver's cumulative frontier walks
+  past the hole and retires every record below it whatever stream carried it
+  (v6.2: the salt rides every numbered packet's header). The receiver remembers
   out-of-order numbers as **runs**, so the two runs an acknowledgement carries
   can name arrivals anywhere in the flight rather than only the first few
   hundred numbers above the frontier. While a stream is live

@@ -85,6 +85,14 @@ impl std::fmt::Debug for ProtocolVersion {
 /// longer carries its own credential digest. The session nonce still
 /// authenticates every data channel.
 ///
+/// v6.2 decouples the mhd carrier's AEAD nonce from its packet number. The
+/// nonce is a 64-bit salt that every numbered (stream) packet carries in its
+/// header, fresh for each transmission; a retransmission re-uses the packet
+/// number of the record it re-sends — so the receiver's cumulative frontier can
+/// pass a hole — with a new salt. The header grows by eight bytes on stream
+/// packets; the control channel and the registration are unchanged. A v6.1 peer
+/// is refused on the connection it happens on, in both directions.
+///
 /// v5.0's number, kept for the refusal tests: a v5.0 peer must be turned away
 /// with the version it actually sent.
 #[cfg(test)]
@@ -93,7 +101,7 @@ pub const PROTO_V5_0_VERSION: ProtocolVersion = ProtocolVersion::new(5, 0);
 /// The dialect this build *speaks*: the version it puts in the hellos it
 /// originates. It is deliberately separate from [`SUPPORTED_PROTO_VERSIONS`],
 /// because a server has to keep serving the dialects it no longer speaks.
-pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(6, 1);
+pub const CURRENT_PROTO_VERSION: ProtocolVersion = ProtocolVersion::new(6, 2);
 
 /// The dialect a *server* accepts, and the only one it speaks.
 ///

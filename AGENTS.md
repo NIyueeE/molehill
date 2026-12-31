@@ -13,7 +13,7 @@ after this one. If this file contradicts the actual code, the code wins — and
 A secure, stable, high-performance reverse proxy for NAT traversal: a server on
 a public host, a client behind NAT, one control channel for commands, and a
 data plane that carries the forwarded traffic. Crate `molehill-rathole`, binary
-`molehill`, wire dialect 6.1 (§11 has the feature set).
+`molehill`, wire dialect 6.2 (§11 has the feature set).
 
 **Read in this order.** This file, then [HANDOFF.md](HANDOFF.md) (what is true
 now and what is open), then the page that owns your topic — the routing table
@@ -241,13 +241,13 @@ is the voice contract for writing it.
   introduces it, and `SUPPORTED_PROTO_VERSIONS` is the current dialect alone —
   a peer from another dialect is refused on the connection it happens on, in
   both directions, and upgrading means upgrading both ends. Two releases share
-  a number when their wire is the same (0.8.x and 0.9.x are both v3; 1.1.0 and
-  1.2.0 are both v6.1) and those tags are compatible with each other; tags with
-  different numbers are not. While a
+  a number when their wire is the same (0.8.x and 0.9.x are both v3) and those
+  tags are compatible with each other; tags with different numbers are not
+  (1.1.0 is v6.1 and 1.2.0 is v6.2, so those two do not interoperate). While a
   dialect's release is still in development its commands may be extended **in
   place** under that number; once the tag exists, the next change is the next
   number. The line so far: 0.6 v1, 0.7 v2, 0.8–0.9 v3, 0.10 v4, 0.11.0 v5.0,
-  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1, 1.2.0 v6.1 — each read off
+  0.11.1 v5.1, 0.11.2 v5.2, 1.0.0 v6.0, 1.1.0 v6.1, 1.2.0 v6.2 — each read off
   its tag's `CURRENT_PROTO_VERSION`; each dialect is fixed by the tags that
   share it, and the next change is the next number. v5.1 deliberately breaks the v5.0 wire in a patch
   release (the two-byte version and the transparent frame-format negotiation);
@@ -258,7 +258,12 @@ is the voice contract for writing it.
   which is why renaming it was a wire change rather than a cosmetic one. v6.1
   removes the control-plane shared token: the handshake has no `Auth` message,
   `Ack::AuthFailed` is gone and a registration carries no `auth` digest, so the
-  wire changed in place before the 1.1.0 tag.
+  wire changed in place before the 1.1.0 tag. v6.2 decouples the mhd carrier's
+  AEAD nonce from its packet number: the nonce is a 64-bit salt every numbered
+  packet carries in its header, fresh for each transmission, while a
+  retransmission re-uses the record's number so the receiver's cumulative
+  frontier can pass a hole. The control channel and the registration are
+  unchanged; every stream packet is eight bytes longer.
 - `CHANGELOG.md` is the **single source of release notes**, maintained in
   [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and
   following [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -531,7 +536,7 @@ pointers, not copies:
 - **Tests are serial** (`--test-threads=1`): integration tests spawn real
   server/client pairs on fixed ports. `cargo run -- server.toml|client.toml`;
   `cargo run -- --genkey` (noise keypair).
-- **Protocol**: v6.1, one control session per endpoint; the Noise static key
+- **Protocol**: v6.2, one control session per endpoint; the Noise static key
   match is the client's whole identity (no control-plane token). The rule and
   the release line are §5, the wire and the forwarding design are
   [docs/internals.md](docs/internals.md).

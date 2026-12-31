@@ -43,7 +43,8 @@ pub(crate) struct SendBuf {
     sent: u64,
     acked: BTreeMap<u64, u64>,
     /// Ranges the recovery has declared lost and this end still owes the peer,
-    /// keyed by their start offset.
+    /// keyed by their start offset, each carrying its end and the packet
+    /// number the range was sent under.
     ///
     /// They are *extra* to the send point, not a rewind of it: a lost range is
     /// one more range to put on the wire, and everything the send point has
@@ -51,7 +52,14 @@ pub(crate) struct SendBuf {
     /// single `sent` cursor this replaces — a rewind re-sent every byte after
     /// the hole on every loss (the bandwidth-delay product of duplicates per
     /// loss event), while a repair re-sends the hole.
-    repairs: BTreeMap<u64, u64>,
+    ///
+    /// **The number travels with the range.** A loss declaration knows which
+    /// packet carried the bytes, and re-sending it under that same number is
+    /// what lets the receiver's cumulative frontier walk past the hole (see
+    /// `Recovery::on_resend`); the AEAD nonce is a fresh salt per transmission,
+    /// so re-using a number is safe. A range with no number is a repair with no
+    /// record behind it — the stalled-prefix rescue — and takes a fresh number.
+    repairs: BTreeMap<u64, (u64, Option<u32>)>,
 }
 
 impl SendBuf {
@@ -206,14 +214,14 @@ impl SendBuf {
         }
         // A repair the peer has already acknowledged is not owed any more; one
         // that straddles the new frontier keeps only its unacknowledged tail.
-        while let Some((&start, &until)) = self.repairs.first_key_value() {
+        while let Some((&start, &(until, number))) = self.repairs.first_key_value() {
             if until <= self.base {
                 self.repairs.remove(&start);
                 continue;
             }
             if start < self.base {
                 self.repairs.remove(&start);
-                self.repairs.insert(self.base, until);
+                self.repairs.insert(self.base, (until, number));
             }
             break;
         }
@@ -331,40 +339,47 @@ impl SendBuf {
 
     /// Mark one range lost: the recovery wants these bytes again.
     ///
-    /// The range is kept by offset and merged with the ones it touches, so a
-    /// loss burst costs one entry per hole rather than one per packet. It does
-    /// **not** move the send point: fresh data keeps flowing while the repair is
-    /// owed, because the two are independent ranges of the same stream and the
-    /// receiver reassembles by offset.
-    pub(crate) fn repair(&mut self, offset: u64, len: usize) {
+    /// The range is kept by offset and merged with the ones it touches **that
+    /// carry the same packet number**, so a loss burst costs one entry per hole
+    /// rather than one per packet while two records never collapse into one
+    /// number. It does **not** move the send point: fresh data keeps flowing
+    /// while the repair is owed, because the two are independent ranges of the
+    /// same stream and the receiver reassembles by offset.
+    ///
+    /// `number` is the packet the range was sent under, which is the number the
+    /// repair goes out under too; `None` is a repair with no record behind it.
+    pub(crate) fn repair(&mut self, number: Option<u32>, offset: u64, len: usize) {
         let mut start = offset.max(self.base);
         let mut end = offset.saturating_add(len as u64).min(self.tail);
         if end <= start {
             return; // already acknowledged, or past what was written
         }
-        if let Some((&at, &until)) = self.repairs.range(..=start).next_back()
+        if let Some((&at, &(until, held))) = self.repairs.range(..=start).next_back()
             && until >= start
+            && held == number
         {
             self.repairs.remove(&at);
             start = at;
             end = end.max(until);
         }
-        let touching: Vec<(u64, u64)> = self
+        let touching: Vec<u64> = self
             .repairs
             .range(start..)
             .take_while(|(at, _)| **at <= end)
-            .map(|(&at, &until)| (at, until))
+            .filter(|(_, (_, held))| *held == number)
+            .map(|(&at, _)| at)
             .collect();
-        for (at, until) in touching {
-            self.repairs.remove(&at);
-            end = end.max(until);
+        for at in touching {
+            if let Some((until, _)) = self.repairs.remove(&at) {
+                end = end.max(until);
+            }
         }
-        self.repairs.insert(start, end);
+        self.repairs.insert(start, (end, number));
     }
 
-    /// The next repair to put on the wire, and how much of it one packet may
-    /// carry.
-    pub(crate) fn next_repair(&self, max: usize) -> Option<(u64, usize)> {
+    /// The next repair to put on the wire, how much of it one packet may carry,
+    /// and the number it goes out under.
+    pub(crate) fn next_repair(&self, max: usize) -> Option<(u64, usize, Option<u32>)> {
         // **Skip past ranges the frontier has already passed**, do not stop at
         // them. Clamping the lowest range up to `base` and answering `None` when
         // nothing is left of it blocks every other range behind it — and `trim`
@@ -372,13 +387,13 @@ impl SendBuf {
         // what a stalled lane is not doing. One stale entry then blocks all
         // repair for ever: the acknowledgement that would prune it cannot arrive
         // because the repair it blocks is the one that would produce it.
-        for (&start, &end) in &self.repairs {
+        for (&start, &(end, number)) in &self.repairs {
             let start = start.max(self.base);
             if end <= start {
                 continue;
             }
             let len = usize::try_from(end - start).map_or(0, |len| len.min(max));
-            return (len > 0).then_some((start, len));
+            return (len > 0).then_some((start, len, number));
         }
         None
     }
@@ -386,7 +401,7 @@ impl SendBuf {
     /// Record that a repair range went out, trimming what is still owed.
     pub(crate) fn repair_sent(&mut self, offset: u64, len: usize) {
         let end = offset.saturating_add(len as u64);
-        let Some((&start, &until)) = self.repairs.range(..=offset).next_back() else {
+        let Some((&start, &(until, number))) = self.repairs.range(..=offset).next_back() else {
             return;
         };
         if until <= offset {
@@ -394,7 +409,7 @@ impl SendBuf {
         }
         self.repairs.remove(&start);
         if until > end {
-            self.repairs.insert(end, until);
+            self.repairs.insert(end, (until, number));
         }
     }
 
@@ -409,7 +424,7 @@ impl SendBuf {
     /// question at a stall: a stream whose frontier has not moved and whose repair
     /// head is `None` believes it owes nothing, and whatever the peer is waiting
     /// for can never be sent.
-    pub(crate) fn repair_head(&self) -> Option<(u64, usize)> {
+    pub(crate) fn repair_head(&self) -> Option<(u64, usize, Option<u32>)> {
         self.next_repair(crate::transport::mhd::wire::MAX_STREAM_PAYLOAD)
     }
 
@@ -1071,11 +1086,11 @@ mod tests {
         send.mark_sent(4096);
         // Pretend the frontier has advanced past a range that is still queued as
         // owed, exactly as a late loss declaration leaves it.
-        send.repair(0, 100);
+        send.repair(None, 0, 100);
         send.advance_to(1000);
-        send.repair(0, 100);
+        send.repair(None, 0, 100);
         // A range further on is owed and must be reachable.
-        send.repair(2000, 100);
+        send.repair(None, 2000, 100);
         let Some(head) = send.next_repair(1024) else {
             unreachable!("the later range is still owed")
         };
@@ -1374,26 +1389,27 @@ mod tests {
         send.mark_sent(3000);
         assert_eq!(send.next_offset(), 3000);
 
-        send.repair(1400, 200);
+        send.repair(Some(7), 1400, 200);
         assert_eq!(send.next_offset(), 3000, "the send point does not move");
         assert_eq!(
             send.next_repair(1400),
-            Some((1400, 200)),
-            "the hole is what is owed"
+            Some((1400, 200, Some(7))),
+            "the hole is what is owed, under the number that carried it"
         );
 
-        // Two losses in one acknowledgement merge with the ranges they touch
-        // into one entry, and a third that is still separate stays separate.
-        send.repair(1600, 100);
-        assert_eq!(send.next_repair(usize::MAX), Some((1400, 300)));
-        send.repair(2500, 100);
-        assert_eq!(send.next_repair(usize::MAX), Some((1400, 300)));
+        // Two touches of one record merge into one entry; a second record's
+        // range does not collapse into the first, because the numbers differ.
+        send.repair(Some(7), 1600, 100);
+        assert_eq!(send.next_repair(usize::MAX), Some((1400, 300, Some(7))));
+        send.repair(Some(9), 2500, 100);
+        assert_eq!(send.next_repair(usize::MAX), Some((1400, 300, Some(7))));
+        assert_eq!(send.repairs_pending(), 2, "two records, two entries");
 
         // Sending part of it trims what is owed, not the whole range.
         send.repair_sent(1400, 100);
-        assert_eq!(send.next_repair(usize::MAX), Some((1500, 200)));
+        assert_eq!(send.next_repair(usize::MAX), Some((1500, 200, Some(7))));
         send.repair_sent(1500, 200);
-        assert_eq!(send.next_repair(usize::MAX), Some((2500, 100)));
+        assert_eq!(send.next_repair(usize::MAX), Some((2500, 100, Some(9))));
         send.repair_sent(2500, 100);
         assert_eq!(send.next_repair(usize::MAX), None, "nothing is owed");
         assert_eq!(send.next_offset(), 3000, "and the send point never moved");
@@ -1406,13 +1422,13 @@ mod tests {
         let mut send = SendBuf::default();
         send.write(&[1u8; 3000]);
         send.mark_sent(3000);
-        send.repair(0, 1000);
-        send.repair(1000, 1000);
+        send.repair(None, 0, 1000);
+        send.repair(None, 1000, 1000);
 
         // The peer's prefix reaches 1500: the first range is gone and the second
         // is owed from 1500 on.
         assert_eq!(send.advance_to(1500), 1500);
-        assert_eq!(send.next_repair(usize::MAX), Some((1500, 500)));
+        assert_eq!(send.next_repair(usize::MAX), Some((1500, 500, None)));
         assert!(send.has_repair(), "one range is still owed");
 
         assert_eq!(send.advance_to(3000), 1500);

@@ -680,6 +680,10 @@ struct Pick {
     len: usize,
     /// Whether this range is being re-sent rather than sent.
     repair: bool,
+    /// The packet number a repair goes out under: the number its record was
+    /// sent with, so the receiver's cumulative frontier can walk past the hole.
+    /// `None` for new data and for a repair with no record behind it.
+    number: Option<u32>,
 }
 
 /// One coherent picture of why a pass built nothing.
@@ -844,7 +848,7 @@ fn seal_stream_payload(
     out: &mut Vec<u8>,
     packet_start: usize,
     payload_at: usize,
-    number: u32,
+    salt: u64,
 ) -> bool {
     if !sealed {
         return true;
@@ -864,7 +868,7 @@ fn seal_stream_payload(
         let (before, rest) = out.split_at_mut(payload_at);
         let header = &before[packet_start..];
         crate::transport::stats::around(sampled, &crate::transport::stats::PHASES.lane_seal, || {
-            cipher.seal(u64::from(number), header, rest)
+            cipher.seal(salt, header, rest)
         })
     };
     let Some(tag) = sealed else {
@@ -1081,6 +1085,14 @@ pub(crate) struct Conn {
     /// both allocate from disjoint spaces and an id is unique with no
     /// negotiation at all.
     dialer: bool,
+    /// The next one-time AEAD salt to put on a numbered packet.
+    ///
+    /// A packet number may be sent more than once (a retransmission re-uses the
+    /// record's number so the receiver's cumulative frontier can pass the hole),
+    /// so the nonce cannot be the number. It is this counter instead: fresh for
+    /// every transmission, carried in the header, never reused under a key (see
+    /// `wire::SALT`). One per connection, because packet numbers are.
+    salt: u64,
     /// The lane's root, once its first stream finished a handshake.
     ///
     /// Set by the carrier from that handshake's **secret** material and its
@@ -1397,7 +1409,7 @@ pub(crate) struct Conn {
     /// one of its own — a tracked, retransmitted one. A finish carried by an
     /// unacknowledged control frame is lost with that frame, and the peer's reader
     /// then waits for an end that will never arrive.
-    pending_fins: VecDeque<(u32, u64)>,
+    pending_fins: VecDeque<(u32, u64, Option<u32>)>,
     /// Streams whose writer finished but whose finish has not been said yet.
     ///
     /// A set rather than a scan: an acknowledgement settles every stream in it,
@@ -1567,6 +1579,7 @@ impl Conn {
         Self {
             id,
             dialer,
+            salt: 0,
             lane_root: None,
             next_stream: u32::from(dialer),
             streams: BTreeMap::new(),
@@ -2039,7 +2052,7 @@ impl Conn {
             // retransmitted, because a peer that never sees its end waits for it
             // for ever.
             let at = state.send.finished_at().unwrap_or(0);
-            self.pending_fins.push_back((stream, at));
+            self.pending_fins.push_back((stream, at, None));
         }
         // **Finished is finished, whoever ended it.** The old condition required
         // `abandoned` -- this end's handle dropped -- and a stream the *peer* ended,
@@ -2392,7 +2405,7 @@ impl Conn {
             return;
         };
         let max_payload = self.max_stream_payload();
-        for state in self.streams.values_mut() {
+        for (&id, state) in &mut self.streams {
             if state.reset.is_some() {
                 state.prefix_at = None;
                 state.prefix_retries = 0;
@@ -2446,9 +2459,19 @@ impl Conn {
             if want == 0 || state.send.available(base, want) == 0 {
                 continue;
             }
+            // **A tracked record still owns this range.** The loss detector or
+            // the timer will re-send it under its own number; rescuing it here
+            // would send the bytes under a fresh number and retire the record
+            // while its number stayed a hole in the peer's cumulative frontier.
+            // The rescue is for a range no record covers any more — reaped after
+            // `LOST_HOLD` — and this check is why it is the one path that takes
+            // a fresh number.
+            if self.recovery.covering(id, base).0 > 0 {
+                continue;
+            }
             state.prefix_at = Some(now);
             state.prefix_retries = state.prefix_retries.saturating_add(1);
-            state.send.repair(base, want);
+            state.send.repair(None, base, want);
             self.repairs_at_base = self.repairs_at_base.saturating_add(1);
             self.stall_rescues = self.stall_rescues.saturating_add(1);
         }
@@ -2801,6 +2824,12 @@ impl Conn {
         Some(packet_len)
     }
 
+    /// The next one-time AEAD salt for a numbered packet (see `Conn::salt`).
+    fn next_salt(&mut self) -> u64 {
+        self.salt = self.salt.wrapping_add(1);
+        self.salt
+    }
+
     /// The next stream's bytes, if any stream has unsent data.
     #[expect(
         clippy::too_many_lines,
@@ -2823,6 +2852,7 @@ impl Conn {
             offset,
             len: want,
             repair,
+            number: repair_number,
         }) = ({
             let picking = stats::enabled().then(std::time::Instant::now);
             let picked = self.next_stream_range();
@@ -2878,8 +2908,17 @@ impl Conn {
             }
             (sealed, len, state.send.ends_at(offset, len))
         };
-        let number = self.recovery.next_number();
-        self.issued = self.issued.saturating_add(1);
+        // A repair with a record behind it goes out under that record's number
+        // (see `Recovery::on_resend`): the receiver still has a gap at that
+        // number, and filling it is what moves the cumulative frontier past the
+        // hole. A repair with no record — the stalled-prefix rescue — takes the
+        // next number, as does new data. The salt is fresh either way: the AEAD
+        // nonce must never repeat, and the number may.
+        let number = repair_number.unwrap_or_else(|| {
+            self.issued = self.issued.saturating_add(1);
+            self.recovery.next_number()
+        });
+        let salt = self.next_salt();
         // The dwell: from the write that made this stream non-empty to the packet
         // that carries its oldest owed byte. Stamped out here rather than above,
         // because a refusal does not carry the bytes and must not clear the
@@ -2927,6 +2966,7 @@ impl Conn {
             out,
             self.id,
             number,
+            salt,
             ack,
             wire::StreamRange {
                 id,
@@ -2974,7 +3014,7 @@ impl Conn {
             out,
             packet_start,
             payload_at,
-            number,
+            salt,
         ) {
             stats::note_no_key();
             self.closed = Some(ResetCode::Aborted);
@@ -3001,28 +3041,36 @@ impl Conn {
                 "mhd first byte of a stream sent"
             );
         }
-        self.recovery.on_sent(
-            now,
-            number,
-            Some(SentRange {
-                stream: id,
-                offset,
-                len: u16::try_from(len).unwrap_or(u16::MAX),
-                fin,
-            }),
-            // Every packet of a stream before its first acknowledgement is the
-            // opening flight, not only the one at offset zero: the handshake is
-            // several datagrams (a selector byte, then the message), and losing
-            // any of them costs the arrival its latency.
-            !state.acknowledged,
-            // A range already sent once is a repair, and repairs are not what the
-            // window admits (`HANDOFF-archive.md` §4.292).
-            repair,
-            // Its stream's flight, not the lane's: the interactive packet inside a
-            // bulk lane is invisible to any predicate on the lane's own count
-            // (`HANDOFF-archive.md` §4.311).
-            small_flight(state),
-        );
+        let sent = SentRange {
+            stream: id,
+            offset,
+            len: u16::try_from(len).unwrap_or(u16::MAX),
+            fin,
+        };
+        if repair_number.is_some() {
+            // The record may be lost, still live, or already retired; all three
+            // are the same number's business (see `Recovery::on_resend`).
+            self.recovery
+                .on_resend(now, number, sent, !state.acknowledged, small_flight(state));
+        } else {
+            self.recovery.on_sent(
+                now,
+                number,
+                Some(sent),
+                // Every packet of a stream before its first acknowledgement is the
+                // opening flight, not only the one at offset zero: the handshake is
+                // several datagrams (a selector byte, then the message), and losing
+                // any of them costs the arrival its latency.
+                !state.acknowledged,
+                // A range already sent once is a repair, and repairs are not what the
+                // window admits (`HANDOFF-archive.md` §4.292).
+                repair,
+                // Its stream's flight, not the lane's: the interactive packet inside a
+                // bulk lane is invisible to any predicate on the lane's own count
+                // (`HANDOFF-archive.md` §4.311).
+                small_flight(state),
+            );
+        }
         // What this packet cost the wire, and whether the range was new: the pair
         // is the whole of the "is the lane re-sending itself" question, and it is
         // recorded here because this is the one place a data packet leaves.
@@ -3177,8 +3225,7 @@ impl Conn {
             stats::note_rejected("unsealed_no_key");
             return Err(Rejected::Unsealed);
         };
-        let Some(opened) = cipher.open_into(u64::from(packet.number), packet.ad, data, tag, plain)
-        else {
+        let Some(opened) = cipher.open_into(packet.salt, packet.ad, data, tag, plain) else {
             stats::note_unsealed();
             return Err(Rejected::Unsealed);
         };
@@ -3289,12 +3336,17 @@ impl Conn {
         out: &mut Vec<u8>,
         ack: Option<wire::Ack>,
     ) -> Option<usize> {
-        let (id, at) = self.pending_fins.pop_front()?;
-        let number = self.recovery.next_number();
+        let (id, at, resend) = self.pending_fins.pop_front()?;
+        let number = match resend {
+            Some(number) => number,
+            None => self.recovery.next_number(),
+        };
+        let salt = self.next_salt();
         let packet_len = wire::encode_stream(
             out,
             self.id,
             number,
+            salt,
             ack,
             wire::StreamRange {
                 id,
@@ -3308,23 +3360,32 @@ impl Conn {
             // out of a body that does not exist.
             false,
         )?;
-        self.recovery.on_sent(
-            now,
-            number,
-            Some(SentRange {
-                stream: id,
-                offset: at,
-                len: 0,
-                fin: true,
-            }),
-            // A finish-only packet carries no bytes of the opening.
-            false,
-            // Nor is it a repair: it carries no payload to charge a window for.
-            false,
-            // A finish is judged like the stream it ends, which for an interactive
-            // stream is the cheap rule (`HANDOFF-archive.md` §4.311).
-            self.streams.get(&id).is_some_and(small_flight),
-        );
+        let range = SentRange {
+            stream: id,
+            offset: at,
+            len: 0,
+            fin: true,
+        };
+        // A finish is judged like the stream it ends, which for an interactive
+        // stream is the cheap rule (`HANDOFF-archive.md` §4.311).
+        let small = self.streams.get(&id).is_some_and(small_flight);
+        if resend.is_some() {
+            // A lost finish re-sends under its number like any other record: its
+            // number is still a gap in the peer's frontier, and a fresh number
+            // would leave that gap for the connection's life.
+            self.recovery.on_resend(now, number, range, false, small);
+        } else {
+            self.recovery.on_sent(
+                now,
+                number,
+                Some(range),
+                // A finish-only packet carries no bytes of the opening.
+                false,
+                // Nor is it a repair: it carries no payload to charge a window for.
+                false,
+                small,
+            );
+        }
         self.ack_pending = false;
         self.keepalive_at = now + KEEPALIVE;
         Some(packet_len)
@@ -3469,12 +3530,13 @@ impl Conn {
             // are admitted however many have been posted (see [`PEER_ACK_BUDGET`]).
             let stuck = !peer_alive
                 && state.repairs_sent.saturating_sub(state.repairs_at_base) > REPAIR_LIMIT;
-            if !stuck && let Some((offset, len)) = state.send.next_repair(max_payload) {
+            if !stuck && let Some((offset, len, number)) = state.send.next_repair(max_payload) {
                 return Some(Pick {
                     id: *id,
                     offset,
                     len,
                     repair: true,
+                    number,
                 });
             }
             // **New data means new bytes**, not `has_unsent()`: that also counts a
@@ -3495,6 +3557,7 @@ impl Conn {
                     offset,
                     len: want,
                     repair: false,
+                    number: None,
                 }
             })
         };
@@ -4208,7 +4271,7 @@ impl Conn {
                 unsent: state.send.unacked(),
                 retransmits: state.retransmits,
                 repairs_sent: state.repairs_sent,
-                repair_at: state.send.repair_head().map_or(0, |(offset, _)| offset),
+                repair_at: state.send.repair_head().map_or(0, |(offset, _, _)| offset),
                 repairs_pending: state.send.repairs_pending(),
                 covering: self.recovery.covering(id, state.send.base()).0,
                 tracked: self.recovery.covering(id, state.send.base()).1,
@@ -4227,7 +4290,7 @@ impl Conn {
                 repair: state
                     .send
                     .next_repair(max_payload)
-                    .map(|(offset, len)| (offset, len as u64)),
+                    .map(|(offset, len, _)| (offset, len as u64)),
             })
     }
 
@@ -5063,6 +5126,13 @@ impl Conn {
 
     /// Apply the peer's acknowledgement: retire what it covers, rewind what
     /// it reports lost, and open the window on the progress it proves.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the acknowledgement's whole handling — retire by number, by runs, \
+                  by prefix; rewind the lost; open the window — is one linear pass \
+                  over one ack, and splitting it separates the window decision from \
+                  the deliveries it counts"
+    )]
     fn apply_ack(&mut self, now: Instant, ack: wire::Ack, sampled: bool) {
         self.acks_applied = self.acks_applied.saturating_add(1);
         self.last_ack_prefix = ack.prefix;
@@ -5220,7 +5290,8 @@ impl Conn {
                 if range.len == 0 && range.fin {
                     // A finish-only packet: nothing to re-send, so queue the
                     // finish again.
-                    self.pending_fins.push_back((range.stream, range.offset));
+                    self.pending_fins
+                        .push_back((range.stream, range.offset, Some(sent.number)));
                     continue;
                 }
                 let mut at_base = false;
@@ -5236,7 +5307,9 @@ impl Conn {
                     let end = start.saturating_add(u64::from(range.len));
                     at_base = start <= base && base < end;
                     above = start > base;
-                    state.send.repair(range.offset, usize::from(range.len));
+                    state
+                        .send
+                        .repair(Some(sent.number), range.offset, usize::from(range.len));
                     state.retransmits = state.retransmits.saturating_add(1);
                 }
                 if at_base {
@@ -5382,7 +5455,8 @@ impl Conn {
         for sent in &lost {
             if let Some(range) = sent.range {
                 if range.len == 0 && range.fin {
-                    self.pending_fins.push_back((range.stream, range.offset));
+                    self.pending_fins
+                        .push_back((range.stream, range.offset, Some(sent.number)));
                     continue;
                 }
                 let mut at_base = false;
@@ -5393,7 +5467,9 @@ impl Conn {
                     let end = start.saturating_add(u64::from(range.len));
                     at_base = start <= base && base < end;
                     above = start > base;
-                    state.send.repair(range.offset, usize::from(range.len));
+                    state
+                        .send
+                        .repair(Some(sent.number), range.offset, usize::from(range.len));
                     state.retransmits = state.retransmits.saturating_add(1);
                 }
                 if at_base {
@@ -6726,6 +6802,7 @@ mod tests {
             &mut buf,
             9,
             0,
+            0,
             None,
             super::wire::Frame::Stream {
                 // Odd: the dialing end numbers its streams odd, so an acceptor treats this as a
@@ -7059,16 +7136,17 @@ mod tests {
         );
     }
 
-    /// The stalled-prefix rescue fires, and then stops instead of duplicating for ever.
+    /// The stalled-prefix rescue fires only when no record covers the range.
     ///
-    /// This is the case nothing else covers: a hole whose recovery record was
-    /// forgotten, so no loss declaration will ever queue its bytes again. The
-    /// rescue re-sends the range at the peer's frontier — and stops after
-    /// [`STALL_REPAIR_ATTEMPTS`], because a peer that answers nothing for that
-    /// long is not fixed by sending more. The first version of this loop had no
-    /// bound and turned a stall into a duplicate stream.
+    /// A record still in the recovery table — live or declared lost — is the
+    /// loss detector's and the timer's business, and its retransmission goes out
+    /// under its own number. Rescuing that range here would send the bytes under
+    /// a fresh number and retire the record while its number stayed a hole in
+    /// the peer's cumulative frontier. The rescue exists for a range **no record
+    /// covers any more** — a record reaped after `LOST_HOLD` — and then it
+    /// fires, with a fresh number, and stops once its own record covers the range.
     #[test]
-    fn a_stalled_prefix_is_rescued_a_bounded_number_of_times() {
+    fn a_stalled_prefix_is_rescued_only_when_no_record_covers_it() {
         let mut link = Link::new();
         link.a.recovery.seed_rtt(Duration::from_millis(100));
         let now = Instant::now();
@@ -7076,10 +7154,11 @@ mod tests {
         let body = vec![7u8; 4096];
         assert_eq!(link.a.write(stream, &body), body.len());
 
-        // Nothing is ever delivered, so the prefix cannot move: the rescue's
-        // whole trigger condition.
         let mut out = Vec::new();
         let mut at = now;
+        // Nothing is ever delivered, so the prefix cannot move: the rescue's
+        // whole trigger condition. The records are still in the table, and the
+        // rescue must leave them to the loss path.
         for _ in 0..200 {
             while link.a.poll_transmit(at, &mut out).is_some() {
                 out.clear();
@@ -7088,9 +7167,95 @@ mod tests {
         }
         let state = link.a.streams.get(&stream).unwrap();
         assert_eq!(
-            state.prefix_retries,
-            super::STALL_REPAIR_ATTEMPTS,
-            "the rescue fires, and stops at its bound"
+            state.prefix_retries, 0,
+            "a tracked record is not rescued: its number is the one to re-send"
+        );
+
+        // The record is forgotten, as the reaper leaves it. Now nothing will
+        // re-send the range, and the rescue is the only path that can.
+        link.a.recovery.forget_all();
+        for _ in 0..10 {
+            while link.a.poll_transmit(at, &mut out).is_some() {
+                out.clear();
+            }
+            at += Duration::from_millis(50);
+        }
+        let state = link.a.streams.get(&stream).unwrap();
+        assert_eq!(
+            state.prefix_retries, 1,
+            "the range no record covers is rescued once"
+        );
+        assert_eq!(
+            state.send.repairs_pending(),
+            0,
+            "and the rescue's own record now covers it"
+        );
+        assert!(
+            link.a.recovery.covering(stream, 0).0 > 0,
+            "the re-sent range is tracked under a fresh number"
+        );
+    }
+
+    /// A wide flight over a lossy path keeps its cumulative frontier moving, and
+    /// therefore does not re-send the wire.
+    ///
+    /// Eight bulk streams, one datagram in a hundred dropped each way, a window
+    /// wide enough that most of the flight is older than the 64-number bitmap.
+    /// Before a repair reused its record's packet number, the receiver's
+    /// cumulative frontier pinned at the first lost number for the run's whole
+    /// life: every number behind it on the seven streams whose byte prefix was
+    /// not the one in hand could only be re-sent, repairs were **30-40 % of the
+    /// wire** and the timer declared whole stale flights. With the number reused
+    /// the frontier ends at the head of the flight, repairs are under two per
+    /// cent of the wire, and the timer never fires.
+    #[test]
+    fn a_wide_lossy_flight_keeps_its_frontier_moving() {
+        let start = Instant::now();
+        let mut link = Link::new();
+        link.a.seed_rtt(Duration::from_millis(20));
+        link.b.seed_rtt(Duration::from_millis(20));
+        let streams: Vec<u32> = (0..8).map(|_| link.a.open().id).collect();
+        let bytes = payload(1024 * 1024);
+        let mut written = vec![0usize; streams.len()];
+        let mut got = 0usize;
+        for step in 0..100u64 {
+            let now = start + Duration::from_millis(50 * step);
+            for (index, stream) in streams.iter().enumerate() {
+                while written[index] < bytes.len() {
+                    let n = link.a.write(*stream, &bytes[written[index]..]);
+                    if n == 0 {
+                        break;
+                    }
+                    written[index] += n;
+                }
+            }
+            let _ = link.a.on_timeout(now);
+            let _ = link.b.on_timeout(now);
+            link.pump_lossy(now, 100);
+            for stream in &streams {
+                got += take(&mut link.b, *stream).len();
+            }
+        }
+        let ledger = link.a.take_ledger();
+        assert_eq!(
+            got,
+            bytes.len() * streams.len(),
+            "every byte arrives: {ledger}"
+        );
+        assert!(
+            ledger.sent_repair_bytes * 10 < ledger.sent_bytes,
+            "repairs stay under a tenth of the wire, not a third: {ledger}"
+        );
+        assert!(
+            ledger.lost_by_timer * 10 < ledger.sent_packets,
+            "the timer declares a small share of the flight, not whole stale \
+             batches: {ledger}"
+        );
+        let (largest, below) = link.b.acks.frontier();
+        assert!(
+            below > largest.saturating_sub(8),
+            "the peer's frontier ends at the head of the flight, not pinned at \
+             the first loss: largest {largest}, below {below}"
         );
     }
 
@@ -9309,7 +9474,8 @@ mod tests {
             conn.set_datagram_size(1232),
             "a 1 280-byte v6 path shrinks the datagram to 1 232"
         );
-        let payload = 1232 - super::wire::HEAD - super::wire::ACK - super::wire::STREAM;
+        let payload =
+            1232 - super::wire::HEAD - super::wire::SALT - super::wire::ACK - super::wire::STREAM;
         assert_eq!(conn.max_stream_payload(), payload);
         assert_eq!(
             conn.max_sealed_payload(),
@@ -9349,9 +9515,11 @@ mod tests {
             "a packet must fit the session's 1 280-byte v6 path: {sizes:?}"
         );
         // Nothing has arrived, so these packets carry no acknowledgement block:
-        // the full chunk is the header, the stream frame and the 1 173-byte
-        // payload. A packet that also carries an ACK block is 1 232 bytes.
-        let full = conn.max_stream_payload() + super::wire::HEAD + super::wire::STREAM;
+        // the full chunk is the header (with its nonce salt), the stream frame
+        // and the payload. A packet that also carries an ACK block is 1 232
+        // bytes.
+        let full =
+            conn.max_stream_payload() + super::wire::HEAD + super::wire::SALT + super::wire::STREAM;
         assert!(
             sizes.contains(&full),
             "a full payload packet is {full} bytes without an ACK block: {sizes:?}"
