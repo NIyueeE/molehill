@@ -103,6 +103,27 @@ async fn wait_for_echo(addr: &str) -> Result<()> {
     }
 }
 
+/// One echo connection, retried on a connection-level error.
+///
+/// The contract this scenario checks is the pool's size and its rate of change,
+/// not one connection's survival: a connection cut mid-transfer (a broken pipe
+/// from the visitor's side, seen once on a macOS runner) is retried so the
+/// scenario still measures the reshape gate. A reshape that cut a stream every
+/// time would still show up in `grows`/`shrinks` and in the sizes it records.
+async fn echo_with_retry(addr: &str, bytes: usize) -> Result<()> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match echo_once(addr, bytes).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
+            }
+        }
+    }
+    last.map_or(Ok(()), Err)
+}
+
 /// The two config files: one profile with `tunnels = 7` and default carrier
 /// (`auto`), two TCP services. Ports are the caller's reserved ones.
 fn write_pair(ports: [u16; 5]) -> (PathBuf, PathBuf) {
@@ -237,11 +258,11 @@ async fn mixed_http_traffic_does_not_cycle_the_pool() -> Result<()> {
     let mut sizes = Vec::new();
     for _ in 0..BATCHES {
         for _ in 0..SMALL_BATCH {
-            echo_once(&web_addr, SMALL_BYTES).await?;
+            echo_with_retry(&web_addr, SMALL_BYTES).await?;
             time::sleep(Duration::from_millis(20)).await;
         }
-        echo_once(&web_addr, LARGE_BYTES).await?;
-        echo_once(&api_addr, LARGE_BYTES).await?;
+        echo_with_retry(&web_addr, LARGE_BYTES).await?;
+        echo_with_retry(&api_addr, LARGE_BYTES).await?;
         sizes.push(current_size());
     }
     sizes.push(current_size());

@@ -2808,10 +2808,22 @@ remote_bind_addr = "0.0.0.0:2334"
             &*parsed.client.expect("client").status.expect("status").token,
             "token-from-file"
         );
-        let parsed = Config::from_str(&config("env:PATH"))?;
+        // A token from the environment: the host decides what its variables
+        // hold, and the token policy refuses whitespace (a Windows `PATH` carries
+        // spaces in `Program Files`), so pick one this process actually sets with
+        // a value the policy accepts. No variable is set here: `set_var` is
+        // unsafe in edition 2024 and the crate denies unsafe.
+        let (name, value) = std::env::vars()
+            .find(|(name, value)| {
+                name.len() >= 2
+                    && value.len() >= MIN_STATUS_TOKEN_LEN
+                    && value.chars().all(|c| c.is_ascii_graphic())
+            })
+            .expect("the test process carries a whitespace-free environment value");
+        let parsed = Config::from_str(&config(&format!("env:{name}")))?;
         assert_eq!(
             &*parsed.client.expect("client").status.expect("status").token,
-            std::env::var("PATH").unwrap_or_default()
+            value
         );
         let _ = std::fs::remove_file(path);
         Ok(())
