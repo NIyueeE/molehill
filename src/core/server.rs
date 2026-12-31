@@ -27,7 +27,7 @@ use bytes::{Bytes, BytesMut};
 
 use rand::TryRng;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -102,6 +102,26 @@ const PAIR_RETRY_GRACE: Duration = Duration::from_millis(50);
 const PAIR_ATTEMPTS: usize = 2;
 const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake
 
+/// The one deadline over an unauthenticated ingress connection: the transport
+/// selector, the optional Noise handshake and the protocol hello.
+///
+/// One deadline for all three because the old shape timed only the handshake
+/// and left the hello's read open forever — a peer that sent the one-byte
+/// selector and then nothing held a task and a socket until the process ended.
+const INGRESS_DEADLINE: Duration = Duration::from_secs(HANDSHAKE_TIMEOUT);
+
+/// How many unauthenticated ingress handshakes may be pending at once across
+/// this server's listeners, and how many of them one peer IP may hold.
+///
+/// The same defaults as upstream rathole #508 (256 / 64): far above a
+/// legitimate startup burst, while one source that opens connections and then
+/// says nothing can occupy neither the whole budget nor more than a quarter of
+/// it. Internal constants, not configuration: an operator has no decision to
+/// make about shedding a half-open handshake, and the plan keeps the
+/// configuration surface small.
+const MAX_PENDING_HANDSHAKES: usize = 256;
+const MAX_PENDING_HANDSHAKES_PER_IP: usize = 64;
+
 /// Runtime description of a service, as registered by a client.
 ///
 /// The server owns no per-service configuration: everything needed to expose
@@ -135,6 +155,7 @@ pub async fn run_server(
     config: Config,
     shutdown_rx: broadcast::Receiver<bool>,
     update_rx: mpsc::Receiver<ConfigChange>,
+    ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     let Some(config) = config.server else {
         return Err(anyhow!(
@@ -143,7 +164,7 @@ pub async fn run_server(
     };
 
     let mut server = Server::from(config)?;
-    server.run(shutdown_rx, update_rx).await?;
+    server.run(shutdown_rx, update_rx, ready).await?;
 
     Ok(())
 }
@@ -528,6 +549,81 @@ struct ServerShared {
     mhd: Arc<MhdListenerState>,
     #[cfg(feature = "mhd")]
     shutdown_tx: broadcast::Sender<bool>,
+    /// The pending unauthenticated ingress budget, shared by every TCP accept
+    /// loop of this server so one global bound and one per-IP bound decide
+    /// ingress over all listeners together.
+    ingress: Arc<IngressLimits>,
+}
+
+/// Pending unauthenticated ingress connections, bounded globally and per peer
+/// IP.
+///
+/// A connection is *pending* from the accept until its protocol hello has been
+/// read; that is the unauthenticated phase, and it is the only part counted
+/// here. The permit is released before the session (or data channel, or
+/// tunnel) the hello names starts, so a healthy established connection never
+/// occupies a slot.
+struct IngressLimits {
+    state: Mutex<IngressState>,
+}
+
+#[derive(Default)]
+struct IngressState {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl IngressLimits {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(IngressState::default()),
+        }
+    }
+
+    /// Take a pending-handshake slot for `ip`, or `None` when the global or
+    /// the per-IP bound is full.
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IngressPermit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let held_by_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
+        if state.total >= MAX_PENDING_HANDSHAKES || held_by_ip >= MAX_PENDING_HANDSHAKES_PER_IP {
+            return None;
+        }
+        state.total += 1;
+        state.per_ip.insert(ip, held_by_ip + 1);
+        Some(IngressPermit {
+            limits: Arc::clone(self),
+            ip,
+        })
+    }
+
+    fn release(&self, ip: IpAddr) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.total = state.total.saturating_sub(1);
+        let now = state
+            .per_ip
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        if now == 0 {
+            state.per_ip.remove(&ip);
+        } else {
+            state.per_ip.insert(ip, now);
+        }
+    }
+}
+
+/// One pending-handshake slot, released on drop: when the ingress phase ends,
+/// or when its task is dropped before it ended.
+struct IngressPermit {
+    limits: Arc<IngressLimits>,
+    ip: IpAddr,
+}
+
+impl Drop for IngressPermit {
+    fn drop(&mut self) {
+        self.limits.release(self.ip);
+    }
 }
 
 /// One client identity authorized to control this server.
@@ -682,6 +778,7 @@ impl Server {
             mhd,
             #[cfg(feature = "mhd")]
             shutdown_tx: broadcast::channel(1).0,
+            ingress: Arc::new(IngressLimits::new()),
         });
         Ok(Server {
             config,
@@ -695,6 +792,7 @@ impl Server {
         &mut self,
         mut shutdown_rx: broadcast::Receiver<bool>,
         mut update_rx: mpsc::Receiver<ConfigChange>,
+        ready: tokio::sync::oneshot::Sender<()>,
     ) -> Result<()> {
         // Control listener: authenticates and registers services, and also
         // accepts data channels when the data plane shares this address.
@@ -738,6 +836,12 @@ impl Server {
             // the server does not pre-declare carriers in its config).
         }
 
+        // The listeners this configuration needs are bound. Tell the process
+        // that (re)started this instance: from here on the previous instance
+        // can be retired without losing the ability to serve, and a failure is
+        // no longer a startup failure the reloader can roll back.
+        let _ = ready.send(());
+
         // Wait for the shutdown signal; the server owns no service
         // configuration, so there is nothing to hot-reload here.
         loop {
@@ -762,6 +866,11 @@ impl Server {
         // Dropping a handle stops that service and its pool; dropping the
         // session handle closes its control connection, which is how the
         // client learns to reconnect.
+        //
+        // Connections already being forwarded are cut with their session: this
+        // shutdown does not drain them. The accept loops watch the same
+        // broadcast and stop taking new visitors, so a restart is a short
+        // interruption rather than a drain window.
         self.registry.sessions.write().await.clear();
         // The mhd listener task subscribed to this broadcast when the first
         // `mhd` registration bound it (the TCP accept loops watch the caller's
@@ -777,9 +886,27 @@ impl Server {
     }
 }
 
-/// Accept loop for one listener: read the v3 transport selector and run
-/// the (optional) Noise handshake with a timeout, then dispatch each
-/// connection to `handle_connection`.
+/// A Noise handshake refused because the client's static key matches no
+/// `[server.clients.<name>]` entry, reported once per process: the client only
+/// sees the connection close, so this is the line that tells "wrong key"
+/// apart from "network". No key material is named.
+static UNAUTHORIZED_NOISE: RepeatNotice = RepeatNotice::new();
+
+/// The pending unauthenticated handshake budget is full, reported once per
+/// process: one listener's accept loop shedding a connection is the same
+/// condition as the other's, and a flood must not print one line per shed
+/// connection. First occurrence at WARN (a flood is not a healthy run), every
+/// later one at DEBUG.
+static INGRESS_FULL: RepeatNotice = RepeatNotice::new();
+
+/// Accept loop for one listener: admit each accepted connection to the
+/// pending-handshake budget and hand it to [`serve_ingress`], which owns the
+/// rest of the unauthenticated phase (selector, Noise handshake, protocol
+/// hello) under [`INGRESS_DEADLINE`].
+///
+/// No handshake is awaited here: one stalled peer used to hold the loop (and
+/// every connection behind it) for the whole handshake timeout, and the hello
+/// that followed had no deadline at all.
 async fn run_accept_loop(
     shared: Arc<ServerShared>,
     listener: TcpListener,
@@ -822,47 +949,38 @@ async fn run_accept_loop(
                         backoff = backoff_builder.build();
                         accept_notice.clear();
 
-                        // Transport selector + optional Noise handshake,
-                        // under the handshake timeout.
-                        #[cfg(feature = "noise")]
-                        let upgrade = upgrade_conn(conn, shared.noise_keys.as_deref());
-                        #[cfg(not(feature = "noise"))]
-                        let upgrade = upgrade_conn(conn);
-                        match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), upgrade).await
-                        {
-                            Ok(conn) => {
-                                match conn.with_context(|| "Failed to do transport handshake") {
-                                    Ok((conn, client)) => {
-                                        let registry = registry.clone();
-                                        let server_config = server_config.clone();
-                                        let shared = Arc::clone(&shared);
-                                        tokio::spawn(async move {
-                                            if let Err(err) = handle_connection(
-                                                conn,
-                                                registry,
-                                                server_config,
-                                                shared,
-                                                client,
-                                            )
-                                            .await
-                                            {
-                                                // One connection's failure:
-                                                // a scanner, a peer that hung
-                                                // up, a version mismatch. The
-                                                // peer logs its own side.
-                                                debug!("{:#}", err);
-                                            }
-                                        }.instrument(info_span!("connection", %addr)));
-                                    }
-                                    Err(e) => {
-                                        debug!("{:#}", e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                debug!("Transport handshake timeout: {}", e);
-                            }
-                        }
+                        // Admit this connection to the unauthenticated phase or
+                        // shed it here: `continue` drops the socket, which closes
+                        // it, instead of leaving it queued behind a full budget.
+                        let Some(permit) = shared.ingress.try_acquire(addr.ip()) else {
+                            INGRESS_FULL.report(
+                                || warn!(
+                                    "Refused an ingress connection: {MAX_PENDING_HANDSHAKES} \
+                                     handshakes are pending (or one peer holds \
+                                     {MAX_PENDING_HANDSHAKES_PER_IP})"
+                                ),
+                                || debug!(
+                                    "Refused an ingress connection: the pending-handshake \
+                                     budget is full"
+                                ),
+                            );
+                            continue;
+                        };
+                        let accepted_at = Instant::now();
+                        let registry = registry.clone();
+                        let server_config = server_config.clone();
+                        let shared = Arc::clone(&shared);
+                        tokio::spawn(
+                            serve_ingress(
+                                conn,
+                                permit,
+                                accepted_at,
+                                registry,
+                                server_config,
+                                shared,
+                            )
+                            .instrument(info_span!("connection", %addr)),
+                        );
                     }
                 }
             },
@@ -871,18 +989,91 @@ async fn run_accept_loop(
     }
 }
 
-// Handle connections accepted on the control or data listener.
+/// The one line for a Noise key absent from `[server.clients]`: the client only
+/// sees the connection close, so this is what tells "wrong key" apart from
+/// "network". No key material is named.
+const UNAUTHORIZED_NOISE_LINE: &str =
+    "Refused a Noise handshake: the client key is not in any [server.clients] entry";
+
+/// Report one failed unauthenticated ingress handshake.
+///
+/// A client key absent from `[server.clients]` is the one handshake failure an
+/// operator has to act on; every other failure here is per-connection detail.
+/// `RepeatNotice` bounds a flood of refused keys to one WARN line, then DEBUG.
+fn report_ingress_failure(err: &anyhow::Error) {
+    let text = format!("{err:#}");
+    if text.contains("no authorized client key accepted") {
+        UNAUTHORIZED_NOISE.report(
+            || warn!("{UNAUTHORIZED_NOISE_LINE}"),
+            || debug!("{UNAUTHORIZED_NOISE_LINE}"),
+        );
+    } else {
+        debug!("{text}");
+    }
+}
+
+/// Take one accepted connection through the unauthenticated phase — the
+/// transport selector, the optional Noise handshake and the protocol hello —
+/// under one deadline measured from the accept, then serve the connection the
+/// hello named.
+///
+/// The pending-handshake permit is dropped before the connection's own work
+/// starts: the slot bounds the unauthenticated phase, not the session (or data
+/// channel, or tunnel) it becomes.
+async fn serve_ingress(
+    conn: TcpStream,
+    permit: IngressPermit,
+    accepted_at: Instant,
+    registry: Arc<Registry>,
+    server_config: Arc<ServerConfig>,
+    shared: Arc<ServerShared>,
+) {
+    let ingress = async {
+        #[cfg(feature = "noise")]
+        let upgraded = upgrade_conn(conn, shared.noise_keys.as_deref()).await;
+        #[cfg(not(feature = "noise"))]
+        let upgraded = upgrade_conn(conn).await;
+        let (mut conn, client) = upgraded.with_context(|| "Failed to do transport handshake")?;
+        let (_version, hello) = read_hello(&mut conn).await?;
+        Ok::<_, anyhow::Error>((conn, client, hello))
+    };
+    // From the accept, so a task the runtime is slow to poll keeps only the
+    // budget that is left, not a fresh one.
+    let remaining = INGRESS_DEADLINE.saturating_sub(accepted_at.elapsed());
+    let prepared = match time::timeout(remaining, ingress).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(err)) => {
+            report_ingress_failure(&err);
+            return;
+        }
+        Err(_) => {
+            debug!("Ingress deadline of {HANDSHAKE_TIMEOUT}s reached before the protocol hello");
+            return;
+        }
+    };
+    drop(permit);
+    let (conn, client, hello) = prepared;
+    if let Err(err) = handle_connection(conn, hello, registry, server_config, shared, client).await
+    {
+        // One connection's failure: a scanner, a peer that hung up, a version
+        // mismatch. The peer logs its own side.
+        debug!("{err:#}");
+    }
+}
+
+// Handle connections accepted on the control or data listener, after
+// [`serve_ingress`] has taken the unauthenticated phase under its deadline.
 async fn handle_connection(
     mut conn: ServerStream,
+    hello: Hello,
     registry: Arc<Registry>,
     server_config: Arc<ServerConfig>,
     shared: Arc<ServerShared>,
     client: Option<usize>,
 ) -> Result<()> {
-    // Read hello. `read_hello` has already refused every dialect this server
-    // does not serve (protocol v4, and nothing else), so what the hello
-    // *variant* says is which kind of connection this is.
-    let (_version, hello) = read_hello(&mut conn).await?;
+    // `read_hello` has already refused every dialect this server does not
+    // serve (protocol v4, and nothing else), so what the hello *variant* says
+    // is which kind of connection this is.
     match hello {
         ControlChannelHello(_, _tag) => {
             // The control channel is never plain: the session nonce it
@@ -1089,7 +1280,7 @@ async fn register_service(
             // sees silence. Checked here (the first transparent registration)
             // rather than at startup: serving L3 is this table's switch, and
             // a server that never serves it never needs the sysctl.
-            if let Err(e) = crate::transparent::check::check_server(reg.bind_addr.ip()) {
+            if let Err(e) = crate::transparent::check::check_server(reg.bind_addr.ip(), tun) {
                 let reason = format!("{e:#}");
                 warn!(service = %reg.name, "Registration failed: {reason}");
                 return Ok(Registration::Rejected(reason));
@@ -4288,8 +4479,9 @@ async fn run_tcp_connection_pool<C>(
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    info!("Listening at {}", l.local_addr()?);
-
+    // The service's registration already logged `Listening at <bind_addr>
+    // service=<name>`; the pool must not repeat it (a TCP service printed
+    // three "Listening at" lines at startup).
     // Retry at least every 1s
     let backoff_builder = ExponentialBuilder::default().with_max_delay(Duration::from_secs(1));
     let mut backoff = backoff_builder.build();
@@ -5755,8 +5947,8 @@ async fn run_udp_connection_pool<C>(
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    info!("Listening at {}", l.local_addr()?);
-
+    // The registration already logged `Listening at <bind_addr> service=<name>`;
+    // the pool task must not print the same startup fact again.
     let cmd = postcard::to_stdvec(&DataChannelCmd::StartForwardUdp)?;
 
     let worker_set = UdpWorkerSet {

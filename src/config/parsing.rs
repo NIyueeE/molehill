@@ -533,15 +533,18 @@ pub struct TransportConfig {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct StatusConfig {
-    /// Address the status API listens on, e.g. `"127.0.0.1:9090"`. The
-    /// sensible default is the loopback: this endpoint states the machine's
-    /// own topology, and binding it beyond the host is the operator's
-    /// explicit decision, not the daemon's.
+    /// Address the status API listens on as `host:port`, e.g.
+    /// `"127.0.0.1:9090"`. The sensible default is the loopback: this endpoint
+    /// states the machine's own topology, and binding it beyond the host is
+    /// the operator's explicit decision, not the daemon's.
     pub bind_addr: String,
     /// The bearer token every request must present
-    /// (`Authorization: Bearer <token>`). Required and non-empty: an
-    /// unauthenticated topology view on the machine that is itself how the
-    /// traffic gets in would hand an attacker the map of what to attack.
+    /// (`Authorization: Bearer <token>`). Required, one non-whitespace run of
+    /// characters, and at least eight characters long: an
+    /// unauthenticated or trivially guessed topology view on the machine that
+    /// is itself how the traffic gets in would hand an attacker the map of what
+    /// to attack. `molehill --gen-token` makes the 64-character value
+    /// `--check` recommends.
     pub token: MaskedString,
 }
 
@@ -648,6 +651,10 @@ impl Default for TransparentConfig {
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
+    /// The services this client forwards. Optional: a file with none is a
+    /// valid client that registers nothing, so deleting the last service is a
+    /// state the operator can express — and hot reload can apply.
+    #[serde(default)]
     pub services: HashMap<String, ClientServiceConfig>,
     /// The optional read-only status API (`[client.status]`). Absent = off.
     #[serde(default)]
@@ -665,7 +672,7 @@ pub struct ClientConfig {
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ServerControlConfig {
-    /// Address the control channel listens on. Required.
+    /// Address the control channel listens on, as `host:port`. Required.
     pub bind_addr: String,
     /// Application-layer heartbeat interval in seconds; `0` disables it.
     /// Unset means the adaptive tier of
@@ -869,6 +876,114 @@ impl ClientModel {
     }
 }
 
+/// The minimum length of a status token accepted at load.
+///
+/// The generated token is 64 hex characters (256 bits); below this floor a
+/// value is short enough to guess outright, and a status token is the whole
+/// credential the read-only API asks for.
+pub(crate) const MIN_STATUS_TOKEN_LEN: usize = 8;
+
+/// Split a `host:port` endpoint into its host and port.
+///
+/// Bracketed IPv6 is `[addr]:port`; a bare IPv6 literal has no unambiguous
+/// port separator and is refused like an address without a port.
+fn split_host_port(addr: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?;
+        return Some((host, port));
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Check a `host:port` the runtime will dial or bind, before it is used.
+///
+/// The address may be a hostname, an IPv4 literal or a bracketed IPv6 literal;
+/// what it cannot be is a value without a usable port. `what` names the key
+/// the reader wrote, so the refusal points at the line they must edit. This is
+/// the same parse the runtime asks of the address, so `--check` rejects what
+/// startup would, and accepts the hostnames startup resolves.
+fn validate_host_port(what: &str, addr: &str) -> Result<()> {
+    let Some((host, port)) = split_host_port(addr) else {
+        bail!("{what} is missing the port: {addr}");
+    };
+    if host.is_empty() {
+        bail!("{what} is missing the host: {addr}");
+    }
+    match port.parse::<u16>() {
+        Ok(0) => bail!("{what} port must not be 0"),
+        Ok(_) => Ok(()),
+        Err(_) => bail!("{what} has no usable port: {addr}"),
+    }
+}
+
+/// How a TOML syntax error is shown: where it is and what kind it is, never
+/// the source text around it.
+///
+/// `toml`'s own `Display` echoes the offending line, so a missing closing
+/// quote in `private_key = "…` printed the secret — into `--check`'s
+/// stderr and the hot-reload watcher's ERROR log. The location and kind are
+/// what the reader needs; the line is what they already have open.
+fn toml_syntax_diagnostic(input: &str, error: &toml::de::Error) -> String {
+    match error.span() {
+        Some(span) => {
+            let (line, column) = line_and_column(input, span.start);
+            format!(
+                "TOML parse error at line {line}, column {column}: {}",
+                error.message()
+            )
+        }
+        None => format!("TOML parse error: {}", error.message()),
+    }
+}
+
+/// The 1-based line and column of one byte offset in the source.
+fn line_and_column(input: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &input[..end];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
+}
+
+/// A schema error message with every double-quoted value masked.
+///
+/// Schema errors are built on the parsed document, so they name the key path
+/// but an `invalid type` message can quote the value it found. A secret
+/// written in the wrong place must not come back out through the diagnostic.
+fn mask_quoted_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        out.push('"');
+        out.push_str("MASKED");
+        // Consume to the closing quote; a missing one masks the rest.
+        let mut escaped = false;
+        for next in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if next == '\\' {
+                escaped = true;
+            } else if next == '"' {
+                out.push('"');
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl Config {
     /// Parse and validate a config document. Crate-visible because the model
     /// modules' own tests go through it: it is the only thing that validates.
@@ -876,7 +991,12 @@ impl Config {
         // Read the schema marker before the strict typed parse so a version-1
         // file is told that its schema was removed instead of meeting a bare
         // unknown-field error first.
-        let doc: toml::Value = toml::from_str(s).with_context(|| "Failed to parse the config")?;
+        // Parse diagnostics are built here instead of through `toml`'s own
+        // `Display`: that one echoes the offending source line, and a
+        // malformed `private_key` or `token` line would print the secret.
+        let doc: toml::Value = toml::from_str(s)
+            .map_err(|e| anyhow!("{}", toml_syntax_diagnostic(s, &e)))
+            .with_context(|| "Failed to parse the config")?;
         match doc.get("config_version").and_then(toml::Value::as_integer) {
             Some(2) => {}
             Some(version) => {
@@ -887,8 +1007,9 @@ impl Config {
                  removed in v1.1.0"
             ),
         }
-        let mut config: Config =
-            Config::deserialize(doc).with_context(|| "Failed to parse the config")?;
+        let mut config: Config = Config::deserialize(doc)
+            .map_err(|e| anyhow!("{}", mask_quoted_values(&e.to_string())))
+            .with_context(|| "Failed to parse the config")?;
         resolve_secret_sources(&mut config)?;
 
         // The control channel's transport rule belongs to loading, not to
@@ -1117,12 +1238,11 @@ impl Config {
         if server.control.bind_addr.is_empty() {
             bail!("`[server.control].bind_addr` is required");
         }
+        validate_host_port("`[server.control].bind_addr`", &server.control.bind_addr)?;
 
         #[cfg(feature = "multiplex")]
-        if let Some(addr) = server.data.bind_addr.as_deref()
-            && addr.rfind(':').is_none()
-        {
-            bail!("server.data.bind_addr is missing the port: {addr}");
+        if let Some(addr) = server.data.bind_addr.as_deref() {
+            validate_host_port("`[server.data].bind_addr`", addr)?;
         }
 
         Ok(())
@@ -1156,16 +1276,12 @@ impl Config {
             if profile.control_addr.is_empty() {
                 bail!("`[client.servers.{name}].control_addr` is required");
             }
-            if profile.control_addr.rfind(':').is_none() {
-                bail!(
-                    "`[client.servers.{name}].control_addr` is missing the port: {}",
-                    profile.control_addr
-                );
-            }
-            if let Some(addr) = profile.data_addr.as_deref()
-                && addr.rfind(':').is_none()
-            {
-                bail!("`[client.servers.{name}].data_addr` is missing the port: {addr}");
+            validate_host_port(
+                &format!("`[client.servers.{name}].control_addr`"),
+                &profile.control_addr,
+            )?;
+            if let Some(addr) = profile.data_addr.as_deref() {
+                validate_host_port(&format!("`[client.servers.{name}].data_addr`"), addr)?;
             }
             #[cfg(feature = "multiplex")]
             if profile.tunnels == Some(0) {
@@ -1178,20 +1294,30 @@ impl Config {
 
         // The status API is off unless asked for; asked for, it is a
         // credential-bearing listener, and half a credential is worse than
-        // none.
+        // none. A status token is a bearer credential: it travels in one HTTP
+        // header, so it must be one non-whitespace run of characters, and it
+        // must not be short enough to guess outright.
         if let Some(status) = &client.status {
-            if status.token.is_empty() {
+            let block = model.block();
+            validate_host_port(&format!("`{block}.status.bind_addr`"), &status.bind_addr)?;
+            if status.token.trim().is_empty() {
                 bail!(
-                    "`{}.status.token` must not be empty: the status API \
-                     answers without one for nobody",
-                    model.block()
+                    "`{block}.status.token` must not be empty: the status API answers without \
+                     one for nobody"
                 );
             }
-            if status.bind_addr.rfind(':').is_none() {
+            if status.token.chars().any(char::is_whitespace) {
                 bail!(
-                    "`{}.status.bind_addr` is missing the port: {}",
-                    model.block(),
-                    status.bind_addr
+                    "`{block}.status.token` must not contain whitespace: the status API reads \
+                     it from an `Authorization: Bearer` header"
+                );
+            }
+            let length = status.token.chars().count();
+            if length < MIN_STATUS_TOKEN_LEN {
+                bail!(
+                    "`{block}.status.token` is too short: {length} character(s), and a status \
+                     token must be at least {MIN_STATUS_TOKEN_LEN}; `molehill --gen-token` makes \
+                     a 64-character one"
                 );
             }
         }
@@ -1251,6 +1377,63 @@ impl Config {
         }
 
         Config::resolve_client_profiles(client, model)?;
+        Config::validate_unique_endpoints(client, model)?;
+        Ok(())
+    }
+
+    /// Refuse two enabled services of one client that would claim the same
+    /// public endpoint on the same server.
+    ///
+    /// The server binds one listener per endpoint and rejects the loser when
+    /// it registers, long after the file loaded. Checking here is what makes
+    /// `--check` and startup agree with the runtime instead of discovering the
+    /// conflict on a live session. The key is the server the profile dials
+    /// (`control_addr`) plus the transport: the same endpoint on two different
+    /// servers is not a conflict, and a TCP and a UDP service on one port are
+    /// two sockets, not one. A disabled service is skipped because it never
+    /// registers — the runtime would not reject it either.
+    fn validate_unique_endpoints(client: &ClientConfig, model: ClientModel) -> Result<()> {
+        let entry = model.entry();
+        let mut services: Vec<&ClientServiceConfig> = client.services.values().collect();
+        services.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut seen: HashMap<(String, String, SocketAddr), String> = HashMap::new();
+        for service in services {
+            if !service.is_enabled() {
+                continue;
+            }
+            let profile = service.profile();
+            let bind: SocketAddr = service.remote_bind_addr.parse().map_err(|_| {
+                anyhow!(
+                    "{entry} {}: invalid `remote_bind_addr`: {:?}",
+                    service.name,
+                    service.remote_bind_addr
+                )
+            })?;
+            let transport = match service.service_type {
+                ServiceType::Tcp => "tcp",
+                ServiceType::Udp => "udp",
+                ServiceType::Transparent => "transparent",
+            };
+            let key = (profile.control_addr.clone(), transport.to_owned(), bind);
+            if let Some(other) = seen.get(&key) {
+                if service.service_type == ServiceType::Transparent {
+                    bail!(
+                        "{entry} {} and {entry} {other} both claim {bind} on the server at {}; \
+                         one address can name only one {entry}",
+                        service.name,
+                        profile.control_addr
+                    );
+                }
+                bail!(
+                    "{entry} {} and {entry} {other} both expose {bind} over {transport} on the \
+                     server at {}; one public endpoint can belong to only one {entry}. Give \
+                     them different `remote_bind_addr` values, or send them to different servers",
+                    service.name,
+                    profile.control_addr
+                );
+            }
+            seen.insert(key, service.name.clone());
+        }
         Ok(())
     }
 
@@ -1477,16 +1660,12 @@ impl Config {
         if transparent.control.default_addr.is_empty() {
             bail!("`[transparent.control].default_addr` is required");
         }
-        if transparent.control.default_addr.rfind(':').is_none() {
-            bail!(
-                "[transparent.control].default_addr is missing the port: {}",
-                transparent.control.default_addr
-            );
-        }
-        if let Some(addr) = transparent.data.default_addr.as_deref()
-            && addr.rfind(':').is_none()
-        {
-            bail!("[transparent.data].default_addr is missing the port: {addr}");
+        validate_host_port(
+            "`[transparent.control].default_addr`",
+            &transparent.control.default_addr,
+        )?;
+        if let Some(addr) = transparent.data.default_addr.as_deref() {
+            validate_host_port("`[transparent.data].default_addr`", addr)?;
         }
         {
             let claims = transparent.claims();
@@ -3338,5 +3517,233 @@ remote_bind_addr = "10.99.0.1:8443"
 
         // The guard itself is a budget this client may hold.
         assert!(Config::from_str(&with_noise(config(MAX_TRANSPARENT_LANES))).is_ok());
+    }
+
+    /// P1-9: a client may declare zero services. Deleting the last service (or
+    /// never writing the table) is a valid configuration — hot reload has to
+    /// be able to apply it, so the loader must accept it.
+    #[test]
+    fn a_client_with_no_services_is_valid() {
+        let implicit = client_config("");
+        let config = Config::from_str(&implicit).unwrap();
+        assert!(
+            config.client.expect("client").services.is_empty(),
+            "an omitted services table is an empty service map"
+        );
+
+        let explicit = format!("{implicit}\n[client.services]\n");
+        let config = Config::from_str(&explicit).unwrap();
+        assert!(config.client.expect("client").services.is_empty());
+
+        // The block alone is a client too: no identities, no profiles, no
+        // services is the empty forwarding client.
+        let bare = "config_version = 2\n\n[client]\n";
+        let config = Config::from_str(bare).unwrap();
+        assert!(config.client.expect("client").services.is_empty());
+    }
+
+    /// P1-6: a malformed TOML line must not echo the value it failed on. The
+    /// diagnostic keeps the line, column and kind — which is what the reader
+    /// needs to fix the file — and drops the source line.
+    #[test]
+    fn a_toml_syntax_error_never_echoes_the_secret() {
+        let secret = "SUPERSECRETVALUE"; // security-scan:allow test fixture value, not a credential
+        let cases = [
+            (
+                format!(
+                    "config_version = 2\n\n[client.identities.host]\nprivate_key = \"{secret}\n"
+                ),
+                4usize,
+                "invalid basic string",
+            ),
+            (
+                format!(
+                    "config_version = 2\n\n[client.status]\nbind_addr = \"127.0.0.1:9090\"\ntoken = \"{secret}\n"
+                ),
+                5usize,
+                "invalid basic string",
+            ),
+        ];
+        for (source, line, kind) in cases {
+            let err = format!("{:#}", Config::from_str(&source).unwrap_err());
+            assert!(
+                !err.contains(secret),
+                "the parse error leaked the secret: {err}"
+            );
+            assert!(
+                err.contains(&format!("TOML parse error at line {line}, column ")),
+                "the diagnostic must keep the location: {err}"
+            );
+            assert!(
+                err.contains(kind),
+                "the diagnostic must keep the kind: {err}"
+            );
+        }
+    }
+
+    /// P1-6 for the schema half: a secret placed where a table belongs is
+    /// quoted in serde's `invalid type` message, so the diagnostic masks it.
+    #[test]
+    fn a_schema_error_masks_the_value_it_quotes() {
+        let secret = "SUPERSECRETSTATUSVALUE"; // security-scan:allow test fixture value, not a credential
+        let source = format!("config_version = 2\n\n[client]\nstatus = \"{secret}\"\n");
+        let err = format!("{:#}", Config::from_str(&source).unwrap_err());
+        assert!(
+            !err.contains(secret),
+            "the schema error leaked the value: {err}"
+        );
+        assert!(
+            err.contains("MASKED"),
+            "the quoted value must be masked: {err}"
+        );
+    }
+
+    /// P1-4: an address the daemon cannot listen on or dial is refused at
+    /// load, so `--check` and startup agree. `[server.control].bind_addr` used
+    /// to be checked only for emptiness: `"127.0.0.1"` loaded and failed when
+    /// the listener was bound.
+    #[test]
+    fn a_listen_address_needs_a_usable_port() {
+        let server = |addr: &str| {
+            with_noise(format!(
+                "config_version = 2\n\n[server]\n\n[server.control]\nbind_addr = \"{addr}\"\n{TEST_SERVER_CLIENT}"
+            ))
+        };
+        for (addr, expected) in [
+            (
+                "127.0.0.1",
+                "`[server.control].bind_addr` is missing the port",
+            ),
+            (
+                "127.0.0.1:",
+                "`[server.control].bind_addr` has no usable port",
+            ),
+            (
+                "127.0.0.1:0",
+                "`[server.control].bind_addr` port must not be 0",
+            ),
+            (":2333", "`[server.control].bind_addr` is missing the host"),
+        ] {
+            let err = format!("{:#}", Config::from_str(&server(addr)).unwrap_err());
+            assert!(err.contains(expected), "{addr}: {err}");
+        }
+        // A hostname and a bracketed IPv6 literal both load, as at runtime.
+        Config::from_str(&server("localhost:2333")).unwrap();
+        Config::from_str(&server("[::1]:2333")).unwrap();
+    }
+
+    #[test]
+    fn a_status_listener_and_token_are_checked_at_load() {
+        let config = |bind: &str, token: &str| {
+            client_config(&format!(
+                "[client.services.ssh]\nserver = \"edge\"\nlocal_addr = \"127.0.0.1:22\"\nremote_bind_addr = \"0.0.0.0:5202\"\n\n[client.status]\nbind_addr = \"{bind}\"\ntoken = \"{token}\"\n"
+            ))
+        };
+        // An empty port on the status listener is a config that cannot serve.
+        for (bind, expected) in [
+            ("127.0.0.1", "status.bind_addr` is missing the port"),
+            ("127.0.0.1:", "status.bind_addr` has no usable port"),
+            ("127.0.0.1:0", "status.bind_addr` port must not be 0"),
+        ] {
+            let err = format!(
+                "{:#}",
+                Config::from_str(&config(bind, "long-enough-status-token")).unwrap_err()
+            );
+            assert!(err.contains(expected), "{bind}: {err}");
+        }
+        // A bearer token is one header value of non-whitespace characters, and
+        // a one-character token is not a credential.
+        for (token, expected) in [
+            ("", "status.token` must not be empty"),
+            ("        ", "status.token` must not be empty"),
+            (
+                "long enough with space",
+                "status.token` must not contain whitespace",
+            ),
+            ("x", "status.token` is too short"),
+            ("1234567", "status.token` is too short"),
+        ] {
+            let err = format!(
+                "{:#}",
+                Config::from_str(&config("127.0.0.1:9090", token)).unwrap_err()
+            );
+            assert!(err.contains(expected), "{token:?}: {err}");
+        }
+        Config::from_str(&config("127.0.0.1:9090", "12345678")).unwrap();
+    }
+
+    /// P1-4: two services of one client on one server cannot share a public
+    /// endpoint. The server binds one listener per endpoint and rejected the
+    /// loser only when it registered; `--check` passed both.
+    #[test]
+    fn two_services_cannot_share_one_public_endpoint() {
+        let two = |protocol_b: &str, addr_a: &str, addr_b: &str| {
+            client_config(&format!(
+                "[client.services.a]\nserver = \"edge\"\nlocal_addr = \"127.0.0.1:22\"\nremote_bind_addr = \"{addr_a}\"\n\n[client.services.b]\nserver = \"edge\"\nprotocol = \"{protocol_b}\"\nlocal_addr = \"127.0.0.1:23\"\nremote_bind_addr = \"{addr_b}\"\n"
+            ))
+        };
+
+        let err = format!(
+            "{:#}",
+            Config::from_str(&two("tcp", "0.0.0.0:5202", "0.0.0.0:5202")).unwrap_err()
+        );
+        assert!(
+            err.contains("both expose 0.0.0.0:5202 over tcp")
+                && err.contains("service a")
+                && err.contains("service b"),
+            "the refusal must name both services and the endpoint: {err}"
+        );
+
+        // TCP and UDP on one port are two sockets, and two different ports on
+        // one server are not a conflict either.
+        Config::from_str(&two("udp", "0.0.0.0:5202", "0.0.0.0:5202")).unwrap();
+        Config::from_str(&two("tcp", "0.0.0.0:5202", "0.0.0.0:5203")).unwrap();
+
+        // A disabled service never registers, so the runtime accepts a
+        // deliberate overlap while it is off; the check does too.
+        let disabled = two("tcp", "0.0.0.0:5202", "0.0.0.0:5202").replace(
+            "[client.services.b]\nserver = \"edge\"",
+            "[client.services.b]\nserver = \"edge\"\nenabled = false",
+        );
+        Config::from_str(&disabled).unwrap();
+    }
+
+    /// The same endpoint on two different servers is not a conflict: each
+    /// server binds its own address.
+    #[test]
+    fn the_same_endpoint_on_two_servers_is_not_a_conflict() {
+        let config = format!(
+            r#"
+config_version = 2
+
+[client.identities.host]
+private_key = "{TEST_CLIENT_PRIVATE}"
+
+[client.servers.one]
+control_addr = "one.example:2333"
+identity = "host"
+
+[client.servers.one.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.servers.two]
+control_addr = "two.example:2333"
+identity = "host"
+
+[client.servers.two.noise]
+public_key = "{TEST_SERVER_PUBLIC}"
+
+[client.services.a]
+server = "one"
+local_addr = "127.0.0.1:22"
+remote_bind_addr = "0.0.0.0:5202"
+
+[client.services.b]
+server = "two"
+local_addr = "127.0.0.1:23"
+remote_bind_addr = "0.0.0.0:5202"
+"#
+        );
+        Config::from_str(&config).unwrap();
     }
 }

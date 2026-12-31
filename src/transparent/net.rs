@@ -101,11 +101,14 @@ fn apply_locked(steps: &[String]) -> Result<()> {
             .with_context(|| format!("Failed to run the host step: {step}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                bail!("Host step failed: {step}");
-            }
-            bail!("Host step failed: {step}\n{stderr}");
+            // A permission refusal becomes the CAP_NET_ADMIN/modprobe hint
+            // (shared with the device attach), keeping the raw `ip ...` step and
+            // `ioctl(TUNSETIFF)` stderr at DEBUG rather than in the operator's
+            // face; every other failure keeps its own details.
+            bail!(
+                "{}",
+                crate::transparent::tun::tun_step_failure(step, &stderr)
+            );
         }
         tracing::debug!(step = %step, "host step applied");
     }
@@ -148,5 +151,27 @@ mod tests {
             client_claim_plan("molehill0", sip("[2001:db8::7]:8443")),
             ["ip -6 addr replace 2001:db8::7/128 dev molehill0"]
         );
+    }
+
+    /// A missing `CAP_NET_ADMIN` on the daemon-created path used to surface as the
+    /// raw `ioctl(TUNSETIFF): Operation not permitted`: the host step is mapped
+    /// to the one hint that says what to add, while every other failure keeps
+    /// its own detail.
+    #[test]
+    fn a_refused_device_step_reports_the_capability_hint() {
+        let refused = apply_locked(&[
+            "echo 'ioctl(TUNSETIFF): Operation not permitted' >&2; exit 1".to_owned(),
+        ])
+        .unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("CAP_NET_ADMIN"), "{refused}");
+        assert!(refused.contains("modprobe tun"), "{refused}");
+        assert!(!refused.contains("TUNSETIFF"), "{refused}");
+
+        let other = apply_locked(&["echo 'RTNETLINK answers: File exists' >&2; exit 1".to_owned()])
+            .unwrap_err();
+        let other = format!("{other:#}");
+        assert!(other.contains("Host step failed"), "{other}");
+        assert!(other.contains("File exists"), "{other}");
     }
 }

@@ -11,6 +11,8 @@
 use std::net::IpAddr;
 #[cfg(mh_linux)]
 use std::path::Path;
+#[cfg(mh_linux)]
+use std::process::Command;
 
 #[cfg(not(mh_linux))]
 use anyhow::Result;
@@ -18,6 +20,19 @@ use anyhow::Result;
 use anyhow::{Context, Result, bail};
 #[cfg(not(mh_linux))]
 use std::net::IpAddr;
+
+#[cfg(mh_linux)]
+use crate::logging::RepeatNotice;
+#[cfg(mh_linux)]
+use tracing::{debug, warn};
+
+/// A missing route is reported once loudly and then only at `DEBUG`: it can
+/// recur on every re-registration, and a repeat is not new information.
+#[cfg(mh_linux)]
+static MISSING_SERVER_ROUTE: RepeatNotice = RepeatNotice::new();
+/// The client's missing policy rule, reported the same way.
+#[cfg(mh_linux)]
+static MISSING_CLIENT_RULE: RepeatNotice = RepeatNotice::new();
 
 /// The TUN interface must exist by the time the caller checks: the Linux
 /// daemon creates a missing one first, and an existing one is the operator's.
@@ -83,7 +98,7 @@ pub(crate) fn interface_exists(name: &str) -> bool {
 /// exists to prevent. Checked at the first transparent registration, where
 /// the interface check already runs.
 #[cfg(mh_linux)]
-pub fn check_server(claimed: IpAddr) -> Result<()> {
+pub fn check_server(claimed: IpAddr, tun: &str) -> Result<()> {
     let (path, key, sysctl) = match claimed {
         IpAddr::V4(_) => (
             "/proc/sys/net/ipv4/ip_forward",
@@ -96,7 +111,113 @@ pub fn check_server(claimed: IpAddr) -> Result<()> {
             "net.ipv6.conf.all.forwarding=1",
         ),
     };
-    check_forwarding(Path::new(path), key, sysctl)
+    check_forwarding(Path::new(path), key, sysctl)?;
+    // A claim with no route into the device is a silent blackhole: the visitor
+    // gets "network unreachable" or a timeout and no log anywhere explains it.
+    // The route itself stays the operator's; the check only says it is missing.
+    warn_missing_server_route(claimed, tun);
+    Ok(())
+}
+
+/// How one `ip route get` lookup ended.
+#[cfg(mh_linux)]
+#[derive(Debug, PartialEq, Eq)]
+enum RouteLookup {
+    /// The host has no usable `ip` (or it could not run): no conclusion to draw.
+    Unavailable,
+    /// The lookup ran and named no device (for example "Network is unreachable").
+    NoDevice,
+    /// The lookup ran and named this device.
+    Device(String),
+}
+
+/// The device one `ip route get` answer names (`dev <name>`), if any.
+#[cfg(mh_linux)]
+fn route_device(answer: &str) -> Option<String> {
+    let mut words = answer.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "dev" {
+            return words.next().map(str::to_owned);
+        }
+    }
+    None
+}
+
+/// Ask the kernel which device a packet for `claimed` leaves by, with and
+/// without the recipe's mark.
+#[cfg(mh_linux)]
+fn ip_route_get(claimed: IpAddr, mark: Option<&str>) -> RouteLookup {
+    let mut command = Command::new("ip");
+    if claimed.is_ipv6() {
+        command.arg("-6");
+    }
+    command.arg("route").arg("get").arg(claimed.to_string());
+    if let Some(mark) = mark {
+        command.arg("mark").arg(mark);
+    }
+    let Ok(output) = command.output() else {
+        return RouteLookup::Unavailable;
+    };
+    if !output.status.success() {
+        return RouteLookup::NoDevice;
+    }
+    let answer = String::from_utf8_lossy(&output.stdout);
+    route_device(&answer).map_or(RouteLookup::NoDevice, RouteLookup::Device)
+}
+
+/// Whether a route for `claimed` reaches `tun`, asking the plain lookup and
+/// then the recipe-B mark lookup. `None` when the host cannot be asked.
+///
+/// Pure over the two lookups so the decision is testable without a network
+/// namespace; [`ip_route_get`] is the kernel half.
+#[cfg(mh_linux)]
+fn route_names_tun(tun: &str, mut lookup: impl FnMut(Option<&str>) -> RouteLookup) -> Option<bool> {
+    let mut asked = false;
+    for mark in [None, Some("0x1")] {
+        match lookup(mark) {
+            RouteLookup::Unavailable => return None,
+            RouteLookup::NoDevice => asked = true,
+            RouteLookup::Device(device) => {
+                asked = true;
+                if device == tun {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    asked.then_some(false)
+}
+
+/// Warn once when no route sends the claimed address into the TUN device.
+#[cfg(mh_linux)]
+fn warn_missing_server_route(claimed: IpAddr, tun: &str) {
+    let names_tun = route_names_tun(tun, |mark| ip_route_get(claimed, mark));
+    if names_tun != Some(false) {
+        return;
+    }
+    let (ip_cmd, prefix) = if claimed.is_ipv6() {
+        ("ip -6", 128)
+    } else {
+        ("ip", 32)
+    };
+    MISSING_SERVER_ROUTE.report(
+        || {
+            warn!(
+                claimed = %claimed,
+                tun,
+                "No route sends the claimed address into the TUN device: packets for it would \
+                 leave by another interface. Add `sudo {ip_cmd} route add {claimed}/{prefix} dev \
+                 {tun}` (or the mark rule in docs/deployment.md, \"Transparent services\")"
+            );
+        },
+        || {
+            debug!(
+                claimed = %claimed,
+                tun,
+                "A claimed address still has no route into its TUN device"
+            );
+        },
+    );
 }
 
 /// Read one forwarding sysctl. A missing path is not a failure: the check is
@@ -127,7 +248,80 @@ pub fn check_client(tun: &str, claimed: &[IpAddr]) -> Result<()> {
         check_rp_filter(tun)?;
     }
     let local = local_addresses()?;
-    check_claimed_addresses(tun, claimed, &local)
+    check_claimed_addresses(tun, claimed, &local)?;
+    // The address being on the device is not enough: without a source rule its
+    // replies take the default route and the visitor never hears back. The
+    // rule stays the operator's; the check only says it is missing.
+    for ip in claimed {
+        warn_missing_client_rule(*ip, tun);
+    }
+    Ok(())
+}
+
+/// Whether one `ip rule show` listing carries a rule sourced from `ip`.
+///
+/// The documented recipes write `ip rule add from <public-ip> lookup 100`; a
+/// prefix entry covering the claim counts too.
+#[cfg(mh_linux)]
+fn rules_cover(rules: &str, ip: IpAddr) -> bool {
+    let wanted = ip.to_string();
+    rules.lines().any(|line| {
+        let Some((_, rest)) = line.split_once("from ") else {
+            return false;
+        };
+        let Some(source) = rest.split_whitespace().next() else {
+            return false;
+        };
+        source == wanted
+            || source
+                .strip_prefix(&wanted)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
+
+/// Ask `ip rule show` whether a source rule for `ip` exists.
+/// `None` when the host has no usable `ip` and the question cannot be asked.
+#[cfg(mh_linux)]
+fn client_rule_exists(ip: IpAddr) -> Option<bool> {
+    let mut command = Command::new("ip");
+    if ip.is_ipv6() {
+        command.arg("-6");
+    }
+    command.arg("rule").arg("show");
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(rules_cover(&String::from_utf8_lossy(&output.stdout), ip))
+}
+
+/// Warn once when a claim has no policy rule routing its local replies back
+/// into the tunnel.
+#[cfg(mh_linux)]
+fn warn_missing_client_rule(ip: IpAddr, tun: &str) {
+    if client_rule_exists(ip) != Some(false) {
+        return;
+    }
+    let ip_cmd = if ip.is_ipv6() { "ip -6" } else { "ip" };
+    MISSING_CLIENT_RULE.report(
+        || {
+            warn!(
+                claimed = %ip,
+                tun,
+                "No policy rule routes replies from the claimed address into the tunnel: local \
+                 replies would leave by the default route. Add `sudo {ip_cmd} rule add from {ip} \
+                 lookup 100` and `sudo {ip_cmd} route add default dev {tun} table 100` \
+                 (docs/deployment.md, \"Transparent services\")"
+            );
+        },
+        || {
+            debug!(
+                claimed = %ip,
+                tun,
+                "A claimed address still has no source policy rule"
+            );
+        },
+    );
 }
 
 /// Compare the claims against the addresses the host actually carries. Pure
@@ -227,7 +421,7 @@ pub fn require_interface(_name: &str) -> Result<()> {
 /// in-process equivalent of the Linux `/proc` check. The deployment page owns
 /// those recipes.
 #[cfg(not(mh_linux))]
-pub fn check_server(_claimed: IpAddr) -> Result<()> {
+pub fn check_server(_claimed: IpAddr, _tun: &str) -> Result<()> {
     Ok(())
 }
 
@@ -359,6 +553,93 @@ mhsrv0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
             message.contains("sudo ip -6 rule add from 2001:db8::1 lookup 100"),
             "{message}"
         );
+    }
+
+    /// One `ip route get` answer names the device in a `dev <name>` pair.
+    #[test]
+    fn a_route_answer_names_its_device() {
+        assert_eq!(
+            route_device("10.99.0.1 via 192.0.2.1 dev eth0 src 192.0.2.2 uid 1000"),
+            Some("eth0".to_owned())
+        );
+        assert_eq!(
+            route_device(
+                "local 10.99.0.1 dev lo table local proto kernel scope host src 10.99.0.1"
+            ),
+            Some("lo".to_owned())
+        );
+        assert_eq!(
+            route_device("RTNETLINK answers: Network is unreachable"),
+            None
+        );
+    }
+
+    /// The server's route check accepts the plain lookup (recipe A) and the
+    /// mark lookup (recipe B), and only warns when neither names the TUN.
+    #[test]
+    fn the_route_check_accepts_either_recipe_and_warns_only_on_a_miss() {
+        // Recipe A: the plain lookup lands on the TUN.
+        assert_eq!(
+            route_names_tun("molehill0", |mark| {
+                assert!(mark.is_none(), "the plain lookup answers first");
+                RouteLookup::Device("molehill0".to_owned())
+            }),
+            Some(true)
+        );
+        // Recipe B: plain says lo (the address is local), the marked lookup
+        // reaches the TUN.
+        let mut lookups = 0;
+        let mut saw_mark = false;
+        assert_eq!(
+            route_names_tun("molehill0", |mark| {
+                lookups += 1;
+                if mark == Some("0x1") {
+                    saw_mark = true;
+                    RouteLookup::Device("molehill0".to_owned())
+                } else {
+                    RouteLookup::Device("lo".to_owned())
+                }
+            }),
+            Some(true)
+        );
+        assert_eq!(lookups, 2);
+        assert!(
+            saw_mark,
+            "the marked lookup must be the one that reaches the TUN"
+        );
+        // Neither lookup reaches the TUN: warn.
+        assert_eq!(
+            route_names_tun("molehill0", |_| RouteLookup::Device("eth0".to_owned())),
+            Some(false)
+        );
+        // No route and no `ip` tool: the former warns, the latter stays silent.
+        assert_eq!(
+            route_names_tun("molehill0", |_| RouteLookup::NoDevice),
+            Some(false)
+        );
+        assert_eq!(
+            route_names_tun("molehill0", |_| RouteLookup::Unavailable),
+            None
+        );
+    }
+
+    /// A source rule for the claimed address is what makes its replies enter
+    /// the tunnel; the listing's `from` column is what this reads.
+    #[test]
+    fn a_client_rule_is_found_by_its_source() {
+        let v4: IpAddr = "10.99.0.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(rules_cover(
+            "0:\tfrom all lookup local\n100:\tfrom 10.99.0.1 lookup 100\n32766:\tfrom all lookup main\n",
+            v4
+        ));
+        assert!(rules_cover("100:\tfrom 10.99.0.1/32 lookup 100\n", v4));
+        assert!(!rules_cover(
+            "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n",
+            v4
+        ));
+        assert!(!rules_cover("100:\tfrom 10.99.0.2 lookup 100\n", v4));
+        assert!(rules_cover("100:\tfrom 2001:db8::1 lookup 100\n", v6));
     }
 
     /// The device step asks before assigning, so a second claim (or a restart)

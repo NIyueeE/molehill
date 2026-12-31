@@ -40,8 +40,8 @@ pub use common::constants::DEFAULT_UDP_BUFFER_SIZE;
 pub use config::Config;
 
 use anyhow::{Result, anyhow};
-use tokio::sync::{broadcast, mpsc};
-use tracing::{debug, info};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::{debug, error, info};
 
 #[cfg(feature = "client")]
 use core::run_client;
@@ -186,6 +186,18 @@ fn genkey(_curve: Option<KeypairType>) -> Result<()> {
 /// asked it to (a restart is coming), `Some(error)` when it failed.
 type InstanceEnd = Option<anyhow::Error>;
 
+/// What became of one spawned instance before it served its first request.
+///
+/// "Ready" is the instance's own report that its listeners are bound (see
+/// [`run_instance`]); "Ended" is the end message the reporter task sent, or
+/// `None` when the reporter task is gone. A reload uses this to tell a
+/// startup failure (roll back to the configuration that was serving) from a
+/// failure of an instance that did start (fatal, as before).
+enum Start {
+    Ready(mpsc::Sender<ConfigChange>),
+    Ended(Option<InstanceEnd>),
+}
+
 /// Turn a running instance's end into this process's result.
 ///
 /// An error is fatal here: with no instance this process has nothing listening,
@@ -204,18 +216,207 @@ fn instance_ended(end: Option<InstanceEnd>) -> Result<()> {
     }
 }
 
+/// Spawn one instance and wait until it reports ready, or until it ends.
+///
+/// The reporter task sends the end on `end_tx` after `run_instance` returns,
+/// so an instance that fails before binding drops `ready_tx` first: both
+/// branches below cover that race without a sleep.
+async fn start_instance(
+    config: Config,
+    args: &Cli,
+    shutdown_tx: &broadcast::Sender<bool>,
+    end_tx: &mpsc::UnboundedSender<InstanceEnd>,
+    end_rx: &mut mpsc::UnboundedReceiver<InstanceEnd>,
+) -> Start {
+    let (service_update_tx, service_update_rx) = mpsc::channel(1024);
+    let (ready_tx, mut ready_rx) = oneshot::channel();
+    let end = end_tx.clone();
+    let instance_args = args.clone();
+    let instance_shutdown = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let outcome = run_instance(
+            config,
+            instance_args,
+            instance_shutdown,
+            service_update_rx,
+            ready_tx,
+        )
+        .await;
+        // Reported, never swallowed: this is the only place the process learns
+        // that its instance is gone.
+        let _ = end.send(outcome.err());
+    });
+
+    tokio::select! {
+        ready = &mut ready_rx => {
+            if ready.is_ok() {
+                return Start::Ready(service_update_tx);
+            }
+        }
+        end = end_rx.recv() => return Start::Ended(end),
+    }
+    // `ready_tx` was dropped without a signal: the instance ended before it
+    // was ready. Its end follows on the reporter channel.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), end_rx.recv()).await {
+        Ok(end) => Start::Ended(end),
+        Err(_) => Start::Ended(Some(Some(anyhow!(
+            "the instance exited before reporting that it was ready"
+        )))),
+    }
+}
+
+/// The state `run` keeps across configuration changes: the channels that
+/// start and stop an instance, and what is currently serving.
+struct Lifecycle {
+    args: Cli,
+    shutdown_tx: broadcast::Sender<bool>,
+    end_tx: mpsc::UnboundedSender<InstanceEnd>,
+    end_rx: mpsc::UnboundedReceiver<InstanceEnd>,
+    /// The service-update sender of the running instance. Only the `notify`
+    /// feature sends on it, but both builds have to keep it *alive*: the
+    /// instance selects on the receiving end, and a closed channel would wake
+    /// it with `None` on every iteration — a spin, not an error.
+    service_update: Option<mpsc::Sender<ConfigChange>>,
+    /// The configuration the running instance was started from: the rollback
+    /// target when a replacement cannot bind or start.
+    current_config: Option<Config>,
+    running: bool,
+}
+
+impl Lifecycle {
+    fn new(args: Cli) -> Self {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (end_tx, end_rx) = mpsc::unbounded_channel();
+        Self {
+            args,
+            shutdown_tx,
+            end_tx,
+            end_rx,
+            service_update: None,
+            current_config: None,
+            running: false,
+        }
+    }
+
+    /// Apply one `General` configuration change.
+    ///
+    /// A reload whose listeners cannot bind is rejected before the serving
+    /// instance is stopped; a replacement that still fails to start restores
+    /// the previous server configuration.
+    async fn apply(&mut self, config: Config) -> Result<()> {
+        if self.running {
+            // P1-3: a syntactically valid configuration that cannot bind its
+            // listeners must not take the serving instance down. Check the
+            // addresses the replacement would bind before stopping the instance
+            // that still holds them.
+            #[cfg(feature = "server")]
+            if let Some(previous) = self.current_config.clone()
+                && let Err(e) = preflight_server_reload(&previous, &config).await
+            {
+                error!("Configuration reload rejected: {e:#}; keeping the running instance");
+                return Ok(());
+            }
+            info!("Configuration changed; restarting");
+            self.shutdown_tx.send(true)?;
+            // The end of the instance just asked to stop orders the restart,
+            // and a failure that arrived with the signal is still a failure.
+            instance_ended(self.end_rx.recv().await)?;
+        }
+
+        debug!("{:?}", config);
+
+        match start_instance(
+            config.clone(),
+            &self.args,
+            &self.shutdown_tx,
+            &self.end_tx,
+            &mut self.end_rx,
+        )
+        .await
+        {
+            Start::Ready(sender) => {
+                self.service_update = Some(sender);
+                self.current_config = Some(config);
+                self.running = true;
+                Ok(())
+            }
+            Start::Ended(end) => self.recover(end).await,
+        }
+    }
+
+    /// A replacement failed before it was ready. Restore the previous server
+    /// configuration when there is one; otherwise the failure is this
+    /// process's, exactly as it was before reloads were transactional.
+    async fn recover(&mut self, end: Option<InstanceEnd>) -> Result<()> {
+        // Only a server is rolled back: its configuration changes only through
+        // `General` events, so `current_config` is exactly what was serving. A
+        // client's services also move through incremental events, so its last
+        // `General` configuration can be stale and restoring it would undo
+        // service changes that did apply.
+        let Some(previous) = self.current_config.clone().filter(|c| c.server.is_some()) else {
+            return instance_ended(end);
+        };
+        let reason = match &end {
+            Some(Some(e)) => format!("{e:#}"),
+            _ => "the instance stopped before it was ready".to_string(),
+        };
+        error!(
+            "The changed configuration failed to start: {reason}; restoring the previous configuration"
+        );
+        match start_instance(
+            previous,
+            &self.args,
+            &self.shutdown_tx,
+            &self.end_tx,
+            &mut self.end_rx,
+        )
+        .await
+        {
+            Start::Ready(sender) => {
+                self.service_update = Some(sender);
+                Ok(())
+            }
+            Start::Ended(end) => instance_ended(end),
+        }
+    }
+
+    /// Final stop: signal the instance and wait for its own teardown to finish
+    /// before this process exits.
+    async fn shutdown(mut self) -> Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        // On a final stop (a signal, or a closed config watcher) wait for the
+        // instance's own teardown to finish before this process exits. Without
+        // this the signal handler returned while the spawned instance was still
+        // running: its shutdown lines were cut off mid-way and active
+        // connections were dropped without the listener having been closed
+        // first.
+        if self.running {
+            instance_ended(self.end_rx.recv().await)?;
+        }
+        // Dropping `self` releases `service_update`: nothing is left to forward
+        // a service update to, and (without the `notify` feature) this is what
+        // reads the sender at all.
+        Ok(())
+    }
+}
+
 /// Run molehill until shutdown.
 ///
 /// Loads the configuration through the config watcher (hot-reload aware),
 /// spawns the instance as a server or a client, and restarts the instance
 /// on general configuration changes.
 ///
+/// A configuration change that cannot bind its listeners is rejected before
+/// the serving instance is stopped, and a replacement that still fails to
+/// start restores the configuration that was serving.
+///
 /// # Errors
 ///
 /// Fails when no config path is given, when the config watcher cannot be
-/// started, or when an instance stops with an error — a startup failure or a
-/// failure that arrives with a restart, both of which are this process's
-/// failure, because it has nothing serving afterwards.
+/// started, or when an instance stops with an error and nothing is left
+/// serving — a startup failure, or a failure that arrives while an instance
+/// is running. A configuration change that cannot bind or start is rejected
+/// and the configuration that was serving is kept.
 pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()> {
     if args.gen_token {
         return gen_token();
@@ -229,12 +430,23 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
             .as_ref()
             .ok_or_else(|| anyhow!("--check and --show-config need a config path"))?;
         let config = Config::from_file(path).await?;
-        let mode = match determine_run_mode(&config, &args) {
+        let selected = determine_run_mode(&config, &args);
+        // The same mode/block agreement the runtime applies: `--client` on a
+        // server-only file used to print an empty effective view and exit 0,
+        // while starting with the same flags failed. `--check` must accept
+        // exactly what startup accepts.
+        require_mode_block(&config, &selected)?;
+        let mode = match selected {
             RunMode::Server => "server",
             RunMode::Client => "client",
             RunMode::Transparent => "transparent",
             RunMode::Undetermine => return Err(anyhow!(undetermined_reason(&config))),
         };
+        // Warnings are advice on stderr: they change neither the exit status
+        // nor the effective view on stdout.
+        for warning in crate::config::inspect::warnings(path, &config, mode) {
+            eprintln!("warning: {warning}");
+        }
         print!("{}", crate::config::inspect::describe(path, &config, mode));
         return Ok(());
     }
@@ -255,27 +467,17 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
     info!("Using config {}", config_path.display());
     let mut cfg_watcher = ConfigWatcherHandle::new(config_path, shutdown_rx).await?;
 
-    // shutdown_tx owns the instance
-    let (shutdown_tx, _) = broadcast::channel(1);
-
-    // Every instance reports its own end here; the service update channel
-    // sender of the running one travels beside it.
-    let (end_tx, mut end_rx) = mpsc::unbounded_channel::<InstanceEnd>();
-    // The service-update sender of the running instance. Only the `notify`
-    // feature sends on it, but both builds have to keep it *alive*: the
-    // instance selects on the receiving end, and a closed channel would wake it
-    // with `None` on every iteration — a spin, not an error.
-    let mut service_update: Option<mpsc::Sender<ConfigChange>> = None;
-    let mut running = false;
+    // The instance's channels and what is currently serving.
+    let mut lifecycle = Lifecycle::new(args);
 
     loop {
         // While an instance runs, its end is an event like any other: this
         // process has to notice that it has nothing serving, whether or not a
         // configuration change ever arrives.
-        let event = if running {
+        let event = if lifecycle.running {
             tokio::select! {
                 event = cfg_watcher.event_rx.recv() => event,
-                end = end_rx.recv() => return instance_ended(end),
+                end = lifecycle.end_rx.recv() => return instance_ended(end),
             }
         } else {
             cfg_watcher.event_rx.recv().await
@@ -285,48 +487,100 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
         };
 
         match event {
-            ConfigChange::General(config) => {
-                if running {
-                    info!("Configuration changed; restarting");
-                    shutdown_tx.send(true)?;
-                    // The end of the instance just asked to stop orders the
-                    // restart, and a failure that arrived with the signal is
-                    // still a failure.
-                    instance_ended(end_rx.recv().await)?;
-                }
-
-                debug!("{:?}", config);
-
-                let (service_update_tx, service_update_rx) = mpsc::channel(1024);
-                let end = end_tx.clone();
-                let instance_args = args.clone();
-                let instance_shutdown = shutdown_tx.subscribe();
-                tokio::spawn(async move {
-                    let outcome =
-                        run_instance(*config, instance_args, instance_shutdown, service_update_rx)
-                            .await;
-                    // Reported, never swallowed: this is the only place the
-                    // process learns that its instance is gone.
-                    let _ = end.send(outcome.err());
-                });
-                service_update = Some(service_update_tx);
-                running = true;
-            }
+            ConfigChange::General(config) => lifecycle.apply(*config).await?,
             #[cfg(feature = "hot-reload")]
             ev => {
-                info!("Service change: {:?}", ev);
-                if let Some(service_update_tx) = &service_update {
+                // The full service/profile dump (addresses, public keys) is
+                // per-change detail: `debug` is where troubleshooting looks, and
+                // a config edit must not put a ~700-character dump at INFO.
+                debug!("Service change: {:?}", ev);
+                if let Some(service_update_tx) = &lifecycle.service_update {
                     let _ = service_update_tx.send(ev).await;
                 }
             }
         }
     }
 
-    let _ = shutdown_tx.send(true);
-    // Released with the loop: nothing is left to forward a service update to,
-    // and (without the `notify` feature) this is what reads the sender at all.
-    drop(service_update);
+    lifecycle.shutdown().await
+}
 
+/// Whether binding `a` would conflict with a listener bound at `b`.
+///
+/// Only an `AddrInUse` is asked about, and only TCP listeners: a wildcard
+/// address covers every address on that port, and two specific addresses on
+/// the same port can coexist.
+#[cfg(feature = "server")]
+fn binds_overlap(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
+/// Resolve one `host:port` listener address, or nothing when it does not
+/// resolve (the bind itself reports that error).
+#[cfg(feature = "server")]
+async fn resolve_listener(addr: &str) -> Vec<std::net::SocketAddr> {
+    match tokio::net::lookup_host(addr).await {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Check, before stopping the instance that is serving, that the listeners a
+/// changed server configuration would bind can be bound.
+///
+/// P1-3: a syntactically valid configuration naming an occupied address used
+/// to take the running server down — the old instance was shut down first, the
+/// new one failed with `Address already in use`, and the process exited with
+/// nothing listening. This preflight turns that into a rejected reload that
+/// leaves the serving configuration (and its listeners) alone.
+#[cfg(feature = "server")]
+async fn preflight_server_reload(previous: &Config, next: &Config) -> Result<()> {
+    let Some(server) = next.server.as_ref() else {
+        return Ok(());
+    };
+
+    // Addresses the running instance holds: a bind failure on one of these is
+    // expected, because the restart releases them before the new instance
+    // binds. A failure on any other address is the configuration's.
+    let mut held_by_previous = Vec::new();
+    if let Some(old) = previous.server.as_ref() {
+        held_by_previous.extend(resolve_listener(&old.control.bind_addr).await);
+        #[cfg(feature = "multiplex")]
+        held_by_previous.extend(resolve_listener(old.data_bind_addr()).await);
+    }
+
+    // The data listener only exists with `multiplex`, and it shares the
+    // control listener when its address is the same.
+    let data_candidate: Option<(&str, &str)> = {
+        #[cfg(feature = "multiplex")]
+        {
+            (server.data_bind_addr() != server.control.bind_addr)
+                .then_some(("server.data.bind_addr", server.data_bind_addr()))
+        }
+        #[cfg(not(feature = "multiplex"))]
+        {
+            None
+        }
+    };
+    let control = (
+        "server.control.bind_addr",
+        server.control.bind_addr.as_str(),
+    );
+    for (key, addr) in std::iter::once(control).chain(data_candidate) {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => drop(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                let covered = resolve_listener(addr).await.iter().any(|new_addr| {
+                    held_by_previous
+                        .iter()
+                        .any(|old_addr| binds_overlap(*new_addr, *old_addr))
+                });
+                if !covered {
+                    return Err(anyhow!("Failed to listen at `{key}` ({addr}): {e}"));
+                }
+            }
+            Err(e) => return Err(anyhow!("Failed to listen at `{key}` ({addr}): {e}")),
+        }
+    }
     Ok(())
 }
 
@@ -335,6 +589,7 @@ async fn run_instance(
     args: Cli,
     shutdown_rx: broadcast::Receiver<bool>,
     service_update: mpsc::Receiver<ConfigChange>,
+    ready: oneshot::Sender<()>,
 ) -> Result<()> {
     // The control channel is authenticated with a challenge the server
     // publishes *before* reading any credential, and its session nonce is the
@@ -345,29 +600,41 @@ async fn run_instance(
     // data-plane credential off the wire. The per-connection selector stays —
     // the data plane may still be plain where the operator says so — but the
     // control leg is noise, always.
+    // With neither mode compiled in, every arm below diverges before an
+    // instance can report ready.
+    #[cfg(not(any(feature = "client", feature = "server")))]
+    let _ = ready;
 
-    match determine_run_mode(&config, &args) {
+    let mode = determine_run_mode(&config, &args);
+    require_mode_block(&config, &mode)?;
+    match mode {
         RunMode::Undetermine => Err(anyhow!("{}", undetermined_reason(&config))),
         RunMode::Client => {
             info!("Running as a client");
             #[cfg(not(feature = "client"))]
             crate::common::helper::feature_not_compile("client");
             #[cfg(feature = "client")]
-            run_client(config, shutdown_rx, service_update).await
+            {
+                let _ = ready.send(());
+                run_client(config, shutdown_rx, service_update).await
+            }
         }
         RunMode::Transparent => {
             info!("Running as a transparent (L3) client");
             #[cfg(not(feature = "client"))]
             crate::common::helper::feature_not_compile("client");
             #[cfg(feature = "client")]
-            run_client(config.into_l3_client()?, shutdown_rx, service_update).await
+            {
+                let _ = ready.send(());
+                run_client(config.into_l3_client()?, shutdown_rx, service_update).await
+            }
         }
         RunMode::Server => {
             info!("Running as a server");
             #[cfg(not(feature = "server"))]
             crate::common::helper::feature_not_compile("server");
             #[cfg(feature = "server")]
-            run_server(config, shutdown_rx, service_update).await
+            run_server(config, shutdown_rx, service_update, ready).await
         }
     }
 }
@@ -411,6 +678,30 @@ fn determine_run_mode(config: &Config, args: &Cli) -> RunMode {
         (false, true, false) => RunMode::Client,
         (false, false, true) => RunMode::Transparent,
         _ => RunMode::Undetermine,
+    }
+}
+
+/// The block the selected run mode needs, checked before anything runs.
+///
+/// A flag selects a mode independently of the file, so `--client` on a
+/// server-only config is a valid *selection* with no block to run. Both the
+/// `--check`/`--show-config` path and the instance path go through this one
+/// check, which is what makes `--check` accept exactly what startup accepts
+/// and refuse the rest with the startup's own message.
+fn require_mode_block(config: &Config, mode: &RunMode) -> Result<()> {
+    match mode {
+        RunMode::Server if config.server.is_none() => Err(anyhow!(
+            "Try to run as a server, but the configuration is missing. Please add the `[server]` block"
+        )),
+        RunMode::Client if config.client.is_none() => Err(anyhow!(
+            "Try to run as a client, but the configuration is missing. Please add the `[client]` block"
+        )),
+        RunMode::Transparent if config.transparent.is_none() => Err(anyhow!(
+            "Try to run as a transparent (L3) client, but the configuration is missing. Please \
+             add the `[transparent]` block"
+        )),
+        RunMode::Undetermine => Err(anyhow!("{}", undetermined_reason(config))),
+        _ => Ok(()),
     }
 }
 

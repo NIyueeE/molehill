@@ -53,10 +53,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error naming `status.bind_addr`, instead of running without its configured
   endpoint.
 
+- **Hot reload is quieter and follows symlinks.** A service change is logged at
+  `DEBUG`, a save's watcher burst rescans once, a symlinked or Kubernetes
+  ConfigMap-style config reloads (the watcher follows the link target), and the
+  duplicate pool-level `Listening at` lines are gone.
+
 - **The mhd window line reports `phase=open|additive|recover`, `loss_permille=`
   and `datagram=`** (replacing `slow_start=`), and the 32 MiB socket-buffer
   shortfall is logged once per process at `INFO` with the sysctls that lift the
   clamp.
+
+- **`--version` and `-V` agree.** The program name is `molehill`, both first
+  lines read `molehill v<version>...`, and build metadata is formatted
+  (`Commit SHA: <sha>`, not `Some("...")`).
+
+- **A client may declare zero services.** Omitting `[client.services]` or
+  writing it empty is valid, so removing the last service is expressible and
+  hot-reloadable.
 
 ### Fixed
 
@@ -76,6 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged, a single loss recovers in bounded round trips, heavy loss stays
   additive, and the window is never cut.
 
+- **A server hot reload that cannot bind keeps the running instance.** The
+  replacement's listeners are preflighted before the old instance stops, a
+  replacement that fails before its listeners are ready rolls back to the
+  previous config, and a rejected reload is logged at `ERROR`.
+
+- **SIGTERM shuts down gracefully like SIGINT**, and the process awaits the
+  instance's teardown before exiting 0. In-flight visitor connections are not
+  drained: accept loops stop, sessions and listeners close, and active
+  connections are cut when the sessions close.
+
 - **A transient server refusal is retried instead of being terminal.** A port
   another service or process holds, the mhd listener racing a previous teardown,
   or a transparent address another claim holds is retried with backoff (1 s
@@ -87,6 +110,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stream, and a closed pool is hidden from `live_pools` and `/status`, so old
   pools cannot keep repairing with a stale session nonce or double-count tunnels
   and streams.
+
+- **`--check` and `--show-config` apply the runtime's mode selection and address
+  parsing.** A mode flag whose block is absent, a listener or dial address
+  without a usable `host:port`, a status bind address with an empty port, and two
+  enabled services claiming the same public endpoint on one server are refused
+  instead of passing the check and failing at startup or first registration.
+
+- **L3 diagnostics report the real prerequisite.** A missing `CAP_NET_ADMIN` on
+  the daemon-created TUN path reports the tun-module/`CAP_NET_ADMIN` hint instead
+  of a raw `ioctl(TUNSETIFF): Operation not permitted`; the server warns once when
+  a claim has no route into the TUN and the client once when it has no source
+  policy rule.
+
+- **A Noise handshake from a client key absent from `[server.clients]` leaves one
+  rate-limited server `WARN`** (no key material) instead of only `DEBUG`.
+
+### Security
+
+- **Unauthenticated ingress is bounded.** The transport selector, Noise handshake
+  and protocol hello now run in the connection task under one 5 s deadline
+  measured from accept, with at most 256 handshakes pending across the TCP
+  listeners and 64 per peer IP; excess connections are closed at accept. A
+  stalled peer can no longer block the accept loop or hold a task and socket past
+  the deadline. (Upstream rathole #508, #324.)
+
+- **A status token must be at least 8 characters and contain no whitespace**, and
+  `--check` warns below 32 characters and on a config file readable by group or
+  other (it can carry a private key or the token); an empty
+  `[server].allow_ports` is warned about too, since it rejects every
+  registration. Warnings go to stderr and change neither the exit status nor the
+  effective view.
+
+- **TOML parse diagnostics no longer echo secret values.** A malformed line
+  reports file, line, column and kind with the value masked, in `--check` and in
+  the hot-reload watcher's `ERROR` log alike.
 
 ## [1.1.0] - 2026-12-29
 

@@ -9,20 +9,23 @@ pub enum KeypairType {
 
 static VERSION: LazyLock<&'static str> =
     LazyLock::new(|| option_env!("VERGEN_GIT_DESCRIBE").unwrap_or(env!("CARGO_PKG_VERSION")));
+/// The long version, whose first line is the short version: `-V` and
+/// `--version` then agree, and the line `--version` starts with is the build
+/// identifier the benchmark records quote.
 static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "
-Build Timestamp:     {}
-Build Version:       {}
-Commit SHA:          {:?}
-Commit Date:         {:?}
-cargo Target Triple: {}
-cargo Features:      {}
-",
+        "{}\n\
+         Build Timestamp:     {}\n\
+         Build Version:       {}\n\
+         Commit SHA:          {}\n\
+         Commit Date:         {}\n\
+         cargo Target Triple: {}\n\
+         cargo Features:      {}",
+        *VERSION,
         option_env!("VERGEN_BUILD_TIMESTAMP").unwrap_or("unknown"),
         env!("CARGO_PKG_VERSION"),
-        option_env!("VERGEN_GIT_SHA"),
-        option_env!("VERGEN_GIT_COMMIT_DATE"),
+        option_env!("VERGEN_GIT_SHA").unwrap_or("unknown"),
+        option_env!("VERGEN_GIT_COMMIT_DATE").unwrap_or("unknown"),
         option_env!("VERGEN_CARGO_TARGET_TRIPLE").unwrap_or("unknown"),
         option_env!("VERGEN_CARGO_FEATURES").unwrap_or("unknown")
     )
@@ -36,6 +39,7 @@ cargo Features:      {}
               state-enum rewrite would fight the parser for no operational gain"
 )]
 #[command(
+    name = "molehill",
     about = "Secure reverse proxy for NAT traversal",
     after_help = "Examples:\n  molehill server.toml\n  molehill --server server.toml\n  molehill --genkey\n  molehill --gen-token",
     version = *VERSION,

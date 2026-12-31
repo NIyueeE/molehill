@@ -203,6 +203,41 @@ pub(crate) fn validate_device_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The host prerequisites a transparent path depends on, in one wording.
+///
+/// Shared by the device attach ([build]) and the daemon's device-creation step
+/// ([`crate::transparent::net`]): both can be refused by the same missing
+/// capability, and the operator should read the same sentence either way.
+#[cfg(mh_linux)]
+pub(crate) const TUN_PREREQUISITES: &str = "A transparent service needs the tun module (`modprobe tun`) and CAP_NET_ADMIN in the process's capability set";
+
+/// Whether a host command's stderr is the privilege refusal rather than another
+/// failure: `ip tuntap add` prints `ioctl(TUNSETIFF): Operation not permitted`,
+/// and a TUN open reports `Permission denied`.
+#[cfg(mh_linux)]
+fn permission_denied_in(stderr: &str) -> bool {
+    stderr.contains("Operation not permitted") || stderr.contains("Permission denied")
+}
+
+/// What a failed device step reports to the operator.
+///
+/// `ip`'s raw `ioctl(TUNSETIFF): Operation not permitted` names nothing the
+/// operator can act on, so for a privilege refusal this returns the one hint
+/// that does and keeps the raw step and stderr at `DEBUG`; every other failure
+/// keeps its own details.
+#[cfg(mh_linux)]
+pub(crate) fn tun_step_failure(step: &str, stderr: &str) -> String {
+    let detail = stderr.trim();
+    if permission_denied_in(detail) {
+        tracing::debug!(step, detail, "TUN host step refused");
+        TUN_PREREQUISITES.to_owned()
+    } else if detail.is_empty() {
+        format!("Host step failed: {step}")
+    } else {
+        format!("Host step failed: {step}\n{detail}")
+    }
+}
+
 #[cfg(mh_linux)]
 fn build(name: &str) -> Result<(AsyncDevice, FrameFormat)> {
     validate_device_name(name)?;
@@ -210,6 +245,14 @@ fn build(name: &str) -> Result<(AsyncDevice, FrameFormat)> {
     match DeviceBuilder::new().name(name).offload(true).build_async() {
         Ok(device) => Ok((device, FrameFormat::Vnet)),
         Err(offload_error) => {
+            // A missing capability is not an offload question: both attempts fail
+            // the same way, and the offload-unavailable INFO line would name the
+            // wrong cause. Go straight to the prerequisite hint.
+            if offload_error.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(offload_error).with_context(|| {
+                    format!("Failed to attach to TUN interface {name}. {TUN_PREREQUISITES}")
+                });
+            }
             // A kernel without TUNSETOFFLOAD support (or a TUN that refuses the
             // declaration) still carries packets; it just hands over MTU-sized
             // reads. Fall back to plain IP rather than making L3 unavailable.
@@ -222,11 +265,7 @@ fn build(name: &str) -> Result<(AsyncDevice, FrameFormat)> {
                 .offload(false)
                 .build_async()
                 .with_context(|| {
-                    format!(
-                        "Failed to attach to TUN interface {name}. A transparent service needs \
-                         the tun module (`modprobe tun`) and CAP_NET_ADMIN in the process's \
-                         capability set"
-                    )
+                    format!("Failed to attach to TUN interface {name}. {TUN_PREREQUISITES}")
                 })?;
             Ok((device, FrameFormat::Ip))
         }
@@ -289,5 +328,27 @@ mod tests {
     #[test]
     fn the_vnet_ceiling_covers_the_kernel_budget() {
         const { assert!(MAX_PACKET >= crate::protocol::VNET_HDR_LEN + 65_550) };
+    }
+
+    /// Missing `CAP_NET_ADMIN` surfaces as a raw `ioctl(TUNSETIFF): Operation not
+    /// permitted`; the operator gets the one hint that names what to add, and
+    /// the raw detail stays at DEBUG. Any other step failure keeps its details.
+    #[cfg(mh_linux)]
+    #[test]
+    fn a_permission_refusal_maps_to_the_capability_hint() {
+        let message = tun_step_failure(
+            "ip tuntap add dev molehill0 mode tun",
+            "ioctl(TUNSETIFF): Operation not permitted\n",
+        );
+        assert_eq!(message, TUN_PREREQUISITES);
+        assert!(message.contains("CAP_NET_ADMIN"), "{message}");
+        assert!(message.contains("modprobe tun"), "{message}");
+
+        let other = tun_step_failure(
+            "ip tuntap add dev molehill0 mode tun",
+            "RTNETLINK answers: File exists",
+        );
+        assert!(other.contains("Host step failed"), "{other}");
+        assert!(other.contains("File exists"), "{other}");
     }
 }

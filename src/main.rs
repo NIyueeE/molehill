@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use molehill_rathole::logging;
 use molehill_rathole::{Cli, run};
-use tokio::{signal, sync::broadcast};
+use tokio::sync::broadcast;
 use tracing::{debug, info};
 
 /// How many runtime workers a process gets unless the environment says otherwise.
@@ -60,8 +60,8 @@ async fn entry() -> Result<()> {
     let utility = args.genkey.is_some() || args.gen_token || args.check || args.show_config;
     if !utility {
         tokio::spawn(async move {
-            if let Err(e) = signal::ctrl_c().await {
-                eprintln!("failed to listen for Ctrl-C: {e:?}");
+            if let Err(e) = stop_signal().await {
+                eprintln!("failed to listen for a stop signal: {e:?}");
                 std::process::exit(1);
             }
 
@@ -89,4 +89,29 @@ async fn entry() -> Result<()> {
     }
 
     run(args, shutdown_rx).await
+}
+
+/// Wait for the stop signal an operator or an orchestrator sends.
+///
+/// On Unix that is `SIGTERM` (systemd's default stop signal, and the one every
+/// container runtime sends) or `SIGINT` (Ctrl-C). The release image runs this
+/// binary as PID 1, where a signal with no handler is discarded: handling only
+/// Ctrl-C left a container unable to stop except by the runtime's SIGKILL, and
+/// systemd units waiting out their stop timeout. Both reach the same shutdown
+/// broadcast.
+#[cfg(unix)]
+async fn stop_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal as unix_signal};
+    let mut terminate = unix_signal(SignalKind::terminate())?;
+    let mut interrupt = unix_signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+    }
+}
+
+/// Windows has no SIGTERM; Ctrl-C is the stop signal it offers.
+#[cfg(not(unix))]
+async fn stop_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }

@@ -9,9 +9,11 @@ use std::collections::HashMap;
 #[cfg(feature = "hot-reload")]
 use std::env;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "hot-reload")]
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 #[cfg(feature = "hot-reload")]
-use tracing::{error, info, instrument};
+use tracing::{debug, error, info, instrument};
 
 #[cfg(feature = "hot-reload")]
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -109,6 +111,98 @@ async fn config_watcher(
     Ok(())
 }
 
+/// How long a config change must stay quiet before one rescan runs.
+///
+/// A single editor save emits several inotify events for the same file — a
+/// write plus a metadata change, or the rename pair an atomic save uses — and
+/// the loop used to rescan once per event: one save produced two "Rescan the
+/// configuration" lines, three for an invalid file. Waiting for the burst to go
+/// quiet makes one save one rescan and one parse, so an invalid edit is one
+/// parse error rather than a stack of them.
+#[cfg(feature = "hot-reload")]
+const RESCAN_QUIET: Duration = Duration::from_millis(200);
+
+/// Wait until one burst of watcher events has gone quiet, collecting the
+/// event paths into `burst`.
+///
+/// Returns `false` when the watcher channel closed or shutdown was requested,
+/// so the caller stops without rescanning; `true` means the burst is over and
+/// the caller decides whether it touched the config. An event arriving inside
+/// the window restarts it, which is what keeps an editor's multi-event save one
+/// rescan.
+#[cfg(feature = "hot-reload")]
+async fn wait_for_quiet(
+    fevent_rx: &mut mpsc::UnboundedReceiver<PathBuf>,
+    shutdown_rx: &mut broadcast::Receiver<bool>,
+    burst: &mut Vec<PathBuf>,
+) -> bool {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(RESCAN_QUIET) => return true,
+            _ = shutdown_rx.recv() => return false,
+            more = fevent_rx.recv() => match more {
+                // Another event in the same burst: the quiet window restarts.
+                Some(path) => burst.push(path),
+                // The notify callback (and its sender) is gone: nothing more
+                // can arrive, so the caller's loop should end.
+                None => return false,
+            },
+        }
+    }
+}
+
+/// Whether one event path in a watched directory is about the config: the link
+/// itself, the file it resolves to, or a file named like either. An atomic
+/// save can name only the temporary file while the rename names the config; a
+/// Kubernetes `ConfigMap` swap names the `..data` link instead, which the caller
+/// catches by the resolved target changing.
+#[cfg(feature = "hot-reload")]
+fn event_touches_config(event: &Path, link: &Path, target: &Path) -> bool {
+    event == link
+        || event == target
+        || event
+            .file_name()
+            .is_some_and(|name| Some(name) == link.file_name() || Some(name) == target.file_name())
+}
+
+/// Re-resolve the config's symlink target after a burst, moving the watch when
+/// the target's directory moved (a `ConfigMap` swap points `..data` at a new
+/// directory). Returns whether the target changed — which is itself a change
+/// the burst caused, even when the event named only the link.
+#[cfg(feature = "hot-reload")]
+fn refresh_config_target<W: Watcher>(
+    watcher: &mut W,
+    link: &Path,
+    link_parent: &Path,
+    target: &mut PathBuf,
+    target_parent: &mut Option<PathBuf>,
+) -> bool {
+    let new_target = std::fs::canonicalize(link).unwrap_or_else(|_| target.clone());
+    if new_target == *target {
+        return false;
+    }
+    let new_parent = new_target.parent().map(Path::to_path_buf);
+    if new_parent != *target_parent {
+        if let Some(old) = target_parent.as_deref()
+            && old != link_parent
+        {
+            let _ = watcher.unwatch(old);
+        }
+        if let Some(new) = new_parent.as_deref()
+            && new != link_parent
+            && let Err(e) = watcher.watch(new, RecursiveMode::NonRecursive)
+        {
+            debug!(
+                "could not watch the new config target directory {}: {e:#}",
+                new.display()
+            );
+        }
+    }
+    *target_parent = new_parent;
+    *target = new_target;
+    true
+}
+
 #[cfg(feature = "hot-reload")]
 #[instrument(skip(shutdown_rx, event_tx, old))]
 async fn config_watcher(
@@ -117,7 +211,7 @@ async fn config_watcher(
     event_tx: mpsc::UnboundedSender<ConfigChange>,
     mut old: Config,
 ) -> Result<()> {
-    let (fevent_tx, mut fevent_rx) = mpsc::unbounded_channel();
+    let (fevent_tx, mut fevent_rx) = mpsc::unbounded_channel::<PathBuf>();
     let path = if path.is_absolute() {
         path
     } else {
@@ -126,30 +220,69 @@ async fn config_watcher(
     let parent_path = path
         .parent()
         .ok_or_else(|| anyhow!("Config file has no parent directory: {}", path.display()))?;
-    let path_clone = path.clone();
+    let link_parent = parent_path.to_path_buf();
+    // Resolve the config path through any symlinks and watch the directory the
+    // real file lives in as well as the link's own: a Kubernetes ConfigMap
+    // mounts `config.toml -> ..data/config.toml` and swaps `..data` to a new
+    // timestamped directory, so an event arrives for a path the link's parent
+    // never names. Re-resolved on every burst so the new target directory is
+    // watched too, and an in-place edit of the target file is seen.
+    let mut target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let mut target_parent = target.parent().map(Path::to_path_buf);
     let mut watcher =
         notify::recommended_watcher(move |res: Result<notify::Event, _>| match res {
             Ok(e) => {
-                if matches!(e.kind, EventKind::Modify(_))
-                    && e.paths
-                        .iter()
-                        .map(|x| x.file_name())
-                        .any(|x| x == path_clone.file_name())
-                {
-                    let _ = fevent_tx.send(true);
+                // Symlink swaps arrive as a rename or create/remove pair, not
+                // only as a data modification: take all three and let the
+                // watcher loop decide whether the burst touched the config.
+                if matches!(
+                    e.kind,
+                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                ) {
+                    for event_path in e.paths {
+                        let _ = fevent_tx.send(event_path);
+                    }
                 }
             }
             Err(e) => error!("watch error: {:#}", e),
         })?;
 
-    watcher.watch(parent_path, RecursiveMode::NonRecursive)?;
+    watcher.watch(&link_parent, RecursiveMode::NonRecursive)?;
+    if let Some(parent) = target_parent.as_deref()
+        && parent != link_parent
+    {
+        watcher.watch(parent, RecursiveMode::NonRecursive)?;
+    }
     info!("Start watching the config");
 
     loop {
         tokio::select! {
           e = fevent_rx.recv() => {
             match e {
-              Some(_) => {
+              Some(event_path) => {
+                    // One save is a burst of notify events; coalesce it into
+                    // one rescan before announcing it, collecting every path
+                    // the burst touched so relevance is judged on all of them.
+                    let mut burst = vec![event_path];
+                    if !wait_for_quiet(&mut fevent_rx, &mut shutdown_rx, &mut burst).await {
+                        break;
+                    }
+                    // Re-resolve: a symlinked config (a ConfigMap) moves its
+                    // target the moment the link or `..data` is swapped.
+                    let target_changed = refresh_config_target(
+                        &mut watcher,
+                        &path,
+                        &link_parent,
+                        &mut target,
+                        &mut target_parent,
+                    );
+                    let touched = target_changed
+                        || burst
+                            .iter()
+                            .any(|event| event_touches_config(event, &path, &target));
+                    if !touched {
+                        continue;
+                    }
                     info!("Rescan the configuration");
                     let new = match Config::from_file(&path).await.with_context(|| "The changed configuration is invalid. Ignored") {
                       Ok(v) => v,
@@ -460,6 +593,81 @@ remote_bind_addr = "0.0.0.0:8080"
                     if matches!(events.as_slice(), [ConfigChange::General(_)])
             ),
             "every other profile setting still restarts the client"
+        );
+    }
+
+    /// One editor save is a burst of notify events; the debounce consumes the
+    /// whole burst before the loop rescans, so one save is one rescan.
+    #[tokio::test]
+    async fn a_burst_of_watch_events_is_one_rescan() {
+        let (fevent_tx, mut fevent_rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        for path in [
+            "/etc/molehill/config.toml",
+            "/etc/molehill/config.toml",
+            "/etc/molehill/.config.tmp",
+        ] {
+            fevent_tx
+                .send(PathBuf::from(path))
+                .expect("the watch-event receiver is held by the test");
+        }
+        let mut burst = Vec::new();
+        assert!(
+            wait_for_quiet(&mut fevent_rx, &mut shutdown_rx, &mut burst).await,
+            "a burst that goes quiet is ready to rescan"
+        );
+        assert_eq!(
+            burst.len(),
+            3,
+            "the debounce collects every path in the burst for the relevance check"
+        );
+        assert!(
+            fevent_rx.try_recv().is_err(),
+            "the whole burst must be drained by the debounce, not replayed as rescans"
+        );
+    }
+
+    /// Shutdown while a burst is being coalesced must stop the watcher rather
+    /// than make it rescan on the way out.
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_rescan() {
+        let (_fevent_tx, mut fevent_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        shutdown_tx
+            .send(true)
+            .expect("the watcher holds its own shutdown receiver");
+        let mut burst = Vec::new();
+        assert!(
+            !wait_for_quiet(&mut fevent_rx, &mut shutdown_rx, &mut burst).await,
+            "a shutdown request must cancel the rescan"
+        );
+    }
+
+    /// A `ConfigMap`-style symlinked config: the event names `..data`, not
+    /// `config.toml`, and only the resolved target changing makes it relevant.
+    #[test]
+    fn a_configmap_style_symlink_swap_touches_the_config() {
+        let link = Path::new("/etc/molehill/config.toml");
+        let target = Path::new("/etc/molehill/..2024_12_31/config.toml");
+        assert!(
+            !event_touches_config(Path::new("/etc/molehill/..data"), link, target),
+            "the rename event names the link directory, not the config file"
+        );
+        assert!(
+            event_touches_config(Path::new("/etc/molehill/config.toml"), link, target),
+            "the config link itself is the config"
+        );
+        assert!(
+            event_touches_config(
+                Path::new("/etc/molehill/..2024_12_31/config.toml"),
+                link,
+                target
+            ),
+            "an edit of the file the link resolves to is the config"
+        );
+        assert!(
+            !event_touches_config(Path::new("/etc/molehill/other.toml"), link, target),
+            "a sibling config file is not this config"
         );
     }
 }
