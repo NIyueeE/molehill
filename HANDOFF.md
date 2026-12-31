@@ -1,83 +1,67 @@
 ## 0. Where to start right now (read this first)
 
-> **State (2026-12-30).** **v1.1.0 is released.** The tag `v1.1.0` points at
-> `50796a6`; the GitHub Release carries ten archives and `SHA256SUMS`, GHCR serves
-> `:v1.1.0` and `:latest`, and crates.io has `molehill-rathole` 1.1.0 (release
-> run 52544577245, all jobs green; the tag was pushed 2026-12-29 after the
-> explicit human go-ahead). The previous tag `v1.0.0` points at `05d548c`; its
-> 2026-12-14 release restored the 2026-12-12 publication that was withdrawn the
-> same day ([`HANDOFF-archive.md`](HANDOFF-archive.md) §4.556). PR #9 reads
-> **merged**: the rebuilt tree was force-pushed to `main` (the §8 sanctioned
-> history exception).
+> **State (2026-12-31).** **v1.1.0 is released** (tag `v1.1.0` at `50796a6`,
+> release run 52544577245 green — ten archives + `SHA256SUMS`, GHCR `:v1.1.0` /
+> `:latest`, crates.io `molehill-rathole` 1.1.0; the previous tag `v1.0.0` at
+> `05d548c`, whose 2026-12-14 release restored the 2026-12-12 publication
+> withdrawn the same day, [`HANDOFF-archive.md`](HANDOFF-archive.md) §4.556; PR
+> #9 reads merged after the sanctioned history rebuild). **v1.2.0 is prepared,
+> not released:** `Cargo.toml` is at `1.2.0` (`b2ab8c7`), the work is on
+> `main` under `[Unreleased]`, and **the release sweep has not run yet** —
+> `benches/records/results-bench-v1.2.0.json`, the chart set and the README
+> benchmark numbers are still to be produced on a quiet host, then the dated
+> `[1.2.0]` section, `just bench gate`, `just tag-check`, and the human's tag
+> push (AGENTS.md §5; the tag is the human's act).
 >
-> **The 1.1.0 line that shipped**: the data-transport pool
-> key fix, the scheduler-stall removals (event-driven bulk checks, bounded mhd
-> drains), `--gen-token`, client profiles and named host identities with explicit
-> server profiles, per-client server authentication, secret sources, the ops
-> status view, `--check`/`--show-config`, the dependency/action refreshes, the
-> documentation cleanup, and the structural pass over the mhd stream path
-> (lock-free stream wakers, one-lock writes, a reused decrypt buffer, a sorted-slab
-> in-flight table and a local byte-prefix index). The v1.0 configuration schema
-> and `--migrate-config` are removed: v1.1.0 reads schema 2 only. **The
-> control-plane shared token is removed as well** — the Noise static key pair is
-> the whole client identity (`[client.servers.<name>].token`,
-> `[server.clients.<name>].token` / `previous_token`,
-> `[transparent].default_token` and a claim's `token` are gone; only the status
-> API keeps a bearer token), and the wire dialect is **6.1**: the handshake has
-> no `Auth` message, no `Ack::AuthFailed`, and a registration carries no `auth`
-> digest. The 1-N operational set follows: a client server profile accepts
-> `enabled = false` (its services stay declared while its sessions stop, and
-> changing only that switch applies through service events on hot reload);
-> server INFO logs carry the matched `[server.clients.<name>]` label; and the
-> configuration guide has a 1-N runbook with brief N-1 and N-N topologies. A
-> profile's `carrier` preference now also reaches its service registration, so
-> primary and secondary profiles choose mhd or TCP independently.
-> The docs alignment pass found and fixed two configuration bugs: a transparent
-> claim's `remote_addr` now routes its data plane too, and a profile pinned to
-> `carrier = "tcp"` keeps the class policy from dialing mhd spares.
-> The `/status` ops view now lists every configured profile, joins
-> profiles/sessions/services by `session_id`, and reports each session's
-> `state`/`last_error`/`failures`/`retry_in_ms`; it remains client-only and
-> pull-only.
-> **The release record**: the six-arm sweep ran on 2026-12-29 at `7bbc4cc` —
-> 171 measured triples, fingerprint `988260eca3999060`, revision
-> `v1.0.0-16-g7bbc4cc`, `just bench gate` **PASS** without a baseline — and its
-> record, chart set and the dual-language benchmarks/CHANGELOG updates are in
-> the tagged commit. The release is a **re-baseline** and makes no
-> performance-improvement claim (§3). A single-owner mhd actor was re-evaluated
-> and is not adopted (see §5). `main` carries one unreleased change for the
-> next version: `/status` reports each data endpoint's carrier decision
-> (`carriers[]`, additive to `schema_version` 1; `[Unreleased]`).
+> **The v1.2.0 line that landed** (three commits plus the version bump, `just
+> check` green, all eight new test binaries green): the plan's P0/P1/P2 items
+> (issue #14) — the mhd default path (IPv6 lane bind, the documented path-MTU
+> probe with a shrink-only per-session datagram, and loss-window recovery on
+> delivery/RTT/loss evidence); the carrier-mix damping (#13: a 2 s target dwell,
+> a 10 s reshape cooldown, no mid-conversion bounce) and the default-on delivery
+> guard; the client lifecycle (transient rejections retried with backoff, a
+> reconnect shuts the old pools down, closed pools hidden from status); the
+> server lifecycle (preflighted hot reload with rollback, SIGTERM/SIGINT
+> graceful shutdown); config/check (mode/address/duplicate-endpoint validation,
+> the status-token policy and permission warnings, zero services, TOML secret
+> redaction, the L3 capability hint and route/rule warnings, `--check` lanes,
+> `--version`); status (CORS preflight and HEAD, local-backend failure counters,
+> split non-active summary counts); the upstream rathole ports (bounded
+> unauthenticated ingress #508/#324, symlink-aware watcher #359, `publish-crate`
+> ordering #491); and the P2 docs/release-hygiene pass. No wire change: v1.2.0
+> keeps dialect 6.1, so v1.1.0 and v1.2.0 are wire-compatible and the interop
+> matrix gains a same-dialect mode (tests/interop_test.rs).
 >
-> **What remains open** is §4's list — the L3 field confirmation, a twelve-second
-> drain's latency, three bench leftovers, and the scheduler gaps behind §4 B/C/F
-> — plus the `/status` client-only/pull-only limit and the bench-only Pillow
-> alert recorded in Open threads. `just tag-check` now reports
-> `refs/tags/v1.1.0` as existing: that is the post-release state, not a failure.
+> **What remains open** is §4's list — the P0-1 loss cells are unit-tested but
+> **not re-measured**, the delivery guard is unmeasured, the scheduler gaps
+> (B/C/F), the L3 field confirmation, a twelve-second drain's latency, three
+> bench leftovers, the Pillow alert, the `/status` client-only/pull-only limit,
+> the preflight capacity warning and signing/attestation left out of v1.2.0, and
+> the `run_with_config` library entry (#514/#325) not ported.
 >
 > Acceptance and the carrier trade are §4 C's record and
 > [`docs/benchmarks.md`](docs/benchmarks.md)'s tables: the move against its own
-> kill switch, the same build pinned to the kernel carrier, and the acceptance run,
-> each with its measured floor beside it. `just bench report` prints every one of
-> them from the record.
+> kill switch, the same build pinned to the kernel carrier, and the acceptance
+> run, each with its measured floor beside it. `just bench report` prints every
+> one of them from the record.
 
 ## 1. Current state
 
 | fact | value |
 |---|---|
-| branch | `main` tracks post-1.1.0 work; **`v1.1.0` is tagged at `50796a6`**, with `v1.0.0` at `05d548c` before it |
+| branch | `main` tracks the v1.2.0 work; **`v1.1.0` is tagged at `50796a6`**, with `v1.0.0` at `05d548c` before it |
 | pull request | **#9 — merged.** The rebuilt tree was force-pushed to `main` (the §8 sanctioned history exception), so the PR view reads merged and ran no CI on this head |
-| version / dialect | `1.1.0` in `Cargo.toml`, **released 2026-12-29 at `50796a6`**; wire **6.1** — the control-plane token's removal moved it off the released v1.0.0's 6.0, so a v6.0 peer is refused in both directions; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone |
+| version / dialect | `1.2.0` in `Cargo.toml` (**prepared, not released**; `b2ab8c7`); wire **6.1** — v1.2.0 changes no wire, so v1.1.0 and v1.2.0 are compatible; `SUPPORTED_PROTO_VERSIONS` is 6.1 alone, and a v6.0 peer is refused in both directions |
 | carrier | `mhd` by default with a TCP fallback; `MOLEHILL_DATA_CARRIER` pins one for a measurement |
 | scheduling | per-service class into placement and the pool's mix; **a drain-point move is on by default**, `MOLEHILL_STREAM_MIGRATION=0` on both ends is the switch |
-| release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
-| release notes | **`## [1.1.0] - 2026-12-29` is the one dated section; `[Unreleased]` is empty.** It carries the v1.1.0 work — the config-schema break, the tokenless control plane, the mhd structural pass, the ops status view, bench-review corrections, and the measured release record. The date is the day the tag was cut (2026-12-29); `pre-tag` does not check the day, so it is a review item, not a gate |
-| release | **v1.1.0 published 2026-12-29** (release run 52544577245 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.1.0` and `:latest` at the same index digest, crates.io `molehill-rathole` 1.1.0). **v1.0.0 published 2026-12-14** (run 49337798462, same three channels) |
+| release record | `benches/records/results-bench-v1.1.0.json`, measured **2026-12-29 at `7bbc4cc`**: fingerprint `988260eca3999060`, 171 triples, 4 h 42 m, `just bench gate` **PASS** without a baseline. It is a re-baseline: the config-schema/tokenless revisions moved `engine_hash` to `5a35d5f5cf8605fb` (v1.0.0's was `069a1e63aa592b03`), so the gate refuses the v1.0.0 record as a baseline pair and this record becomes the next baseline. **v1.2.0's sweep is pending** (not yet measured); peers fetched 2026-12-31 resolved frp 0.73.0 where v1.1.0's record used 0.72.1, so the gate's comparability rule decides whether v1.1.0 can serve as a baseline pair. The previous record is `results-bench-v1.0.0.json` (2026-12-14 at `93bb859`, 172 triples, fingerprint `9e0c642f6b29cf1e`) |
+| release notes | **`[Unreleased]` carries the v1.2.0 work; no dated `[1.2.0]` section exists yet.** The release commit moves it to `## [1.2.0] - <tag day>` and leaves `[Unreleased]` empty; `[1.1.0] - 2026-12-29` remains the latest dated section, and `githooks/changelog-notes 1.1.0` still extracts its notes |
+| release | **v1.1.0 published 2026-12-29** (release run 52544577245 green — ten archives + `SHA256SUMS` on the GitHub Release, GHCR `:v1.1.0` and `:latest` at the same index digest, crates.io `molehill-rathole` 1.1.0). **v1.0.0 published 2026-12-14** (run 49337798462, same three channels). **v1.2.0 not released** — prepared; the sweep and the human's tag push are pending |
 | acceptance | the paired run in §4 C: 12.210 against 8.470 Gbit/s, 0.535 against 0.885 s/Gbit, capacity 8 of 8; the tail unresolved at the run's own resolution |
 | dependencies | **every direct dependency is at its latest stable release** — re-audited 2026-12-28: `cargo update` moved 27 packages to their newest compatible stable versions (including tracing 0.1.45, tracing-subscriber 0.3.24 and vergen 10.2), a later patch moved tokio to 1.55.1, and the structural pass adds `atomic-waker` 1.1.2, which has no transitive dependencies; `cargo outdated --root-deps-only` reports none, and the CI action pins are at their latest releases (only `taiki-e/install-action` needed a bump, v2.91.1 -> v2.91.10). `postcard` **2.0.0-rc** remains the control channel's codec, so crossing 1 -> 2 is still a new dialect (AGENTS.md §5), not a dependency update. |
 | bench tree | **the package is layered, and its fingerprint is a closed set**: the method modules, `targets/`, `probes/` and `pressure.py` are hashed; `cli.py`, `plot.py`, `paths.py`, `selfcheck.py` and `harnesses/` are declared outside it in `runner.py`, and `just bench-selfcheck` now fails a module in neither set, a stale declaration, and a hashed module that imports a harness. The self-check suite is 1 240 checks. The v1.1 config-schema and tokenless-control revisions changed `model.py`, `topology.py` and `targets/peers/base.py`, so the engine hash is now `5a35d5f5cf8605fb` over 23 files (v1.0.0's `069a1e63aa592b03` is older), and under the current peers and iperf3 the sweep fingerprint is `988260eca3999060`. The v1.1.0 sweep ran on 2026-12-29 as a re-baseline; the two 2026-12-28 attempts aborted on host contention (§7). `just` is the one entry point, in eight layers, and `just doc <words>` finds the page that owns a topic |
-| gates | `just check`, `just bench gate`, `just tag-check` (now reports the tag as existing); §7 has the v1.1 evidence and release run, §4.565 the v1.0.0 release's |
-| open | **nothing blocking the v1.1.0 line; it shipped 2026-12-29.** §4's Open threads list the remaining experiments, the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28). The docs alignment pass fixed two configuration bugs and extended `/status` with profile/session mapping and session failure state |
+| gates | `just check` **green on the v1.2.0 tree** (2026-12-31: fmt, machete, ruff, pyright, bench selfcheck 1 240 checks, clippy ×3, the full serial suite — 543 lib tests and every integration binary — audit, deny, outdated, docs alignment, secret scan); the two feature-leg test builds compile; `just bench gate` / `just tag-check` await the sweep. §7 has the evidence, §4.565 the v1.0.0 release's |
+| open | **the v1.2.0 release sweep, then the tag (the human's act).** §4's Open threads list the remaining experiments and the v1.2.0 deferrals (P0-1 unmeasured, delivery guard unmeasured, preflight capacity warning, signing/attestation, `run_with_config`), the `/status` client-only/pull-only limit and the bench-only Pillow alert (upstream fix merged, 13.1.0 due 2027-01-02; no patched release as of 2026-12-28) |
 
 The plan this release was built on is `MHD-FINALIZATION-PLAN.md` in the checkout
 root — untracked on purpose (`.gitignore` names it), never `git add`-ed, never
@@ -158,7 +142,12 @@ Binding constraints, all still in force:
 
 ## 3. Measured baseline
 
-The current release baseline is `benches/records/results-bench-v1.1.0.json`,
+**v1.2.0's record is pending.** The sweep has not run yet (2026-12-31); until it
+does, the latest committed record is the v1.1.0 one below, which describes the
+v1.1.0 tree and is not a v1.2.0 measurement. When the v1.2.0 sweep runs,
+`benches/records/results-bench-v1.2.0.json` becomes the next baseline.
+
+The latest committed release baseline is `benches/records/results-bench-v1.1.0.json`,
 measured on **2026-12-29 at `7bbc4cc`** (`v1.0.0-16-g7bbc4cc`): six arms, one
 round, **171 measured arm/scenario/cell triples**, clean tree, fingerprint
 `988260eca3999060`, 4 h 42 m (16 923 s against an 18 500 s budget). `just bench
@@ -277,8 +266,9 @@ samples. What would reopen it: a stage long enough, or a probe concurrent enough
 model change and belongs in the plan, not in a release.
 ### Open threads (what the closed records left)
 
-Seven experiments are open, plus a `/status` scope limit and one external
-dependency alert. Each experiment is the next step for whoever takes it on.
+The experiments below are open, plus a `/status` scope limit, one external
+dependency alert and the items v1.2.0 deliberately deferred. Each experiment is
+the next step for whoever takes it on.
 
 - **The L3 claim that goes silent: fix in, field confirmation pending.** Two
   mechanisms are closed with tests that fail on the code before them (a retire
@@ -310,23 +300,43 @@ dependency alert. Each experiment is the next step for whoever takes it on.
   optional plotting extra. The upstream fix is merged for the 13.1.0 milestone
   (release issue due 2027-01-02), but as of 2026-12-28 PyPI's latest is 13.0.0,
   so there is no update to take. Product binaries do not ship Pillow.
-- **`/status` now maps profiles, sessions and services and explains failing
-  sessions, but remains client-only and pull-only.** `profiles[]` lists every
-  configured profile with its enabled/identity/endpoints/carrier/tunnels and
-  live `session_id`; `sessions[]` names its profiles and reports `state`
-  (`connecting`/`connected`/`backoff`/`failed`), `failures`, `last_error` and
-  `retry_in_ms`; configured services add `profile_enabled` and `session_id`.
-  `carriers[]` (unreleased, on `main` for the next version) reports each data
-  endpoint's carrier decision: the chosen carrier, the preference behind it,
-  the last decision's reason and age, and the time to a re-decision.
+- **`/status` now maps profiles, sessions and services, explains failing
+  sessions and answers browser preflights, but remains client-only and
+  pull-only.** `profiles[]` lists every configured profile with its
+  enabled/identity/endpoints/carrier/tunnels and live `session_id`; `sessions[]`
+  names its profiles and reports `state` (`connecting`/`connected`/`backoff`/
+  `failed`), `failures`, `last_error` and `retry_in_ms`; configured services add
+  `profile_enabled` and `session_id`. `carriers[]` reports each data endpoint's
+  carrier decision: the chosen carrier, the preference behind it, the last
+  decision's reason and age, and the time to a re-decision.
+  `services[].actual.local_failures` and `last_local_error` count failed local
+  backend connections; `summary.services` and `summary.claims` split the
+  non-active counts into `disabled`, `registering`, `rejected` and
+  `disconnected` (`down` keeps `configured - active`); `OPTIONS` preflights and
+  `HEAD` are answered and every response carries `Access-Control-Allow-Origin`.
   There is still no server-side status endpoint and no history or Prometheus
   surface: a panel polls this client, and an N-server deployment still needs
   each server's logs for its half of the state.
 - **The scheduler gaps** are §4 B, C and F: a move needs volume and duration, so
   a slow-and-small cell never triggers one; there is no continuous path-quality
-  estimate (two rules ship off, each refuted by its own A/B); and the pool's width
-  cycles `4 → 5 → 6 → 5 → 6 → 5` inside one 63-second window. Each has a measured
-  price and a pre-registered next experiment.
+  estimate (the carrier rule still ships off, refuted by its own A/B; the
+  delivery guard added in v1.2.0 acts on the measured delivery verdicts only
+  and is unmeasured as a cell); and the pool's width policy — the
+  `4 → 5 → 6 → 5 → 6 → 5` cycle inside one 63-second window — is damped by the
+  v1.2.0 mix gate (2 s dwell, 10 s reshape cooldown) while the width policy
+  itself is still open. Each has a measured price and a pre-registered next
+  experiment.
+- **The v1.2.0 changes that need a measurement before they are claimed.** The
+  P0-1 window recovery is unit-tested (a single loss recovers in bounded round
+  trips; heavy loss stays additive) but the `loss1@tunnel` and `loss5@tunnel`
+  cells have **not been re-measured**; the published loss readings predate the
+  rule and are marked so on the benchmark page. The delivery guard is unmeasured
+  as a cell. The v1.2.0 release sweep is the first record that will carry them.
+- **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
+  warning (the `tunnels x 56` formula is documented and `/status` shows pool
+  utilization); release signing/attestation (the `SHA256SUMS` verification is
+  documented, and the rationale is in `docs/release.md`); the additive
+  `run_with_config` library entry (upstream #514/#325); and a per-service quota.
 - **The threading posture is the human's decision, and this round changed
   nothing for it.** The binary already runs a `multi_thread` runtime
   (`src/main.rs`, `min(cores, 8)` workers, `TOKIO_WORKER_THREADS` to override),
@@ -470,11 +480,12 @@ that moved a number, and it moved the *bulk* stall, not the clean tail.
   than configuration. On 2026-12-29 that is frp 0.72.1, rathole 0.5.0 and nps
   0.26.10; rathole's releases follow the project's move to `rathole-org/rathole`.
 
-**Current gate evidence (v1.1 tree)**
+**Current gate evidence (v1.2.0 tree, then the v1.1 tree's release evidence)**
 
 | gate | result |
 |---|---|
-| `just check` | **green** on this tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
+| v1.2.0 tree | `just check` **green** on 2026-12-31 at `b2ab8c7` (the version bump; the work is `217e36a`, `7435587`, `aa14d25`): 543 lib tests (2 ignored) and every integration test binary, including the eight new ones, clippy three times, ruff/pyright, docs alignment, bench selfcheck 1 240 checks, secret scan, audit/deny/outdated; the two feature-leg test builds compile. `just bench gate` and `just tag-check` await the sweep; `just interop` is being extended for the same-dialect previous release (v1.1.0 speaks 6.1 and schema 2) |
+| `just check` (v1.1) | **green** on the v1.1 tree, 2026-12-29 — the whole chain: 504 lib tests (1 ignored), all integration test binaries, clippy three times, ruff 0.17.7 and pyright, docs alignment, bench selfcheck 1 240 checks, pre-commit and pre-push layers |
 | `just powerset` | **green** on this tree, 2026-12-29 — library feature combinations, plus `cargo check --tests --no-default-features --features server,client,transparent` |
 | `just interop` | **green** on `81889c0`, 2026-12-29 — 3 passed, 0 failed. The first run failed 3/3 on the test's own bugs: three separate `ports::free()` calls reused the same stable port, and the raw hello still had the one-byte v3 layout; both are fixed in `9b6c6be` |
 | CI | **green on `50796a6`**, 2026-12-29, run 52530801801 — the release commit's full chain: every job passed, including `full check chain`, the feature powerset, `test noise`, `test noise + multiplex`, `test server lib`, `test client lib`, `test transparent lib`, both macOS builds and the Windows build/tests; the Docs run 52530801825 is also green. It was green on `81889c0` before it (run 52428757176); the red runs before that (622ce00, d0d84a1, 9b6c6be) carried the same two failures, fixed in `81889c0`: shared fixtures and the hot-reload writer put the multiplex-only `tunnels` key in a no-multiplex build's config, the status tests asserted a pool width a no-multiplex build does not have, and two Windows config tests predated schema 2 (one missed `config_version = 2`, one embedded a Windows path unescaped in a TOML basic string) |
