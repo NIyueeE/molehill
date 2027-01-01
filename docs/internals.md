@@ -272,8 +272,13 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   change; there is no delayed-ack timer, so the block rides whatever packet the
   end builds next and a packet carrying only an acknowledgement takes no packet
   number (it can never leave a hole in the peer's number frontier). Loss is
-  declared by a three-packet threshold or by a reorder window measured from the
-  peer's frontier, whichever names it first. The timer is armed at that window's
+  declared by a three-packet threshold, by a **later delivery** — a small record
+  sent before one the peer has just acknowledged has had that whole round trip
+  to arrive, so the acknowledgement declares it lost with no reorder allowance
+  (RACK's delivery-time rule; a record merely reordered behind the later one is
+  re-sent once, in place, and the receiver drops the duplicate by offset) — or
+  by a reorder window measured from the peer's frontier, whichever names it
+  first. The timer is armed at that window's
   deadline — 9/8 of the round trip after the oldest unacknowledged record, the
   path's own round trip for a small flight — so the age rule runs when its
   evidence does, instead of first running at the retransmission timeout and

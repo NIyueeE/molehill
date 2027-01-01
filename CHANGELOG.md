@@ -122,6 +122,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A missing range behind a later delivery is declared lost at the
+  acknowledgement, not at the age deadline.** The delivery-time (RACK-style)
+  rule: a small record sent before one the peer has just acknowledged has had
+  that whole round trip to arrive, so the acknowledgement itself declares it
+  lost. The packet threshold needs three later numbers and the age rule waits
+  for its timer, so neither fired on a short flight: `transport-loss` (three
+  packets in flight, the middle one dropped, a clean loopback leg) re-sent the
+  hole 2.22-2.26 ms after the later packet went through, and now does so in
+  0.11-0.13 ms. Bulk flights keep the packet threshold and the 9/8-round-trip
+  age rule unchanged.
+
 - **A small-packet `mhd` flow is no longer paced as a flood.** The pacer's
   flood gate compared datagram bytes — headers included — with acknowledged
   payload bytes; on a 64-byte request/response flow the framing is about as

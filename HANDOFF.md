@@ -443,6 +443,25 @@ the next step for whoever takes it on.
   unchanged by the gate fix and the cell a delivery-time detector would have to
   beat. New test `a_small_packet_flow_is_not_a_flood` pins both sides (a clean
   small-packet sample does not pace; a payload flood still does).
+  **The delivery-time (RACK) rule then took that cell to 0.11-0.13 ms.** A
+  small record sent before one the peer has just acknowledged is declared lost
+  at the acknowledgement (`Recovery::declare_delivery_lost`): the acked packet
+  has been on the path for the round trip the acknowledgement measured, so the
+  hole has had that long to arrive. The packet threshold needs three later
+  numbers and the age rule waits for its timer; on a three-packet flight
+  neither could fire, and the acknowledgement's own round trip is enough. What
+  it costs is reordering tolerance for small records: one reordered behind the
+  later one is re-sent once, in place under its own number, and the receiver
+  drops the duplicate by offset. The bulk rules did not move — the packet
+  threshold and the 9/8-round-trip age rule are untouched — and the two
+  reordering tests (`a_reordering_path_carries_the_stream_without_repairing`,
+  `a_path_that_reorders_and_loses_still_carries_the_stream`) still pass with
+  no repair budget spent. Measured after: `transport-loss` 3 rounds **108 /
+  126 / 134 µs**; `transport` clean first-byte p99 73-98 µs and `loss1`
+  42.05-42.07 ms (unchanged — a lone lost packet has no later delivery to cite,
+  so the age rule still owns it); 3 new unit tests pin the rule, its narrow
+  scope (a wide record is left to the other rules) and that a record sent in
+  the same instant is not "before" one.
   **Under loss the carrier's own tail beats the kernel's**: `transport` on
   `loss1` (10 ms delay, 1 % loss, 64-byte request/response) reads first-byte
   p99 **42.10-42.37 ms** (reuse and fresh; p50 20.13 ms; stream errors 0;

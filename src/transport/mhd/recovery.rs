@@ -4,8 +4,11 @@
 //! later packets have been acknowledged (reordering tolerance), or when it has
 //! been outstanding for longer than the path's reordering window (nine eighths
 //! of the round trip), and a retransmission timer backs off exponentially until
-//! something is acknowledged. Everything here is driven by a clock the caller
-//! passes in, so the whole state machine is unit-testable without a socket.
+//! something is acknowledged. A **small** record is also declared lost when the
+//! peer acknowledges one sent after it: the delivery-time rule, which needs no
+//! timer and no third packet (`RFC 8985` §6 step 5; see
+//! `Recovery::declare_delivery_lost`). Everything here is driven by a clock the
+//! caller passes in, so the whole state machine is unit-testable without a socket.
 //!
 //! What it deliberately does not do is decide how much to send (that is the
 //! congestion controller's job) or remember the bytes themselves: a lost packet
@@ -1097,7 +1100,14 @@ impl Recovery {
         // from the bitmap window would never fire and the congestion window
         // would never grow.
         let mut newest: Option<(u32, Instant)> = None;
+        // The most recently **sent** record this acknowledgement covers. Send
+        // time and not number: the number names the data and a repair re-uses
+        // it, while the send time names the transmission that just arrived.
+        let mut latest: Option<Instant> = None;
         let mut note = |sent: &Sent| {
+            if latest.is_none_or(|time| sent.time > time) {
+                latest = Some(sent.time);
+            }
             // Karn's rule: a re-sent record's acknowledgement may be answering
             // the original copy, which was sent a whole path ago; its "sample"
             // would be the time since the re-send and would drag the minimum
@@ -1140,6 +1150,7 @@ impl Recovery {
                 self.rtt.sample(sample);
                 self.heard();
             }
+            self.declare_delivery_lost(now, latest, &mut result);
             self.arm(now, false);
             return result;
         }
@@ -1208,8 +1219,51 @@ impl Recovery {
         // bitmap names arrived out of order; what is left in the window with
         // three later packets already seen is a hole the peer is waiting on.
         self.declare_window_lost(now, ack, oldest, &mut result);
+        self.declare_delivery_lost(now, latest, &mut result);
         self.arm(now, result.opening_lost);
         result
+    }
+
+    /// Declare what a **later delivery** proves missing: the delivery-time
+    /// (RACK) rule.
+    ///
+    /// The two rules beside this one need either three later numbers
+    /// acknowledged (the packet threshold) or the timer (the age rule). An
+    /// acknowledgement carries a third kind of evidence: the peer has just
+    /// received a record sent **after** a live one. That record has then been
+    /// on the path for the round trip the acknowledgement itself measured, so
+    /// the one sent before it has had a whole round trip to arrive and did not
+    /// — it is lost where the packet threshold is not yet satisfied and the
+    /// timer has not fired (`RFC 8985` §6, step 5).
+    ///
+    /// **Only for a small record.** A false alarm re-sends one datagram, which
+    /// is what makes the zero reordering window affordable on a small flight; a
+    /// bulk flight's tolerance is the packet threshold and the nine-eighths
+    /// round-trip age rule, both measured, and neither moves. What the rule
+    /// costs is a record reordered behind a later one: it is re-sent once, in
+    /// place, under its own number, and a receiver drops the duplicate by
+    /// offset.
+    ///
+    /// Measured on `transport-loss` (three packets in flight, the middle one
+    /// dropped, a clean loopback leg): the repair left **2.25 ms** after the
+    /// later packet went through — the age deadline plus the timer's
+    /// millisecond — and leaves inside the round trip the acknowledgement took.
+    fn declare_delivery_lost(&mut self, now: Instant, latest: Option<Instant>, result: &mut Acked) {
+        let Some(latest) = latest else { return };
+        let lost: Vec<u32> = self
+            .in_flight
+            .iter()
+            .filter(|(_, sent)| sent.lost_at.is_none() && sent.small && sent.time < latest)
+            .map(|(number, _)| *number)
+            .collect();
+        for number in lost {
+            if let Some(sent) = self.declare_lost(now, number) {
+                if sent.opening {
+                    result.opening_lost = true;
+                }
+                result.lost.push(sent);
+            }
+        }
     }
 
     /// Declare what the scan window shows is lost, and record it in `result`.
@@ -1641,6 +1695,119 @@ mod tests {
         let rtt = recovery.rtt();
         assert!(rtt.smoothed.unwrap() >= Duration::from_millis(30));
         assert!(first < second);
+    }
+
+    /// The delivery-time (RACK) rule in the `transport-loss` shape: three small
+    /// records in flight, the middle one dropped, the last one acknowledged.
+    ///
+    /// Neither other rule can fire — one later number is below the packet
+    /// threshold of three, and the age deadline is a millisecond away — so the
+    /// record is declared lost on the acknowledgement itself (RFC 8985 §6, step
+    /// 5): the peer has just received a record sent *after* the hole, and the
+    /// hole has had that whole round trip to arrive.
+    #[test]
+    fn a_later_delivery_declares_an_earlier_small_record_lost() {
+        fn send_small(recovery: &mut Recovery, at: Instant, offset: u64) -> u32 {
+            let number = recovery.next_number();
+            recovery.on_sent(at, number, Some(range(offset)), true, false, true);
+            number
+        }
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        let first = send_small(&mut recovery, start, 0);
+        let hole = send_small(&mut recovery, start + Duration::from_micros(1), 100);
+        let last = send_small(&mut recovery, start + Duration::from_micros(2), 200);
+
+        let acked = recovery.on_ack(
+            start + Duration::from_micros(60),
+            Ack {
+                largest: last,
+                below: first + 1,
+                bits: 0,
+                ..Ack::default()
+            },
+        );
+        assert_eq!(
+            acked
+                .lost
+                .iter()
+                .map(|sent| sent.number)
+                .collect::<Vec<_>>(),
+            vec![hole],
+            "the delivery after the hole declares the hole lost"
+        );
+        assert_eq!(
+            recovery.in_flight(),
+            0,
+            "and the acknowledged records are retired"
+        );
+    }
+
+    /// The delivery-time rule is for a small record only: what it costs a false
+    /// alarm is one datagram, which a wide flight's tolerance is not priced in.
+    /// A wide hole that one later packet proves missing is left to the packet
+    /// threshold and the nine-eighths round-trip age rule.
+    #[test]
+    fn a_later_delivery_leaves_a_wide_record_to_the_other_rules() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        let first = send_one(&mut recovery, start, 0);
+        let hole = send_one(&mut recovery, start + Duration::from_micros(1), 100);
+        let last = send_one(&mut recovery, start + Duration::from_micros(2), 200);
+
+        let acked = recovery.on_ack(
+            start + Duration::from_micros(60),
+            Ack {
+                largest: last,
+                below: first + 1,
+                bits: 0,
+                ..Ack::default()
+            },
+        );
+        assert!(
+            acked.lost.is_empty(),
+            "one later number is below the packet threshold, and the age rule is a timer"
+        );
+        assert_eq!(
+            recovery.in_flight(),
+            1,
+            "the wide hole stays in the flight, which is what keeps its repair path unchanged"
+        );
+        assert_eq!(
+            acked.newly.len(),
+            2,
+            "the acknowledged records are still retired"
+        );
+        let _ = hole;
+    }
+
+    /// Two records sent in the same instant are not "one after the other": an
+    /// acknowledgement of the later-numbered one is no evidence against the
+    /// other, so the delivery-time rule does not read it as a loss.
+    #[test]
+    fn a_simultaneous_delivery_is_not_evidence_of_loss() {
+        let start = Instant::now();
+        let mut recovery = Recovery::new();
+        let first = recovery.next_number();
+        recovery.on_sent(start, first, Some(range(0)), true, false, true);
+        let second = recovery.next_number();
+        recovery.on_sent(start, second, Some(range(100)), true, false, true);
+
+        let acked = recovery.on_ack(
+            start + Duration::from_micros(40),
+            Ack {
+                largest: second,
+                below: 0,
+                bits: 0,
+                ..Ack::default()
+            },
+        );
+        assert!(
+            acked.lost.is_empty(),
+            "a record sent at the same instant is not necessarily sent before"
+        );
+        assert_eq!(recovery.in_flight(), 1);
+        let _ = first;
     }
 
     /// A packet declared lost keeps its record, so an acknowledgement that
