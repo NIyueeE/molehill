@@ -602,7 +602,10 @@ the next step for whoever takes it on.
   `transport` clean first-byte p99 69–83 µs (control 26–31) and
   `transport-loss` detect 143/159/362 µs (a one-shot cell whose baseline read
   99–153). Cost: one thread per bulk lane — the model read `threads_peak` 22 →
-  26 and flagged it exploratory.
+  26 and flagged it exploratory. A second interleaved A/B on the committed
+  binary (`7ee5646`) read **`bulk-n` 10.707 → 11.542 Gbit/s (+7.8 %), 1.02 →
+  0.98 CPU-s/Gbit**, and the two loss cells on it: `transport-loss` detect 156
+  [143..231] µs, `transport` under `loss1` 42 166 / 42 327 µs first-byte p99.
 - **Why `bulk-1` did not move: neither the pump nor the window is its limit
   (2027-01-01, goal round 3).** With the pipeline the sender's pass is 54 µs p50
   (build 30 + post 21, seal off it) at 11.8k passes/s against the baseline's
