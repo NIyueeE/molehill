@@ -69,9 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statistics when the stats switch is off.** The pass's own clock, gap and
   yield fed only the `mhd window` line, yet three `shared.with` calls a pass
   ran in production too — three of a lane's lock acquisitions a pass out of
-  about six. They are behind `MOLEHILL_MHD_STATS` now. (A/B still owed: the
-  host was at load 8-12 from another session, where the comparison is inside
-  the noise.)
+  about six. They are behind `MOLEHILL_MHD_STATS` now; an interleaved A/B on
+  `bulk-1` read 4.29 against 4.29 Gbit/s (neutral) on a host that was still
+  loaded.
 
 - **Two per-packet costs left the `mhd` pump's hot path.** The stream pick
   takes the pass's own `now` instead of reading the clock twice a packet (1.3 %

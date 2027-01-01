@@ -564,9 +564,13 @@ the next step for whoever takes it on.
   classification now includes the buffer's time budget (`in_time`), so a
   buffer refusal stops being logged and counted as a window one and stops
   feeding `window_bound()`; the pump's three stats-only `shared.with` calls a
-  pass are behind `MOLEHILL_MHD_STATS`. (A/B of the latter owed: host load 8-12
-  from another session.) **Still open from the round before:** the quiet-host
-  `cost` A/B for the per-run lock batch and the yield.
+  pass are behind `MOLEHILL_MHD_STATS`. Interleaved A/B (bulk-1, 3 rounds,
+  load ~7): **4.29 against 4.29 Gbit/s, 0.62 against 0.63 CPU-s/Gbit** — the
+  round is neutral, as three uncontended lock acquisitions a pass should be;
+  the `cost` A/B of the same pair is unreadable at load 6-10 (the old arm
+  happened to take two load spikes: p99 9.02 and 6.56 ms against the new arm's
+  2.00-3.97) and is not a result. **Still open from the round before:** the
+  quiet-host `cost` A/B for the per-run lock batch and the yield.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
