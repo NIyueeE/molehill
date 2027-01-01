@@ -471,6 +471,41 @@ the next step for whoever takes it on.
   of the 4 000 requests, none failed; mhd completed all 4 000). `transport` is not part
   of the sweep, so the release record will not carry these numbers; the
   benchmarks page's carrier-cost section is where they belong if published.
+- **Throughput at HEAD, and where the two carriers sit (2027-01-01).** The
+  product's policy is that mhd owns latency (the default) and the kernel
+  carrier owns throughput (the drain-point move and the class policy), so the
+  two are priced separately. Measured clean on loopback, pinned, 2 rounds, dev
+  profile (host load ~2: diagnostics, not release evidence):
+  **`bulk-1`** one stream — mhd **3.69-3.70 Gbit/s** (0.74 s/Gbit), the kernel
+  carrier **5.58-5.59** (0.43), the raw TCP control **39.1-40.1**;
+  **`bulk-n`** eight streams — mhd **7.79-9.70** (1.12-1.19), the kernel
+  carrier **13.66-14.24** (0.65-0.66), control **40.2**. So the product's
+  throughput region is its TCP path (the auto `clean` timeline cell read
+  12.38 Gbit/s in the v1.1.0 record against 14.17 pinned to the kernel
+  carrier), and mhd carries about two thirds of that — one single stream
+  about 66 % of the kernel carrier's and a tenth of a raw TCP socket's.
+  **Not the congestion window**: raising `WINDOW_FLOOR` 4× (256 KiB → 1 MiB)
+  read 3.91-3.99 Gbit/s and 9.64-9.78 — the flight grows the queue and the
+  rate does not move (the 1 MiB run left the loopback ceiling self-consistent
+  at ~4 Gbit/s, which is the receiver's processing). **`gprofng` on an
+  unstripped build** (wrapper binary, `bulk-1` pinned mhd, 3.4 Gbit/s under
+  the profiler) puts the per-byte cost at: **libc `memcpy`/copy routines
+  32 % of the server's CPU and 42 % of the client's**, ring AES-GCM
+  (`_aesni_ctr32_ghash_6x` and the seal/open wrappers) **20-24 %**, the
+  connection's `parking_lot` mutex `lock_slow` **17 % inclusive** on the
+  server (13 % of it `sched_yield` inside the spin), and the mhd pump's own
+  bookkeeping (`apply_stream_payload` 35 % inclusive on the client, with
+  `Recovery::arm` / `note_index_added` / `hash_one` under 1-2 % each). One
+  change came straight out of that: **the pump now takes the connection lock
+  once per run instead of once per packet** (44 fewer blocking acquisitions a
+  pass), reading **4.00-4.04 Gbit/s** and **0.64 s/Gbit** for `bulk-1`
+  (+9 %, −13 % CPU) and **9.38-9.99** for `bulk-n`. The rest of the gap is
+  copies and AES, not a window or a lock: the next lever is removing a copy
+  per direction (the receive path copies batch → plaintext scratch → piece →
+  reader buffer, the send path TCP read → send buffer → run), which is a
+  pipeline change and has not been attempted. `transport-loss`, `transport`
+  and the loss cells are unaffected by the lock change (same code path, fewer
+  acquisitions).
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

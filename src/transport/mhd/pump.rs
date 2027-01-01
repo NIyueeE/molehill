@@ -945,20 +945,28 @@ async fn flush(
     let Staging { run, spans } = staging;
     let pass = std::time::Instant::now();
     let build = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
-    while spans.len() < limit {
-        let now = Instant::now();
-        let off = run.len();
-        let sampled =
-            crate::transport::stats::enabled() && crate::transport::stats::PHASES.timing();
-        let call = crate::transport::stats::Timing::start(sampled);
-        let filled = shared.with(|conn| conn.poll_transmit(now, run));
-        call.stop(&crate::transport::stats::PHASES.tx_call);
-        let Some(len) = filled else {
-            break;
-        };
-        spans.push((off, len));
-        crate::transport::stats::note_built(1);
-    }
+    // **One lock per run, not one per packet.** The connection is shared with
+    // the stream writers and readers, and a bulk lane built 44 packets a pass
+    // with a blocking mutex acquisition before each: gprofng priced the
+    // contention at 17 % of the server's CPU inclusive in `lock_slow` (13 % of
+    // that in `sched_yield` inside it) at 3.4 Gbit/s on `bulk-1`. The run is
+    // the unit the socket takes anyway, so it is the natural critical section.
+    shared.with(|conn| {
+        while spans.len() < limit {
+            let now = Instant::now();
+            let off = run.len();
+            let sampled =
+                crate::transport::stats::enabled() && crate::transport::stats::PHASES.timing();
+            let call = crate::transport::stats::Timing::start(sampled);
+            let filled = conn.poll_transmit(now, run);
+            call.stop(&crate::transport::stats::PHASES.tx_call);
+            let Some(len) = filled else {
+                break;
+            };
+            spans.push((off, len));
+            crate::transport::stats::note_built(1);
+        }
+    });
     build.stop(&crate::transport::stats::PHASES.tx_build);
     // How many packets this pass built before the connection answered `None`: the
     // companion to `note_none_reason`, and together they say whether a pass ends on

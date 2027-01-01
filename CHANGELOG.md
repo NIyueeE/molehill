@@ -65,6 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **An `mhd` pump takes the connection lock once per run, not once per
+  packet.** A bulk lane built 44 packets a pass and acquired the connection's
+  blocking mutex before each; `gprofng` priced that contention at 17 % of the
+  server's CPU inclusive in `lock_slow` (13 % of it in `sched_yield` inside
+  the spin) at 3.4 Gbit/s on `bulk-1`. One acquisition for the whole run —
+  the unit the socket takes anyway — read **3.69-3.70 to 4.00-4.04 Gbit/s**
+  for one stream and **0.74 to 0.64 CPU-seconds per Gbit**, 2 rounds, clean
+  loopback, pinned mhd.
+
 - **The wire dialect is 6.2: a packet number is no longer the AEAD nonce.**
   `mhd` retransmissions re-send under the record's own packet number so the
   receiver's cumulative frontier can pass a lost packet and retire everything
