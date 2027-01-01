@@ -1647,7 +1647,12 @@ fn spawn_sender(
             if sent == limit {
                 // More is queued; the listener's dispatcher keeps the
                 // acknowledgements flowing while this pass sends, but give the
-                // runtime a chance to run it.
+                // runtime a chance to run it. **Kept, against a measured temptation**:
+                // replacing it with the runtime's cooperative budget (`consume_budget`)
+                // read +6 % on `bulk-1` alone but an interleaved A/B on the mixed
+                // `cost` cell put the interactive p99 at 8.0 ms against this build's
+                // 4.8 ms (52 % worse) — the pump that never yields holds the worker
+                // and the lock through a pass, and the small stream pays for it.
                 posted_full = Some(std::time::Instant::now());
                 let yielding = std::time::Instant::now();
                 tokio::task::yield_now().await;

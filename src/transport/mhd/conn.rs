@@ -2874,7 +2874,7 @@ impl Conn {
             number: repair_number,
         }) = ({
             let picking = stats::enabled().then(std::time::Instant::now);
-            let picked = self.next_stream_range();
+            let picked = self.next_stream_range(now);
             if let Some(at) = picking {
                 self.pick_us = self
                     .pick_us
@@ -3508,7 +3508,7 @@ impl Conn {
     /// vector of ids: a packet is built for every pass, and allocating a list of
     /// every live stream per packet is a cost that grows with the connection's
     /// width.
-    fn next_stream_range(&mut self) -> Option<Pick> {
+    fn next_stream_range(&mut self, now: Instant) -> Option<Pick> {
         if self.streams.is_empty() {
             self.unsent_at = None;
             return None;
@@ -3516,6 +3516,9 @@ impl Conn {
         // Cheap enough to keep off the hot path: a lane whose bytes are moving
         // clears `unsent_at` on every pass, so the scan only runs on a lane that
         // has had something unsendable for seconds.
+        // The wall clock, not the pass's: `unsent_at` is stamped by `Conn::write`
+        // with `Instant::now()`, so the two are only comparable against the same
+        // source.
         if self
             .unsent_at
             .is_some_and(|at| at.elapsed() >= STUCK_STREAM_AGE)
@@ -3528,9 +3531,12 @@ impl Conn {
         let max_payload = self.max_stream_payload();
         // One read, before the closure: whether the peer has acknowledged inside
         // its budget, which is what outranks a spent repair budget below.
+        // Both comparisons take the pass's own clock: this runs once per packet,
+        // and two `Instant::now()` reads here were 1.3 % of the server's CPU on a
+        // bulk lane (the pick path, `gprofng`).
         let peer_alive = self
             .last_ack_at
-            .is_some_and(|at| at.elapsed() <= PEER_ACK_BUDGET);
+            .is_some_and(|at| now.saturating_duration_since(at) <= PEER_ACK_BUDGET);
         let eligible = |(id, state): (&u32, &StreamState)| {
             // `Finished` ends the peer's *write* direction, not the stream: the
             // other direction is still ours to use (that is what half-close
@@ -8077,7 +8083,7 @@ mod tests {
         // The cursor is advanced the way a served packet does it, landing past
         // every live id — the state the bench logged.
         conn.cursor = younger.id + 2;
-        let Some(pick) = conn.next_stream_range() else {
+        let Some(pick) = conn.next_stream_range(Instant::now()) else {
             unreachable!("a stream owing bytes must be found")
         };
         assert_eq!(pick.id, younger.id, "the walk wrapped to the only stream");
@@ -8087,7 +8093,7 @@ mod tests {
         // And the same after the cursor has been moved by a real serve.
         conn.advance_cursor();
         assert!(
-            conn.next_stream_range().is_some(),
+            conn.next_stream_range(Instant::now()).is_some(),
             "still found after the cursor moved: cursor={}",
             conn.cursor
         );
@@ -9417,8 +9423,10 @@ mod tests {
         let mut repaired = 0usize;
         for _ in 0..4_000 {
             // The peer is alive: it acknowledged just now, which is the fact the
-            // budget must not outrank.
-            conn.last_ack_at = Some(Instant::now());
+            // budget must not outrank. On the simulated clock the loop passes in,
+            // not on the wall clock — `next_stream_range` now reads the pass's own
+            // `now`, as every other decision in the connection does.
+            conn.last_ack_at = Some(at);
             let before = conn.streams[&stream.id].repairs_sent;
             if conn.poll_transmit(at, &mut buf).is_none() {
                 // Advance to the connection's own deadline; a firing before it

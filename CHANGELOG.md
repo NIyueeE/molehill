@@ -65,14 +65,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Two per-packet costs left the `mhd` pump's hot path.** The stream pick
+  takes the pass's own `now` instead of reading the clock twice a packet (1.3 %
+  of the server's CPU on a bulk lane), and a retired record trims its stream's
+  end-offset heap in place instead of taking the heap out of the map and back
+  (two lookups and a move a record). Interleaved A/B against the build before
+  them (3 rounds, clean loopback, pinned mhd, `bulk-1`): **3.83 to 3.98 Gbit/s**
+  (+3.8 %). What is left is a pass of 44 packets at ~110 µs, a third of it
+  ring AES-GCM at 1.6 GB/s on this CPU; `HANDOFF.md` carries the ceiling
+  analysis and the one experiment that was rejected (trading the pump's yield
+  for throughput cost the mixed cell's interactive tail).
+
 - **An `mhd` pump takes the connection lock once per run, not once per
   packet.** A bulk lane built 44 packets a pass and acquired the connection's
   blocking mutex before each; `gprofng` priced that contention at 17 % of the
   server's CPU inclusive in `lock_slow` (13 % of it in `sched_yield` inside
   the spin) at 3.4 Gbit/s on `bulk-1`. One acquisition for the whole run —
-  the unit the socket takes anyway — read **3.69-3.70 to 4.00-4.04 Gbit/s**
-  for one stream and **0.74 to 0.64 CPU-seconds per Gbit**, 2 rounds, clean
-  loopback, pinned mhd.
+  the unit the socket takes anyway — read **3.58 to 3.77 Gbit/s (+5.3 %)** and
+  **0.75 to 0.67 CPU-seconds per Gbit (-10 %)** against the build before it in
+  an interleaved A/B (3 rounds, clean loopback, pinned mhd, `bulk-1`).
 
 - **The wire dialect is 6.2: a packet number is no longer the AEAD nonce.**
   `mhd` retransmissions re-send under the record's own packet number so the

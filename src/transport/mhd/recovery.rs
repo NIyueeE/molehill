@@ -760,17 +760,32 @@ impl Recovery {
         if range.len == 0 {
             return;
         }
-        let Some(mut index) = self.stream_ranges.remove(&range.stream) else {
-            return;
+        // Borrowed in place, not removed and inserted again: this runs once for
+        // every retired record, and taking the whole `StreamRanges` (its heap
+        // included) out of the map and putting it back was two lookups and a move
+        // per record — measured with `gprofng` as most of this function's 1.5 % of
+        // a bulk sender's CPU.
+        let in_flight = &self.in_flight;
+        let empty = {
+            let Some(index) = self.stream_ranges.get_mut(&range.stream) else {
+                return;
+            };
+            index.live = index.live.saturating_sub(1);
+            if index.live == 0 {
+                true
+            } else {
+                if index.stale() {
+                    index.compact(in_flight, range.stream);
+                }
+                false
+            }
         };
-        index.live = index.live.saturating_sub(1);
-        if index.live == 0 {
-            return;
+        if empty {
+            // The last record left the table; its heap has nothing left to
+            // confirm. Drop the entry rather than keep an empty one for every
+            // stream that ever carried bytes.
+            self.stream_ranges.remove(&range.stream);
         }
-        if index.stale() {
-            index.compact(&self.in_flight, range.stream);
-        }
-        self.stream_ranges.insert(range.stream, index);
     }
 
     /// Declare one packet lost: it leaves the wire, but its record stays.

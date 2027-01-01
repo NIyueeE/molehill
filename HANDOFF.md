@@ -499,16 +499,46 @@ the next step for whoever takes it on.
   server (13 % of it `sched_yield` inside the spin), and the mhd pump's own
   bookkeeping (`apply_stream_payload` 35 % inclusive on the client, with
   `Recovery::arm` / `note_index_added` / `hash_one` under 1-2 % each). One
-  change came straight out of that: **the pump now takes the connection lock
-  once per run instead of once per packet** (44 fewer blocking acquisitions a
-  pass), reading **4.00-4.04 Gbit/s** and **0.64 s/Gbit** for `bulk-1`
-  (+9 %, −13 % CPU) and **9.38-9.99** for `bulk-n`. The rest of the gap is
-  copies and AES, not a window or a lock: the next lever is removing a copy
-  per direction (the receive path copies batch → plaintext scratch → piece →
-  reader buffer, the send path TCP read → send buffer → run), which is a
-  pipeline change and has not been attempted. `transport-loss`, `transport`
-  and the loss cells are unaffected by the lock change (same code path, fewer
-  acquisitions).
+  change came straight out of that: **the pump takes the connection lock once
+  per run instead of once per packet** (44 fewer blocking acquisitions a
+  pass). Interleaved A/B against the build before it (--ab-arm l4, 3 rounds,
+  clean loopback, pinned mhd, `bulk-1`, 2027-01-01): **3.58 → 3.77 Gbit/s
+  (+5.3 %)** and **0.75 → 0.67 CPU-seconds per Gbit (−10 %)**; `bulk-n` read
+  9.38-9.99. (The earlier cross-run reading, 3.69-3.70 → 4.00-4.04, was not
+  interleaved and is superseded.) The hold is a whole pass, so its effect on
+  the mixed cell's interactive tail is still to be A/B'd on a quiet host.
+- **The single-stream pace is one pump pass, not the window (2027-01-01).**
+  **Decisive:** temporarily raising `WINDOW_FLOOR` from 256 KiB to 1 MiB moved
+  `cwnd` and `ceiling` both to 1 048 576 in the window line **and left
+  throughput at 3.91-3.99 Gbit/s**. The flight sits at one send run (44
+  packets, `flight=57 948`), the sender does 8.5-9.2k passes a second at
+  ~110 µs each, and the writer is refused by the **buffer's time budget**
+  (`buffer_budget() = 2 × delivery × min_rtt` with the 1 ms-floored minimum
+  ≈ 1 MB) — which the refusal label reports as `w` because the classification
+  omits `in_time` (a finding to fix with a test: `refus=w` on a cwnd of
+  1 MiB is not a window refusal, and `window_bound()` reads that counter for
+  the recovery evidence). A pass is `flush` 67-73 µs (build + seal + GSO
+  `sendmsg`), `yield_now` ~13 µs, gap ~1-16 µs. **The pump's CPU ceiling is
+  ~5.5 Gbit/s at ~1.9 µs/packet** — seal 0.83, `sendmsg` 0.41, `append_to`
+  0.09, pick 0.09, `on_sent` 0.07, encode 0.03 — so the measured 4.0-4.25 is
+  that pass running ~75 % CPU-busy. **Ring AES-256-GCM is the floor:** 1.6 GB/s
+  on this Xeon E5-2666 v3 (AES-NI, no VAES), 20.4 % of the server's and 24.5 %
+  of the client's CPU. Past it, the seal has to run in parallel with the build
+  (a pipeline) or the cipher is a wire decision (dialect 6.3); neither is
+  attempted, and removing a copy per direction is the cheaper next step.
+  **Two per-packet costs were removed:** `next_stream_range` now takes the
+  pass's `now` (two `Instant::now` a packet were 1.3 % of the server's CPU),
+  and a retired record's end-offset heap is trimmed in place (removed and
+  re-inserted per record before). Interleaved A/B against the build before
+  them: **3.83 → 3.98 Gbit/s (+3.8 %)** (noisy host). **Rejected: replacing
+  the per-full-run `yield_now` with the runtime's `consume_budget`.** It read
+  +3.5 % on `bulk-1` alone (3.73 → 3.86 Gbit/s) but the mixed `cost` A/B put
+  the interactive p99 at 8.0 ms against 4.8 ms: the pump that never yields
+  holds the worker and the lock through a pass, and the small stream pays.
+  Latency first — reverted, with the reason kept at the yield site. The host
+  sat at load 5-8 from another session for all of these, so the model's own
+  report marks every mixed-cell comparison FRAGILE; the throughput readings
+  held across rounds, and a quiet-host `cost` A/B is owed.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
