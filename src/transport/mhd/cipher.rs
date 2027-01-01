@@ -181,6 +181,19 @@ impl StreamCipher {
         Some(len)
     }
 
+    /// Open a payload **in place**: in `body`, the ciphertext is overwritten by
+    /// its plaintext, with the tag as the trailing `TAG` bytes.
+    ///
+    /// The receive pipeline calls this on the lane's own receive buffer, so the
+    /// open costs no copy and no connection state (see `conn::OpenJob`). Answers
+    /// whether the tag verified; a false answer leaves the buffer unspecified and
+    /// the caller never reads it as plaintext.
+    pub(super) fn open_in_place(&self, salt: u64, ad: &[u8], body: &mut [u8]) -> bool {
+        self.aead
+            .open_in_place(Self::nonce(salt), Aad::from(ad), body)
+            .is_ok()
+    }
+
     /// Open `cipher` into a fresh buffer. Tests only; the data path passes a
     /// reusable buffer to [`Self::open_into`].
     #[cfg(test)]

@@ -245,6 +245,14 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   on the packets that must not wait. The wire is unchanged: the deferred packet is
   byte-identical to the inline one. A lane that never defers a run never starts
   the thread.
+- The same pipeline runs on the way **in** for a bulk batch. A pump receives a
+  batch (up to `SEND_RUN` datagrams in one `recvmsg`), plans it under the
+  connection lock — which sealed stream frames this connection already holds a
+  key for — hands it to the lane's `mhd-open` thread, which opens those payloads
+  in place in the receive buffer, and applies the batch in arrival order while
+  the next batch is being received. Only a burst of eight or more sealed frames
+  is deferred; a small batch (a request, a response, a handshake) is applied
+  where it lies, so a ping-pong flow never waits for a thread.
 - A small stream has its own room and its own timer, and both are keyed on the flight rather than on the
   lane. The peer's credit is one number for the whole connection, so a bulk stream whose visitor stopped
   reading freezes it and every other stream's room goes to zero; the lane keeps eight payloads of a bulk

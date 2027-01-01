@@ -621,7 +621,44 @@ the next step for whoever takes it on.
   sender reaches. So the next `bulk-1` lever is the **receive** path (a
   decrypted batch off the pump's serial path, or fewer bytes through the
   cipher), not the send pump; on `bulk-n` the pump *was* the limit, which is
-  why the pipeline pays there and not in `bulk-1`.
+  why the pipeline pays there and not in `bulk-1`. **Round 4 took the receive
+  path — see the receive-pipeline bullet below.**
+- **The receive pipeline: `bulk-1` 4.30 → 5.17 Gbit/s, at a CPU price
+  (2027-01-01, goal round 4).** Round 3 left the ceiling in the **receiver's**
+  pump: one task spent ~1.5 µs a datagram (AES-GCM open 0.83, append 0.14, ack
+  0.09, decode 0.06, lock and loop the rest) and stopped at ~368k datagrams/s =
+  4.1–4.2 Gbit/s while the sender's pump starved and the lane's window sat
+  closed. The mirror of the seal pipeline now runs on the way in:
+  `Conn::plan_opens` takes the lock **once for a received batch** and answers
+  which sealed stream frames this connection already holds a key for, a per-lane
+  `mhd-open` thread opens them **in place** in the receive buffer
+  (`OpenJob::open`, `StreamCipher::open_in_place`), and the pump applies the
+  batch in arrival order under one lock (`Conn::on_opened`). Only a batch of
+  >= 8 sealed frames (`OPEN_DEFER_MIN`) is deferred: the pipeline holds a batch
+  until the next one is planned, so a request, a response or a handshake keeps
+  the inline path — the same reason the send side seals a small flight inline.
+  A frame whose stream is retired between plan and apply is dropped with the
+  window returned, and a tag that does not verify falls back to the inline path
+  and is counted exactly as before. Two tests pin it
+  (`a_batch_opened_off_the_lock_delivers_what_the_inline_path_does`,
+  `an_opened_batch_with_a_bad_tag_is_refused_by_the_inline_path`). Interleaved
+  A/B against `7ee5646`, pinned mhd, 4 rounds: **`bulk-1` 4.300 → 5.165 Gbit/s
+  (+16.8 %), every round 5.02–5.24 against 4.23–4.37**; **`bulk-n` 11.458 →
+  12.063 (+5.3 %)**; `transport` clean first-byte p99 72–78 µs (control
+  25–28), `transport-loss` detect 117/154/167 µs, `transport` under `loss1`
+  41.8–42.4 ms — all unchanged. **The cost is CPU per byte:** `cpu_s_per_gbit`
+  on `bulk-1` went 0.612 → 0.672, `cpu_cores` 2.55 → 3.18 (+25 %),
+  `rss_peak_mib` +11 % (three receive buffers a lane). The client's CPU per
+  Gbit rose 0.255 → 0.32: `rx_total` fell 559 → 288 ms/s (the open left the
+  pump) but `append` rose 55 → 100 ms/s (it now copies plaintext another core
+  wrote), the opener thread costs ~0.35 core, and the per-batch handoff added
+  ~6k syscalls/s. **The next lever is that cross-core pass**: let the opener
+  apply the batch too (kernel → opener → stream buffer, one pass) instead of
+  decrypting in the buffer the pump then re-reads; after that, `bulk-1`'s limit
+  is the sender pump again (12.2k passes/s at ~75 µs: build 30, post 22,
+  yield+gap 23). The pipeline is on the **dialing** pump: the listener's
+  dispatcher (a server-side receive — a download) still opens inline, and the
+  same treatment is owed there.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

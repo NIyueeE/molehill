@@ -935,6 +935,70 @@ pub(crate) fn seal_jobs(run: &mut [u8], jobs: &[SealJob]) -> bool {
     jobs.iter().all(|job| job.seal(run))
 }
 
+/// How many sealed stream frames a receive batch must carry before its payloads
+/// are opened off the pump.
+///
+/// A batch that is not a bulk burst is a request, a response or a handshake: its
+/// open is under a microsecond, and the pipeline would hold it until the next
+/// batch was planned, which on a ping-pong flow is milliseconds away. A
+/// bulk-sized batch is where the open costs the pump real time.
+const OPEN_DEFER_MIN: usize = 8;
+
+/// One received packet's AES-GCM open, deferred out of the pump's receive loop.
+///
+/// The mirror of [`SealJob`] on the way in. The pump plans a received batch under
+/// the connection lock — which sealed frames this connection can open against a
+/// key it already holds — the lane's `mhd-open` thread opens them **in place** in
+/// the receive buffer, and the pump applies the batch in arrival order. The open
+/// is the largest single cost of a received datagram (~0.8 µs of the ~1.5 µs the
+/// pump spends on one) and the only part of the receive path that needs no
+/// connection state.
+///
+/// An opened datagram looks exactly like an unsealed one to the rest of the
+/// path: the header still counts the tag in its length, so `wire::decode` cuts
+/// the same plaintext length out of the payload, and [`Conn::on_opened`] uses
+/// that payload without opening it again.
+pub(crate) struct OpenJob {
+    /// Which datagram of the batch, in arrival order.
+    pub(crate) index: usize,
+    /// Where this datagram starts in the batch's region — the start of the
+    /// header it authenticates.
+    pub(crate) aad_at: usize,
+    /// Where the sealed payload starts in the region.
+    pub(crate) payload_at: usize,
+    /// The plaintext length. The ciphertext is the same length; the tag follows.
+    pub(crate) len: usize,
+    /// The per-transmission nonce salt.
+    salt: u64,
+    /// The stream's key towards this end.
+    cipher: std::sync::Arc<super::cipher::StreamCipher>,
+}
+
+impl OpenJob {
+    /// Open this payload **in place** in `region`. Answers whether the tag
+    /// verified; a false answer means the region still holds ciphertext and the
+    /// caller applies the datagram through the inline path, which counts the
+    /// failure exactly as it always did.
+    pub(crate) fn open(&self, region: &mut [u8]) -> bool {
+        let body = self.len + super::wire::SEAL_TAG;
+        let Some(end) = self.payload_at.checked_add(body) else {
+            return false;
+        };
+        if end > region.len() || self.aad_at > self.payload_at {
+            return false;
+        }
+        let (before, rest) = region.split_at_mut(self.payload_at);
+        self.cipher
+            .open_in_place(self.salt, &before[self.aad_at..], &mut rest[..body])
+    }
+}
+
+/// Open every frame of one batch in place, answering per job whether its tag
+/// verified — the same order as the jobs.
+pub(crate) fn open_jobs(region: &mut [u8], jobs: &[OpenJob]) -> Vec<bool> {
+    jobs.iter().map(|job| job.open(region)).collect()
+}
+
 /// The two directions of one stream's keys, when the lane has a root.
 ///
 /// A named type because it travels: minted when a stream is opened or accepted,
@@ -3387,8 +3451,8 @@ impl Conn {
     /// in hand; the caller puts the buffer back even when the frame is refused.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the frame's fields and the detached buffer are one parser result; a struct \
-                  here would only move the same names into it"
+        reason = "the frame's fields, the detached buffer and the pre-opened flag are one \
+                  parser result; a struct here would only move the same names into it"
     )]
     fn apply_stream_payload(
         &mut self,
@@ -3400,8 +3464,29 @@ impl Conn {
         data: &[u8],
         sampled: bool,
         plain: &mut Vec<u8>,
+        opened: bool,
     ) -> Result<(), Rejected> {
-        let (data, fresh) = self.open_stream_payload(packet, id, data, plain)?;
+        // **A payload the receive pipeline opened in place.** It is plaintext
+        // already and its key question was answered when the batch was planned;
+        // the flag is checked against the frame exactly as the two must agree,
+        // and anything else falls back to the inline open so a tag is never
+        // trusted on the strength of a plan. `fresh` is `None` because a stream
+        // this end has never seen is never deferred (see `Conn::plan_opens`).
+        let (data, fresh) = if opened && packet.sealed && packet.tag.is_some() {
+            if !self.streams.contains_key(&id) {
+                // The stream was here when the batch was planned and is gone now:
+                // it was retired in between. Nobody wants the bytes and a frame no
+                // plan deferred may open a stream, so drop them and give the
+                // window back — what `accept_stream`'s retired branch does, one
+                // step earlier.
+                tracing::debug!(stream = id, "mhd dropped opened data for a retired stream");
+                self.advance_read(data.len() as u64);
+                return Ok(());
+            }
+            (std::borrow::Cow::Borrowed(data), None)
+        } else {
+            self.open_stream_payload(packet, id, data, plain)?
+        };
         if fresh.is_some() && !self.streams.contains_key(&id) {
             // **What created the stream, before anything reads it.** A pairing
             // whose channel never arrives and one whose channel arrives
@@ -4807,6 +4892,73 @@ impl Conn {
         )
     }
 
+    /// Which of a received batch's datagrams this end can open **outside** the
+    /// connection lock.
+    ///
+    /// `spans` are the datagrams' `(offset, length)` pairs in `region`, in
+    /// arrival order; a job's `index` is the datagram's place in that order.
+    /// A frame is deferred only when it is a **sealed stream frame on a stream
+    /// this connection already holds a receive key for**, on a live lane: a new
+    /// stream's key is minted on the spot (once per stream) and a plaintext
+    /// frame has nothing to open, so both keep the inline path.
+    pub(crate) fn plan_opens(&self, spans: &[(usize, usize)], region: &[u8]) -> Vec<OpenJob> {
+        let mut jobs = Vec::new();
+        if self.closed.is_some() {
+            return jobs;
+        }
+        for (index, (off, len)) in spans.iter().enumerate() {
+            let Some(buf) = region.get(*off..off.saturating_add(*len)) else {
+                continue;
+            };
+            let Ok(packet) = super::wire::decode(buf) else {
+                continue;
+            };
+            if packet.id != self.id || !packet.sealed || packet.tag.is_none() {
+                continue;
+            }
+            let super::wire::Frame::Stream { id, data, .. } = packet.frame else {
+                continue;
+            };
+            let Some(state) = self.streams.get(&id) else {
+                continue;
+            };
+            let Some(cipher) = state.recv_cipher.as_ref() else {
+                continue;
+            };
+            jobs.push(OpenJob {
+                index,
+                aad_at: *off,
+                payload_at: off.saturating_add(packet.ad.len()),
+                len: data.len(),
+                salt: packet.salt,
+                cipher: std::sync::Arc::clone(cipher),
+            });
+        }
+        if jobs.len() < OPEN_DEFER_MIN {
+            jobs.clear();
+        }
+        jobs
+    }
+
+    /// Feed one datagram whose sealed payload the lane's opener already opened
+    /// **in place** (see [`OpenJob`]).
+    ///
+    /// The same as [`Conn::on_datagram`] except that a sealed stream frame's
+    /// payload is plaintext already and is not opened again. If the frame is not
+    /// what the plan assumed — not sealed, or no tag — the inline path runs
+    /// instead, so the two can never disagree about what was authenticated.
+    pub(crate) fn on_opened(&mut self, now: Instant, buf: &[u8]) -> Result<(), Rejected> {
+        self.received_total = self.received_total.saturating_add(1);
+        let sampled = stats::enabled() && stats::PHASES.timing();
+        let total = stats::Timing::start(sampled);
+        let outcome = self.apply_datagram(now, buf, sampled, true);
+        total.stop(&stats::PHASES.rx_total);
+        if let Err(refused) = outcome {
+            stats::note_rejected(refused.label());
+        }
+        outcome
+    }
+
     /// Feed one datagram from the peer.
     ///
     /// The whole of it is timed as `rx_total` when the phase switch is on, and
@@ -4816,7 +4968,7 @@ impl Conn {
         self.received_total = self.received_total.saturating_add(1);
         let sampled = stats::enabled() && stats::PHASES.timing();
         let total = stats::Timing::start(sampled);
-        let outcome = self.apply_datagram(now, buf, sampled);
+        let outcome = self.apply_datagram(now, buf, sampled, false);
         total.stop(&stats::PHASES.rx_total);
         if let Err(refused) = outcome {
             stats::note_rejected(refused.label());
@@ -4980,7 +5132,13 @@ impl Conn {
     }
 
     /// The body of [`Conn::on_datagram`], with this datagram's sampling decision.
-    fn apply_datagram(&mut self, now: Instant, buf: &[u8], sampled: bool) -> Result<(), Rejected> {
+    fn apply_datagram(
+        &mut self,
+        now: Instant,
+        buf: &[u8],
+        sampled: bool,
+        opened: bool,
+    ) -> Result<(), Rejected> {
         let decode = stats::Timing::start(sampled);
         // Two different defects hide behind one word, so they are counted apart:
         // a datagram this end cannot frame at all, and one framed for another
@@ -5026,8 +5184,9 @@ impl Conn {
                 // frame's accept path mutates the connection, so the caller
                 // detaches it and always puts it back.
                 let mut plain = std::mem::take(&mut self.recv_plain);
-                let result = self
-                    .apply_stream_payload(now, &packet, id, offset, fin, data, sampled, &mut plain);
+                let result = self.apply_stream_payload(
+                    now, &packet, id, offset, fin, data, sampled, &mut plain, opened,
+                );
                 self.recv_plain = plain;
                 result?;
             }
@@ -9153,6 +9312,137 @@ mod tests {
         );
         assert_eq!(one, two, "the deferred path writes the inline bytes");
     }
+    /// A batch opened off the lock delivers what the inline path delivers.
+    ///
+    /// The receive pipeline plans a batch under the connection lock, opens its
+    /// sealed frames in place with `open_jobs`, and applies them with
+    /// `on_opened`. Every sealed frame of a stream this end already holds a key
+    /// for must be deferred, and the bytes its reader gets must be the bytes
+    /// `on_datagram` would have handed it.
+    #[test]
+    fn a_batch_opened_off_the_lock_delivers_what_the_inline_path_does() {
+        let root = secret(13);
+        let now = Instant::now();
+        let mut sender = Conn::new(7, true);
+        sender.set_lane_secret(&root);
+        let mut inline = Conn::new(7, false);
+        inline.set_lane_secret(&root);
+        let mut piped = Conn::new(7, false);
+        piped.set_lane_secret(&root);
+        let stream = sender.open();
+
+        // The opening write, applied inline on both receivers: that is the packet
+        // which mints the stream and its keys, which is what a deferred batch needs.
+        let intro = payload(1_000);
+        assert_eq!(sender.write(stream.id, &intro), intro.len());
+        let (region, spans) = wire_batch(&mut sender, now);
+        for (off, len) in &spans {
+            inline.on_datagram(now, &region[*off..*off + *len]).unwrap();
+            piped.on_datagram(now, &region[*off..*off + *len]).unwrap();
+        }
+
+        // A bulk write of several packets, every one a sealed stream frame.
+        assert!(sender.write(stream.id, &payload(12_000)) > 0);
+        let (region, spans) = wire_batch(&mut sender, now);
+        assert!(spans.len() > 1, "the bulk is more than one packet");
+        let jobs = piped.plan_opens(&spans, &region);
+        assert_eq!(
+            jobs.len(),
+            spans.len(),
+            "every sealed stream frame of a known stream is deferred"
+        );
+        // The opened batch in place, and the sealed bytes beside it for the
+        // inline arm — the two must be the same wire datagrams.
+        let mut opened = region.clone();
+        let flags = open_jobs(&mut opened, &jobs);
+        assert!(flags.iter().all(|ok| *ok), "every tag verifies");
+        for (index, (off, len)) in spans.iter().enumerate() {
+            let packet = &opened[*off..*off + *len];
+            if jobs.iter().any(|job| job.index == index) {
+                piped.on_opened(now, packet).unwrap();
+            } else {
+                piped.on_datagram(now, packet).unwrap();
+            }
+        }
+        for (off, len) in &spans {
+            inline.on_datagram(now, &region[*off..*off + *len]).unwrap();
+        }
+        while piped.accept().is_some() {}
+        while inline.accept().is_some() {}
+        let one = take(&mut inline, stream.id);
+        let two = take(&mut piped, stream.id);
+        assert!(one.len() > intro.len(), "the bulk arrived");
+        assert_eq!(
+            one, two,
+            "an opened batch delivers the bytes the inline path delivers"
+        );
+    }
+
+    /// A payload whose tag does not verify is refused, not applied.
+    ///
+    /// The opener is allowed to fail: the flag it answers sends the datagram back
+    /// through the inline path, which refuses it exactly as a corrupted sealed
+    /// packet always was.
+    #[test]
+    fn an_opened_batch_with_a_bad_tag_is_refused_by_the_inline_path() {
+        let root = secret(14);
+        let now = Instant::now();
+        let mut sender = Conn::new(7, true);
+        sender.set_lane_secret(&root);
+        let mut receiver = Conn::new(7, false);
+        receiver.set_lane_secret(&root);
+        let stream = sender.open();
+        assert_eq!(sender.write(stream.id, &payload(1_000)), 1_000);
+        let (region, spans) = wire_batch(&mut sender, now);
+        for (off, len) in &spans {
+            receiver
+                .on_datagram(now, &region[*off..*off + *len])
+                .unwrap();
+        }
+        assert!(sender.write(stream.id, &payload(12_000)) > 0);
+        let (mut region, spans) = wire_batch(&mut sender, now);
+        let jobs = receiver.plan_opens(&spans, &region);
+        assert!(!jobs.is_empty(), "the sealed frames are deferred");
+        // Corrupt one byte inside the first deferred payload.
+        let first = jobs.iter().min_by_key(|job| job.index).unwrap();
+        let off = spans[first.index].0;
+        let len = spans[first.index].1;
+        region[off + len - 1] ^= 0xFF;
+        let flags = open_jobs(&mut region, &jobs);
+        assert!(
+            flags.iter().any(|ok| !*ok),
+            "the corrupted tag does not verify"
+        );
+        let packet = &region[off..off + len];
+        assert_eq!(
+            receiver.on_datagram(now, packet).unwrap_err(),
+            Rejected::Unsealed,
+            "the inline path refuses what the opener could not open"
+        );
+        // The frames that did open are still applied by the opened path.
+        for job in &jobs {
+            if job.index == first.index {
+                continue;
+            }
+            let (off, len) = spans[job.index];
+            receiver.on_opened(now, &region[off..off + len]).unwrap();
+        }
+    }
+
+    /// The packets a sender puts on the wire now, as one receive batch would hold
+    /// them: a contiguous region and each packet's `(offset, length)` in it.
+    fn wire_batch(sender: &mut Conn, now: Instant) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let mut region = Vec::new();
+        let mut spans = Vec::new();
+        let mut out = Vec::new();
+        while let Some(len) = sender.poll_transmit(now, &mut out) {
+            let off = region.len();
+            region.extend_from_slice(&out[out.len() - len..]);
+            spans.push((off, len));
+        }
+        (region, spans)
+    }
+
     /// A channel's first byte is admitted even when the lane's buffer is full.
     ///
     /// The third of the three bounds the opening reserve has to cover. A bulk stream

@@ -19,14 +19,11 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use super::conn::{Conn, SealJob, seal_jobs};
+#[cfg(target_os = "linux")]
+use super::conn::{OpenJob, open_jobs};
 use super::lane::{Shared, StreamIo};
 use super::recovery::Expiry;
 use super::wire::ResetCode;
-
-/// The receive batch a dialing pump owns: Linux batches `recvmsg`, everywhere else
-/// one datagram per call.
-#[cfg(target_os = "linux")]
-type Batch = crate::transport::udp_batch::RecvBatch;
 
 /// The one datagram a non-Linux read takes, in a buffer the pump reuses.
 ///
@@ -1100,53 +1097,6 @@ async fn post_run(
     Ok((sent, u64::try_from(bytes).unwrap_or(u64::MAX)))
 }
 
-/// Read whatever the socket has right now, without waiting for readiness.
-///
-/// The dialing pump alternates this with its sends, so an acknowledgement is
-/// applied before the next run is built. A server-side lane does not use it:
-/// its socket's receive side belongs to the listener's dispatcher.
-#[cfg(target_os = "linux")]
-fn drain_ready(
-    socket: &UdpSocket,
-    batch: &mut crate::transport::udp_batch::RecvBatch,
-    shared: &Arc<Shared>,
-    peer: SocketAddr,
-) {
-    use std::os::fd::AsRawFd;
-    use tokio::io::Interest;
-    let outcome = socket.try_io(Interest::READABLE, || batch.recv(socket.as_raw_fd()));
-    match outcome {
-        Ok(_) => {
-            let now = Instant::now();
-            let mut datagrams = 0usize;
-            let mut bytes = 0usize;
-            for (from, data) in batch.iter() {
-                if from != peer {
-                    continue;
-                }
-                datagrams += 1;
-                bytes += data.len();
-                // A refusal is counted by `on_datagram` itself, under its own
-                // label: counting it again here made this path report two or
-                // three refusals for one datagram while the pump's main receive
-                // path reported one, so the same counter read differently
-                // depending on which read happened to take the packet.
-                shared.with(|conn| {
-                    let _ = conn.on_datagram(now, data);
-                });
-            }
-            if crate::transport::stats::enabled() && datagrams > 0 {
-                crate::transport::stats::received_run(datagrams, bytes);
-            }
-            wake_touched(shared);
-            shared.wake_writers();
-            shared.wake_streams();
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(_) => {}
-    }
-}
-
 /// The same, one datagram at a time: at most one batch's worth of reads per
 /// call, and one wake-up per drain rather than one per datagram.
 #[cfg(not(target_os = "linux"))]
@@ -1181,6 +1131,330 @@ fn drain_ready(socket: &UdpSocket, batch: &mut Batch, shared: &Arc<Shared>, peer
     shared.wake_streams();
     if crate::transport::stats::enabled() && datagrams > 0 {
         crate::transport::stats::received_run(datagrams, bytes);
+    }
+}
+
+/// What one receive batch hands the opener: the batch itself (its region is
+/// opened in place), the frames to open and where to answer.
+#[cfg(target_os = "linux")]
+type OpenWork = (
+    crate::transport::udp_batch::RecvBatch,
+    Vec<OpenJob>,
+    tokio::sync::oneshot::Sender<(crate::transport::udp_batch::RecvBatch, Vec<bool>)>,
+);
+
+/// The thread that opens a receive batch's sealed payloads **in place**.
+///
+/// The mirror of the sender's [`Sealer`]: the AES-GCM open of a received datagram
+/// (~0.8 µs of the ~1.5 µs the pump spends on one) needs no connection state, so
+/// it runs on its own thread while the pump applies the batch received before
+/// this one. One per dialing pump, started on the first batch worth deferring; a
+/// thread that fails to spawn leaves `None` and the pump applies every batch
+/// inline, exactly as before.
+#[cfg(target_os = "linux")]
+struct Opener {
+    jobs: std::sync::mpsc::Sender<OpenWork>,
+}
+
+#[cfg(target_os = "linux")]
+impl Opener {
+    fn start() -> Option<Self> {
+        let (jobs, rx) = std::sync::mpsc::channel::<OpenWork>();
+        std::thread::Builder::new()
+            .name("mhd-open".to_owned())
+            .spawn(move || {
+                while let Ok((mut batch, jobs, answer)) = rx.recv() {
+                    let flags = open_jobs(batch.region_mut(), &jobs);
+                    let _ = answer.send((batch, flags));
+                }
+            })
+            .ok()
+            .map(|_| Self { jobs })
+    }
+}
+
+/// One receive batch the opener is holding.
+#[cfg(target_os = "linux")]
+struct PendingBatch {
+    /// The batch comes back through this, with one flag per job.
+    answer: tokio::sync::oneshot::Receiver<(crate::transport::udp_batch::RecvBatch, Vec<bool>)>,
+    /// The datagram indices the opener was asked to open, in job order.
+    opened: Vec<usize>,
+    /// The receive instant the batch's datagrams are applied at.
+    now: Instant,
+    /// The peer the batch came from.
+    peer: SocketAddr,
+}
+
+/// The Linux receive pipeline: the batch buffer, the opener, and the batch the
+/// opener is holding while the pump applies the one before it.
+#[cfg(target_os = "linux")]
+struct RxInner {
+    /// The buffer the next `recvmsg` fills.
+    batch: crate::transport::udp_batch::RecvBatch,
+    /// The buffer the opener last gave back.
+    spare: Option<crate::transport::udp_batch::RecvBatch>,
+    opener: Option<Opener>,
+    /// A spawn that failed once is not retried on every batch.
+    opener_failed: bool,
+    pending: Option<PendingBatch>,
+}
+
+#[cfg(target_os = "linux")]
+impl RxInner {
+    fn new_batch() -> crate::transport::udp_batch::RecvBatch {
+        crate::transport::udp_batch::RecvBatch::new(SEND_RUN, 2048)
+    }
+
+    fn new() -> Self {
+        Self {
+            batch: Self::new_batch(),
+            spare: None,
+            opener: None,
+            opener_failed: false,
+            pending: None,
+        }
+    }
+
+    /// Read one batch, plan it, and either hand it to the opener or apply it.
+    /// Answers the datagrams it carried (0 when the socket had none ready).
+    async fn one_batch(
+        &mut self,
+        socket: &UdpSocket,
+        shared: &Arc<Shared>,
+        peer: SocketAddr,
+    ) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        use tokio::io::Interest;
+        let received =
+            match socket.try_io(Interest::READABLE, || self.batch.recv(socket.as_raw_fd())) {
+                Ok(count) => count,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+                Err(e) => return Err(e),
+            };
+        if received == 0 {
+            return Ok(0);
+        }
+        let now = Instant::now();
+        // **One lock for the whole batch's plan.** Which sealed frames this
+        // connection can open is a question about its stream table; answering it
+        // for the batch takes the lock once, not once a datagram.
+        let jobs = {
+            let region = self.batch.region();
+            let spans = self.batch.spans();
+            shared.with(|conn| conn.plan_opens(spans, region))
+        };
+        if jobs.is_empty() {
+            // Nothing to open off the pump — a plain lane, a control frame, a
+            // stream this end has no key for yet. The batch before this one is
+            // applied first, so arrival order holds either way.
+            self.finish(shared).await;
+            self.apply_inline(now, shared, peer);
+            return Ok(received);
+        }
+        let opened: Vec<usize> = jobs.iter().map(|job| job.index).collect();
+        if self.opener.is_none() && !self.opener_failed {
+            self.opener = Opener::start();
+            self.opener_failed = self.opener.is_none();
+        }
+        // Hand this batch over **before** awaiting the previous one: the opener
+        // opens this batch while the pump applies what it already finished.
+        let taking = std::mem::replace(
+            &mut self.batch,
+            self.spare.take().unwrap_or_else(Self::new_batch),
+        );
+        let (answer, wait) = tokio::sync::oneshot::channel();
+        let work = (taking, jobs, answer);
+        let sent = match self.opener.as_ref() {
+            Some(thread) => thread.jobs.send(work),
+            None => Err(std::sync::mpsc::SendError(work)),
+        };
+        match sent {
+            Ok(()) => {
+                self.finish(shared).await;
+                self.pending = Some(PendingBatch {
+                    answer: wait,
+                    opened,
+                    now,
+                    peer,
+                });
+            }
+            Err(e) => {
+                // The opener is gone: put the batch back and apply it inline.
+                self.batch = e.0.0;
+                self.finish(shared).await;
+                self.apply_inline(now, shared, peer);
+            }
+        }
+        Ok(received)
+    }
+
+    /// Wait for the batch the opener is holding and apply it in arrival order.
+    async fn finish(&mut self, shared: &Arc<Shared>) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let Ok((batch, flags)) = pending.answer.await else {
+            // The opener died holding the batch. Nothing in it was applied; the
+            // peer's own recovery re-sends what it never got acknowledged.
+            shared.note_failure("the opener dropped a receive batch".to_owned());
+            return;
+        };
+        let mut datagrams = 0usize;
+        let mut bytes = 0usize;
+        let mut opens = 0usize;
+        // **One lock for the batch**, as the plan took one: a datagram's apply is
+        // a handful of microseconds, and a lock per datagram was forty a batch.
+        shared.with(|conn| {
+            for (index, (from, data)) in batch.iter().enumerate() {
+                if from != pending.peer {
+                    continue;
+                }
+                datagrams += 1;
+                bytes += data.len();
+                let planned = pending.opened.get(opens).is_some_and(|at| *at == index);
+                if planned {
+                    let ok = flags.get(opens).copied().unwrap_or(false);
+                    opens += 1;
+                    if ok {
+                        let _ = conn.on_opened(pending.now, data);
+                        continue;
+                    }
+                    // A tag that did not verify: fall through to the inline path,
+                    // which fails and counts the refusal exactly as it always did.
+                }
+                let _ = conn.on_datagram(pending.now, data);
+            }
+        });
+        report_read(datagrams, bytes);
+        self.spare = Some(batch);
+    }
+
+    /// Apply the batch in `self.batch` as it stands, through the inline path.
+    fn apply_inline(&mut self, now: Instant, shared: &Arc<Shared>, peer: SocketAddr) {
+        let mut datagrams = 0usize;
+        let mut bytes = 0usize;
+        shared.with(|conn| {
+            for (from, data) in self.batch.iter() {
+                if from != peer {
+                    continue;
+                }
+                datagrams += 1;
+                bytes += data.len();
+                let _ = conn.on_datagram(now, data);
+            }
+        });
+        report_read(datagrams, bytes);
+    }
+}
+
+/// The books both receive paths keep: the per-pass receive instrument and the
+/// read count the cadence line publishes.
+fn report_read(datagrams: usize, bytes: usize) {
+    if datagrams == 0 {
+        return;
+    }
+    if crate::transport::stats::enabled() {
+        crate::transport::stats::received_run(datagrams, bytes);
+    }
+    PUMP_READ.fetch_add(
+        u64::try_from(datagrams).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// A dialing pump's receive side.
+///
+/// On Linux it is a pipeline, the mirror of the sender's seal pipeline: the pump
+/// plans a received batch under the connection lock (which sealed frames this
+/// connection can open against a key it already holds), an `mhd-open` thread
+/// opens them in place in the receive buffer, and the pump applies the batch
+/// received before the current one — so the AES-GCM open, the one part of the
+/// receive path that needs no connection state, runs while the pump does the
+/// rest of its work. Measured on `bulk-1` before it, the open was ~0.8 µs of the
+/// ~1.5 µs a datagram cost the pump, in the task that was the cell's ceiling
+/// (`HANDOFF.md`, goal rounds 3–4).
+///
+/// Elsewhere, and for any batch with nothing to open, the path is unchanged.
+struct Rx {
+    #[cfg(target_os = "linux")]
+    inner: RxInner,
+    #[cfg(not(target_os = "linux"))]
+    batch: Batch,
+}
+
+impl Rx {
+    fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: RxInner::new(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                batch: Batch::new(),
+            }
+        }
+    }
+
+    /// Read what the socket has **now**: the pass that just sent work reads a
+    /// batch so a peer's acknowledgement is applied before the next run is built.
+    async fn after_send(
+        &mut self,
+        socket: &UdpSocket,
+        shared: &Arc<Shared>,
+        peer: SocketAddr,
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.inner.one_batch(socket, shared, peer).await?;
+            self.inner.finish(shared).await;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drain_ready(socket, &mut self.batch, shared, peer);
+            Ok(())
+        }
+    }
+
+    /// Read everything the socket has ready, after its readiness edge resolved.
+    async fn after_readable(
+        &mut self,
+        socket: &UdpSocket,
+        shared: &Arc<Shared>,
+        peer: SocketAddr,
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            loop {
+                let read = self.inner.one_batch(socket, shared, peer).await?;
+                if read == 0 {
+                    break;
+                }
+                // One unit per batch, as the receive loop always did: a lane whose
+                // socket never empties must not hold its worker until the peer
+                // stops (see `receive`).
+                tokio::task::consume_budget().await;
+            }
+            self.inner.finish(shared).await;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            receive(socket, &mut self.batch, &PUMP_READ, |from, data| {
+                if from != peer {
+                    return;
+                }
+                let now = Instant::now();
+                shared.with(|conn| {
+                    let _ = conn.on_datagram(now, data);
+                });
+            })
+            .await
+        }
     }
 }
 
@@ -1348,10 +1622,7 @@ pub(crate) fn spawn(
     shared: Arc<Shared>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        #[cfg(target_os = "linux")]
-        let mut batch = crate::transport::udp_batch::RecvBatch::new(SEND_RUN, 2048);
-        #[cfg(not(target_os = "linux"))]
-        let mut batch = Batch::new();
+        let mut rx = Rx::new();
         let mut staging = Staging::new();
         // Once a second the pump asks the question a reader cannot answer about
         // itself: are there streams with bytes waiting and nobody polling them?
@@ -1397,7 +1668,7 @@ pub(crate) fn spawn(
                 // socket** — the acknowledgements that refill the bucket arrive
                 // there — and **while still running the connection's own clock**, so
                 // a pacing wait can never be why a repair is late.
-                wait_for_token(&socket, &mut batch, &shared, peer, &pacer, rate, datagram).await;
+                wait_for_token(&socket, &mut rx, &shared, peer, &pacer, rate, datagram).await;
                 if shared.is_closed() {
                     shared.finish_close();
                     return;
@@ -1424,8 +1695,12 @@ pub(crate) fn spawn(
             };
             pacer.spend(bytes);
             crate::transport::stats::note_pump_flush(flushing.elapsed());
-            if sent > 0 {
-                drain_ready(&socket, &mut batch, &shared, peer);
+            if sent > 0
+                && let Err(e) = rx.after_send(&socket, &shared, peer).await
+            {
+                shared.note_failure(format!("receiving failed: {e}"));
+                shared.close(ResetCode::Aborted);
+                return;
             }
             if shared.is_closed() {
                 shared.finish_close();
@@ -1438,18 +1713,18 @@ pub(crate) fn spawn(
                 tokio::task::yield_now().await;
                 continue;
             }
-            let arriving = Arc::clone(&shared);
             tokio::select! {
-                result = receive(&socket, &mut batch, &PUMP_READ, |from, data| {
-                    if from != peer {
+                ready = socket.readable() => {
+                    if let Err(e) = ready {
+                        shared.note_failure(format!("receiving failed: {e}"));
+                        shared.close(ResetCode::Aborted);
                         return;
                     }
-                    let now = Instant::now();
-                    arriving.with(|conn| {
-                        let _ = conn.on_datagram(now, data);
-                    });
-                }) => {
-                    if let Err(e) = result {
+                    // **After the readiness edge, never inside the select.** The
+                    // receive pipeline awaits the opener mid-batch; a branch
+                    // cancelled there would drop a batch it had already taken
+                    // from the socket.
+                    if let Err(e) = rx.after_readable(&socket, &shared, peer).await {
                         shared.note_failure(format!("receiving failed: {e}"));
                         shared.close(ResetCode::Aborted);
                         return;
@@ -1517,27 +1792,23 @@ fn maintain(shared: &Arc<Shared>, last: &mut Instant, local: Option<SocketAddr>,
 /// and the retransmission timer that must still fire, so this waits on all three.
 async fn wait_for_token(
     socket: &UdpSocket,
-    batch: &mut Batch,
+    rx: &mut Rx,
     shared: &Arc<Shared>,
     peer: SocketAddr,
     pacer: &Pacer,
     rate: u64,
     datagram: u64,
 ) {
-    let arriving = Arc::clone(shared);
     let sleep = tokio::time::sleep(pacer.wait_for(datagram, rate));
     tokio::pin!(sleep);
     tokio::select! {
-        result = receive(socket, batch, &PUMP_READ, |from, data| {
-            if from != peer {
+        ready = socket.readable() => {
+            if let Err(e) = ready {
+                shared.note_failure(format!("receiving failed: {e}"));
+                shared.close(ResetCode::Aborted);
                 return;
             }
-            let now = Instant::now();
-            arriving.with(|conn| {
-                let _ = conn.on_datagram(now, data);
-            });
-        }) => {
-            if let Err(e) = result {
+            if let Err(e) = rx.after_readable(socket, shared, peer).await {
                 shared.note_failure(format!("receiving failed: {e}"));
                 shared.close(ResetCode::Aborted);
                 return;

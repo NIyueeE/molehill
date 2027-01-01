@@ -65,6 +65,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The `mhd` receive path opens a bulk batch's sealed payloads off the
+  pump.** A dialing pump used to apply every received datagram itself — parse,
+  AES-GCM open, append — and the open was ~0.8 µs of the ~1.5 µs a datagram cost
+  it, in the one task that capped `bulk-1`. A bulk-sized batch (eight sealed
+  frames or more) is now planned under the connection lock, opened **in place**
+  in the receive buffer by a per-lane `mhd-open` thread, and applied by the pump
+  in arrival order, so the open overlaps the pump's receive and apply. A batch
+  that is not a burst — a request, a response, a handshake — keeps the inline
+  path, and the wire is unchanged. Interleaved A/B, pinned mhd, 4 rounds:
+  **`bulk-1` 4.30 → 5.17 Gbit/s (+16.8 %)**, `bulk-n` 11.46 → 12.06 (+5.3 %);
+  `transport` clean first-byte p99 72–78 µs (control 25–28),
+  `transport-loss` detect 117–167 µs and `loss1` transport 41.8–42.4 ms, all
+  unchanged. **Cost:** CPU per byte rose — the opener's in-place pass crosses
+  cores, so `cpu_s_per_gbit` on `bulk-1` went 0.61 → 0.67 with `cpu_cores` +25 %
+  and `rss_peak_mib` +11 % (three receive buffers a lane); `HANDOFF.md` records
+  the measurement and the next step.
+
 - **The `mhd` sender's AES-GCM seal moved off the pump's serial path.** A pass
   built its run — pick, header, payload copy, bookkeeping and the seal — and
   then posted it, so the seal (~35 µs of a ~110 µs pass) was paid by the one

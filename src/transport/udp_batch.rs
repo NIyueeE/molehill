@@ -182,6 +182,25 @@ impl RecvBatch {
         Ok(self.count)
     }
 
+    /// The datagrams' `(offset, length)` pairs inside the receive region, in
+    /// arrival order.
+    ///
+    /// The region is one contiguous buffer, so these are what a receive pipeline
+    /// needs to open a payload in place without a copy.
+    pub fn spans(&self) -> &[(usize, usize)] {
+        &self.spans
+    }
+
+    /// The receive region the spans index.
+    pub fn region(&self) -> &[u8] {
+        &self.region
+    }
+
+    /// The same, for opening payloads in place.
+    pub fn region_mut(&mut self) -> &mut [u8] {
+        &mut self.region
+    }
+
     /// Iterate the received datagrams as (source address, bytes).
     pub fn iter(&self) -> impl Iterator<Item = (SocketAddr, &[u8])> + '_ {
         self.spans
