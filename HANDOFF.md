@@ -571,6 +571,19 @@ the next step for whoever takes it on.
   happened to take two load spikes: p99 9.02 and 6.56 ms against the new arm's
   2.00-3.97) and is not a result. **Still open from the round before:** the
   quiet-host `cost` A/B for the per-run lock batch and the yield.
+- **Tried and reverted: a second sender pump per lane (2027-01-01, goal round
+  2).** One pump per lane pays the build (AES inside it), the send and the
+  yield in turn, so a second pump sharing the lane's pacer (the pacer now sits
+  behind one mutex per lane) was expected to overlap one's send with the
+  other's build. Interleaved A/B, `bulk-1`, 3 rounds, pinned mhd: **one pump
+  3.75 Gbit/s at 0.68 CPU-s/Gbit against two pumps 3.55 at 0.78** — no gain and
+  more CPU. The single pump is already ~90 % busy once flush and yield are
+  counted (`one pump pass stage=flush` p50 91 µs of a ~110 µs pass), so the
+  only thing a second task overlaps is the ~13 µs yield, and that does not pay
+  for a second build racing for the same lock and a second 1 ms idle poll.
+  Reverted. The pump's serial work is the build (~70 µs, seal ~35) and the send
+  (~21 µs): the **seal pipeline** — a helper sealing one run while the pump
+  builds and sends the other — is the remaining lever.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
