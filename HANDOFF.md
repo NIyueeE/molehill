@@ -560,7 +560,8 @@ the next step for whoever takes it on.
   sealer thread per pump (seal 36 µs behind a build 50 µs + send 17 µs) is the
   only path past the ~5.5 Gbit/s pump ceiling and toward the TCP carrier's
   5.59 — the round's goal of >=90 % of it (bulk-1 >=5.0, bulk-n >=12.5) is not
-  met and will not be by micro-trims. **Landed this round:** the refusal
+  met and will not be by micro-trims. **(b) landed in round 3 — see the seal
+  pipeline bullet below; (a) is still open.** **Landed this round:** the refusal
   classification now includes the buffer's time budget (`in_time`), so a
   buffer refusal stops being logged and counted as a window one and stops
   feeding `window_bound()`; the pump's three stats-only `shared.with` calls a
@@ -584,6 +585,40 @@ the next step for whoever takes it on.
   Reverted. The pump's serial work is the build (~70 µs, seal ~35) and the send
   (~21 µs): the **seal pipeline** — a helper sealing one run while the pump
   builds and sends the other — is the remaining lever.
+- **The seal pipeline landed: AES-GCM off the pump's serial path (2027-01-01,
+  goal round 3).** `Conn::poll_transmit_deferred` builds a packet exactly as
+  `poll_transmit` does and, for a sealed record whose stream is acknowledged
+  and whose flight is wide, reserves the tag's room and returns a `SealJob`
+  instead of sealing; the pump builds a run unsealed into one of two buffers,
+  hands it to a `mhd-seal` thread, and posts the run handed off a pass earlier
+  — the seal (~35 µs of a ~110 µs pass) now overlaps the next build (~30 µs) and
+  its send (~20 µs). An opening or small-flight record is still sealed in the
+  pump: the handoff would be latency on exactly the packets that must not wait.
+  An unsealed lane defers nothing, and both the byte-equality of the two paths
+  and the no-root case are tests. Interleaved A/B on the committed tree
+  (`--ab-arm l4`, 4 rounds, pinned mhd): **`bulk-n` 9.998 → 10.982 Gbit/s
+  (+9.8 %), 1.022 → 0.998 CPU-s/Gbit**; **`bulk-1` 4.230 → 4.169 (-1.4 %,
+  inside the spread: 3.62–4.34 against 3.91–4.26)**, 0.627 → 0.617 CPU-s/Gbit.
+  `transport` clean first-byte p99 69–83 µs (control 26–31) and
+  `transport-loss` detect 143/159/362 µs (a one-shot cell whose baseline read
+  99–153). Cost: one thread per bulk lane — the model read `threads_peak` 22 →
+  26 and flagged it exploratory.
+- **Why `bulk-1` did not move: neither the pump nor the window is its limit
+  (2027-01-01, goal round 3).** With the pipeline the sender's pass is 54 µs p50
+  (build 30 + post 21, seal off it) at 11.8k passes/s against the baseline's
+  7.2k, and the pump is still starved 32 % of its passes with an **empty**
+  queue (the refusal snapshot on a stopped pass shows `queued=0`). The lane is
+  window-closed while it starves — `cwnd=262144` (= `WINDOW_FLOOR`, `hops=1`
+  because the RTT estimate is floored at 1 ms), `flight` 181–290 KB, 14–16k
+  window refusals a second — but **raising `WINDOW_FLOOR` 4× only moved flight
+  to 1.39 MB with throughput unchanged** (4.05 → 4.11 Gbit/s, dev profile), so
+  the extra flight became queue and not rate. The ceiling is downstream of the
+  sender: the receiver's pump handles ~368k datagrams/s in one task (~1.5 µs a
+  datagram, of which the AES-GCM open is ~0.83 µs), which is the same rate the
+  sender reaches. So the next `bulk-1` lever is the **receive** path (a
+  decrypted batch off the pump's serial path, or fewer bytes through the
+  cipher), not the send pump; on `bulk-n` the pump *was* the limit, which is
+  why the pipeline pays there and not in `bulk-1`.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is

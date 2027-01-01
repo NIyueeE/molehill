@@ -65,6 +65,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The `mhd` sender's AES-GCM seal moved off the pump's serial path.** A pass
+  built its run — pick, header, payload copy, bookkeeping and the seal — and
+  then posted it, so the seal (~35 µs of a ~110 µs pass) was paid by the one
+  task that also had to build and send. The pump now builds a run unsealed,
+  hands it to a sealer thread, and posts the **previous** run while this one is
+  sealed. Only a sealed record whose stream has been acknowledged and whose
+  flight is wide is deferred; an opening or small-flight record — a request, a
+  handshake, a lone repair — is still sealed in the pump, so the latency cells
+  pay nothing for the handoff. The wire is byte-identical
+  (`a_deferred_seal_writes_the_packet_the_inline_seal_writes`). Interleaved A/B,
+  pinned mhd: **`bulk-n` (8 streams) 10.00 → 10.98 Gbit/s (+9.8 %) at 1.02 →
+  1.00 CPU-s/Gbit**; `bulk-1` 4.23 against 4.17 Gbit/s (inside the noise — that
+  cell is bound by the receiver's per-datagram loop, not by the pump, and
+  `HANDOFF.md` carries the measurement). `transport` clean first-byte p99
+  69–83 µs and `transport-loss` detect 143–159 µs (one 362 µs sample), both
+  unchanged; the cost is one `mhd-seal` thread per bulk lane.
+
 - **The `mhd` pump no longer takes the connection lock for its per-pass
   statistics when the stats switch is off.** The pass's own clock, gap and
   yield fed only the `mhd window` line, yet three `shared.with` calls a pass

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
-use super::conn::Conn;
+use super::conn::{Conn, SealJob, seal_jobs};
 use super::lane::{Shared, StreamIo};
 use super::recovery::Expiry;
 use super::wire::ResetCode;
@@ -322,6 +322,44 @@ fn transient_udp_error(e: &std::io::Error) -> bool {
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn transient_udp_error(_e: &std::io::Error) -> bool {
     false
+}
+
+/// A pass that stopped holding bytes it never sent: one line naming the bound and
+/// the stream the walk saw, from the snapshot taken at the refusal itself.
+///
+/// Both pump shapes report it — `flush` and the sender pump's pipeline — because
+/// a `no eligible stream` pass is a diagnosis only when the same instant says what
+/// was queued (`Conn::refusal_now`).
+fn log_stopped_with_bytes_queued(shared: &Arc<Shared>) {
+    if !crate::transport::stats::enabled() {
+        return;
+    }
+    let refused = shared.with(|conn| conn.refusal_now().map(|snap| (conn.connection_id(), snap)));
+    // Only the real alarm: a pass that ran and *refused to send bytes it was
+    // holding*. A snapshot taken after the pass raced a writer landing
+    // immediately behind it, and that case is not a defect — which is why the
+    // condition is on the queued count taken with the same lock, not on
+    // "something was queued a moment ago".
+    if let Some((id, snap)) = refused
+        && snap.queued > 0
+    {
+        tracing::debug!(
+            id,
+            reason = snap.reason,
+            visited = snap.visited,
+            open = snap.open,
+            queued = snap.queued,
+            pending_fins = snap.fins,
+            pending_resets = snap.resets,
+            ack_pending = snap.ack,
+            credit = snap.credit,
+            window = snap.window,
+            buffer = snap.buffer,
+            cursor = snap.cursor,
+            witness = ?snap.witness,
+            "mhd pump built nothing while bytes were queued"
+        );
+    }
 }
 
 /// Put one pass's datagrams on the wire, answering how many of `spans` the
@@ -990,40 +1028,26 @@ async fn flush(
         // fixed in different places: the state machine refused every packet (a
         // budget), or the pump never ran (a lost wake-up or a starved task).
         // This line is the discriminator, and it is gated on the switch.
-        if crate::transport::stats::enabled() {
-            let refused =
-                shared.with(|conn| conn.refusal_now().map(|snap| (conn.connection_id(), snap)));
-            // Only the real alarm: a pass that ran and *refused to send bytes it
-            // was holding*. A snapshot taken after the pass raced a writer
-            // landing immediately behind it, and that case is not a defect —
-            // which is why the condition is on the queued count taken with the
-            // same lock, not on "something was queued a moment ago".
-            if let Some((id, snap)) = refused
-                && snap.queued > 0
-            {
-                tracing::debug!(
-                    id,
-                    reason = snap.reason,
-                    visited = snap.visited,
-                    open = snap.open,
-                    queued = snap.queued,
-                    pending_fins = snap.fins,
-                    pending_resets = snap.resets,
-                    ack_pending = snap.ack,
-                    credit = snap.credit,
-                    window = snap.window,
-                    buffer = snap.buffer,
-                    cursor = snap.cursor,
-                    witness = ?snap.witness,
-                    "mhd pump built nothing while bytes were queued"
-                );
-            }
-        }
+        log_stopped_with_bytes_queued(shared);
         if let Some(pass) = pass {
             shared.with(|conn| conn.note_pass(0, pass.elapsed()));
         }
         return Ok((0, 0));
     }
+    post_run(socket, peer, shared, run, spans).await
+}
+
+/// Put one built run on the wire and book it.
+///
+/// Shared by the two ways a run is posted: `flush`'s inline path (the dialing
+/// pump and a closing lane) and the sender pump's pipeline.
+async fn post_run(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    shared: &Arc<Shared>,
+    run: &[u8],
+    spans: &[(usize, usize)],
+) -> std::io::Result<(usize, u64)> {
     let posting = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
     // `send_run` waits on `socket.writable()` before each chunk it posts, and
     // that wait is the one place a pass can block for an unbounded time: a lane
@@ -1554,13 +1578,264 @@ fn on_wake(shared: &Arc<Shared>, keep: Wake) -> bool {
     }
 }
 
+/// How many packets a run must carry before its seal is deferred to the sealer.
+///
+/// A run this short is a request, an opening or a lone repair: its seal is under a
+/// microsecond, so the thread round trip would be pure latency on the packets that
+/// must not wait. A full run (up to `SEND_RUN`) amortises the handoff many times
+/// over and its seal is the largest single cost of the run.
+const DEFER_SEAL_MIN: usize = SEND_RUN / 2;
+
+/// What one handoff answers: the run, and whether every packet of it sealed.
+type Sealed = (Vec<u8>, bool);
+
+/// One handoff's whole payload: the run, its seal jobs, and where to answer.
+type SealWork = (Vec<u8>, Vec<SealJob>, tokio::sync::oneshot::Sender<Sealed>);
+
+/// The sealer thread one sender pump hands its runs to.
+///
+/// One thread per sender pump, fed by a channel: the pump builds a run (~35 µs for
+/// a full one), hands it over, and posts the *previous* run (~20 µs), during which
+/// the sealer seals this one (~35 µs). The pump's serial path has therefore lost
+/// the AES-GCM work — the largest item of a packet's microsecond — and the sealer,
+/// idle between handoffs, is never the critical path. A thread that fails to spawn
+/// leaves `None` and the pump seals in the pump, exactly as before.
+///
+/// **Started on the first run worth deferring**, not when the lane opens: a lane
+/// that only ever carries requests and handshakes seals them inline and must not
+/// pay for a thread it never uses.
+struct Sealer {
+    jobs: std::sync::mpsc::Sender<SealWork>,
+}
+
+impl Sealer {
+    fn start() -> Option<Self> {
+        let (jobs, rx) = std::sync::mpsc::channel::<SealWork>();
+        std::thread::Builder::new()
+            .name("mhd-seal".to_owned())
+            .spawn(move || {
+                while let Ok((mut run, jobs, answer)) = rx.recv() {
+                    let ok = seal_jobs(&mut run, &jobs);
+                    let _ = answer.send((run, ok));
+                }
+            })
+            .ok()
+            .map(|_| Self { jobs })
+    }
+
+    /// Hand one run over; the answer's receiver is what the pump awaits. A dead
+    /// thread answers `Err` with the run and its jobs back.
+    fn handoff(
+        &self,
+        run: Vec<u8>,
+        jobs: Vec<SealJob>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Sealed>, (Vec<u8>, Vec<SealJob>)> {
+        let (answer, wait) = tokio::sync::oneshot::channel();
+        match self.jobs.send((run, jobs, answer)) {
+            Ok(()) => Ok(wait),
+            Err(e) => Err((e.0.0, e.0.1)),
+        }
+    }
+}
+
+/// One sender pump's runs: two buffers, and the one the sealer is holding.
+///
+/// The order of a pass is build → hand off → post the previous: the run built now
+/// is sealed while the pump posts the one built last, so the seal (~35 µs for a full
+/// run) is off the pump's serial path. Two buffers because the sealer holds one
+/// while the pump builds into the other; `next` is the one the pump may write and
+/// `pending` names the one the sealer has.
+struct Pipeline {
+    buffers: [Staging; 2],
+    jobs: [Vec<SealJob>; 2],
+    next: usize,
+    pending: Option<(usize, tokio::sync::oneshot::Receiver<Sealed>)>,
+    /// `None` until the first run worth deferring; see [`Sealer`].
+    sealer: Option<Sealer>,
+    /// A spawn that failed once is not retried on every pass.
+    sealer_failed: bool,
+}
+
+impl Pipeline {
+    fn new() -> Self {
+        Self {
+            buffers: [Staging::new(), Staging::new()],
+            jobs: [Vec::new(), Vec::new()],
+            next: 0,
+            pending: None,
+            sealer: None,
+            sealer_failed: false,
+        }
+    }
+
+    /// Build the next run into the free buffer **without sealing it**. Answers
+    /// `(packets, payload bytes)`.
+    fn build(&mut self, shared: &Arc<Shared>, limit: usize) -> (usize, u64) {
+        let which = self.next;
+        self.buffers[which].clear();
+        self.jobs[which].clear();
+        build_run(
+            shared,
+            &mut self.buffers[which].run,
+            &mut self.buffers[which].spans,
+            &mut self.jobs[which],
+            limit,
+        )
+    }
+
+    /// Hand this pass's run to the sealer when a thread round trip is cheaper
+    /// than the seal, and **give back the run handed off a pass ago** — sealed by
+    /// now — for the pump to post: `(deferred, previous)`.
+    ///
+    /// `deferred == false` means the caller seals and posts this pass's run
+    /// itself (`post_inline`); `previous` is handed back either way, so a run
+    /// stays in the sealer's hands for exactly the one pass it takes to seal.
+    fn handoff(
+        &mut self,
+        built: usize,
+    ) -> (
+        bool,
+        Option<(usize, tokio::sync::oneshot::Receiver<Sealed>)>,
+    ) {
+        if built >= DEFER_SEAL_MIN && self.sealer.is_none() && !self.sealer_failed {
+            self.sealer = Sealer::start();
+            self.sealer_failed = self.sealer.is_none();
+        }
+        if built >= DEFER_SEAL_MIN
+            && let Some(sealer) = &self.sealer
+        {
+            let which = self.next;
+            let run = std::mem::take(&mut self.buffers[which].run);
+            let jobs = std::mem::take(&mut self.jobs[which]);
+            match sealer.handoff(run, jobs) {
+                Ok(answer) => {
+                    let previous = self.pending.replace((which, answer));
+                    self.next = 1 - which;
+                    return (true, previous);
+                }
+                Err((run, jobs)) => {
+                    self.buffers[which].run = run;
+                    self.jobs[which] = jobs;
+                }
+            }
+        }
+        (false, self.pending.take())
+    }
+
+    /// Await the run the sealer has been holding and post it. `(0, 0)` when
+    /// there is none.
+    async fn post_sealed(
+        &mut self,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        shared: &Arc<Shared>,
+        pending: Option<(usize, tokio::sync::oneshot::Receiver<Sealed>)>,
+    ) -> std::io::Result<(usize, u64)> {
+        let Some((which, answer)) = pending else {
+            return Ok((0, 0));
+        };
+        let Ok((run, sealed)) = answer.await else {
+            shared.note_failure("the sealer dropped a run".to_owned());
+            shared.close(ResetCode::Aborted);
+            return Ok((0, 0));
+        };
+        self.buffers[which].run = run;
+        if !sealed {
+            shared.note_failure("a packet could not be sealed".to_owned());
+            shared.close(ResetCode::Aborted);
+            return Ok((0, 0));
+        }
+        let posted = post_run(
+            socket,
+            peer,
+            shared,
+            &self.buffers[which].run,
+            &self.buffers[which].spans,
+        )
+        .await?;
+        self.buffers[which].clear();
+        Ok(posted)
+    }
+
+    /// Seal the run just built in the pump and post it (a short run, or a pump
+    /// with no sealer thread).
+    async fn post_inline(
+        &mut self,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        shared: &Arc<Shared>,
+    ) -> std::io::Result<(usize, u64)> {
+        let which = self.next;
+        if !seal_jobs(&mut self.buffers[which].run, &self.jobs[which]) {
+            shared.note_failure("a packet could not be sealed".to_owned());
+            shared.close(ResetCode::Aborted);
+            return Ok((0, 0));
+        }
+        let posted = post_run(
+            socket,
+            peer,
+            shared,
+            &self.buffers[which].run,
+            &self.buffers[which].spans,
+        )
+        .await?;
+        self.buffers[which].clear();
+        self.jobs[which].clear();
+        self.next = 1 - which;
+        Ok(posted)
+    }
+}
+
+/// Build one pass's run without sealing it: up to `limit` packets, a [`SealJob`]
+/// for every packet that needs the sealer. Answers `(packets, payload bytes)`.
+fn build_run(
+    shared: &Arc<Shared>,
+    run: &mut Vec<u8>,
+    spans: &mut Vec<(usize, usize)>,
+    jobs: &mut Vec<SealJob>,
+    limit: usize,
+) -> (usize, u64) {
+    shared.with(|conn| {
+        while spans.len() < limit {
+            let now = Instant::now();
+            let off = run.len();
+            let sampled =
+                crate::transport::stats::enabled() && crate::transport::stats::PHASES.timing();
+            let call = crate::transport::stats::Timing::start(sampled);
+            let filled = conn.poll_transmit_deferred(now, run, jobs);
+            call.stop(&crate::transport::stats::PHASES.tx_call);
+            let Some(len) = filled else {
+                break;
+            };
+            spans.push((off, len));
+            crate::transport::stats::note_built(1);
+        }
+    });
+    let bytes = spans
+        .iter()
+        .map(|(_, len)| u64::try_from(*len).unwrap_or(u64::MAX))
+        .sum();
+    (spans.len(), bytes)
+}
+
 /// A pump that only sends: the listener owns the socket's receive side and
 /// routes each datagram to the connection it names, so an accepted lane must not
 /// read from it as well.
+///
+/// **The seal runs off the pump's serial path.** A pass is a build (pick, header,
+/// payload copy, bookkeeping, and the AES-GCM seal), then a send, then a yield;
+/// one task pays all three in turn, and the seal was the largest of them (~35 µs
+/// of a ~110 µs pass at 4.3 Gbit/s). The pump now builds a run **without** sealing
+/// it, hands it to a sealer thread ([`Pipeline`]), and posts the *previous* run —
+/// sealed while this one was built — so the seal and the build+send overlap and
+/// the pump's serial cost loses the seal. A run too short to amortise the handoff
+/// is sealed and posted in the pump, so an interactive packet pays no thread
+/// round trip. The measurement is in `HANDOFF.md`.
 #[expect(
     clippy::too_many_lines,
-    reason = "the send-only pump is the dialing pump's pass minus the receive arm; \
-              splitting it duplicates the budget and flush sequence"
+    reason = "the send-only pump is the dialing pump's pass minus the receive arm, \
+              plus the run pipeline: pace, build, hand off, post, yield; splitting it \
+              separates the budget from the pass that spends it"
 )]
 fn spawn_sender(
     socket: Arc<UdpSocket>,
@@ -1568,7 +1843,7 @@ fn spawn_sender(
     shared: Arc<Shared>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut staging = Staging::new();
+        let mut pipeline = Pipeline::new();
         let local = socket.local_addr().ok();
         // The accepted lane's socket belongs to the listener; its dispatcher
         // routes the receive side, and this task owns the send side and the
@@ -1578,7 +1853,7 @@ fn spawn_sender(
         // One pass is `wait()` returning to the next `wait()`: everything this task
         // does between waking and going back to sleep.
         let mut pass_started: Option<std::time::Instant> = None;
-        // When the previous pass posted a **full** run: the gap from there to this
+        // When the previous pass built a **full** run: the gap from there to this
         // pass starting is the `yield_now` plus the time the runtime took to poll
         // this task again, and nothing else (see `stats::note_pass_gap`).
         let mut posted_full: Option<std::time::Instant> = None;
@@ -1592,7 +1867,6 @@ fn spawn_sender(
                 crate::transport::stats::note_pass_gap(gap);
                 shared.with(|conn| conn.note_gap(gap));
             }
-            staging.clear();
             if mtu_check.elapsed() >= PATH_MTU_RECHECK {
                 mtu_check = std::time::Instant::now();
                 shrink_to_path_mtu(&shared, local, peer);
@@ -1636,21 +1910,51 @@ fn spawn_sender(
                 .unwrap_or(SEND_RUN)
                 .clamp(1, SEND_RUN);
             let flushing = std::time::Instant::now();
-            let (sent, bytes) = match flush(&socket, peer, &shared, &mut staging, limit).await {
-                Ok(posted) => posted,
-                Err(e) => {
-                    if is_message_too_long(&e) && shrink_after_emsgsize(&shared, peer) {
-                        continue;
-                    }
-                    tracing::debug!("mhd sender stopped: {e}");
-                    shared.note_failure(format!("sending to {peer} failed: {e}"));
-                    shared.close(ResetCode::Aborted);
-                    return;
-                }
+            // (a) Build the next run into the free buffer, unsealed: the lock covers
+            // the pick, the header, the copy and the bookkeeping, and the seal is a
+            // job for the sealer.
+            let building = std::time::Instant::now();
+            let (built, built_bytes) = pipeline.build(&shared, limit);
+            let build_time = building.elapsed();
+            crate::transport::stats::note_pass_built(built);
+            if crate::transport::stats::enabled() {
+                shared.with(|conn| conn.note_pass(built, build_time));
+            }
+            // **Before the empty-pass return.** A wedged lane is exactly the pass that
+            // builds nothing, and it is the pass this check exists for.
+            end_a_lane_that_stopped_delivering(&shared);
+            if built < limit {
+                log_stopped_with_bytes_queued(&shared);
+            }
+            // (b) Hand the run to the sealer when a thread round trip is cheaper than
+            // the seal, and take back the run handed off a pass ago — sealed while
+            // this one was built. A short run is sealed and posted below, in the pump.
+            let (deferred, previous) = pipeline.handoff(built);
+            // (c) Post the previous run — sealed while (a) ran — and, for a short run,
+            // the one just built.
+            let posting = async {
+                let previous = pipeline
+                    .post_sealed(&socket, peer, &shared, previous)
+                    .await?;
+                let current = if deferred || built == 0 {
+                    (0, 0)
+                } else {
+                    pipeline.post_inline(&socket, peer, &shared).await?
+                };
+                Ok::<_, std::io::Error>((previous, current))
             };
-            pacer.spend(bytes);
+            if let Err(e) = posting.await {
+                if is_message_too_long(&e) && shrink_after_emsgsize(&shared, peer) {
+                    continue;
+                }
+                tracing::debug!("mhd sender stopped: {e}");
+                shared.note_failure(format!("sending to {peer} failed: {e}"));
+                shared.close(ResetCode::Aborted);
+                return;
+            }
+            pacer.spend(built_bytes);
             crate::transport::stats::note_pump_flush(flushing.elapsed());
-            if sent == limit {
+            if built == limit {
                 // More is queued; the listener's dispatcher keeps the
                 // acknowledgements flowing while this pass sends, but give the
                 // runtime a chance to run it. **Kept, against a measured temptation**:
@@ -1687,8 +1991,15 @@ fn spawn_sender(
             match woke {
                 Wake::Signal => {}
                 Wake::Closed => {
-                    staging.clear();
-                    let _ = flush(&socket, peer, &shared, &mut staging, SEND_RUN).await;
+                    pipeline.buffers[pipeline.next].clear();
+                    let _ = flush(
+                        &socket,
+                        peer,
+                        &shared,
+                        &mut pipeline.buffers[pipeline.next],
+                        SEND_RUN,
+                    )
+                    .await;
                     shared.finish_close();
                     return;
                 }
@@ -1713,7 +2024,6 @@ fn spawn_sender(
         }
     })
 }
-
 /// Wake the readers of the streams a batch touched, and nobody else.
 ///
 /// A lane carries several streams and a batch usually delivers bytes for one of

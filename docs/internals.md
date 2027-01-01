@@ -235,6 +235,16 @@ The cost is the unit of authentication. A lane must let its receiver authenticat
   from the head, and compaction runs when tombstones outnumber the live records.
   A per-stream end-offset heap keeps byte-prefix confirmation local to the
   ranges that prefix reaches instead of walking the table.
+- The AES-GCM seal of a bulk record runs **off the pump's serial path**. A pump
+  builds a run of up to `SEND_RUN` packets into one of two buffers without sealing
+  it, hands it to a per-lane `mhd-seal` thread, and posts the run it handed over a
+  pass earlier — so one run's seal overlaps the next run's build and send. Only a
+  sealed record whose stream has been acknowledged and whose flight is wide is
+  deferred; an opening or small-flight record is sealed in the pump, because its
+  seal is a fraction of a microsecond and the handoff round trip would be latency
+  on the packets that must not wait. The wire is unchanged: the deferred packet is
+  byte-identical to the inline one. A lane that never defers a run never starts
+  the thread.
 - A small stream has its own room and its own timer, and both are keyed on the flight rather than on the
   lane. The peer's credit is one number for the whole connection, so a bulk stream whose visitor stopped
   reading freezes it and every other stream's room goes to zero; the lane keeps eight payloads of a bulk

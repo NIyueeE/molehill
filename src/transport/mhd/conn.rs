@@ -487,9 +487,12 @@ struct StreamState {
     ///
     /// One per direction, because a key is derived for `(stream, direction)`:
     /// sharing one would let a reflected packet open as if it were the peer's.
-    send_cipher: Option<Box<super::cipher::StreamCipher>>,
+    ///
+    /// `Arc` because a deferred seal hands the send key to the sealer that runs
+    /// outside the pump's lock (see [`SealJob`]).
+    send_cipher: Option<std::sync::Arc<super::cipher::StreamCipher>>,
     /// This stream's key towards this end.
-    recv_cipher: Option<Box<super::cipher::StreamCipher>>,
+    recv_cipher: Option<std::sync::Arc<super::cipher::StreamCipher>>,
     /// Whether anything this end wrote on this stream has been acknowledged.
     ///
     /// While it is false the stream is **opening**: its packets are the handshake
@@ -882,6 +885,56 @@ fn seal_stream_payload(
     true
 }
 
+/// One packet's seal, deferred out of the pump's build.
+///
+/// The pump builds a run of up to `SEND_RUN` packets under the connection lock and
+/// hands the AES-GCM work to a sealer: [`SealJob::seal`] puts the ciphertext over
+/// the payload in place and the tag into the room [`transmit_stream`] reserved
+/// after it. The header — everything from `aad_start` to `payload_at` — is the
+/// associated data, exactly as the inline path signs it, and the sealer does not
+/// touch the header or any other packet of the run.
+///
+/// The run's offsets are fixed at build time (the tag's room is reserved there),
+/// so a deferred seal produces the byte-for-byte packet the inline one would;
+/// `a_deferred_seal_writes_the_packet_the_inline_seal_writes` pins that.
+pub(crate) struct SealJob {
+    /// Where this packet starts in the run (the start of its associated data).
+    aad_start: usize,
+    /// Where its payload starts in the run — the end of the header.
+    payload_at: usize,
+    /// How many plaintext bytes the payload holds (the tag follows them).
+    len: usize,
+    /// The per-transmission nonce salt.
+    salt: u64,
+    /// The stream's send key, or `None` for a lane that does not seal.
+    cipher: Option<std::sync::Arc<super::cipher::StreamCipher>>,
+}
+
+impl SealJob {
+    /// Seal this packet in `run`. Answers whether it was sealed (or needed no
+    /// seal).
+    pub(crate) fn seal(&self, run: &mut [u8]) -> bool {
+        let Some(cipher) = &self.cipher else {
+            return true;
+        };
+        let (before, rest) = run.split_at_mut(self.payload_at);
+        let Some(tag) = cipher.seal(self.salt, &before[self.aad_start..], &mut rest[..self.len])
+        else {
+            return false;
+        };
+        let Some(slot) = rest.get_mut(self.len..self.len + super::wire::SEAL_TAG) else {
+            return false;
+        };
+        slot.copy_from_slice(&tag);
+        true
+    }
+}
+
+/// Seal every packet of one run, in order. Answers whether all of them were.
+pub(crate) fn seal_jobs(run: &mut [u8], jobs: &[SealJob]) -> bool {
+    jobs.iter().all(|job| job.seal(run))
+}
+
 /// The two directions of one stream's keys, when the lane has a root.
 ///
 /// A named type because it travels: minted when a stream is opened or accepted,
@@ -889,8 +942,8 @@ fn seal_stream_payload(
 /// path. Every `None` in it is load-bearing — a missing direction means "do not
 /// seal this stream", never "send it in the clear".
 type StreamKeys = (
-    Option<Box<super::cipher::StreamCipher>>,
-    Option<Box<super::cipher::StreamCipher>>,
+    Option<std::sync::Arc<super::cipher::StreamCipher>>,
+    Option<std::sync::Arc<super::cipher::StreamCipher>>,
 );
 
 /// One datagram's payload after opening, and the keys a *new* stream needs.
@@ -1576,7 +1629,10 @@ impl Conn {
             Direction::ToServer
         };
         match (root.stream(out, stream), root.stream(back, stream)) {
-            (Some(send), Some(recv)) => (Some(Box::new(send)), Some(Box::new(recv))),
+            (Some(send), Some(recv)) => (
+                Some(std::sync::Arc::new(send)),
+                Some(std::sync::Arc::new(recv)),
+            ),
             // Unreachable for a 32-byte derivation; an unsealed stream would be a
             // silent hole, so both directions go missing together and the send and
             // receive paths refuse rather than fall back to plaintext.
@@ -2503,6 +2559,33 @@ impl Conn {
     }
 
     pub(crate) fn poll_transmit(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<usize> {
+        self.poll_transmit_with(now, out, None)
+    }
+
+    /// Build one packet into `out` **without sealing it**, appending the seal it
+    /// needs to `jobs`.
+    ///
+    /// The pump's seal pipeline calls this: the connection lock covers the pick,
+    /// the header, the payload copy and the bookkeeping, and the AES-GCM work —
+    /// the largest single cost of a packet — runs in a sealer while the pump
+    /// builds and sends the next run. Everything else about the packet is final
+    /// when this returns, and the packet is in the flight table: the sealer only
+    /// writes ciphertext and the tag into the room reserved here.
+    pub(crate) fn poll_transmit_deferred(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<u8>,
+        jobs: &mut Vec<SealJob>,
+    ) -> Option<usize> {
+        self.poll_transmit_with(now, out, Some(jobs))
+    }
+
+    fn poll_transmit_with(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<u8>,
+        jobs: Option<&mut Vec<SealJob>>,
+    ) -> Option<usize> {
         let before = self.built;
         // **Before the pick.** A prefix that has stopped moving is a hole whose
         // record may already be forgotten, so nothing else will ever queue it
@@ -2513,7 +2596,7 @@ impl Conn {
         if self.idle_queued.is_some() {
             self.idle_passes = self.idle_passes.saturating_add(1);
         }
-        let packet = self.build_packet(now, out);
+        let packet = self.build_packet(now, out, jobs);
         if self.built > before {
             let number = self.recovery.last_number();
             self.note_first_posted(number);
@@ -2732,7 +2815,12 @@ impl Conn {
     }
 
     /// One pass of the scheduler, without the post accounting.
-    fn build_packet(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<usize> {
+    fn build_packet(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<u8>,
+        jobs: Option<&mut Vec<SealJob>>,
+    ) -> Option<usize> {
         self.none_reason = None;
         if self.closed.is_some() {
             self.none_reason = Some("connection closed");
@@ -2774,7 +2862,7 @@ impl Conn {
         if let Some(len) = self.transmit_datagram(out, ack) {
             return Some(len);
         }
-        if let Some(len) = self.transmit_stream(now, out, ack) {
+        if let Some(len) = self.transmit_stream(now, out, ack, jobs) {
             return Some(len);
         }
         // Nothing went out for a stream, so either no stream has bytes or every
@@ -2867,6 +2955,7 @@ impl Conn {
         now: Instant,
         out: &mut Vec<u8>,
         ack: Option<wire::Ack>,
+        jobs: Option<&mut Vec<SealJob>>,
     ) -> Option<usize> {
         // Sampled, because these run once per packet and a timestamp pair costs
         // more than the work it measures at this size (see `stats`).
@@ -3033,7 +3122,41 @@ impl Conn {
         // why sealing alone deadlocks stripes. So a lane that cannot seal is
         // closed here, where the pool can rebuild it, instead of continuing with
         // a hole it can never fill.
-        if !seal_stream_payload(
+        // **Not every record is deferred.** A stream with a small flight — an
+        // interactive request, a new stream's opening — is sealed here, in the
+        // pump: its seal is a fraction of a microsecond, and the sealer's turn
+        // would add latency to exactly the records that must not wait. What the
+        // pipeline defers is the bulk record: a wide flight that has been
+        // acknowledged. **An unsealed lane defers nothing** — its record has no
+        // tag to write, and reserving one would add sixteen bytes of zeros to
+        // every bulk packet of a lane with no root.
+        let defer = jobs.is_some() && state.sealed && state.acknowledged && !small_flight(state);
+        if let Some(jobs) = jobs.and_then(|jobs| defer.then_some(jobs)) {
+            // **Deferred seal** (the pump's pipeline): reserve the tag's room now,
+            // so the next packet's offsets are the ones the run keeps, and record
+            // what the sealer must do. No tag, no plaintext: the packet is not sent
+            // until the sealer has run, and a sealer that fails closes the lane
+            // exactly as the inline failure below does.
+            let cipher = if sealed {
+                let Some(cipher) = state.send_cipher.as_ref() else {
+                    stats::note_no_key();
+                    self.closed = Some(ResetCode::Aborted);
+                    self.none_reason = Some("a packet could not be sealed");
+                    return None;
+                };
+                Some(std::sync::Arc::clone(cipher))
+            } else {
+                None
+            };
+            out.resize(out.len() + super::wire::SEAL_TAG, 0);
+            jobs.push(SealJob {
+                aad_start: packet_start,
+                payload_at,
+                len,
+                salt,
+                cipher,
+            });
+        } else if !seal_stream_payload(
             state.send_cipher.as_deref(),
             sealed,
             out,
@@ -3243,11 +3366,11 @@ impl Conn {
             Some((send_cipher, recv_cipher))
         };
         let cipher = match fresh.as_ref() {
-            Some((_, recv)) => recv.as_ref(),
+            Some((_, recv)) => recv.as_deref(),
             None => self
                 .streams
                 .get(&id)
-                .and_then(|state| state.recv_cipher.as_ref()),
+                .and_then(|state| state.recv_cipher.as_deref()),
         };
         let Some(cipher) = cipher else {
             stats::note_rejected("unsealed_no_key");
@@ -8779,7 +8902,7 @@ mod tests {
         let before = conn.recovery.last_number();
         let mut out = Vec::new();
         assert!(
-            conn.transmit_stream(now, &mut out, None).is_none(),
+            conn.transmit_stream(now, &mut out, None, None).is_none(),
             "a sealed stream without a key is refused"
         );
         assert_eq!(
@@ -8944,6 +9067,92 @@ mod tests {
         );
     }
 
+    /// A deferred seal writes the packet the inline seal writes.
+    ///
+    /// The pump's pipeline builds a run without sealing it and hands the AES-GCM
+    /// work to a sealer; the wire must not be able to tell. Two fresh connections
+    /// with the same lane secret and the same write: one builds with
+    /// `poll_transmit` (seal inline), the other with `poll_transmit_deferred` and
+    /// `seal_jobs`.
+    #[test]
+    fn a_deferred_seal_writes_the_packet_the_inline_seal_writes() {
+        let root = secret(11);
+        let mut inline = Conn::new(7, true);
+        let mut deferred = Conn::new(7, true);
+        inline.set_lane_secret(&root);
+        deferred.set_lane_secret(&root);
+        let a = inline.open();
+        let b = deferred.open();
+        assert_eq!(
+            a.id, b.id,
+            "the same stream on both sides of the comparison"
+        );
+        // A **bulk, acknowledged** stream: the records the pipeline defers. An
+        // opening or small-flight record is sealed inline by design, so it would
+        // test nothing here.
+        let bytes = payload(16_000);
+        assert_eq!(inline.write(a.id, &bytes), bytes.len());
+        assert_eq!(deferred.write(b.id, &bytes), bytes.len());
+        inline.streams.get_mut(&a.id).unwrap().acknowledged = true;
+        deferred.streams.get_mut(&b.id).unwrap().acknowledged = true;
+        let now = Instant::now();
+        let mut one = Vec::new();
+        let mut two = Vec::new();
+        let mut jobs = Vec::new();
+        let mut n = 0;
+        while inline.poll_transmit(now, &mut one).is_some() {
+            n += 1;
+            assert!(n <= 16, "the write fits in a few packets");
+        }
+        let mut m = 0;
+        while deferred
+            .poll_transmit_deferred(now, &mut two, &mut jobs)
+            .is_some()
+        {
+            m += 1;
+            assert!(m <= 16, "the write fits in a few packets");
+        }
+        assert_eq!(n, m, "the same packets, sealed inline or deferred");
+        assert!(
+            (12..=n).contains(&jobs.len()),
+            "a seal job for each stream packet, and none for a control frame: {} of {}",
+            jobs.len(),
+            n
+        );
+        assert!(seal_jobs(&mut two, &jobs), "every packet seals");
+        assert_eq!(
+            one, two,
+            "a deferred seal produces the bytes the inline seal does"
+        );
+    }
+    /// A lane with no root defers nothing: its records are not sealed, so the
+    /// deferred path must not reserve a tag for them.
+    #[test]
+    fn an_unsealed_lane_defers_no_seal_job() {
+        let mut inline = Conn::new(7, true);
+        let mut deferred = Conn::new(7, true);
+        let a = inline.open();
+        let b = deferred.open();
+        let bytes = payload(16_000);
+        assert_eq!(inline.write(a.id, &bytes), bytes.len());
+        assert_eq!(deferred.write(b.id, &bytes), bytes.len());
+        let now = Instant::now();
+        let mut one = Vec::new();
+        let mut two = Vec::new();
+        let mut jobs = Vec::new();
+        while inline.poll_transmit(now, &mut one).is_some() {}
+        while deferred
+            .poll_transmit_deferred(now, &mut two, &mut jobs)
+            .is_some()
+        {}
+        assert!(jobs.is_empty(), "nothing to seal on an unsealed lane");
+        assert_eq!(
+            one.len(),
+            two.len(),
+            "no tag is reserved for a record with no seal"
+        );
+        assert_eq!(one, two, "the deferred path writes the inline bytes");
+    }
     /// A channel's first byte is admitted even when the lane's buffer is full.
     ///
     /// The third of the three bounds the opening reserve has to cover. A bulk stream
