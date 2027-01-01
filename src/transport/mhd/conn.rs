@@ -5085,11 +5085,12 @@ impl Conn {
     /// 200 ms one.
     ///
     /// `acked` comes from the confirmations in [`Conn::grow_window`] and `lost`
-    /// from the **threshold** declarations in [`Conn::apply_ack`] — the packets
-    /// a later number has actually passed, which is the path's loss rate. A
-    /// timer loss is deliberately not fed here: it re-declares the whole stale
-    /// flight, bytes that were sent once and may be lost or merely late, so it
-    /// measures the RTO's work rather than the path's loss.
+    /// from the **threshold and delivery** declarations in [`Conn::apply_ack`] —
+    /// the packets a later number or a later delivery has passed, which is the
+    /// path's loss rate. A timer loss is deliberately not fed here: it
+    /// re-declares the whole stale flight, bytes that were sent once and may be
+    /// lost or merely late, so it measures the RTO's work rather than the path's
+    /// loss.
     fn note_loss_evidence(&mut self, acked: u64, lost: u64) {
         self.loss_evidence_acked = self.loss_evidence_acked.saturating_add(acked);
         self.loss_evidence_lost = self.loss_evidence_lost.saturating_add(lost);

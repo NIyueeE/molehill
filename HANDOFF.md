@@ -560,7 +560,8 @@ neither carries — the decisions that were *made* and are not visible in the co
   from one leg is never compared with one from the other.
 - **The mhd stream hot path is lock- and allocation-light by construction.**
   Readers and writers park on per-stream `AtomicWaker`s; a write takes the
-  connection lock once; sealed frames open into one reusable per-connection
+  connection lock once and the pump takes it once per run rather than once per
+  packet; sealed frames open into one reusable per-connection
   buffer; in-flight records live in a sorted slab rather than one `BTreeMap`
   node per packet; and a per-stream end-offset heap makes byte-prefix
   confirmation local. The slab build's 8-round smoke A/B against the previous
