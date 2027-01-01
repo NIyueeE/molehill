@@ -142,6 +142,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refusal by the buffer's time budget is recorded as a buffer refusal, not
+  a window one.** The classification compared the peer's credit, the congestion
+  window and the held-buffer ceiling, and left out the buffer's time budget
+  (`buffer_budget()`, two products of the path) — so a bulk writer stopped by
+  it was counted under `w`. On `bulk-1` at a 1 MiB `cwnd` the ledger read
+  `refus=12301w` while `buffered` sat on its 1 MB budget and the flight held
+  one send run; `window_bound()` reads that counter for the recovery evidence,
+  so the label was not only a log line.
+
 - **A missing range behind a later delivery is declared lost at the
   acknowledgement, not at the age deadline.** The delivery-time (RACK-style)
   rule: a small record sent before one the peer has just acknowledged has had

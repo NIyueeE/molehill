@@ -1883,7 +1883,8 @@ impl Conn {
         // see — credit 11.7 MB, buffer 28 MB. The reserve has to be a *lane*
         // budget an opening can spend, not a share of whatever is left, or it
         // reserves nothing exactly when it is needed.
-        let room = if opening(state) || small_flight(state) {
+        let small_or_opening = opening(state) || small_flight(state);
+        let room = if small_or_opening {
             // An opening or small stream is never held back by the buffer's *time*
             // budget: the reserve exists so a handshake cannot wait behind a bulk
             // stream's backlog (`HANDOFF.md` §4 I.2).
@@ -1929,17 +1930,22 @@ impl Conn {
             // waiting on the far end's application, and nothing this connection does
             // will move it. The age gate has already said why, if it is why.
             //
-            // Three minima, and the smallest is the one that refused: `room` is
-            // `credit.min(window).min(held)`, so comparing only two of them — as
-            // this did — reports every buffer refusal as a window refusal. The
-            // order of the comparisons is the tie-break, and `credit` still wins a
-            // three-way tie, so the long-standing counter keeps its old meaning for
-            // the two cases it could already tell apart.
+            // Four minima, and the smallest is the one that refused: `room` is
+            // `credit.min(window).min(held)` and, for a bulk writer, further
+            // capped by the buffer in *time* (`in_time`). Comparing only the first
+            // three reports a time-budget refusal as a window refusal — measured
+            // on `bulk-1` at a 1 MiB cwnd: the ledger read `refus=12301w` with a
+            // flight of one run and `buffered` sitting on its byte budget — and
+            // `window_bound()` reads that counter for the recovery evidence. The
+            // time budget does not apply to an opening or small stream (its room
+            // branch ignores it), so it is not a candidate there. The order of the
+            // comparisons is the tie-break, and `credit` still wins a tie.
+            let in_time_bound = if small_or_opening { u64::MAX } else { in_time };
             let refusal = if refused_by_age {
                 Refusal::Aged
-            } else if credit <= window && credit <= held {
+            } else if credit <= window && credit <= held && credit <= in_time_bound {
                 Refusal::Credit
-            } else if window <= held {
+            } else if window <= held && window <= in_time_bound {
                 Refusal::Window
             } else {
                 Refusal::Buffer
@@ -8901,6 +8907,40 @@ mod tests {
             conn.write(bulk.id, &more),
             0,
             "bulk is still refused by the frozen frontier"
+        );
+    }
+
+    /// The buffer's **time** budget is a bound like any other, and a refusal by it
+    /// is a `Buffer` refusal, not a window one.
+    ///
+    /// Measured on `bulk-1` at a 1 MiB cwnd: the ledger read `refus=12301w` while
+    /// the wall was `buffer_budget()` (two products of the path, 1 MB on loopback)
+    /// and the flight held one send run. `window_bound()` reads the window counter
+    /// for the recovery evidence, so the label is not only a log line.
+    #[test]
+    fn a_buffer_time_refusal_is_not_reported_as_the_window() {
+        let mut conn = Conn::new(25, true);
+        conn.seed_rtt(Duration::from_millis(1));
+        // Wide enough that neither the congestion window nor the peer's credit is
+        // the smallest bound: the buffer's time budget is.
+        conn.cwnd = 4 * WINDOW;
+        conn.send_credit = 4 * WINDOW;
+        let bulk = conn.open();
+        // The opening reserve lets a start through even past the time budget; after
+        // it the stream is bulk and the budget is the bound.
+        let start = payload(256 * 1024);
+        let accepted = conn.write(bulk.id, &start);
+        assert!(accepted > 0, "an opening write is admitted");
+        let more = payload(64 * 1024);
+        let taken = conn.write(bulk.id, &more);
+        assert!(
+            taken < more.len(),
+            "the buffer's time budget refuses a bulk write past it"
+        );
+        assert_eq!(
+            conn.last_refusal,
+            Some(Refusal::Buffer),
+            "a refusal by the buffer's time budget is a buffer refusal"
         );
     }
 
