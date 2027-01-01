@@ -461,7 +461,10 @@ the next step for whoever takes it on.
   42.05-42.07 ms (unchanged — a lone lost packet has no later delivery to cite,
   so the age rule still owns it); 3 new unit tests pin the rule, its narrow
   scope (a wide record is left to the other rules) and that a record sent in
-  the same instant is not "before" one.
+  the same instant is not "before" one. **Re-measured after the one-lock-per-run
+  change** (7ea6f27): `transport` clean first-byte p99 **74-82 µs** and
+  `transport-loss` **123-153 µs** — the latency cells are unchanged, so the
+  lock's longer hold costs the small-packet path nothing.
   **Under loss the carrier's own tail beats the kernel's**: `transport` on
   `loss1` (10 ms delay, 1 % loss, 64-byte request/response) reads first-byte
   p99 **42.10-42.37 ms** (reuse and fresh; p50 20.13 ms; stream errors 0;

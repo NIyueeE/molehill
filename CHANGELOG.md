@@ -139,7 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for its timer, so neither fired on a short flight: `transport-loss` (three
   packets in flight, the middle one dropped, a clean loopback leg) re-sent the
   hole 2.22-2.26 ms after the later packet went through, and now does so in
-  0.11-0.13 ms. Bulk flights keep the packet threshold and the 9/8-round-trip
+  0.11-0.15 ms. Bulk flights keep the packet threshold and the 9/8-round-trip
   age rule unchanged.
 
 - **A small-packet `mhd` flow is no longer paced as a flood.** The pacer's
