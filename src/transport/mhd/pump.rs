@@ -943,7 +943,9 @@ async fn flush(
     limit: usize,
 ) -> std::io::Result<(usize, u64)> {
     let Staging { run, spans } = staging;
-    let pass = std::time::Instant::now();
+    // The per-pass clock is for the window line only; with the stats switch off
+    // there is no line to feed and no lock to take for it.
+    let pass = crate::transport::stats::enabled().then(std::time::Instant::now);
     let build = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
     // **One lock per run, not one per packet.** The connection is shared with
     // the stream writers and readers, and a bulk lane built 44 packets a pass
@@ -975,7 +977,9 @@ async fn flush(
     // **Per lane**, from inside `flush` itself: the process-wide line cannot be divided
     // by a lane count the measurement does not justify (§4.60), and this is the same
     // number attached to the connection that owns it.
-    shared.with(|conn| conn.note_pass(spans.len(), pass.elapsed()));
+    if let Some(pass) = pass {
+        shared.with(|conn| conn.note_pass(spans.len(), pass.elapsed()));
+    }
     // **Before the empty-pass return.** A wedged lane is exactly the pass that
     // builds nothing, and it is the pass this check exists for: reaching it only
     // on the passes that did build something would leave the verdict to the
@@ -1015,7 +1019,9 @@ async fn flush(
                 );
             }
         }
-        shared.with(|conn| conn.note_pass(0, pass.elapsed()));
+        if let Some(pass) = pass {
+            shared.with(|conn| conn.note_pass(0, pass.elapsed()));
+        }
         return Ok((0, 0));
     }
     let posting = crate::transport::stats::Timing::start(crate::transport::stats::enabled());
@@ -1653,13 +1659,17 @@ fn spawn_sender(
                 // `cost` cell put the interactive p99 at 8.0 ms against this build's
                 // 4.8 ms (52 % worse) — the pump that never yields holds the worker
                 // and the lock through a pass, and the small stream pays for it.
-                posted_full = Some(std::time::Instant::now());
-                let yielding = std::time::Instant::now();
+                let staged = crate::transport::stats::enabled();
+                if staged {
+                    posted_full = Some(std::time::Instant::now());
+                }
                 tokio::task::yield_now().await;
-                // **The split.** Whatever the gap is, this part of it is the yield.
-                let waited = yielding.elapsed();
-                crate::transport::stats::note_pass_yield(waited);
-                shared.with(|conn| conn.note_yield(waited));
+                if staged {
+                    // **The split.** Whatever the gap is, this part of it is the yield.
+                    let waited = posted_full.map_or(std::time::Duration::ZERO, |at| at.elapsed());
+                    crate::transport::stats::note_pass_yield(waited);
+                    shared.with(|conn| conn.note_yield(waited));
+                }
                 continue;
             }
             // **Where this pass came from, counted only when it matters.** A pass

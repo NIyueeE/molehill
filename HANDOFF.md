@@ -539,6 +539,34 @@ the next step for whoever takes it on.
   sat at load 5-8 from another session for all of these, so the model's own
   report marks every mixed-cell comparison FRAGILE; the throughput readings
   held across rounds, and a quiet-host `cost` A/B is owed.
+- **Where mhd's throughput gap to its own TCP carrier actually is, and what
+  closing it needs (2027-01-01, goal round 1).** The pass is the unit: a
+  `bulk-1` pass is 44 packets in ~110 µs — `flush` 67-73 µs (`poll_transmit`
+  ~50 µs, of which seal 0.80 µs/packet; `sendmsg` GSO ~17 µs), `yield_now`
+  ~13 µs, and the rest is the pump waiting on the connection lock while the
+  dispatcher retires ACKs and the writer appends to a send buffer (top-level
+  `lock_slow` is still 12.5 % of the server's CPU; the pump holds the lock for
+  the whole build). `stripe::send_loop` is 21.4 % of the server's CPU:
+  `recv` on the backend socket 10.2 %, and the channel write 9.9 % of which
+  **`SendBuf::write`'s `Bytes::copy_from_slice` is 5.04 % and its malloc
+  0.98 %**, plus 3.0 % waiting for the lock. `AsyncWriteOwned` already exists
+  (the Noise stream uses it) but the stripe writes through `tokio::io::split`'s
+  `WriteHalf`, which cannot forward an owned write, and `CarrierStream`
+  implements the trait by copying. **Two levers, neither attempted:**
+  (a) a stripe sink that carries ownership into the carrier (stripes write
+  `Bytes`; `StreamIo` takes them into `SendBuf` without copying) — about
+  6 % of the server's CPU and the same shape on the client; (b) **the seal
+  pipeline**: build+seal is serial in one pump, so a double-buffered run and one
+  sealer thread per pump (seal 36 µs behind a build 50 µs + send 17 µs) is the
+  only path past the ~5.5 Gbit/s pump ceiling and toward the TCP carrier's
+  5.59 — the round's goal of >=90 % of it (bulk-1 >=5.0, bulk-n >=12.5) is not
+  met and will not be by micro-trims. **Landed this round:** the refusal
+  classification now includes the buffer's time budget (`in_time`), so a
+  buffer refusal stops being logged and counted as a window one and stops
+  feeding `window_bound()`; the pump's three stats-only `shared.with` calls a
+  pass are behind `MOLEHILL_MHD_STATS`. (A/B of the latter owed: host load 8-12
+  from another session.) **Still open from the round before:** the quiet-host
+  `cost` A/B for the per-run lock batch and the yield.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
