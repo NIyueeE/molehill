@@ -804,6 +804,89 @@ neither carries — the decisions that were *made* and are not visible in the co
   the receive zero-copy variant was already measured and reverted. Revisit only
   if a sampled cell shows non-zero lock waits.
 
+### Sub-floor buffer/alloc cleanups tried and reverted (2027-01-02, goal round 8)
+
+Three small memory-allocation cleanups were built, unit-tested and measured
+with interleaved A/B (`--ab-arm l4`, `screen` profile, 4 non-warm-up rounds,
+pinned mhd), and **all reverted** because none cleared the model's materiality
+and interval legs on declared endpoints (`analysis.verdicts`:
+`throughput_gbps` materiality **10 %**, `cpu_s_per_gbit` **15 %**, `cpu_cores`
+**15 %**; `claim` additionally needs `ci == beyond` and `primary`):
+
+1. **Stripe frame-buffer recycling (was local commit `2a0e4ee`, reverted).**
+   Recycled `Vec` frame buffers back from `recv_loop` (`try_send` into an 8-slot
+   channel), `send_loop` reused `frame` and one `Sleep` via `reset`, header
+   read in one loop instead of `read_u8` + `read_exact`. 27 stripe tests +
+   default/minimal clippy green. A/B vs `eb5f478` (`stripeA-*.json`):
+   - `bulk-1`: throughput 4.689 -> 4.685 (`indistinguishable`, CI[-0.19,0.19]);
+     `cpu_s_per_gbit` 0.716 -> 0.695 (`indistinguishable`, 2.96 % below the
+     **15 %** materiality floor, even though CI ratio [0.014,0.037] is all one
+     side and `sa=1.0`); `cpu_cores` 3.18 -> 3.08 (`indistinguishable`).
+     Context `evidence.cpu_s` client fell ~9 % (system CPU ~20 %), but
+     `evidence.cpu_s` is not a declared endpoint and did not lift
+     `cpu_s_per_gbit` past its materiality floor.
+   - `cost`: throughput (`indistinguishable`, −1.5 %), `cpu_s_per_gbit`
+     0.937 -> 0.907 (`indistinguishable`, CI ratio [0.026,0.126], below 15 %
+     floor), `rtt_p99_ms` **5.050 -> 5.349 ms (`indistinguishable`, model's own
+     median — not hand-picked `samples` subsets)**.
+   - `bulk-n`: throughput 10.845 -> 10.932 (`indistinguishable`).
+2. **Seal/open pipeline vector recycling on top of (1) (was local commit
+   `15f1754`, reverted).** Returned `Vec<SealJob>` in `Sealed` (fixing
+   `mem::take` leaving capacity 0), `plan_opens`/`open_jobs` filled caller
+   vectors, `RxInner` rotated scratch buffers. 174 mhd tests + clippy green.
+   A/B vs (1) (`pipeB-*.json`):
+   - `bulk-1`: throughput 4.976 -> 5.164 (`indistinguishable`, `delta_pct`
+     −3.64 in model convention), `cpu_s_per_gbit` 0.673 -> 0.639
+     (`indistinguishable`, 5.37 % < 15 % floor).
+   - `cost`: throughput 9.190 -> 10.129 (`indistinguishable`, **9.27 % < 10 %
+     materiality floor**, CI [-2.32, -0.49], `sa=1.0`); `cpu_s_per_gbit`
+     0.920 -> 0.882 (`indistinguishable`, 4.2 % < 15 % floor);
+     **`rtt_p50_ms` 1.954 -> 1.509 ms — the only `directional` verdict with
+     `better=l4~b` and `material=True`** (CI [0.38, 0.49]); `rtt_p99_ms` 7.397
+     -> 4.265 (`directional`, CI straddles threshold).
+   - `bulk-n`: all `indistinguishable`.
+3. **`SendBuf` `BytesMut` spare-chunk pool (uncommitted, dropped).**
+   `write` filled pooled `BytesMut` and `trim` returned `try_into_mut()` back
+   into an 8-buffer pool; 175 mhd tests green. `bulk-1` (`sendD-bulk1.json`,
+   all measured rounds `ok=True`, clean 194 s run): throughput 4.955 -> 5.241
+   (`indistinguishable`, 5.46 % < 10 % floor), `cpu_s_per_gbit` 0.651 -> 0.638
+   (`indistinguishable`, 2.13 % < 15 % floor). Its `cost` A/B was **aborted for
+   host storage/memory reclaim storms** (raw evidence
+   `bench-20270102-050706/round0/arm-l3/iperf-raw/l3-stage-clean/meta.json` and
+   `stderr.txt`/`stdout.json`: iperf3 `timed_out: true` after 106.1 s with
+   empty stdout/stderr, cgroup `memory.events.max` = 604 275; `vmstat` `wa`
+   50-60 %, `b` 20-32, `cs` 45-55k/s from other sessions). Its `bulk-n` A/B was
+   **discarded as environment-poisoned**: ambient load spiked to 34.4 mid-run
+   and both mhd arms collapsed (`l4` 6.06 / 2.31 / 6.51 / 4.38 Gbit/s, `l4~b`
+   6.73 / 5.54 / 4.09 / 2.30) while `control` TCP held 44.8-49.1 Gbit/s.
+
+**Method lessons recorded so the next round does not misread `just bench`:**
+- `--ab-arm` names the second build `l4~b`, and `analysis.py` marks every
+  `~b` verdict `twin=True`. `_aa_lines` only prints `twin` verdicts whose
+  state is `claim`, and `twin` pairs are exploratory for `primary` (`_apply_family`:
+  primary defaults to the scenario `headline` metric only). Read
+  `analysis.verdicts(d)` or run a proper `compare` instead of grepping summary
+  text for `l4 vs l4~b` — summary silence on `l4 vs l4~b` means zero twin
+  claims printed, not that the pair was not computed.
+- `claim` (`_decide`) requires `material` (`>=` materiality floor: 10 %
+  throughput, 15 % CPU/Gbit), `p <= alpha_eff`, `ci` beyond the materiality
+  threshold, and `primary` (`--primary <metric>` pre-registers a metric on a
+  scenario whose `headline` is something else — `bulk-1`'s headline is
+  `throughput_gbps`, so `cpu_s_per_gbit` is non-primary unless `--primary`
+  names it!). With `n=4` pairs `min_attainable_p` is 0.125 and bootstrap CI
+  over 4 pairs rarely lands entirely beyond a 10-15 % threshold — **a run
+  aiming to justify a change needs enough rounds (e.g. `--rounds 6-8`) and an
+  effect large enough to beat 10 % throughput or 15 % CPU/Gbit.**
+- `compare A.json B.json` requires identical method fingerprint and host
+  provenance and **both files run with `--aa`** (else `_no_aa_warning`
+  downgrades every difference to `directional`).
+- Buffer/alloc trims of 2-9 % `cpu_s` (and <5 % `cpu_s_per_gbit`) are real
+  hygiene but do **not** clear this model's 15 % CPU/Gbit floor. Reaching
+  `cpu_s_per_gbit <= 0.55` from ~0.64-0.67 needs a **structural** cut (>15 %
+  total CPU per bit): fewer user-space copies/reassembly structures on the
+  clean in-order receive path, fewer per-packet lock/clock acquisitions, or
+  routing bulk to TCP in `auto` where TCP already costs less per bit (`0.42`
+  on `bulk-1`, `0.65` on `bulk-n` from `tp-tcp*.json`).
 ## 6. Negative results: do not retry these blind
 
 Every row was measured on this repository and reverted. The reasoning lives in
@@ -828,6 +911,9 @@ spending a day.
 | 14 | One spare data channel per visitor (`MOLEHILL_MHD_SPARE`) | loses on every cell — reuse −30 %, `rr-16` −14 %, `churn-16` unchanged; reverted (`HANDOFF-archive.md` §4.20) |
 | 15 | Split the dialing pump into `receive_loop` + `spawn_sender` (with or without `mhd-open`, with per-batch `wake_pump`) | `bulk-1` +9.6 % throughput costs +14 % CPU/Gbit (0.675 -> 0.769), syscalls +58 %, `cost` CPU 0.898 -> 1.015; reverted uncommitted |
 | 16 | Raise `WINDOW_FLOOR` 4x (256 KiB -> 1 MiB) on `bulk-1` | flight rose to 1.39 MB, throughput unchanged (4.05 -> 4.11 dev) — the window is not `bulk-1`'s limit; reverted |
+| 17 | Stripe `Vec` frame-buffer recycling (`BytesMut::zeroed` removed per frame) | 27 tests green, client context `cpu_s` 9 %, but model `indistinguishable` on all declared metrics (`bulk-1` CPU/Gbit 3.0 % vs 15 % floor); reverted |
+| 18 | Seal/open handoff `Vec<SealJob>`/`OpenJob`/`flags` capacity recycling | `cost` throughput 9.27 % (<10 % floor, `indistinguishable`), `rtt_p50` `directional` only; `bulk-1` `indistinguishable`; reverted with #17 |
+| 19 | `SendBuf` pooled `BytesMut` chunk allocations | `bulk-1` `indistinguishable` (throughput 5.5 % <10 %, CPU/Gbit 2.1 % <15 %); `cost`/`bulk-n` runs destroyed by host I/O reclaim storms; dropped uncommitted |
 
 One row is **not** in this table because it worked: the striped group's reorder
 deadline was **2 s**, shorter than an 11.9 s carrier stall, so the reader failed
