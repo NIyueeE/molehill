@@ -1079,6 +1079,16 @@ fingerprint `81d7ad1096fc1480`, `/home/dsh/tmp/cost-{tcp,mhd,auto}.json`, verdic
   TCP cost file also lost its warm-up control sample to a `TimeoutExpired` in
   `ip netns` (a harness hiccup; that sample has `ok:false`); its three measured
   control rounds were complete.
+- **Why the mixed-load throughput sits between the pins.** The `auto` cost
+  client log (`pool-stats` in the round's work dir) shows the pool starting at
+  4 mhd, adding two TCP, giving one mhd back, adding a TCP: **3 TCP + 3 mhd**
+  during the bulk stage (six tunnels, two spares over the configured four),
+  then 3 + 2 at convergence; the pinned-TCP pool was 4 TCP. The bulk spine
+  therefore had 3 TCP tunnels in `auto` against 4 pinned, with the interactive
+  class left on mhd. That is the 13.82 vs 11.58 Gbit/s difference, and the same
+  run carries it on 6.70 cores against 8.08 and 1.84 ms p99 against 2.28 ms. It
+  is the isolation trade, not a missed move: `wire_per_visitor_byte` 1.0136 puts
+  the bulk bytes on TCP (pinned TCP 1.0094, pinned mhd 1.0643).
 
 **The pinned-mhd latency floors** (candidate `c347e64`, `MOLEHILL_DATA_CARRIER=mhd`,
 `--profile full`, `--no-aa`):
@@ -1090,19 +1100,50 @@ fingerprint `81d7ad1096fc1480`, `/home/dsh/tmp/cost-{tcp,mhd,auto}.json`, verdic
   42.121 / 42.158 / 42.194 ms** (reuse and fresh; errors 0). **~42 ms met** (the
   raw-TCP control's 200-ms-RTO tail under the same loss is 245.9-247.6 ms in the
   record above).
-- `transport-loss` detect (arms l4) **is the one floor that did not settle under
-  0.2 ms on this host today**: run A (3 rounds) 117 / 144 / 231 us; run B (3)
-  146 / 291 / 317 us; run C (8) 122 / 174 / 205 / 206 / 230 / 253 / 287 / 291 us
-  (median 218). Interleaved minutes later against the baseline binary
-  `molehill-463`: candidate 116 / 179 / 204 / 211 and 120 / 189 / 294 / 309 us
-  (medians 191.5 / 241.5); baseline 177 / 265 / 293 / 376 and 151 / 278 / 286 /
-  360 us (medians 279 / 282). Both builds span ~120-380 us, so this is the
-  cell's host/timer noise (the record already holds 108-153, 117-167 and
-  143/159/362 for it), not a regression this change can cause (the recovery and
-  seal paths are untouched). **Reported as measured; the <=0.2 ms reading is not
-  claimed for today's host.**
-- The pinned-mhd `bulk-1` median 4.9916 (A/A twin 5.0606, baseline 4.957) is
-  below 5.0 at the median but inside the run's own spread; no claim either way.
+- `transport-loss` detect (arms l4) **follows the host's wake state, not the
+  binary**: on a cold-idle host it reads ~207 us for both builds, and warmed it
+  reads ~126 us. Candidate cold (117 / 144 / 231; 146 / 291 / 317; 122 / 174 /
+  205 / 206 / 230 / 253 / 287 / 291; interleaved 116 / 179 / 204 / 211 and 120 /
+  189 / 294 / 309): n=22, median 206 us, range 116-317, 9/22 <= 200. Baseline
+  `molehill-463` cold (138 / 155 / 183 / 185 / 193 / 222; interleaved 177 / 265 /
+  293 / 376 and 151 / 278 / 286 / 360): n=14, median 208 us, range 138-376, 7/14
+  <= 200. **Warmed** (a short `smoke` `bulk-1` run immediately before the cell,
+  the state the earlier records were taken in): n=24 over four runs, median 126
+  us, range 73-284, **22/24 <= 200** (the two over are 251 and 284). The host is
+  `intel_pstate` `powersave` (1.2 GHz when idle; `/sys/.../scaling_cur_freq` read
+  1200000 through both, so the wake cost is not in that read, but the warm-up is
+  what moves the cell). The recovery and seal paths are untouched and the
+  baseline binary reproduces the cold reading, so there is no candidate-specific
+  regression: **the <=0.2 ms floor is met on a warmed host (median 126 us), and
+  both builds' cold-idle readings (median ~207 us) are reported rather than
+  hidden.**
+- The four-round pinned-mhd `bulk-1` median 4.9916 (A/A twin 5.0606, baseline
+  4.957) sits on the 5.0 line; the six-round confirmation below reads 5.0152.
+
+**Six-round confirmation of `bulk-1`** (`--profile screen --scenarios bulk-1 --arms
+control,l4 --rounds 6 --aa`, primaries throughput and CPU; fingerprint
+`527e959e25d52574`; files `/home/dsh/tmp/b1-{mhd,tcp,auto}-6r.json`, verdicts
+`/home/dsh/tmp/b1-6r-compare.txt`; per-run control drift <= 2.54 %):
+
+| arm | bulk-1 Gbit/s | s/Gbit | wire | A/A twin Gbit/s |
+|---|---|---|---|---|
+| auto | 5.8378 | 0.5002 | 1.0269 | 5.7730 |
+| pinned TCP | 5.6098 | 0.4395 | 1.0097 | 5.5740 |
+| pinned mhd | 5.0152 | 0.6771 | 1.0637 | 5.0446 |
+
+- **`auto` vs pinned TCP**: no throughput or CPU/Gbit difference survives (one
+  claim: `bulk-1` rss_peak_mib A.l4 -34.05 %). `auto` throughput is **104.1 %** of
+  the same-run pinned TCP and 116.4 % of pinned mhd.
+- **`auto` vs pinned mhd**: directional only - +14.09 % throughput, -35.37 %
+  CPU/Gbit, -21.24 % cores for `auto`.
+- **pinned mhd vs pinned TCP**: claims `cpu_s_per_gbit` -35.09 % A.l4,
+  `cpu_cores` -28.87 %, `rss_peak_mib` -37.86 %; throughput +11.86 % directional
+  - pinned mhd is **89.4 %** of pinned TCP at six rounds (its own A/A twin spans
+  4.989-5.105 Gbit/s, so 90 % is inside the run's scatter). The `>=5.0 Gbit/s`
+  wording is met by `auto` (5.84) and at the median by pinned mhd (5.015, range
+  4.989-5.105); the `>=90 % of the same-run pinned TCP` wording is met by
+  **`auto` (104.1 %), not by pinned mhd (89.4 %)**. No improvement is claimed for
+  pinned mhd, whose path this commit does not touch.
 
 ## 6. Negative results: do not retry these blind
 
