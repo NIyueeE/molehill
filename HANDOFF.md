@@ -1145,6 +1145,21 @@ control,l4 --rounds 6 --aa`, primaries throughput and CPU; fingerprint
   **`auto` (104.1 %), not by pinned mhd (89.4 %)**. No improvement is claimed for
   pinned mhd, whose path this commit does not touch.
 
+**`auto` on a UDP-blocked tunnel leg (the fallback).** `--condition udp_blocked
+--condition-leg tunnel --profile screen --scenarios bulk-1 --arms control,l4
+--rounds 4 --aa` on the candidate (`/home/dsh/tmp/udp-blocked-auto-bulk1.json`):
+`l4` carried `bulk-1` at median **5.630 Gbit/s** (5.2574 / 5.6247 / 5.6357 /
+5.6399), **0.4325 s/Gbit** (0.4215-0.4420) and `wire_per_visitor_byte` **1.0095**
+(1.0094-1.0105) - the TCP carrier's own overhead, so the mhd dial could not
+establish and the fallback carried the flow at pinned-TCP level (pinned TCP
+`bulk-1`: 5.610 @ 0.4395, wire 1.0097). Clean `auto` on the same method reads
+5.92 Gbit/s and wire 1.0269, and its client log records `data endpoint will try
+this carrier first carrier="mhd"`. The re-probe after the fallback cooldown and
+the delivery guard stay test-covered (`carrier.rs`
+`dial_preference_re_probes_mhd_after_a_fallback_cooldown`,
+`a_quality_switch_hold_keeps_try_mhd_false_after_reached_mhd`; `multiplex.rs`
+`the_delivery_guard_moves_a_tunnel_that_is_alive_but_undelivering`), not
+benched.
 ## 6. Negative results: do not retry these blind
 
 Every row was measured on this repository and reverted. The reasoning lives in
