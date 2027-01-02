@@ -7154,6 +7154,12 @@ mod tests {
     /// and the group still hands its visitor a clean FIN at its natural end.
     #[tokio::test]
     async fn a_refused_move_leaves_the_group_running_and_delivers_its_fin() {
+        // The cross-platform CI test jobs run with `MOLEHILL_STREAM_MIGRATION=0`
+        // (their comment: the move's own coverage is the native check chain);
+        // with moves off there is no offer to refuse and no behaviour to pin.
+        if !crate::stripe::stream_migration_enabled() {
+            return;
+        }
         let (mut rig, mut vis_w) = start_refused_move_rig().await;
         let payload = vec![0x5Au8; 5 * 1024 * 1024];
         tokio::io::AsyncWriteExt::write_all(&mut vis_w, &payload)
