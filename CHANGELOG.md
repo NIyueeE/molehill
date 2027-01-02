@@ -184,6 +184,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`auto` carrier moves are not lost on one early refusal.** A bulk visitor
+  connection offered a move at the one-second mark used to decline silently
+  while its pool was still growing a tunnel on the target carrier, and a
+  refused move left its half-close flag stuck on. Refusals now report back at
+  once and leave the connection and its close behavior untouched, and the
+  server re-offers every second (up to 20 times in total) so a proven bulk
+  flow moves once the target tunnel is up. This extends development dialect
+  6.2 in place with one session command before the 1.2.0 release tag.
 - **Existing pools re-probe mhd after a fallback cooldown.** A tunnel pool that
   fell back to TCP kept dialing TCP for tunnel repairs for its whole life,
   even after the 60 s mhd retry cooldown elapsed; repair dials now offer mhd

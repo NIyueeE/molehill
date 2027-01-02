@@ -1570,6 +1570,9 @@ async fn handle_session_cmd(
                 queue.refuse(u32::from_be_bytes(group));
             }
         }
+        Ok(SessionCmd::MoveDeclined(_id, group)) => {
+            signal_move_decline(group);
+        }
         Err(e) => return Ok(Some(e)),
     }
     Ok(None)
@@ -5108,6 +5111,43 @@ const MOVE_DRAIN_COMPLAIN_AFTER: std::time::Duration = std::time::Duration::from
 /// stages).
 const MIGRATION_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How many times a `PrepareMove` offer may be refused before a group is left
+/// on the carrier it already runs on. Twenty one-second pauses cover the pool's
+/// 10 s mix reshape cooldown plus its 2 s target dwell and a dial with margin.
+const MOVE_OFFER_MAX_TRIES: u32 = 20;
+
+/// Pause between an explicit `MoveDeclined` and re-sending `PrepareMove`.
+const MOVE_OFFER_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Senders that reach the mover waiting on `group`'s `PrepareMove` answer.
+/// Keys are `GROUP_IDS` (process-unique); `MoveOfferGuard` removes the entry
+/// on every exit so a late refusal can never reach a different group.
+static MOVE_OFFERS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<[u8; 4], mpsc::UnboundedSender<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Removes this mover's `MOVE_OFFERS` entry on return, error or abort.
+struct MoveOfferGuard {
+    key: [u8; 4],
+}
+
+impl Drop for MoveOfferGuard {
+    fn drop(&mut self) {
+        if let Ok(mut offers) = MOVE_OFFERS.lock() {
+            offers.remove(&self.key);
+        }
+    }
+}
+
+/// Deliver one client's `MoveDeclined` to the mover waiting on that group.
+fn signal_move_decline(group: [u8; 4]) {
+    if let Ok(offers) = MOVE_OFFERS.lock()
+        && let Some(tx) = offers.get(&group)
+    {
+        let _ = tx.send(());
+    }
+}
+
 /// Wait until the connection has carried enough to be worth moving.
 ///
 /// Returns when both the byte threshold and the minimum age are met; never returns
@@ -5386,73 +5426,74 @@ where
             if migrations >= 1 {
                 return Ok(false);
             }
-            // **Ask before stopping anything.**
+            // **Ask before stopping anything, and hear a refusal from silence.**
             //
             // The client is the end that knows whether a move buys anything: its pool
             // holds the carriers, and its class policy is the one that will place the
-            // re-pair. This end can only see that the connection is bulk. So the move is
-            // offered — repeatedly, for as long as the budget lasts — and it happens only
-            // when the peer stops its own send direction at a frame boundary, which is
-            // what `peer_done` reports.
+            // re-pair. Every offer is answered either by the peer stopping its channels
+            // (`peer_done`, consent) or by an explicit `MoveDeclined` (refusal). On a
+            // refusal `hand_back` goes back down immediately so the group keeps its
+            // normal close semantics while it runs, and the offer is asked again
+            // within `MOVE_OFFER_MAX_TRIES` — the first ask at the 1 s age floor can
+            // land before the pool's mix dwell has grown a kernel tunnel, and a later
+            // ask then succeeds.
             //
-            // A peer that declines leaves the visitor **running**: nothing here has been
-            // stopped, so the alternative to a move is not a stall but no move at all. The
-            // repeat exists because a decline has a reason with a clock on it — the pool
-            // grows the tunnel of the carrier the class asks for within a tick — and the
-            // second ask is what turns a declined move into a taken one.
-            // Set **before** the offer: the peer closes its channels the moment it
-            // consents, and this end's receive direction ends with them — so the
-            // decision not to half-close the visitor has to be taken before the answer
-            // can arrive.
-            control
-                .hand_back
-                .store(true, std::sync::atomic::Ordering::Release);
-            let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
-            // **A move that has been offered is never abandoned.** The peer stops its
-            // own send direction when it accepts, and a server that gave up waiting
-            // would leave a stopped peer, a live visitor and a cleared `hand_back`
-            // behind — which is a visitor connection closed mid-transfer. Measured: the
-            // full serial suite lost a transfer at 1.4 MB of 8 MB exactly this way, two
-            // offers 250 ms apart and a decline at 500 ms on a loaded machine.
-            //
-            // So this waits for one of two things and nothing else: the peer's consent
-            // (`peer_done`), or the group ending on its own — which is what a *declined*
-            // offer looks like, because a peer that declines never stops and the
-            // visitor's own connection then runs to its end while this waits.
-            let mut waited = std::time::Duration::ZERO;
-            loop {
-                tokio::select! {
-                    // **The consent wins a tie, and that is a rule, not a habit.**
-                    //
-                    // `peer_done` and this group's own end can be ready in the same
-                    // poll: the peer stops, the group drains and finishes, and the
-                    // runtime does not get back to this loop in between. An unbiased
-                    // pick then takes the second arm for "the offer was declined" —
-                    // and that arm returns `Ok(false)`, which drops a socket the
-                    // group has already handed back (`hand_back` was set *before* the
-                    // offer, so the halves are sitting in their oneshots). `biased`
-                    // makes the order of the arms the answer to that case instead of a
-                    // coin flip, so a consented move always reaches the hand-backs
-                    // below. The
-                    // suite's CI occurrences of a visitor truncated at the drain point
-                    // — 1 004 032 and 6 127 616 bytes of 8 MiB — are consistent with
-                    // this and not proof of it; `HANDOFF-archive.md` §4.558 keeps the
-                    // distinction.
-                    biased;
-                    _ = &mut control.peer_done => break,
-                    _ = &mut task => {
-                        // The group ended with nothing to re-pair: the offer was
-                        // declined, or the visitor finished. Nothing was stopped here,
-                        // and the socket went with the group.
-                        debug!(group, waited_ms = waited.as_millis(), "carrier move: the group ended while the offer was outstanding");
-                        return Ok(false);
-                    }
-                    () = time::sleep(MOVE_ASK_PAUSE) => {
-                        waited += MOVE_ASK_PAUSE;
-                        debug!(group, waited_ms = waited.as_millis(), "carrier move: waiting for the peer to stop");
+            // Never abandon an outstanding offer on a timer alone: a peer that has
+            // stopped its channels must always find the mover still listening.
+            // Only an explicit refusal advances to the next ask or ends the budget.
+            let (decline_tx, mut decline_rx) = mpsc::unbounded_channel::<()>();
+            if let Ok(mut offers) = MOVE_OFFERS.lock() {
+                offers.insert(group_bytes, decline_tx);
+            }
+            let offer_guard = MoveOfferGuard { key: group_bytes };
+            let mut tries = 0u32;
+            'offer: loop {
+                control
+                    .hand_back
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = data_ch_req_tx.send(DataChannelRequest::PrepareMove { group: group_bytes });
+                tries += 1;
+                loop {
+                    tokio::select! {
+                        // The consent wins a tie: `peer_done` and another arm can
+                        // become ready on one poll, and losing that race once
+                        // closed a consented visitor at the drain point.
+                        biased;
+                        _ = &mut control.peer_done => break 'offer,
+                        _ = &mut task => {
+                            debug!(group, tries, "carrier move: the group ended while the offer was outstanding");
+                            return Ok(false);
+                        }
+                        _ = decline_rx.recv() => {
+                            control
+                                .hand_back
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        () = time::sleep(MOVE_ASK_PAUSE) => {
+                            // Keep polling the answer arms; a timer never gives
+                            // up on a peer that might already be stopping.
+                        }
                     }
                 }
+                // Explicit refusal path: `hand_back` is already false again.
+                if tries >= MOVE_OFFER_MAX_TRIES {
+                    // Leave this group on its current channels and keep `control`
+                    // alive until it ends on its own (dropping `control.stop` here
+                    // would trip `stop.changed()` and stop the send direction).
+                    tokio::spawn(async move {
+                        let _keep = control;
+                        let _ = task.await;
+                    });
+                    return Ok(false);
+                }
+                time::sleep(MOVE_OFFER_RETRY_PAUSE).await;
             }
+            drop(offer_guard);
+            debug!(
+                group,
+                tries, "carrier move: the peer accepted the move offer"
+            );
             // **Stop our own direction too.** Closing our channels is the only other
             // signal the client gets, and that is abrupt: its send direction is cut
             // mid-frame by the half-close grace and those frames are lost (measured:
@@ -6960,6 +7001,225 @@ mod tests {
             matches!(requests.last(), Some(DataChannelRequest::ReleaseGroup(_))),
             "the release must come after the requests it cancels"
         );
+    }
+
+    fn spawn_stripe_drain(
+        mut cli_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut cli_r, &mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            if let Some(tx) = done {
+                let _ = tx.send(());
+            }
+        });
+    }
+
+    struct RefusedMoveRig {
+        server_pair: tokio::task::JoinHandle<anyhow::Result<bool>>,
+        close_tx: tokio::sync::oneshot::Sender<()>,
+        client_driver: tokio::task::JoinHandle<()>,
+        vis_r: tokio::io::ReadHalf<tokio::net::TcpStream>,
+        drained_rx: tokio::sync::oneshot::Receiver<()>,
+        stripe_asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        move_asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        offered_keys: std::sync::Arc<std::sync::Mutex<Vec<[u8; 4]>>>,
+    }
+
+    async fn start_refused_move_rig()
+    -> (RefusedMoveRig, tokio::io::WriteHalf<tokio::net::TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let visitor = tokio::spawn(tokio::net::TcpStream::connect(addr));
+        let (incoming, _) = listener.accept().await.unwrap();
+        let visitor = visitor.await.unwrap().unwrap();
+        let (vis_r, vis_w) = tokio::io::split(visitor);
+
+        let data_ch_rx: SharedChannels<tokio::io::DuplexStream> = ChannelQueue::pair(8);
+        let feed_rx = std::sync::Arc::clone(&data_ch_rx);
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut drained_tx = Some(drained_tx);
+        let stripe_asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let move_asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stripe_feed = std::sync::Arc::clone(&stripe_asks);
+        let move_feed = std::sync::Arc::clone(&move_asks);
+        let offered_keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::<[u8; 4]>::new()));
+        let keys_feed = std::sync::Arc::clone(&offered_keys);
+
+        let client_driver = tokio::spawn(async move {
+            let mut cli_w = None;
+            loop {
+                tokio::select! {
+                    req = req_rx.recv() => match req {
+                        Some(DataChannelRequest::Stripe { group, .. }) => {
+                            stripe_feed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let (srv_ch, cli_ch) = tokio::io::duplex(4 * 1024 * 1024);
+                            feed_rx.deliver(u32::from_be_bytes(group), srv_ch).await.unwrap();
+                           let (cli_r, w) = tokio::io::split(cli_ch);
+                           cli_w = Some(w);
+                            spawn_stripe_drain(cli_r, drained_tx.take());
+                        }
+                        Some(DataChannelRequest::PrepareMove { group }) => {
+                            // Real time got us through gather and the age floor;
+                            // freeze now so the 1 s retry cadence runs virtually.
+                            if move_feed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                                tokio::time::pause();
+                            }
+                            if let Ok(mut keys) = keys_feed.lock() {
+                                keys.push(group);
+                            }
+                            signal_move_decline(group);
+                        }
+                        _ => {}
+                    },
+                    _ = &mut close_rx => {
+                        drop(cli_w.take());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let server_pair = tokio::spawn(async move {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+            let (alive_tx, alive_rx) = tokio::sync::watch::channel(true);
+            let mut stops = Stops {
+                shutdown: shutdown_rx.resubscribe(),
+                control: alive_rx,
+            };
+            let out = pair_striped_group(
+                incoming,
+                1,
+                &data_ch_rx,
+                &req_tx,
+                std::sync::Arc::new(crate::stripe::StripePlan::new(1)),
+                &mut stops,
+                Arrival {
+                    accepted_at: std::time::Instant::now(),
+                    stats: std::sync::Arc::new(ArrivalStats::default()),
+                    first_byte_at: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                },
+            )
+            .await;
+            drop((shutdown_tx, alive_tx));
+            out
+        });
+        let rig = RefusedMoveRig {
+            server_pair,
+            close_tx,
+            client_driver,
+            vis_r,
+            drained_rx,
+            stripe_asks,
+            move_asks,
+            offered_keys,
+        };
+        (rig, vis_w)
+    }
+
+    /// The offer guard removes its map entry on exit and delivers declines.
+    #[test]
+    fn a_move_offer_guard_cleans_up_and_delivers_declines() {
+        let key = GROUP_IDS.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        {
+            if let Ok(mut offers) = MOVE_OFFERS.lock() {
+                offers.insert(key, tx);
+            }
+            let _guard = MoveOfferGuard { key };
+            signal_move_decline(key);
+            assert_eq!(
+                rx.try_recv(),
+                Ok(()),
+                "the waiting mover receives the decline"
+            );
+        }
+        assert!(
+            MOVE_OFFERS
+                .lock()
+                .is_ok_and(|offers| !offers.contains_key(&key)),
+            "the guard removed the map entry on drop"
+        );
+        signal_move_decline(key);
+    }
+
+    /// A refused move offer never stops the group or leaves `hand_back` set,
+    /// and the group still hands its visitor a clean FIN at its natural end.
+    #[tokio::test]
+    async fn a_refused_move_leaves_the_group_running_and_delivers_its_fin() {
+        let (mut rig, mut vis_w) = start_refused_move_rig().await;
+        let payload = vec![0x5Au8; 5 * 1024 * 1024];
+        tokio::io::AsyncWriteExt::write_all(&mut vis_w, &payload)
+            .await
+            .unwrap();
+
+        let mut server_pair = rig.server_pair;
+        let returned = tokio::time::timeout(Duration::from_secs(120), &mut server_pair)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!returned, "a refused move is not a session-ended event");
+
+        let rel = std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(
+            rig.stripe_asks.load(rel),
+            1,
+            "a refused move must not re-pair"
+        );
+        assert_eq!(
+            rig.move_asks.load(rel),
+            usize::try_from(MOVE_OFFER_MAX_TRIES).unwrap(),
+            "the offer loop retries the budget's count of times on refusals"
+        );
+        let group_key = {
+            let keys = rig.offered_keys.lock().unwrap();
+            assert!(
+                keys.windows(2).all(|w| w[0] == w[1]),
+                "all offers name one group"
+            );
+            *keys.first().unwrap()
+        };
+        assert!(
+            MOVE_OFFERS
+                .lock()
+                .is_ok_and(|offers| !offers.contains_key(&group_key)),
+            "the mover removed its decline-map entry on exit"
+        );
+
+        // Normal half-close order: visitor finishes writing, server finishes
+        // its send direction and channel FIN, peer closes its channels, and
+        // only then does the group end cleanly with both directions clean.
+        tokio::io::AsyncWriteExt::shutdown(&mut vis_w)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), rig.drained_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = rig.close_tx.send(());
+        rig.client_driver.await.unwrap();
+        let drain_to_eof = async {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tokio::io::AsyncReadExt::read(&mut rig.vis_r, &mut buf)
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), drain_to_eof)
+            .await
+            .unwrap();
     }
 
     /// A claim's member set: its first channels are the set the client opened

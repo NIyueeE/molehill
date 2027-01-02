@@ -1078,9 +1078,9 @@ impl Client {
         let (ask_tx, ask_rx) = mpsc::unbounded_channel::<crate::status::SessionAsk>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         #[cfg(feature = "multiplex")]
-        let (refuse_tx, refuse_rx) = mpsc::unbounded_channel();
+        let (refuse_tx, refuse_rx) = mpsc::unbounded_channel::<SessionCmd>();
         #[cfg(not(feature = "multiplex"))]
-        let (_refuse_tx, refuse_rx) = mpsc::unbounded_channel();
+        let (_refuse_tx, refuse_rx) = mpsc::unbounded_channel::<SessionCmd>();
         let health = crate::status::SessionHealth::new();
         let session = ClientSession {
             remote_addr: key.addr.clone(),
@@ -1189,7 +1189,7 @@ struct RunDataChannelArgs {
     /// Only the multiplexed path opens channels, so a build without it has no
     /// reader for this sender.
     #[cfg(feature = "multiplex")]
-    refuse_tx: mpsc::UnboundedSender<(ServiceId, [u8; 4])>,
+    refuse_tx: mpsc::UnboundedSender<SessionCmd>,
     /// The service this channel is for. Every v4 channel announces it with the
     /// four-byte prologue before the server's forwarding command arrives.
     service_id: ServiceId,
@@ -2249,7 +2249,10 @@ async fn run_mux_data_channel(
         Err(error) => {
             // The group can never complete, and the server would otherwise wait
             // out its whole budget to discover that (§4.460).
-            let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
+            let _ = args.refuse_tx.send(SessionCmd::ChannelRefused(
+                args.service_id,
+                group.to_be_bytes(),
+            ));
             return Err(error);
         }
     };
@@ -2303,7 +2306,10 @@ async fn run_mux_data_channel(
         // The open reached the wire but never completed, and the server's gather
         // would wait out its budget for a group this channel can no longer
         // complete (§4.460).
-        let _ = args.refuse_tx.send((args.service_id, group.to_be_bytes()));
+        let _ = args.refuse_tx.send(SessionCmd::ChannelRefused(
+            args.service_id,
+            group.to_be_bytes(),
+        ));
         return Err(error);
     }
     // **The client's own end of the hop the server never sees.** A prologue written
@@ -5716,8 +5722,8 @@ struct ClientSession {
     /// of it: the loop is the only place that can write a session command
     /// (§4.465).
     #[cfg(feature = "multiplex")]
-    refuse_tx: mpsc::UnboundedSender<(ServiceId, [u8; 4])>,
-    refuse_rx: mpsc::UnboundedReceiver<(ServiceId, [u8; 4])>,
+    refuse_tx: mpsc::UnboundedSender<SessionCmd>,
+    refuse_rx: mpsc::UnboundedReceiver<SessionCmd>,
     /// The session's tunnel pools, by key
     /// (`session:<data endpoint>:<data transport>`).
     ///
@@ -6100,11 +6106,11 @@ impl ClientSession {
                         heartbeat_timeout.unwrap_or_default().as_secs()
                     );
                 }
-                // A channel this end could not open: tell the server at once, so
-                // the pairing waiting for that group stops waiting instead of
-                // sitting out its budget (§4.460).
-                Some((service, group)) = self.refuse_rx.recv() => {
-                    write_session_cmd(&mut wr, &SessionCmd::ChannelRefused(service, group)).await?;
+                // A refusal owed to the server (channel open failed, or move
+                // offer declined): tell it at once instead of leaving the server
+                // parked on its own budget or on an open offer.
+                Some(cmd) = self.refuse_rx.recv() => {
+                    write_session_cmd(&mut wr, &cmd).await?;
                 }
                 // A service refused for a condition that can clear (a bind
                 // conflict, a claim another registration held) is due for its
@@ -6978,10 +6984,12 @@ impl ClientSession {
             _ => None,
         }) else {
             debug!(group = group_id, %id, "carrier move: for a service this end does not carry");
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
             return;
         };
         let Some(tunnel) = active.tunnel.as_ref() else {
             debug!(group = group_id, %id, "carrier move: for a service with no tunnel pool");
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
             return;
         };
         let pool = tunnel.pool();
@@ -7005,6 +7013,7 @@ impl ClientSession {
         let Some(wanted) =
             crate::transport::pool::carrier_for(crate::transport::pool::ServiceClass::Bulk)
         else {
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
             return;
         };
         // **The path, before the carrier.** The kernel carrier collapses under
@@ -7023,16 +7032,21 @@ impl ClientSession {
                 resent_pct = resent,
                 "carrier move: declined, this path is re-sending datagrams"
             );
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
             return;
         }
         if !pool.carries(wanted) {
+            // The class just flipped to Bulk and the pool mix gate is still in its
+            // dwell: report an explicit refusal so the server re-asks once its
+            // mix has grown a tunnel, rather than declining silently once.
             debug!(
                 group = group_id,
                 %id,
                 pool = %pool.key(),
                 wanted = wanted.as_str(),
-                "carrier move: declined, the pool has no tunnel on the carrier this group earned"
+                "carrier move: declined for now, the pool has no tunnel on the carrier this group earned"
             );
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
             return;
         }
         if !stop_running_group(group_id) {
@@ -7040,6 +7054,7 @@ impl ClientSession {
                 group = group_id,
                 "carrier move: offered for a group that is not running"
             );
+            let _ = self.refuse_tx.send(SessionCmd::MoveDeclined(id, group));
         }
     }
 

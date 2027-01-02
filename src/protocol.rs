@@ -425,6 +425,16 @@ pub enum SessionCmd {
     /// (§4.460). The group is the one the server named in
     /// `CreateDataChannelForStripe`, so both ends mean the same gather.
     ChannelRefused(ServiceId, [u8; 4]),
+    /// The client declined a `ControlChannelCmd::PrepareMove` offer for this
+    /// group and kept its group running — the move counterpart of
+    /// `ChannelRefused` (`(service, group)`). A refusal delivered at once beats
+    /// silence: without it the server's mover stayed parked on `peer_done`
+    /// with `hand_back = true` on a group that was not moving.
+    ///
+    /// Appended last while dialect 6.2 is in development (AGENTS.md §5 allows
+    /// in-place command extension before the release tag), so no existing
+    /// postcard variant index moves.
+    MoveDeclined(ServiceId, [u8; 4]),
 }
 
 /// Upper bound for the encoded size of a [`SessionCmd`] frame: a registration
@@ -2755,6 +2765,26 @@ mod tests {
                 if id == ServiceId::new(9) && group == [0xde, 0xad, 0xbe, 0xef]
         ));
 
+        // A refused move is its own variant, appended after `ChannelRefused`
+        // without shifting any earlier variant's postcard tag.
+        let encoded =
+            postcard::to_stdvec(&SessionCmd::MoveDeclined(ServiceId::new(1), [0; 4])).unwrap();
+        assert_eq!(
+            encoded[0], 5,
+            "MoveDeclined sits after ChannelRefused (tag 4)"
+        );
+        write_session_cmd(
+            &mut tx,
+            &SessionCmd::MoveDeclined(ServiceId::new(11), [0xca, 0xfe, 0xba, 0xbe]),
+        )
+        .await
+        .unwrap();
+        let back = read_session_cmd(&mut rx).await.unwrap();
+        assert!(matches!(
+            back,
+            SessionCmd::MoveDeclined(id, group)
+                if id == ServiceId::new(11) && group == [0xca, 0xfe, 0xba, 0xbe]
+        ));
         // The answer: tag 6, then service, lane and state — 9 bytes, whatever
         // the values are (the state is one byte, not a varint).
         let (mut tx, mut rx) = duplex(64);

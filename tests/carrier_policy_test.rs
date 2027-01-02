@@ -29,7 +29,7 @@ use anyhow::{Result, ensure};
 use common::{run_molehill_client, run_molehill_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time;
 
 mod common;
@@ -335,4 +335,197 @@ fn written_bytes(pool: &molehill_rathole::PoolSnapshot) -> u64 {
         .iter()
         .map(|(_, written)| *written)
         .fold(0u64, u64::saturating_add)
+}
+
+fn write_one_service_pair(ports: [u16; 3], tunnels: usize) -> (PathBuf, PathBuf) {
+    let [control, web, backend] = ports;
+    let dir = std::env::temp_dir().join(format!("molehill-move-refusal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let server_cfg = dir.join("server.toml");
+    let client_cfg = dir.join("client.toml");
+    std::fs::write(
+        &server_cfg,
+        format!(
+            "config_version = 2\n\n\
+             [server]\n\
+             allow_ports = [\"{web}\"]\n\n\
+             [server.clients.default]\n\
+             public_key = \"zDdpcSQP+7Y5Mr+7UdEZMkz3gO6NGbQ1hko8/yt5knE=\"\n\n\
+             [server.control]\n\
+             bind_addr = \"127.0.0.1:{control}\"\n\n\
+             [server.data]\n\n\
+             [server.noise]\n\
+             private_key = \"kQiSRtS3bs8BoGCJYgFnl1FLrTG1lV53Dj8jSjmg8tE=\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &client_cfg,
+        format!(
+            "config_version = 2\n\n\
+             [client.identities.host]\n\
+             private_key = \"8JlJQXXN0lFqz5ghIjJRq3bfRiCDKJHuXxbfu5jIxWE=\"\n\n\
+             [client.servers.edge]\n\
+             control_addr = \"127.0.0.1:{control}\"\n\
+             data_addr = \"127.0.0.1:{control}\"\n\
+             identity = \"host\"\n\
+             tunnels = {tunnels}\n\
+             carrier = \"auto\"\n\n\
+             [client.servers.edge.noise]\n\
+             data_enable = true\n\
+             public_key = \"mEnUEACy9UrTBmwoCJb6fcKWBRdvfD9XzuBVsroOLFg=\"\n\n\
+             [client.services.web]\n\
+             server = \"edge\"\n\
+             protocol = \"tcp\"\n\
+             local_addr = \"127.0.0.1:{backend}\"\n\
+             remote_bind_addr = \"127.0.0.1:{web}\"\n"
+        ),
+    )
+    .unwrap();
+    (server_cfg, client_cfg)
+}
+
+async fn count_one_sink_conn(
+    mut s: TcpStream,
+    totals_tx: mpsc::UnboundedSender<u64>,
+) -> std::io::Result<()> {
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match s.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(u64::try_from(n).unwrap_or(0));
+            }
+            Err(e) => {
+                let _ = totals_tx.send(u64::MAX);
+                return Err(e);
+            }
+        }
+    }
+    s.write_all(&total.to_be_bytes()).await?;
+    s.shutdown().await?;
+    if total > 0 {
+        let _ = totals_tx.send(total);
+    }
+    Ok(())
+}
+
+async fn run_counting_sink(
+    listener: tokio::net::TcpListener,
+    totals_tx: mpsc::UnboundedSender<u64>,
+) {
+    while let Ok((s, _)) = listener.accept().await {
+        let tx = totals_tx.clone();
+        tokio::spawn(async move {
+            let _ = count_one_sink_conn(s, tx).await;
+        });
+    }
+}
+
+async fn wait_for_tcp_listener(addr: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(addr).await {
+            let _ = s.shutdown().await;
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the service at {addr} never became ready"
+        );
+        time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One paced transfer that crosses 4 MiB before the 1 s age floor and stays
+/// open well past it: the first offer at 1 s lands inside the pool's 2 s mix
+/// dwell (no TCP tunnel yet), so the client answers `MoveDeclined` on the wire;
+/// later offers find TCP up and may move the live group mid-transfer.
+async fn drive_paced_bulk(addr: &str) -> Result<u64> {
+    const CHUNK: usize = 512 * 1024;
+    let conn = TcpStream::connect(addr).await?;
+    let (mut rd, mut wr) = conn.into_split();
+    let chunk = vec![b'm'; CHUNK];
+    let mut sent: u64 = 0;
+    for _ in 0..72 {
+        wr.write_all(&chunk).await?;
+        sent = sent.saturating_add(u64::try_from(CHUNK).unwrap_or(0));
+        time::sleep(Duration::from_millis(60)).await;
+    }
+    wr.shutdown().await?;
+    let mut ack = [0u8; 8];
+    time::timeout(Duration::from_secs(20), rd.read_exact(&mut ack)).await??;
+    let mut one = [0u8; 1];
+    let extra = time::timeout(Duration::from_secs(20), rd.read(&mut one)).await??;
+    ensure!(
+        extra == 0,
+        "expected clean EOF after sink ack, read {extra} more bytes"
+    );
+    Ok(u64::from_be_bytes(ack))
+}
+
+/// A move offer refused on the wire neither cuts the connection, opens a
+/// second backend connection nor suppresses its natural FIN. On `auto` a fresh
+/// pool's first offer at the 1 s age floor is refused (`MoveDeclined`) because
+/// the 2 s mix dwell has not produced a TCP tunnel yet; over the next seconds
+/// the client re-offers against a pool that grows TCP and may consent. Whatever
+/// mix of refusals and a consented move occurred, the visitor's bytes all
+/// arrive exactly once on the original backend connection and end in a clean
+/// FIN — never a stuck `hand_back` or a half-close swallowed.
+#[tokio::test]
+async fn a_refused_early_move_keeps_one_backend_connection_and_clean_fin() -> Result<()> {
+    if std::env::var_os("MOLEHILL_DATA_CARRIER").is_some()
+        || std::env::var("MOLEHILL_STREAM_MIGRATION").is_ok_and(|v| v == "0")
+    {
+        return Ok(());
+    }
+    let ([control, web, backend], held) = common::ports::reserve::<3>();
+    drop(held);
+    let sink_listener = tokio::net::TcpListener::bind(("127.0.0.1", backend)).await?;
+    let (totals_tx, mut totals_rx) = mpsc::unbounded_channel::<u64>();
+    let sink_task = tokio::spawn(run_counting_sink(sink_listener, totals_tx));
+    let (server_cfg, client_cfg) = write_one_service_pair([control, web, backend], 4);
+    let dir = server_cfg.parent().unwrap().to_path_buf();
+
+    let (client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
+    let (server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
+    let client_path = client_cfg.to_str().unwrap().to_owned();
+    let server_path = server_cfg.to_str().unwrap().to_owned();
+    let client =
+        tokio::spawn(async move { run_molehill_client(&client_path, client_shutdown_rx).await });
+    time::sleep(Duration::from_millis(500)).await;
+    let server =
+        tokio::spawn(async move { run_molehill_server(&server_path, server_shutdown_rx).await });
+
+    let web_addr = format!("127.0.0.1:{web}");
+    wait_for_tcp_listener(&web_addr).await?;
+    let sent = drive_paced_bulk(&web_addr).await?;
+    let first = time::timeout(Duration::from_secs(5), totals_rx.recv())
+        .await?
+        .unwrap();
+    let mut totals = vec![first];
+    while let Ok(extra) = totals_rx.try_recv() {
+        totals.push(extra);
+    }
+
+    let _ = client_shutdown_tx.send(true);
+    let _ = server_shutdown_tx.send(true);
+    let _ = time::timeout(Duration::from_secs(15), async {
+        tokio::join!(client, server)
+    })
+    .await;
+    sink_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    ensure!(
+        sent >= 4 * 1024 * 1024,
+        "the flow crossed the 4 MiB offer threshold ({sent})"
+    );
+    ensure!(
+        totals == vec![sent],
+        "expected one backend connection carrying all {sent} bytes, got {totals:?}"
+    );
+    Ok(())
 }
