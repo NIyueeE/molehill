@@ -860,6 +860,30 @@ and interval legs on declared endpoints (`analysis.verdicts`:
    and both mhd arms collapsed (`l4` 6.06 / 2.31 / 6.51 / 4.38 Gbit/s, `l4~b`
    6.73 / 5.54 / 4.09 / 2.30) while `control` TCP held 44.8-49.1 Gbit/s.
 
+5. **Single-stripe inline receive loop (uncommitted, reverted).** For
+   `reads.len() == 1` skipped `stripe_reader` task spawn, mpsc channel,
+   `BTreeMap` reorder and per-event `timeout` and read/delivered frames
+   directly on the `recv_loop` task with a reused `Vec` payload (`finish_recv`
+   shared the EOF/`hand_back` tail). Two unit tests + 24 `stripe::` tests, 271
+   `transport::` tests, default/minimal clippy and 4 integration binaries
+   (`carrier_policy_test`, `status_tcp_carrier_test`, `mhd_default_test`,
+   `log_budget_test`) all green; release binary built clean. Pre-registered
+   A/B against `eb5f478` (`/tmp/molehill-open4` vs single-stripe release,
+   `single1-bulk1.json`, `--ab-arm l4 --rounds 6` plus `--primary` on both
+   `throughput_gbps` and `cpu_s_per_gbit`):
+   - `throughput_gbps` 4.7615 -> 4.9235 Gbit/s (`indistinguishable`, 3.3 %
+     below the 10 % floor, CI straddling;
+     model: `the run resolves 18.6 % against a 10 % floor — about 14 rounds
+     would reach it` — 28 samples took 1113 s because host `sync`/page-cache
+     release between samples took ~38 s each under external disk load);
+   - `cpu_s_per_gbit` 0.7005 -> 0.6491 (`indistinguishable` — **7.9 % below the
+     15 % materiality floor, `ci` state `within`**, even though CI ratio
+     [0.0255, 0.055] is all positive, i.e. CPU per bit did drop consistently
+     by ~8 % but less than the 15 % gate asks for);
+   - `cpu_cores` 3.238 -> 2.981 (`indistinguishable`, `sa` straddling).
+   Per §2 (`a change that does not beat its own gate is reverted whole`)
+   reverted with `git checkout -- src/stripe.rs`. Pinned goal code is now
+   identical to `eb5f478` plus `auto`-only Commit C (`162b0cc`).
 **Method lessons recorded so the next round does not misread `just bench`:**
 - `--ab-arm` names the second build `l4~b`, and `analysis.py` marks every
   `~b` verdict `twin=True`. `_aa_lines` only prints `twin` verdicts whose
@@ -956,6 +980,7 @@ spending a day.
 | 17 | Stripe `Vec` frame-buffer recycling (`BytesMut::zeroed` removed per frame) | 27 tests green, client context `cpu_s` 9 %, but model `indistinguishable` on all declared metrics (`bulk-1` CPU/Gbit 3.0 % vs 15 % floor); reverted |
 | 18 | Seal/open handoff `Vec<SealJob>`/`OpenJob`/`flags` capacity recycling | `cost` throughput 9.27 % (<10 % floor, `indistinguishable`), `rtt_p50` `directional` only; `bulk-1` `indistinguishable`; reverted with #17 |
 | 19 | `SendBuf` pooled `BytesMut` chunk allocations | `bulk-1` `indistinguishable` (throughput 5.5 % <10 %, CPU/Gbit 2.1 % <15 %); `cost`/`bulk-n` runs destroyed by host I/O reclaim storms; dropped uncommitted |
+| 20 | Fuse single-stripe receive loop (no reader task / mpsc / reorder map / per-frame timer) | 6-round pre-registered A/B: throughput `indistinguishable` (3.3 % <10 % floor, host scatter 18.6 %), `cpu_s_per_gbit` −7.9 % consistent CI but <15 % floor (`within`) `indistinguishable`; reverted |
 
 One row is **not** in this table because it worked: the striped group's reorder
 deadline was **2 s**, shorter than an 11.9 s carrier stall, so the reader failed
