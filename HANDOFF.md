@@ -659,6 +659,71 @@ the next step for whoever takes it on.
   yield+gap 23). The pipeline is on the **dialing** pump: the listener's
   dispatcher (a server-side receive — a download) still opens inline, and the
   same treatment is owed there.
+- **Tried and reverted: splitting the dialing pump into a receive task and a
+  sender task (2027-01-02, goal rounds 5-6).** Mirrored the listener's shape:
+  `receive_loop` owns `Rx` and reads the socket, `spawn_sender` builds and
+  posts, on a dialing lane too. Measured interleaved against `eb5f478`
+  (pinned mhd, `--ab-arm l4`):
+  - split with inline open (no `mhd-open` thread, `ab13`): `bulk-1` **4.259 @
+    0.654** against **4.982 @ 0.679** — dropping the receive pipeline on a
+    separate task loses to keeping the pipeline on the one pump.
+  - split keeping `Rx` + `mhd-open` inside the receive task (`ab14`, wake at
+    end of drain): `bulk-1` 5.250 @ **0.705** against 4.926 @ **0.687**.
+  - split plus **per-batch `wake_pump`** (`ab16`, quiet host, load ~2, 4
+    rounds): `bulk-1` **5.536 @ 0.769** against **5.052 @ 0.675** (+9.6 %
+    throughput at **+14 % CPU/Gbit**, `cpu_cores` 3.20 -> 4.00, syscalls
+    **101 878 -> 161 439 (+58 %)**); `bulk-n` 12.066 @ 1.079 against 11.941 @
+    0.996; `cost` `cpu_s_per_gbit` **1.015 against 0.898** (interactive p99
+    directionally worse in 3 of 4 rounds, inside its fragile floor). The
+    latency triple held (clean 67-86 us, `transport-loss` 134-232 us, `loss1`
+    41.6-42.4 ms). **Reverted whole** (`git checkout -- pump.rs`): two tokio
+    tasks buying throughput with scheduler/wake syscalls moves CPU the wrong
+    way for a CPU-per-byte goal. (An `ab17` probe that stubbed `probe_path_mtu`
+    to `None` ran only at load 16-18 from another session and was stopped
+    half-finished; its numbers are discarded, never quoted.)
+- **Arm identity correction: `l3` in an `--ab-arm l4` table is NOT the TCP
+  carrier.** `l3` is `Arm("l3", "l3")` (`kind == "l3"`), which runs
+  `--transparent` (L3 TUN, no per-stream multiplex, and on a clean leg its
+  `carrier.first_carrier` is `mhd` too — `ab16-cost` `carrier` evidence). The
+  product TCP carrier on the L4 data plane is pinned with
+  `MOLEHILL_DATA_CARRIER=tcp`: measured on `molehill`/`l4` earlier in
+  `tp-tcp1.json`/`tp-tcp8.json`, **`bulk-1` 5.59 Gbit/s at 0.42 CPU-s/Gbit** and
+  **`bulk-n` 13.66-14.24 at 0.65-0.66**. Compare pinned mhd against that pin
+  (e.g. two wrapper scripts `exec env MOLEHILL_DATA_CARRIER={tcp,mhd}` passed
+  via `--binary`/`--binary-b` with `--ab-arm l4`), not against `l3`. Likewise
+  `transport` (`workloads.py` `run_transport`) runs `transport_harness` in
+  `--mode mhd` against the `control` arm's `--mode tcp` raw socket: it prices
+  the **mhd engine itself** (clean first-byte ~72 us vs ~26 us raw TCP; `loss1`
+  ~42 ms vs raw TCP's ~246 ms 200-ms-RTO tail), never `MOLEHILL_DATA_CARRIER`.
+- **Where `eb5f478`'s CPU actually goes (gprofng function shares, 2027-01-02).**
+  Collected on `bulk-1` (dev) and `cost` (screen) while the host carried load
+  ~17 from other jobs — **CPU shares are quoted, throughput is not**.
+  Client `bulk-1` (9.48 s CPU): AES-GCM `open` 23.3 % inclusive; libc
+  `memset`/`memcpy` block **17.7 %**, of which **`stripe_reader` itself is
+  0.936 s** (its per-frame `BytesMut::zeroed(len)` `memset` + `calloc` 0.150 s,
+  then overwritten by `read_exact` which copies 0.277 s inside
+  `StreamIo::poll_read` — after `initialize_unfilled()` zeroes the slice again),
+  `Piece::append` 0.344 s; `send` to the visitor 11.4 % (~one syscall per 32
+  KiB stripe frame from `recv_loop`); `recvmsg` 5.8 %; `free` 2.2 % (mostly
+  `recv_loop` freeing those `Bytes` on another task's thread) + `madvise` 1.5
+  % + `realloc` 0.9 %. Server `bulk-1` (10.05 s): AES-GCM `seal` 22.6 % (on
+  `mhd-seal`), `sendmsg` (GSO) 14.9 %, backend `recv` 7.7 %,
+  `StreamIo::poll_write` -> `SendBuf::write` `Bytes::copy_from_slice` copy
+  0.50 s + malloc 0.10 s and `SendBuf::append_to` 0.29 s, `lock_slow` 2.6 %.
+  `cost` server (128.8 s CPU) shows the lock convoy and buffer churn at full
+  mix: `sched_yield` alone **4.02 s (3.1 %)** inside `lock_slow` (inclusive
+  **5.70 s**) plus futex syscalls in `lock`/`unlock` (~2.2 s);
+  `StreamIo::poll_write` memcpy **5.65 s** + `malloc` **1.06 s** +
+  `SendBuf::trim` `free` **0.78 s**; `std::sync::mpmc` seal-job channel +
+  `SyncWaker::notify` syscalls ~2.2 s. One mechanical defect behind the
+  `realloc` share: `Pipeline::handoff` did `std::mem::take(&mut self.jobs[which])`
+  and `Sealed` returned only `(run, ok)`, so every deferred run re-grew a
+  `Vec<SealJob>` from capacity 0 and freed it on `mhd-seal`; `RxInner` likewise
+  allocated `opened`, `jobs` and `flags` afresh per batch. Round 7+ cuts these
+  in order: recycle the stripe frame buffers (no `zeroed` per frame, one
+  header read loop, reuse `send_loop` frame and `Sleep`), then recycle the
+  pipeline job/flag/index vectors across handoffs, then address `SendBuf`
+  chunk allocation/copy and lock hold times.
 - **Deferred from v1.2.0** (recorded, not done): a `--check`/startup capacity
   warning (the `tunnels x 56` formula is documented and `/status` shows pool
   utilization); release signing/attestation (the `SHA256SUMS` verification is
@@ -761,6 +826,8 @@ spending a day.
 | 12 | `MIN_RTO_SMALL_FLIGHT` 20 → 2 ms | `churn-16` 10.2 → 9.95 ms, inside the ±0.5 ms A/A noise — the 20 ms open is not this clamp |
 | 13 | `SMALL_FLIGHT_INITIAL_RTO` 20 → 2 ms | `churn-16` 10.2 → 9.5–10.7 ms, no change — not the unmeasured small-flight timer either |
 | 14 | One spare data channel per visitor (`MOLEHILL_MHD_SPARE`) | loses on every cell — reuse −30 %, `rr-16` −14 %, `churn-16` unchanged; reverted (`HANDOFF-archive.md` §4.20) |
+| 15 | Split the dialing pump into `receive_loop` + `spawn_sender` (with or without `mhd-open`, with per-batch `wake_pump`) | `bulk-1` +9.6 % throughput costs +14 % CPU/Gbit (0.675 -> 0.769), syscalls +58 %, `cost` CPU 0.898 -> 1.015; reverted uncommitted |
+| 16 | Raise `WINDOW_FLOOR` 4x (256 KiB -> 1 MiB) on `bulk-1` | flight rose to 1.39 MB, throughput unchanged (4.05 -> 4.11 dev) — the window is not `bulk-1`'s limit; reverted |
 
 One row is **not** in this table because it worked: the striped group's reorder
 deadline was **2 s**, shorter than an 11.9 s carrier stall, so the reader failed
