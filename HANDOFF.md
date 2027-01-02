@@ -953,6 +953,157 @@ CHANGELOG under `Fixed`. Pinned-carrier benches stand this policy down
 (`forced_carrier()`), so this change targets `auto`/`mhd`-preference
 deployments and is validated by unit + integration tests rather than a
 pinned throughput claim.
+### `auto` move refusals, bounded re-offer, and the measured bulk map (2027-01-02, goal round 11)
+
+**Baseline map3 on `463d68b`** (binary `/home/dsh/tmp/molehill-463`,
+`--profile screen --scenarios bulk-1,bulk-n --arms control,l4 --rounds 4 --aa`,
+primaries `throughput_gbps` / `cpu_s_per_gbit` on both scenarios, method
+fingerprint `db7d080bc5e5dfbf`; files `/home/dsh/tmp/map-*-bulk.json`, verdicts
+`/home/dsh/tmp/map3-compare.txt`; all three `compare_files` refused=False):
+
+- **pinned TCP vs pinned mhd: 8 claims, all TCP.** `bulk-1` 5.679 vs 4.957
+  Gbit/s (+14.56 % claim); `cpu_s_per_gbit` 0.429 vs 0.682 (-37.11 % claim);
+  `bulk-n` 14.905 vs 10.624 Gbit/s (+40.29 % claim), `cpu_s_per_gbit` 0.629 vs
+  0.993 (-36.67 % claim); cores/RSS/threads claims follow (map3-compare.txt).
+- **`auto` (unpinned) already moved `bulk-n`** to TCP (`wire_per_visitor_byte`
+  1.008-1.009, 14.775 Gbit/s @ 0.614) but kept **`bulk-1` on mhd** (4.973 @
+  0.686, wire 1.0625, exactly pinned-mhd's shape): `auto` vs pinned TCP carried
+  a -37.42 % `cpu_s_per_gbit` claim (TCP better) and a -14.21 % throughput
+  direction on `bulk-1` only. So the single-flow bulk missed the move.
+
+**Root cause (read from code, then reproduced in the wires).**
+
+- `pair_striped_group` sent `PrepareMove` **once**, at `MIGRATION_MIN_AGE`
+  1 s with 4 MiB carried, although its comment promised repeated offers. The
+  client's `prepare_move` at that instant calls `note_proven_bulk` and checks
+  `pool.carries(Tcp)` at once - but the pool's `MixGate` needs `MIX_DWELL` 2 s
+  (and up to `MIX_RESHAPE_COOLDOWN` 10 s) before it grows a kernel tunnel, so
+  the first offer was refused and there was never a second. `bulk-n`, with 8
+  groups, had later offers and moved; `bulk-1` stayed on mhd for life.
+- The offer set `hand_back = true` before sending and nothing ever stored it
+  back: a refused offer left a non-moving group with `hand_back = true`, and
+  `recv_loop` skips `dest.shutdown()` for such a group at its natural end - the
+  visitor's FIN is swallowed.
+
+**Fix (`c347e64`).** One `SessionCmd` appended in place while dialect 6.2 is
+unreleased (AGENTS.md §5; §5's v6.1 in-place extension is the precedent):
+`SessionCmd::MoveDeclined(ServiceId, [u8; 4])` (postcard tag 5, after
+`ChannelRefused` tag 4; a wire test pins the tag and the round trip). The
+client's `prepare_move` stays synchronous: consent is still `stop_running_group`
+(server sees `peer_done`), and **every** other branch - path re-sending at or
+above `MOVE_MAX_PATH_RESENT_PCT`, pool without a tunnel on the target carrier,
+group not running, service not carried, no pool, `carrier_for` None - sends
+`MoveDeclined` over the existing session-command channel. On the server,
+`MOVE_OFFERS` (process-unique `GROUP_IDS` key, removed by `MoveOfferGuard` on
+every exit) wakes the mover: it stores `hand_back = false` at once and re-offers
+after `MOVE_OFFER_RETRY_PAUSE` 1 s, up to `MOVE_OFFER_MAX_TRIES` 20 offers
+(10 s reshape cooldown + 2 s dwell + tunnel dial with margin). A timer tick
+never abandons an outstanding offer (an unanswered ask and a peer stopping at
+its frame boundary look identical from outside); `biased` lets `peer_done` win
+ties; only a refusal at the cap ends the loop with `Ok(false)`, spawning a
+holder that keeps `control` alive until `task` ends so `control.stop` is not
+dropped early. Path-loss refusals repeat harmlessly on the same cadence and
+leave bulk on mhd that whole budget - that carrier's advantage zone is kept.
+
+Tests: `protocol.rs` tag-5 + round trip; `server.rs` guard cleanup/delivery unit
+test; paused-clock behaviour test `a_refused_move_leaves_the_group_running_and
+_delivers_its_fin` (20 refusals -> `Ok(false)`, one pairing, no re-pair, map
+cleaned, visitor gets clean EOF); `carrier_policy_test::
+a_refused_early_move_keeps_one_backend_connection_and_clean_fin` (a real `auto`
+pair, paced bulk crossing the 1 s offer: all bytes reach one backend connection
+exactly once and end in a clean EOF). Docs: CHANGELOG `Fixed`,
+configuration.md + configuration.zh.md (same sentence), internals.md mechanism
+paragraph.
+
+**After: map4** (binary `/home/dsh/tmp/molehill-c347e64`, commit `c347e64`,
+same command and method fingerprint `db7d080bc5e5dfbf`; files
+`/home/dsh/tmp/map4-*-bulk.json`, verdicts `/home/dsh/tmp/map4-compare.txt`):
+
+| arm | bulk-1 Gbit/s | bulk-1 s/Gbit | bulk-1 wire | bulk-n Gbit/s | bulk-n s/Gbit |
+|---|---|---|---|---|---|
+| auto | 5.9195 | 0.4972 | 1.0269 | 15.2663 | 0.6193 |
+| pinned TCP | 5.6287 | 0.4211 | 1.0099 | 14.8492 | 0.6200 |
+| pinned mhd | 4.9916 | 0.6768 | 1.0637 | 11.0142 | 0.9928 |
+
+- **`auto` vs pinned TCP: 1 claim** (`bulk-1` rss_peak_mib A.l4 -34.16 %);
+  `bulk-1` throughput is now **indistinguishable** (+5.2 % B, inside the 10 %
+  floor; baseline was -14.21 % directional) and `cpu_s_per_gbit` is -15.32 %
+  directional (0.4211 vs 0.4972, threshold 15 pct, not a claim); `bulk-n` no
+  throughput or CPU difference.
+- **`auto` vs pinned mhd: no claims**, directional only: `bulk-1` +18.6 %
+  throughput / -26.6 % CPU/Gbit; `bulk-n` +38.6 % / -37.6 %.
+- **pinned mhd vs pinned TCP: 8 claims** (TCP better, same shape as baseline):
+  `bulk-1` +12.76 % throughput, -37.79 % CPU/Gbit, -29.61 % cores, -36.64 %
+  rss; `bulk-n` +34.82 % throughput, -37.55 % CPU/Gbit, -28.65 % rss, -21.43 %
+  threads.
+- **candidate `auto` vs baseline `auto` (`463d68b`)**: directional only
+  (`bulk-1` +16.00 % throughput, -37.89 % CPU/Gbit, -21.55 % cpu_cores; the
+  paired rounds were not unanimous / host drift); direction and size match the
+  move. `bulk-1` wire 1.0269 sits between pure TCP 1.0099 and mhd 1.0637: the
+  group moved mid-transfer once the 2 s dwell had produced the tunnel, so the
+  residual mhd share is that dwell, not another missed offer.
+- **The >=5.0 Gbit/s wording**: `auto` `bulk-1` 5.92 clears it and is 105.2 %
+  of the same-run pinned TCP; pinned mhd's own `bulk-1` median is 4.99 (A/A twin
+  5.06, baseline 4.957), which is reported as measured and **not claimed** as an
+  improvement - this fix does not touch the pinned-mhd path.
+
+**Cost on the same tree** (`--profile screen --scenarios cost --arms control,l4 --rounds 3 --aa`,
+primaries `rtt_p99_ms`, `cpu_s_per_gbit`, `throughput_gbps`; three files,
+fingerprint `81d7ad1096fc1480`, `/home/dsh/tmp/cost-{tcp,mhd,auto}.json`, verdicts
+`/home/dsh/tmp/cost-compare.txt`; medians of the measured rounds, `clean` cell):
+
+| arm | rtt_p99 ms | rtt_p50 ms | Gbit/s | s/Gbit | cores | threads | wire |
+|---|---|---|---|---|---|---|---|
+| auto | 1.8398 | 1.0411 | 11.5782 | 0.5852 | 6.701 | 28 | 1.0136 |
+| pinned TCP | 2.2836 | 1.1283 | 13.8224 | 0.5888 | 8.076 | 22 | 1.0094 |
+| pinned mhd | 2.5920 | 1.4694 | 11.3663 | 0.8963 | 10.124 | 28 | 1.0643 |
+
+- **`auto` vs pinned TCP: 2 claims** - `throughput_gbps` +19.38 % A.l4 (pinned
+  TCP carries more bulk in the mix: 13.82 vs 11.58) and `threads_peak` -21.43 %
+  A.l4. Directional: `rtt_p99_ms` 2.2836 vs 1.8398 (**auto 19.4 % lower**, B.l4),
+  `cpu_cores` 8.076 vs 6.701 (auto fewer), `cpu_s_per_gbit` indistinguishable
+  (0.5888 vs 0.5852), `udp_rtt_p99_ms` 10.8395 vs 1.5021 (auto lower).
+- **`auto` vs pinned mhd: no claims**, directional: `rtt_p99_ms` 2.592 vs
+  1.8398 (auto -29 %), `cpu_s_per_gbit` 0.8963 vs 0.5852 (auto -35 %),
+  `cpu_cores` 10.124 vs 6.701 (auto -34 %), `udp_rtt_p99_ms` 2.2585 vs 1.5021.
+- **pinned mhd vs pinned TCP: 4 claims** - `cpu_s_per_gbit` -34.31 % A.l4,
+  `cpu_cores` -20.23 %, `rss_peak_mib` -16.09 %, `threads_peak` -21.43 % (pinned
+  TCP cheaper); directional `udp_rtt_p99_ms` 10.8395 vs 2.2585 (mhd lower).
+- So `auto` is not dominated by either pin: against pinned TCP it wins the
+  interactive tail (directional) and the core count while matching CPU per bit,
+  and loses mixed-load bulk throughput (claim); against pinned mhd it wins
+  throughput, CPU per bit and the interactive tail. Host drift between the
+  three files was large (the control arm against itself: throughput 79.34 /
+  86.98 / 105.03 Gbit/s), which inflates the printed thresholds (14.257 % for
+  throughput) and is why only unanimous paired rounds are called claims. The
+  TCP cost file also lost its warm-up control sample to a `TimeoutExpired` in
+  `ip netns` (a harness hiccup; that sample has `ok:false`); its three measured
+  control rounds were complete.
+
+**The pinned-mhd latency floors** (candidate `c347e64`, `MOLEHILL_DATA_CARRIER=mhd`,
+`--profile full`, `--no-aa`):
+
+- `transport` clean (arms control,l4, rounds 2): mhd first-byte p99 **67 / 69 /
+  73 / 77 us** (reuse and fresh across the two rounds; raw TCP control 23 / 26 /
+  26 / 29 us; stream errors 0; recovery p99 4-5 us). **Floor <=100 us met.**
+- `transport` under `loss1` (arms l4, rounds 2): first-byte p99 **41.810 /
+  42.121 / 42.158 / 42.194 ms** (reuse and fresh; errors 0). **~42 ms met** (the
+  raw-TCP control's 200-ms-RTO tail under the same loss is 245.9-247.6 ms in the
+  record above).
+- `transport-loss` detect (arms l4) **is the one floor that did not settle under
+  0.2 ms on this host today**: run A (3 rounds) 117 / 144 / 231 us; run B (3)
+  146 / 291 / 317 us; run C (8) 122 / 174 / 205 / 206 / 230 / 253 / 287 / 291 us
+  (median 218). Interleaved minutes later against the baseline binary
+  `molehill-463`: candidate 116 / 179 / 204 / 211 and 120 / 189 / 294 / 309 us
+  (medians 191.5 / 241.5); baseline 177 / 265 / 293 / 376 and 151 / 278 / 286 /
+  360 us (medians 279 / 282). Both builds span ~120-380 us, so this is the
+  cell's host/timer noise (the record already holds 108-153, 117-167 and
+  143/159/362 for it), not a regression this change can cause (the recovery and
+  seal paths are untouched). **Reported as measured; the <=0.2 ms reading is not
+  claimed for today's host.**
+- The pinned-mhd `bulk-1` median 4.9916 (A/A twin 5.0606, baseline 4.957) is
+  below 5.0 at the median but inside the run's own spread; no claim either way.
+
 ## 6. Negative results: do not retry these blind
 
 Every row was measured on this repository and reverted. The reasoning lives in
