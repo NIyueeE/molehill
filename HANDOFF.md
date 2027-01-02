@@ -887,6 +887,48 @@ and interval legs on declared endpoints (`analysis.verdicts`:
   clean in-order receive path, fewer per-packet lock/clock acquisitions, or
   routing bulk to TCP in `auto` where TCP already costs less per bit (`0.42`
   on `bulk-1`, `0.65` on `bulk-n` from `tp-tcp*.json`).
+### `auto` fallback re-probe and switch-hold fix (2027-01-02, goal round 8)
+
+Two state-machine defects in `CarrierChoice` and its pool wiring (audit of
+`carrier.rs` / `client.rs` during this goal):
+
+1. **A pool that fell back to TCP never offered mhd again on its own.** The
+   pool's repair `preferred` closure was `move || choice.carrier()`:
+   `on_mhd_failure` sets `chosen = Tcp` for 60 s, and nothing flips `chosen`
+   back unless a *new* pool or an L3 lane happens to call `try_mhd()` after
+   the cooldown and succeeds (`reached_mhd`). On an L4 endpoint that already
+   has a pool, tunnel repairs kept dialing TCP for the whole session even
+   after UDP recovered — contradicting `configuration.md`'s "after 60 s"
+   re-probe promise. Repair `preferred` now calls the new
+   `CarrierChoice::dial_preference()` (`Mhd` iff `try_mhd()`, else `Tcp`):
+   repairs dial TCP during cooldown, offer **one** mhd tunnel per repair once
+   cooldown expires (the existing mhd dial closure already calls
+   `reached_mhd()` on success and `on_mhd_failure()` on failure, so a failed
+   probe re-arms the 60 s cooldown and a succeeded one flips `chosen` back
+   without touching existing TCP tunnels).
+2. **`reached_mhd` during a quality-switch hold made `try_mhd()` true inside
+   the hold.** `prefer(Tcp)` stores both `retry_at_ms` and
+   `switch_allowed_at_ms` at `now + SWITCH_COOLDOWN`; `reached_mhd`'s hold
+   branch keeps `chosen = Tcp` but clears `retry_at_ms` to 0 — and `try_mhd()`
+   only checked `retry_at_ms`, so after any reachability event `try_mhd()`
+   answered `true` inside the 120 s hold (and with the new `dial_preference()`
+   would have let pool repairs dial mhd inside a quality hold). `try_mhd()`'s
+   non-`chosen==Mhd` branch now requires both `now >= retry_at_ms` and
+   `now >= switch_allowed_at_ms`, keeping `prefer_inner`'s
+   `retry_at_ms >= switch_allowed` invariant untouched.
+
+Tests (pure unit tests in `carrier.rs`, no network fault injection):
+`a_quality_switch_hold_keeps_try_mhd_false_after_reached_mhd` (hold keeps
+`try_mhd`/`dial_preference` false through `reached_mhd`, opens when hold
+expires) and `dial_preference_re_probes_mhd_after_a_fallback_cooldown`
+(initial mhd -> fallback TCP during cooldown -> mhd offered after cooldown
+while `carrier()` still reports TCP -> failed re-probe backs off again ->
+`reached_mhd` restores mhd). Docs `configuration.md` and `configuration.zh.md`
+updated together (repair dial added to the 60 s re-probe sentence);
+CHANGELOG under `Fixed`. Pinned-carrier benches stand this policy down
+(`forced_carrier()`), so this change targets `auto`/`mhd`-preference
+deployments and is validated by unit + integration tests rather than a
+pinned throughput claim.
 ## 6. Negative results: do not retry these blind
 
 Every row was measured on this repository and reverted. The reasoning lives in

@@ -2951,12 +2951,13 @@ async fn establish_tunnels(
         established,
         "pool-stats: tunnel pool established"
     );
-    // The pool is told how to ask which carrier to establish *now*: a repair
-    // after a fallback comes up on the carrier the endpoint prefers, instead of
-    // dialing the one the pool was born on forever.
+    // The pool is told how to ask which carrier to establish *now*: after a
+    // fallback, repairs dial TCP while the 60 s cooldown holds and offer mhd
+    // again once it expires, instead of dialing the born carrier (or TCP
+    // forever after a fallback) for the pool's whole life.
     let preferred: crate::transport::multiplex::PreferredCarrier = {
         let choice = Arc::clone(choice);
-        Arc::new(move || choice.carrier())
+        Arc::new(move || choice.dial_preference())
     };
     Ok(Tunnels::Yamux(TunnelPool::with_choice(
         carrier,

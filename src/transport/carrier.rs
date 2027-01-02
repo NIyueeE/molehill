@@ -260,9 +260,28 @@ impl CarrierChoice {
         if self.preference == Some(Carrier::Tcp) {
             return false;
         }
+        let now = now_ms();
         cfg!(feature = "mhd")
             && (self.chosen.load(Ordering::Relaxed) == Carrier::Mhd as u8
-                || now_ms() >= self.retry_at_ms.load(Ordering::Relaxed))
+                || (now >= self.retry_at_ms.load(Ordering::Relaxed)
+                    && now >= self.switch_allowed_at_ms.load(Ordering::Relaxed)))
+    }
+
+    /// Which carrier a pool repair or replacement tunnel should dial now.
+    ///
+    /// Unlike [`Self::carrier`] (what the endpoint is on now), this offers mhd
+    /// once the fallback cooldown has elapsed — so a pool that fell back does
+    /// not stay on TCP forever for want of a fresh pool or an L3 lane. A failed
+    /// re-probe runs through the pool dialer's own `on_mhd_failure` and starts
+    /// the cooldown again.
+    #[cfg(feature = "multiplex")]
+    #[must_use]
+    pub fn dial_preference(&self) -> Carrier {
+        if self.try_mhd() {
+            Carrier::Mhd
+        } else {
+            Carrier::Tcp
+        }
     }
 
     /// Whether this endpoint's profile permits the datagram carrier at all.
@@ -748,6 +767,80 @@ mod tests {
             .store(now_ms().saturating_sub(1), Ordering::Relaxed);
         choice.reached_mhd();
         assert_eq!(choice.carrier(), Carrier::Mhd);
+    }
+
+    /// A quality switch's hold must survive a reachability event in `try_mhd` too.
+    ///
+    /// `reached_mhd`'s hold branch clears `retry_at_ms`, which used to make
+    /// `try_mhd()` answer true during the 120 s quality hold it had just
+    /// promised to keep TCP.
+    #[cfg(feature = "mhd")]
+    #[test]
+    fn a_quality_switch_hold_keeps_try_mhd_false_after_reached_mhd() {
+        let choice = CarrierChoice::new("data.example:2343");
+        assert!(choice.prefer(Carrier::Tcp, "measured: carries twice as much"));
+        assert_eq!(choice.carrier(), Carrier::Tcp);
+        assert!(
+            !choice.try_mhd(),
+            "a quality hold is not over on its first tick"
+        );
+
+        // A reachability event during the hold must not unblock `try_mhd`.
+        choice.reached_mhd();
+        assert_eq!(choice.carrier(), Carrier::Tcp);
+        assert!(
+            !choice.try_mhd(),
+            "reached_mhd during a quality hold must not reopen try_mhd"
+        );
+        assert_eq!(choice.dial_preference(), Carrier::Tcp);
+
+        // Once the hold is over, mhd may be tried again.
+        choice
+            .switch_allowed_at_ms
+            .store(now_ms().saturating_sub(1), Ordering::Relaxed);
+        assert!(choice.try_mhd(), "an expired hold no longer blocks mhd");
+    }
+
+    /// A pool that fell back offers mhd again once the reachability cooldown
+    /// elapses, and backs off again if the re-probe fails.
+    #[cfg(feature = "mhd")]
+    #[test]
+    fn dial_preference_re_probes_mhd_after_a_fallback_cooldown() {
+        let choice = CarrierChoice::new("data.example:2343");
+        assert_eq!(choice.dial_preference(), Carrier::Mhd);
+
+        choice.on_mhd_failure("udp timeout");
+        assert_eq!(
+            choice.dial_preference(),
+            Carrier::Tcp,
+            "during the fallback cooldown a repair stays on TCP"
+        );
+
+        choice
+            .retry_at_ms
+            .store(now_ms().saturating_sub(1), Ordering::Relaxed);
+        assert_eq!(
+            choice.dial_preference(),
+            Carrier::Mhd,
+            "after the cooldown a repair offers mhd again"
+        );
+        assert_eq!(
+            choice.carrier(),
+            Carrier::Tcp,
+            "the choice itself still says TCP until a session actually comes up"
+        );
+
+        // A failed re-probe restarts the fallback cooldown.
+        choice.on_mhd_failure("re-probe failed");
+        assert_eq!(choice.dial_preference(), Carrier::Tcp);
+
+        // A successful one moves the endpoint back to mhd.
+        choice
+            .retry_at_ms
+            .store(now_ms().saturating_sub(1), Ordering::Relaxed);
+        choice.reached_mhd();
+        assert_eq!(choice.carrier(), Carrier::Mhd);
+        assert_eq!(choice.dial_preference(), Carrier::Mhd);
     }
 
     /// The status snapshot states the endpoint, the carrier chosen, why and

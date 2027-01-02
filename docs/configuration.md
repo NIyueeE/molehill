@@ -647,7 +647,8 @@ service always multiplexes (there is no `mode` to write), and a
   cannot be established, because which of the two works is a property of the
   network between the two ends: UDP may be blocked, shaped, or fine today and
   blocked tomorrow. A fallback is announced once at `INFO`; it is remembered
-  for 60 s, and the first channel or pool dialed after that offers mhd again.
+  for 60 s, and the first channel, pool or pool-repair dial after that offers
+  mhd again.
   The fallback decides what a new channel dials; an established connection
   stays on its tunnel while the class mix changes, and only the separate
   drain-point move changes its carrier (see [Internals](./internals.md)).

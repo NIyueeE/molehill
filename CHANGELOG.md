@@ -184,6 +184,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Existing pools re-probe mhd after a fallback cooldown.** A tunnel pool that
+  fell back to TCP kept dialing TCP for tunnel repairs for its whole life,
+  even after the 60 s mhd retry cooldown elapsed; repair dials now offer mhd
+  once that cooldown has elapsed, and a failed re-probe starts the cooldown
+  again. A deliberate carrier switch's hold also keeps mhd off new probes for
+  the whole hold even when a reachability event arrives during it.
+
 - **A refusal by the buffer's time budget is recorded as a buffer refusal, not
   a window one.** The classification compared the peer's credit, the congestion
   window and the held-buffer ceiling, and left out the buffer's time budget
